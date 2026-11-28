@@ -692,7 +692,6 @@ export class ChartController {
     const series = this.mode === 'footprint' ? this.fp : this.candle;
     const scale = this.rc.priceScale;
     const pane = this.chart.paneSize(0);
-    const pd = this.sym.priceDecimals;
     const footprint = this.mode === 'footprint';
     const host: DrawHost = {
       xOfTime: (t) => {
@@ -725,7 +724,9 @@ export class ChartController {
         }
         return bar;
       },
-      fmtPrice: (u) => exactDecimal(Math.round(u), pd),
+      // Format der Preisachse (gleiche Stellen wie ihre Beschriftung): ein Etikett macht die Achse nie
+      // breiter (sonst verschöbe sich der sichtbare Bereich beim Zeichnen)
+      fmtPrice: (u) => series.priceFormatter().format(u / scale),
       fmtTime: (t) => fmtShown(t),
     };
     return host;

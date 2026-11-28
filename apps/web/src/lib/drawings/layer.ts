@@ -108,6 +108,8 @@ export class DrawingLayer implements IPanePrimitive<Time> {
     const v = this.view();
     const host = !v.visible && !v.draft ? null : this.source.frame();
     if (!host) {
+      this.counters.drawn = 0;
+      this.counters.skipped = 0;
       this.onDrawn?.(null, scope.mediaSize.width, scope.mediaSize.height);
       return;
     }

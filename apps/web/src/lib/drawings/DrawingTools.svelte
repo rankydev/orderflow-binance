@@ -419,7 +419,8 @@
   }
   .compact {
     position: absolute;
-    z-index: 6;
+    /* über der Eigenschaften-Leiste (7): sein Aufklappfeld liegt in diesem Stapelkontext */
+    z-index: 8;
     top: 6px;
     left: 6px;
   }

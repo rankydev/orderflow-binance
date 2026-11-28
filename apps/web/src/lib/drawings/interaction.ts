@@ -301,6 +301,8 @@ export class DrawInteraction {
       this.lock(false);
     }
     if (isDrawTool(t) || t === 'range') {
+      // neues Werkzeug: Auswahl (und ihre Eigenschaften-Leiste) weg, sie läge sonst im Weg
+      if (!this.edit) this.selected = null;
       this.hover = null;
       this.hoverPart = '';
     }

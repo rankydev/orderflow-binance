@@ -155,6 +155,13 @@ describe('Zeichnen', () => {
     ia.toolChanged();
     expect(ia.view().draft).toBeNull();
   });
+  it('neues Zeichenwerkzeug hebt die Auswahl auf (Eigenschaften-Leiste läge sonst im Weg)', () => {
+    const { ia, s } = make('none');
+    ia.select('x');
+    s.tool = 'hline';
+    ia.toolChanged();
+    expect(ia.selected).toBeNull();
+  });
 });
 
 describe('Auswahl, Griffe, Verschieben, Schloss, Löschen', () => {
