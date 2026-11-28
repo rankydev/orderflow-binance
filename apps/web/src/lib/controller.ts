@@ -452,6 +452,8 @@ export class ChartController {
     };
     // Bereichsauswahl (zwei Klicks, Bar-genau); außerhalb des Auswahlmodus ohne Wirkung
     this.chart.subscribeClick((p) => {
+      // Klick/Tipp, der nur ein offenes Menü geschlossen hat, löst im Chart nichts aus
+      if (this.clickBlocked?.()) return;
       if (p.time !== undefined && this.profile.click(p.time as number)) this.onProfile?.();
     });
 
@@ -521,6 +523,8 @@ export class ChartController {
   /** Rückruf für die Hover-Anzeige (Text oder ''), gesetzt vom UI. */
   onHover: ((text: string) => void) | null = null;
   private hoverParam: { t: number; x: number; y: number; pane: number } | null = null;
+  /** true = Klicks im Chart gerade ignorieren (ein Klick hat nur ein Menü geschlossen); vom UI gesetzt. */
+  clickBlocked: (() => boolean) | null = null;
   /** Rückruf nach Änderungen am Profilzustand durch Chart-Eingaben (Bereich gewählt). */
   onProfile: (() => void) | null = null;
   private hoverReq = 0;

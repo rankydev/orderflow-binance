@@ -144,11 +144,17 @@ export class PanelState {
 
   patchProf(patch: Partial<ProfileParams>): void {
     const next = { ...this.prof, ...patch };
-    if (next.mode !== 'off' && next.mode !== this.lastProfileMode) {
-      this.lastProfileMode = next.mode;
-      storeProfileLastMode(next.mode, this.store);
-    }
+    if (next.mode !== 'off') this.lastProfileMode = next.mode;
     this.prof = next;
+  }
+
+  /**
+   * Vom Nutzer gewählter Profilmodus (Menü „Sitzungen"): merken, auch je Gerät. Automatische Wechsel
+   * (Bereich gesetzt/entfernt, Symbolwechsel) gehen nur über patchProf und werden nicht gespeichert.
+   */
+  chooseProfileMode(m: Exclude<ProfileMode, 'off'>): void {
+    this.patchProf({ mode: m });
+    storeProfileLastMode(m, this.store);
   }
 
   /**
@@ -157,6 +163,8 @@ export class PanelState {
    */
   toggleProfile(): void {
     if (this.prof.mode !== 'off') {
+      // der Modus beim Ausschalten ist der zuletzt gesehene: je Gerät merken
+      storeProfileLastMode(this.prof.mode, this.store);
       this.patchProf({ mode: 'off' });
       return;
     }

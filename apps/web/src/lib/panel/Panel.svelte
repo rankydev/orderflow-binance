@@ -34,6 +34,7 @@
   import type { AppState } from '../app-state.svelte.ts';
   import type { PanelActions } from './actions.ts';
   import PanelToolbar from './PanelToolbar.svelte';
+  import { chartClickBlocked } from '../ui/popover-registry.svelte.ts';
   import Legend from './Legend.svelte';
 
   interface Props {
@@ -135,6 +136,7 @@
       if (tipReq) cancelAnimationFrame(tipReq);
     };
     c.onHover = (t) => ps.setHover(t);
+    c.clickBlocked = chartClickBlocked;
     c.onSymbols = () => {
       refreshLists();
       // Big Trades für das Symbol neu verfügbar oder entfallen: Schwelle neu bestimmen; nie unter der
@@ -301,6 +303,8 @@
     ps.summary = p.summary();
   }
   function setProf(patch: Partial<ProfileParams>): void {
+    // vom Nutzer gewählte Sitzungen je Gerät merken (Hauptklick „Profil" nutzt sie)
+    if (patch.mode && patch.mode !== 'off') ps.chooseProfileMode(patch.mode);
     ps.patchProf(patch);
     applyProfile();
     applyFootprint(); // VA % und Tagesgrenze gelten auch für Bar-VA und Stats-CVD

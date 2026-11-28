@@ -82,6 +82,17 @@
     }
     return right > inner + 0.5;
   }
+  // Inhalt geändert: alte Überlaufbreiten vergessen und neu einpassen (geht in einem Durchlauf, ohne
+  // sichtbares Zwischenbild); bei 4×/s wechselnden Anzeigewerten passiert das nicht
+  let fitKey = '';
+  $effect(() => {
+    const k = contentKey;
+    if (fitKey && k !== fitKey && popovers.open === 0) {
+      fit1 = { level: fit1.level, upAt: [] };
+      fit2 = { level: fit2.level, upAt: [] };
+    }
+    fitKey = k;
+  });
   $effect(() => {
     void contentKey;
     const w = width;
@@ -316,110 +327,113 @@
   }
 </script>
 
-<div class="tb-row row1" data-testid="toolbar-row1" bind:this={row1}>
-  {#if ps.symbols.length > 1}
-    <select
-      class="sym-select"
-      aria-label="Symbol"
-      data-testid="sym-select"
-      title="Symbol (Binance USDT-M Futures)"
-      value={ps.sym}
-      onchange={(e) => act.chooseSym(e.currentTarget.value)}
-    >
-      {#each ps.symbols as s (s)}<option value={s}>{s}</option>{/each}
-    </select>
-  {:else}
-    <span class="sym" title="Symbol (Binance USDT-M Futures)">{ps.sym}</span>
-  {/if}
-  <!-- P3-8: Symbol mit Live-Preis; Platz fest reserviert (auch in der TPO-Ansicht), damit nichts springt -->
-  {#if !priceHidden}
-    <span
-      class="hdr-price live-{ps.live?.state ?? 'none'}"
-      class:hidden={ps.view !== 'chart'}
-      data-testid="hdr-price"
-      title={ps.live?.title ?? 'Live-Preis (noch nicht verbunden)'}
-    >
-      {ps.live?.price || '–'} <span class="dot">●</span>
-    </span>
-  {/if}
-  {#if ps.view === 'chart'}
-    {#if tfAsSelect}
-      <!-- schmal: Zeitrahmen als Auswahlliste, damit Zeile 1 nie abgeschnitten wird -->
+<div class="tb-row row1" data-testid="toolbar-row1">
+  <!-- alles außer „⋯" schrumpft/klappt ein; „⋯" bleibt immer rechts sichtbar -->
+  <div class="row1-main" bind:this={row1}>
+    {#if ps.symbols.length > 1}
       <select
-        class="tf-select"
-        aria-label="Zeitrahmen"
-        data-testid="tf-select"
-        title="Zeitrahmen (Bar-Dauer)"
-        value={ps.tf}
-        onchange={(e) => act.chooseTf(e.currentTarget.value)}
+        class="sym-select"
+        aria-label="Symbol"
+        data-testid="sym-select"
+        title="Symbol (Binance USDT-M Futures)"
+        value={ps.sym}
+        onchange={(e) => act.chooseSym(e.currentTarget.value)}
       >
-        {#each ps.timeframes as t (t)}<option value={t}>{t}</option>{/each}
+        {#each ps.symbols as s (s)}<option value={s}>{s}</option>{/each}
       </select>
     {:else}
-      <Segmented
-        options={tfOpts}
-        value={ps.tf}
-        label="Zeitrahmen"
-        testid="tf-group"
-        manual
-        onchange={(v) => act.chooseTf(v)}
-      />
+      <span class="sym" title="Symbol (Binance USDT-M Futures)">{ps.sym}</span>
     {/if}
-  {/if}
-  <Segmented
-    options={VIEW_OPTS}
-    value={ps.view}
-    label="Ansicht"
-    testid="view-group"
-    manual
-    onchange={(v) => act.setView(v)}
-  />
-  <span class="spacer"></span>
-  <!-- Platz für „Split" (Etappe 6): <span class="split-slot"></span> – bewusst noch nicht angezeigt -->
-  {#if !zoneInMore}
-    <Popover
-      label="Zeitzone"
-      title={app.tz === 'local'
-        ? `Zeiten in Ortszeit (${browserZoneName()}, ${tzNow}). Der Sitzungsbeginn (Profil ▾) ist in UTC festgelegt und wird in der Anzeigezone gezeigt.`
-        : `Zeiten in UTC (Ortszeit: ${browserZoneName()})`}
-      testid="tz-toggle"
-      align="end"
-    >
-      {#snippet trigger()}🕐 {app.tz === 'local' ? tzNow : 'UTC'} ▾{/snippet}
-      <span class="sec">Zeitanzeige</span>
-      <Segmented
-        options={zoneOpts}
-        value={app.tz}
-        label="Zeitanzeige"
-        onchange={(v) => act.setZone(v)}
-      />
-      <span class="hint-small">
-        Nur die Anzeige; Daten, Tagesgrenzen und URL bleiben in UTC. Der Sitzungsbeginn ist in UTC
-        festgelegt (Profil ▾).
+    <!-- P3-8: Symbol mit Live-Preis; Platz fest reserviert (auch in der TPO-Ansicht), damit nichts springt -->
+    {#if !priceHidden}
+      <span
+        class="hdr-price live-{ps.live?.state ?? 'none'}"
+        class:hidden={ps.view !== 'chart'}
+        data-testid="hdr-price"
+        title={ps.live?.title ?? 'Live-Preis (noch nicht verbunden)'}
+      >
+        {ps.live?.price || '–'} <span class="dot">●</span>
       </span>
-    </Popover>
-  {/if}
-  {#if !legendInMore}
-    <Popover
-      label="Legende"
-      title="Legende der aktuellen Ansicht"
-      testid="legend-toggle"
-      triggerClass="icon"
-      pressed={app.legendPinned}
-      align="end"
-    >
-      {#snippet trigger()}?{/snippet}
-      <span class="sec">Legende · {ps.view === 'tpo' ? 'TPO' : 'Chart'}</span>
-      <div class="legend-pop" data-testid="legend-pop"><Legend {ps} /></div>
-      <Toggle
-        on={app.legendPinned}
-        label="In der Fußzeile anheften"
-        title="Legende dauerhaft unter dem Chart zeigen (je Gerät gemerkt)"
-        testid="legend-pin"
-        onclick={() => act.toggleLegendPin()}
-      />
-    </Popover>
-  {/if}
+    {/if}
+    {#if ps.view === 'chart'}
+      {#if tfAsSelect}
+        <!-- schmal: Zeitrahmen als Auswahlliste, damit Zeile 1 nie abgeschnitten wird -->
+        <select
+          class="tf-select"
+          aria-label="Zeitrahmen"
+          data-testid="tf-select"
+          title="Zeitrahmen (Bar-Dauer)"
+          value={ps.tf}
+          onchange={(e) => act.chooseTf(e.currentTarget.value)}
+        >
+          {#each ps.timeframes as t (t)}<option value={t}>{t}</option>{/each}
+        </select>
+      {:else}
+        <Segmented
+          options={tfOpts}
+          value={ps.tf}
+          label="Zeitrahmen"
+          testid="tf-group"
+          manual
+          onchange={(v) => act.chooseTf(v)}
+        />
+      {/if}
+    {/if}
+    <Segmented
+      options={VIEW_OPTS}
+      value={ps.view}
+      label="Ansicht"
+      testid="view-group"
+      manual
+      onchange={(v) => act.setView(v)}
+    />
+    <span class="spacer"></span>
+    <!-- Platz für „Split" (Etappe 6): <span class="split-slot"></span> – bewusst noch nicht angezeigt -->
+    {#if !zoneInMore}
+      <Popover
+        label="Zeitzone"
+        title={app.tz === 'local'
+          ? `Zeiten in Ortszeit (${browserZoneName()}, ${tzNow}). Der Sitzungsbeginn (Profil ▾) ist in UTC festgelegt und wird in der Anzeigezone gezeigt.`
+          : `Zeiten in UTC (Ortszeit: ${browserZoneName()})`}
+        testid="tz-toggle"
+        align="end"
+      >
+        {#snippet trigger()}🕐 {app.tz === 'local' ? tzNow : 'UTC'} ▾{/snippet}
+        <span class="sec">Zeitanzeige</span>
+        <Segmented
+          options={zoneOpts}
+          value={app.tz}
+          label="Zeitanzeige"
+          onchange={(v) => act.setZone(v)}
+        />
+        <span class="hint-small">
+          Nur die Anzeige; Daten, Tagesgrenzen und URL bleiben in UTC. Der Sitzungsbeginn ist in UTC
+          festgelegt (Profil ▾).
+        </span>
+      </Popover>
+    {/if}
+    {#if !legendInMore}
+      <Popover
+        label="Legende"
+        title="Legende der aktuellen Ansicht"
+        testid="legend-toggle"
+        triggerClass="icon"
+        pressed={app.legendPinned}
+        align="end"
+      >
+        {#snippet trigger()}?{/snippet}
+        <span class="sec">Legende · {ps.view === 'tpo' ? 'TPO' : 'Chart'}</span>
+        <div class="legend-pop" data-testid="legend-pop"><Legend {ps} /></div>
+        <Toggle
+          on={app.legendPinned}
+          label="In der Fußzeile anheften"
+          title="Legende dauerhaft unter dem Chart zeigen (je Gerät gemerkt)"
+          testid="legend-pin"
+          onclick={() => act.toggleLegendPin()}
+        />
+      </Popover>
+    {/if}
+  </div>
   <Popover
     label="Weitere Funktionen"
     title="Weitere Funktionen"
@@ -1036,7 +1050,19 @@
   .row2 {
     border-bottom: 1px solid #222934;
   }
-  .tb-row > .spacer {
+  .row1-main {
+    display: flex;
+    flex: 1 1 0;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    height: 100%;
+    overflow: clip;
+  }
+  .row1-main > :global(*) {
+    flex: none;
+  }
+  .row1-main > .spacer {
     flex: 1 1 0;
     min-width: 0;
   }

@@ -9,7 +9,7 @@
 -->
 <script lang="ts">
   import { tick, untrack, type Snippet } from 'svelte';
-  import { popovers } from './popover-registry.svelte.ts';
+  import { blockChartClick, popovers } from './popover-registry.svelte.ts';
 
   interface Props {
     /** Inhalt des Knopfs */
@@ -140,19 +140,26 @@
     if (to && !pane?.contains(to) && !btn?.contains(to)) close();
   }
 
-  /** Die übrigen Ereignisse dieses Klicks (mousedown … click) abfangen, höchstens 800 ms lang. */
+  /**
+   * Die übrigen Ereignisse dieses Mausklicks (mousedown … click) abfangen, bis der Klick
+   * kommt, abgebrochen wird oder höchstens 800 ms lang.
+   */
   function swallowRest(): void {
     const evs = ['mousedown', 'pointerup', 'mouseup', 'click'] as const;
+    const ends = ['pointercancel', 'contextmenu', 'auxclick'] as const;
+    const opts = { capture: true, passive: false } as const;
     const stop = (e: Event) => {
       e.stopPropagation();
-      e.preventDefault();
+      if (e.cancelable) e.preventDefault();
       if (e.type === 'click') done();
     };
     const done = () => {
       clearTimeout(timer);
-      for (const ev of evs) window.removeEventListener(ev, stop, true);
+      for (const ev of evs) window.removeEventListener(ev, stop, opts);
+      for (const ev of ends) window.removeEventListener(ev, done, true);
     };
-    for (const ev of evs) window.addEventListener(ev, stop, true);
+    for (const ev of evs) window.addEventListener(ev, stop, opts);
+    for (const ev of ends) window.addEventListener(ev, done, true);
     const timer = setTimeout(done, 800);
   }
 
@@ -163,10 +170,14 @@
       const t = e.target as Element | null;
       if (t && (pane?.contains(t) || btn?.contains(t))) return;
       // Klick außerhalb schließt; im Chart wird er verschluckt (setzt z. B. keinen Anker beim Messen)
-      if (t?.closest?.('.chart')) {
-        e.stopPropagation();
-        e.preventDefault();
-        swallowRest();
+      if (t?.closest?.('.chart') && e.button === 0) {
+        // Touch: Ereignisse nicht anhalten (die Gestenerkennung des Charts käme sonst aus dem Tritt),
+        // der Chart ignoriert den Tipp selbst; Maus: die übrigen Ereignisse dieses Klicks abfangen
+        if (e.pointerType === 'mouse') {
+          e.stopPropagation();
+          e.preventDefault();
+          swallowRest();
+        } else blockChartClick();
       }
       close();
     };
@@ -182,6 +193,7 @@
     const ro = new ResizeObserver(() => place());
     if (pane) ro.observe(pane);
     window.addEventListener('pointerdown', onDown, true);
+
     window.addEventListener('keydown', onKey, true);
     window.addEventListener('resize', onResize);
     return () => {
