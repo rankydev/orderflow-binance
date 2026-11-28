@@ -81,7 +81,7 @@ import {
   highLowRatio,
   ratioNotes,
   clampStatsHeight,
-  draggedStatsHeight,
+  statsDragResult,
   StatsContext,
   statsPaneHeight,
   StatsSeriesView,
@@ -975,12 +975,14 @@ export class ChartController {
     requestAnimationFrame(() => {
       if (this.destroyed || !this.statsSeries) return;
       const h = this.chart.panes()[1]?.getHeight() ?? from;
-      const keep = draggedStatsHeight(from, h, this.statsCtx.rows.length);
-      if (keep === null) return;
-      storeStatsHeight(keep);
-      // über Zeilen × 40 + 8 hinaus gezogen: zurück auf die größte sinnvolle Höhe (kein Leerraum)
-      if (keep !== h) this.applyStatsHeight(keep);
-      else this.statsWantPx = keep;
+      const total = this.chart.panes().reduce((a, q) => a + q.getHeight(), 0);
+      const r = statsDragResult(from, h, this.statsCtx.rows.length, total);
+      if (r === null) return;
+      storeStatsHeight(r.keep);
+      // sofort begrenzen (nicht erst bei der nächsten Größenänderung): über Zeilen × 40 + 8 hinaus
+      // gezogen bzw. so weit, dass die Hauptpane unter max(200 px, 40 %) fiele → zurück auf die Grenze
+      if (r.apply !== null) this.applyStatsHeight(r.keep);
+      else this.statsWantPx = r.keep;
     });
   }
 

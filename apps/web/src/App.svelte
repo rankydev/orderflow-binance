@@ -999,9 +999,9 @@
   <div class="chart" bind:this={el}>
     {#if !error && view === 'chart' && !ro?.error && !ro?.blocked && (!ready || !ro || ro.windowBars === 0)}
       <!-- Ladehinweis statt leerer Fläche (erstes Laden, Symbol-/Zeitrahmenwechsel); nach 15 s ohne
-           Bars „keine Daten" statt dauerhaft „lädt" -->
+           Bars „noch keine Daten" – ohne Fehler wird weiter geladen, das sagt der Text auch -->
       <div class="loading" role="status" data-testid="loading">
-        {noData ? `keine Daten für ${sym} ${tf} in diesem Abschnitt` : `lädt ${sym} ${tf} …`}
+        {noData ? `noch keine Daten für ${sym} ${tf} (lädt weiter …)` : `lädt ${sym} ${tf} …`}
       </div>
     {/if}
     {#if view === 'chart' && ready && !atLiveEdge}

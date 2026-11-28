@@ -95,10 +95,13 @@ export function dataStand(x: DataStandInput): DataStand | null {
 
 /**
  * Text des Datenstands: „letzter Trade 20:22:13 UTC+1", „Daten bis 2026-11-28 20:21 UTC+1" bzw.
- * „Daten bis 2026-11-28 (tagesgenau)".
+ * „Daten bis 2026-11-28 UTC (tagesgenau)". Der tagesgenaue Stand ist immer das UTC-Datum (das
+ * Datenende des Servers ist eine UTC-Tagesgrenze): in Ortszeit ergäbe dataTo − 1 ms östlich von UTC
+ * schon den Folgetag (00:59) und ließe einen ganzen Tag zu viel vermuten.
  */
 export function fmtDataStand(d: DataStand, zone: Zone): string {
-  if (d.kind === 'day') return `Daten bis ${formatDateTime(d.ms, zone).slice(0, 10)} (tagesgenau)`;
+  if (d.kind === 'day')
+    return `Daten bis ${new Date(d.ms).toISOString().slice(0, 10)} UTC (tagesgenau)`;
   const z = zoneLabel(d.ms, zone);
   if (d.kind === 'minute') return `Daten bis ${formatDateTime(d.ms, zone)} ${z}`;
   const s = String(Math.floor(d.ms / 1000) % 60).padStart(2, '0');

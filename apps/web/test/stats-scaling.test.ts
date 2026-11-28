@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest';
 import {
   clampStatsHeight,
   draggedStatsHeight,
+  statsDragResult,
+  statsHiddenRows,
   formatStat,
   formatStatCompact,
   statsDefaultHeight,
@@ -155,5 +157,26 @@ describe('Stats-Trenner: „gezogen"-Erkennung', () => {
     expect(draggedStatsHeight(88, 120.4, 4)).toBe(120);
     expect(draggedStatsHeight(88, 288, 4)).toBe(168);
     expect(draggedStatsHeight(288, 100, 4)).toBe(100);
+  });
+});
+
+describe('Stats-Trenner: sofort begrenzt, gekürzte Zeilen erkennbar', () => {
+  it('über die Grenze gezogen: sofort auf die Grenze (nicht erst bei der nächsten Größenänderung)', () => {
+    // 4 Zeilen, Chart 900 px: höchstens 168 px
+    expect(statsDragResult(88, 300, 4, 900)).toEqual({ keep: 168, apply: 168 });
+    // Hauptpane behält max(200, 40 %): bei 400 px Chart höchstens 200 px Stats
+    expect(statsDragResult(88, 160, 6, 400)).toEqual({ keep: 160, apply: null });
+    expect(statsDragResult(88, 230, 6, 400)).toEqual({ keep: 230, apply: 200 });
+    // innerhalb der Grenzen: nichts nachziehen; kein Ziehen: null
+    expect(statsDragResult(88, 120, 4, 900)).toEqual({ keep: 120, apply: null });
+    expect(statsDragResult(88, 89, 4, 900)).toBeNull();
+  });
+  it('ausgeblendete Zeilen: was bei der Zeilenhöhe nicht ganz in die Pane passt', () => {
+    expect(statsHiddenRows(88, 4, 20)).toBe(0);
+    expect(statsHiddenRows(72, 4, 16)).toBe(0); // 4 × 16 = 64 ≤ 72
+    expect(statsHiddenRows(100, 16, 16)).toBe(10); // 6 Zeilen passen
+    expect(statsHiddenRows(30, 16, 16)).toBe(15);
+    expect(statsHiddenRows(0, 4, 16)).toBe(4);
+    expect(statsHiddenRows(100, 0, 16)).toBe(0);
   });
 });

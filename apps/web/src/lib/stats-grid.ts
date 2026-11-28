@@ -237,12 +237,37 @@ export function clampStatsHeight(want: number, rows: number, totalPx: number): n
 }
 
 /**
+ * Zeilen, die in einer Pane der Höhe paneHeightPx (CSS-px) bei der Zeilenhöhe rowPx nicht ganz
+ * sichtbar sind (die Hauptpane hat Vorrang, kleines Fenster): 0 = alle sichtbar.
+ */
+export function statsHiddenRows(paneHeightPx: number, rows: number, rowPx: number): number {
+  if (rows <= 0 || !(rowPx > 0)) return 0;
+  return Math.max(0, rows - Math.max(0, Math.floor((paneHeightPx + 0.5) / rowPx)));
+}
+
+/**
  * Trenner gezogen? Höhe vor (from) und nach (h) einem Zeigerdruck: unter 2 px Änderung kein Ziehen
  * (null), sonst die zu merkende Höhe, höchstens Zeilen × 40 + 8.
  */
 export function draggedStatsHeight(from: number | null, h: number, rows: number): number | null {
   if (from === null || Math.abs(h - from) < 2) return null;
   return Math.min(Math.round(h), statsMaxHeight(rows));
+}
+
+/**
+ * Ende eines Zeigerdrucks: null = kein Ziehen; sonst die zu merkende Höhe (keep) und – wenn die Grenzen
+ * aus clampStatsHeight sie nicht zulassen – die sofort anzuwendende Höhe (apply), sonst apply null.
+ */
+export function statsDragResult(
+  from: number | null,
+  h: number,
+  rows: number,
+  totalPx: number,
+): { keep: number; apply: number | null } | null {
+  const keep = draggedStatsHeight(from, h, rows);
+  if (keep === null) return null;
+  const applied = clampStatsHeight(keep, rows, totalPx);
+  return { keep, apply: Math.abs(applied - h) > 1 ? applied : null };
 }
 
 /**
@@ -485,6 +510,8 @@ export class StatsContext {
     /** Zeilenhöhe und Schrift (CSS-px) des letzten Frames */
     rowPx: 0,
     fontPx: 0,
+    /** Zeilen, die in der Pane nicht ganz sichtbar sind (kleines Fenster) */
+    hiddenRows: 0,
     lastMs: 0,
     frames: 0,
     maxMs: 0,
@@ -638,6 +665,19 @@ class StatsRenderer implements ICustomSeriesPaneRenderer {
       ctx.fillStyle = '#1f2630';
       ctx.fillRect(0, y + rh - 1, scope.bitmapSize.width, 1);
     });
+    // Fenster zu klein: untere Zeilen abgeschnitten – dezent rechts in der letzten sichtbaren Zeile
+    const hidden = statsHiddenRows(scope.bitmapSize.height / vpr, rows.length, rowPx);
+    sc.stats.hiddenRows = hidden;
+    if (hidden > 0 && hidden < rows.length) {
+      const text = `+${hidden} ${hidden === 1 ? 'Zeile' : 'Zeilen'} ausgeblendet (Fenster zu klein)`;
+      const w = ctx.measureText(text).width;
+      const y = (rows.length - hidden - 1) * rh;
+      const x = scope.bitmapSize.width - w - 6 * hpr;
+      ctx.fillStyle = 'rgba(15, 18, 23, 0.92)';
+      ctx.fillRect(x - 3 * hpr, y + 1, w + 6 * hpr, rh - 2);
+      ctx.fillStyle = '#8b949e';
+      ctx.fillText(text, x, y + rh / 2);
+    }
     if (lod === 'hidden') {
       ctx.fillStyle = '#6b7380';
       ctx.fillText('Stats: Bars zu schmal (< 4 px)', lw + Math.round(8 * hpr), rh / 2);
