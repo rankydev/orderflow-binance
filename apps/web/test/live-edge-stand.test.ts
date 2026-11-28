@@ -56,9 +56,9 @@ describe('Datenstand: nie in der Zukunft, nie frischer als belegt', () => {
     expect(fmtDataStand(d, 'Asia/Tokyo')).toBe('Daten bis 2026-11-28 UTC (tagesgenau)');
     expect(fmtDataStand(d, 'America/New_York')).toBe('Daten bis 2026-11-28 UTC (tagesgenau)');
     // minutengenaue Stände bleiben in der Anzeigezone
-    expect(fmtDataStand({ kind: 'minute', ms: Date.UTC(2026, 10, 28, 23, 30) }, 'Europe/Zurich')).toBe(
-      'Daten bis 2026-11-29 00:30 UTC+1',
-    );
+    expect(
+      fmtDataStand({ kind: 'minute', ms: Date.UTC(2026, 10, 28, 23, 30) }, 'Europe/Zurich'),
+    ).toBe('Daten bis 2026-11-29 00:30 UTC+1');
   });
   it('ohne Live, Fenster in der Historie: zuvor gesehener Beleg bleibt, sonst tagesgenau', () => {
     // Controller.dataEvidenceMs merkt den größten Beleg je Serie; hier z. B. Live-Rand − 1 min von früher

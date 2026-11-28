@@ -57,38 +57,74 @@ export interface StatRowDef {
  * bis dahin „API fehlt", nie geschätzt.
  */
 export const STAT_ROWS: readonly StatRowDef[] = [
-  { id: 'vol', label: 'Volume', unit: 'qty', signed: false, title: 'b + s' },
-  { id: 'buy', label: 'Ask', unit: 'qty', signed: false, title: 'Käufer-Aggressor b' },
-  { id: 'sell', label: 'Bid', unit: 'qty', signed: false, title: 'Verkäufer-Aggressor s' },
-  { id: 'delta', label: 'Delta', unit: 'qty', signed: true, title: 'b − s' },
-  { id: 'deltaPct', label: 'Delta %', unit: 'pct', signed: true, title: '(b − s) / (b + s)' },
+  { id: 'vol', label: 'Volumen', unit: 'qty', signed: false, title: 'Volumen: Bid + Ask (b + s)' },
+  {
+    id: 'buy',
+    label: 'Ask',
+    unit: 'qty',
+    signed: false,
+    title: 'Ask: Volumen der Käufer-Aggressoren (b)',
+  },
+  {
+    id: 'sell',
+    label: 'Bid',
+    unit: 'qty',
+    signed: false,
+    title: 'Bid: Volumen der Verkäufer-Aggressoren (s)',
+  },
+  { id: 'delta', label: 'Delta', unit: 'qty', signed: true, title: 'Delta: Ask − Bid (b − s)' },
+  {
+    id: 'deltaPct',
+    label: 'Delta %',
+    unit: 'pct',
+    signed: true,
+    title: 'Delta in Prozent des Volumens: (b − s) / (b + s)',
+  },
   {
     id: 'cvd',
     label: 'CVD Tag',
     unit: 'qty',
     signed: true,
-    title: 'Σ Delta seit Tagesbeginn (UTC + offsetH)',
+    title: 'Kumuliertes Delta seit Sitzungsbeginn (Profil ▾ Sitzungsbeginn)',
   },
-  { id: 'aggN', label: 'aggTrades', unit: 'count', signed: false, title: 'Anzahl aggTrades' },
-  { id: 'aggDelta', label: 'aggT-Δ', unit: 'count', signed: true, title: 'buy_a − sell_a' },
-  { id: 'volSec', label: 'Vol/s', unit: 'qtyPerSec', signed: false, title: 'Volumen / Bar-Dauer' },
+  {
+    id: 'aggN',
+    label: 'Agg-Trades',
+    unit: 'count',
+    signed: false,
+    title: 'Anzahl der aggregierten Trades (Binance aggTrades)',
+  },
+  {
+    id: 'aggDelta',
+    label: 'Agg-Trades Δ',
+    unit: 'count',
+    signed: true,
+    title: 'Agg-Trades der Käufer minus der Verkäufer (buy_a − sell_a)',
+  },
+  {
+    id: 'volSec',
+    label: 'Volumen/s',
+    unit: 'qtyPerSec',
+    signed: false,
+    title: 'Volumen je Sekunde (Volumen / Bar-Dauer)',
+  },
   {
     id: 'hiRatio',
-    label: 'High Ratio',
+    label: 'Ratio Hoch',
     unit: 'ratio',
     signed: false,
-    title: 'b(oberste−1) / b(oberste), Footprint-Zeilen',
+    title: 'High Ratio: Ask der zweitobersten / Ask der obersten Footprint-Zeile',
   },
   {
     id: 'loRatio',
-    label: 'Low Ratio',
+    label: 'Ratio Tief',
     unit: 'ratio',
     signed: false,
-    title: 's(unterste+1) / s(unterste), Footprint-Zeilen',
+    title: 'Low Ratio: Bid der zweituntersten / Bid der untersten Footprint-Zeile',
   },
   {
     id: 'trades',
-    label: 'Trades Bin.',
+    label: 'Trades',
     unit: 'count',
     signed: false,
     column: 'x.trades',
@@ -101,7 +137,7 @@ export const STAT_ROWS: readonly StatRowDef[] = [
     unit: 'qty',
     signed: true,
     column: 'x.maxDelta',
-    title: 'Maximum des laufenden Deltas (§3.5)',
+    title: 'Höchststand des laufenden Deltas im Bar',
   },
   {
     id: 'minDelta',
@@ -109,7 +145,7 @@ export const STAT_ROWS: readonly StatRowDef[] = [
     unit: 'qty',
     signed: true,
     column: 'x.minDelta',
-    title: 'Minimum des laufenden Deltas (§3.5)',
+    title: 'Tiefststand des laufenden Deltas im Bar',
   },
   {
     id: 'cotHigh',
@@ -117,7 +153,7 @@ export const STAT_ROWS: readonly StatRowDef[] = [
     unit: 'qty',
     signed: true,
     column: 'x.cotHigh',
-    title: 'Delta seit Bildung des Lows (§3.5)',
+    title: 'COT High: Delta seit Bildung des Lows',
   },
   {
     id: 'cotLow',
@@ -125,7 +161,7 @@ export const STAT_ROWS: readonly StatRowDef[] = [
     unit: 'qty',
     signed: true,
     column: 'x.cotLow',
-    title: 'Delta seit Bildung des Highs (§3.5)',
+    title: 'COT Low: Delta seit Bildung des Highs',
   },
 ];
 
@@ -489,11 +525,11 @@ export class StatsContext {
     const out: Partial<Record<StatRow, string>> = {};
     for (const def of STAT_ROWS)
       if (def.column && bad.has(def.column))
-        out[def.id] = `${def.column} unbrauchbar (${bad.get(def.column)}) – verworfen`;
+        out[def.id] = `Werte unbrauchbar (${bad.get(def.column)}) – verworfen`;
       else if (def.column && !this.cols[def.id])
         out[def.id] = statsRequested
-          ? `– (${def.column} für diesen Zeitrahmen nicht geliefert)`
-          : `– (${def.column} fehlt)`;
+          ? '– (vom Server für diesen Zeitrahmen nicht geliefert)'
+          : '– (vom Server nicht geliefert)';
     return out;
   }
 

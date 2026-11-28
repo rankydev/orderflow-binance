@@ -388,7 +388,7 @@
   const TYPES: [FootprintType, string, string][] = [
     ['delta', 'Delta', 'Footprint: Delta (Ask − Bid) je Preiszeile'],
     ['bidask', 'Bid×Ask', 'Footprint: Bid links, Ask rechts je Preiszeile'],
-    ['volume', 'Volume', 'Footprint: Volumen (Bid + Ask) je Preiszeile'],
+    ['volume', 'Volumen', 'Footprint: Volumen (Bid + Ask) je Preiszeile'],
     ['deltavol', 'Δ + Vol', 'Footprint: Delta links, Volumen rechts je Preiszeile'],
   ];
   const RATIOS = [150, 200, 250, 300, 400, 500];
@@ -513,13 +513,27 @@
     ['range', 'Bereich'],
     ['both', 'Tage + Bereich'],
   ];
-  const VIEWS: [ProfileView, string][] = [
-    ['total', 'Total'],
-    ['buysell', 'Buy/Sell'],
-    ['delta', 'Delta'],
+  // Beschriftung der Profilansichten; sichtbar unter dem Gruppenetikett „Profil" (das Delta des
+  // Footprints steht in der Gruppe „Darstellung" – zwei gleich beschriftete Knöpfe ohne Bezug, P1-3)
+  const VIEWS: [ProfileView, string, string][] = [
+    ['total', 'Gesamt', 'Volumen je Preiszeile (Bid + Ask)'],
+    ['buysell', 'Bid/Ask', 'Bid (rot) links, Ask (grün) rechts je Preiszeile'],
+    ['delta', 'Delta', 'Delta (Ask − Bid) je Preiszeile, grün/rot nach Vorzeichen'],
   ];
+  const modeLabel = (m: ProfileMode) => MODES.find(([k]) => k === m)?.[1] ?? m;
   // −11…+12: −12 und +12 ergäben dieselben Tagesgrenzen (12:00 UTC)
   const OFFSETS = Array.from({ length: 24 }, (_, i) => i - 11);
+  /** Sitzungsbeginn: UTC-Zeit, in Ortszeit zusätzlich die Uhrzeit der Anzeigezone (heute). */
+  function offsetLabel(o: number): string {
+    const utc = `${String((o + 24) % 24).padStart(2, '0')}:00 UTC`;
+    if (tzSet === 'utc') return utc;
+    const d = new Date();
+    const ms = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), (o + 24) % 24);
+    const local = new Date(ms).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
+    return `${utc} (${local} Ortszeit)`;
+  }
+  const statRowTitle = (r: (typeof STAT_ROWS)[number]) =>
+    `${r.title}${r.column ? ` · API-Spalte ${r.column}` : ''}`;
   function startSelect(): void {
     if (!ctl || !ready) return;
     if (ctl.profile.selecting) ctl.profile.cancelSelect();
@@ -539,7 +553,7 @@
 
 <main>
   <header class="toolbar">
-    <strong>{APP_TITLE}</strong>
+    <span class="app-title" title={APP_TITLE}>{APP_TITLE}</span>
     {#if symbols.length > 1}
       <select
         class="sym-select"
@@ -551,6 +565,12 @@
       </select>
     {:else}
       <span class="sym">{sym}</span>
+    {/if}
+    {#if view === 'chart' && live?.price}
+      <!-- P3-8: Symbol mit Live-Preis statt großem App-Titel -->
+      <span class="hdr-price live-{live.state}" data-testid="hdr-price" title={live.title}>
+        {live.price} <span class="dot">●</span>
+      </span>
     {/if}
     <div class="group" role="group" aria-label="Ansicht">
       <button
@@ -575,11 +595,11 @@
         class="tz"
         data-testid="tz-toggle"
         title={tzSet === 'local'
-          ? `Zeiten in Ortszeit (${browserZoneName()}, ${tzNow}) – klicken für UTC. Tagesgrenzen der Profile/TPO bleiben UTC.`
+          ? `Zeiten in Ortszeit (${browserZoneName()}, ${tzNow}) – klicken für UTC. Der Sitzungsbeginn (Profil ▾) ist in UTC festgelegt und wird in der Anzeigezone gezeigt.`
           : `Zeiten in UTC – klicken für Ortszeit (${browserZoneName()})`}
         onclick={toggleZone}
       >
-        {tzSet === 'local' ? `Ortszeit ${tzNow}` : 'UTC'}
+        Zeit: {tzSet === 'local' ? `Ortszeit ${tzNow}` : 'UTC'}
       </button>
     </div>
     {#if view === 'chart'}
@@ -596,6 +616,7 @@
         {/each}
       </div>
       <!-- Eine Auswahl (P1-4): genau eine Darstellung aktiv; Kerzen = Footprint aus, Typ bleibt gemerkt -->
+      <span class="glabel" aria-hidden="true">Darstellung</span>
       <div class="group" role="group" aria-label="Darstellung">
         <button
           class:active={style === 'candles'}
@@ -627,8 +648,10 @@
         <option value="auto">R auto{ro && ro.rAuto ? ` (${ro.rLabel})` : ''}</option>
         {#each rOptions as r (r)}<option value={String(r)}>R {label(r)}</option>{/each}
       </select>
-      <div class="group" role="group" aria-label="Footprint-Marken">
+      <span class="glabel" aria-hidden="true">Ebenen</span>
+      <div class="group" role="group" aria-label="Ebenen">
         <button
+          class="toggle"
           class:active={fpo.imbalance}
           aria-pressed={fpo.imbalance}
           title="Imbalances (Markierung am Zellrand) und Stacked Imbalances (Zone, nach rechts projiziert)"
@@ -637,6 +660,7 @@
           Imbalance
         </button>
         <button
+          class="toggle"
           class:active={fpo.stats}
           aria-pressed={fpo.stats}
           title="Stats-Grid unter dem Chart (an den Bars ausgerichtet)"
@@ -645,12 +669,16 @@
           Stats
         </button>
         <details class="menu">
-          <summary title="Footprint-Marken, Farbe, Imbalance-Parameter und Stats-Zeilen">
+          <summary
+            title="Einstellungen: Footprint-Marken, Farbe, Imbalance-Parameter und Stats-Zeilen"
+          >
             Footprint ▾
           </summary>
           <div class="panel">
+            <b>Footprint-Marken</b>
             <div class="group" role="group" aria-label="Marken je Bar">
               <button
+                class="toggle"
                 class:active={fpo.mode === 'profile'}
                 aria-pressed={fpo.mode === 'profile'}
                 title="Profil im Footprint: Balken je Zeile (Länge ∝ Wert / Maximum im Bar) statt gefärbter Box"
@@ -659,6 +687,7 @@
                 Balken
               </button>
               <button
+                class="toggle"
                 class:active={fpo.poc}
                 aria-pressed={fpo.poc}
                 title="POC je Bar (gelber Rahmen)"
@@ -667,6 +696,7 @@
                 POC
               </button>
               <button
+                class="toggle"
                 class:active={fpo.deltaPoc}
                 aria-pressed={fpo.deltaPoc}
                 title="Delta-POC je Bar: Zeile mit größtem |Delta|, Rahmen türkis (+) bzw. orange (−)"
@@ -675,6 +705,7 @@
                 Δ-POC
               </button>
               <button
+                class="toggle"
                 class:active={fpo.barVa}
                 aria-pressed={fpo.barVa}
                 title="Value Area je Bar (VA-% wie beim Profil) als schmaler Balken links der Spalte (ab 12 px Bar-Abstand)"
@@ -738,7 +769,7 @@
               </select>
             </label>
             <label>
-              Stacked ab
+              Stacked Imbalance ab
               <select
                 aria-label="Stacked-Länge"
                 title="Stacked Imbalance ab so vielen aufeinanderfolgenden Zeilen"
@@ -763,27 +794,32 @@
               /> horizontal (statt diagonal)
             </label>
             <b>Stats-Zeilen</b>
-            {#each STAT_ROWS as r (r.id)}
-              <label title={r.title}>
-                <input
-                  type="checkbox"
-                  checked={fpo.statsRows.includes(r.id)}
-                  onchange={() => toggleStatRow(r.id)}
-                />
-                {r.label}{r.column ? ` (API: ${r.column})` : ''}
-              </label>
-            {/each}
+            <div class="stat-rows">
+              {#each STAT_ROWS as r (r.id)}
+                <!-- verständliche Bezeichnung; der API-Spaltenname nur im Tooltip (P2-2) -->
+                <label title={statRowTitle(r)}>
+                  <input
+                    type="checkbox"
+                    checked={fpo.statsRows.includes(r.id)}
+                    onchange={() => toggleStatRow(r.id)}
+                  />
+                  {r.label}
+                </label>
+              {/each}
+            </div>
           </div>
         </details>
       </div>
+      <span class="glabel" aria-hidden="true">Profil</span>
       <div class="group" role="group" aria-label="Volumenprofil">
-        {#each VIEWS as [v, t] (v)}
+        {#each VIEWS as [v, t, tip] (v)}
           <button
             class:active={prof.mode !== 'off' && prof.view === v}
             aria-pressed={prof.mode !== 'off' && prof.view === v}
+            aria-label={`Profil: ${t}`}
             title={prof.mode === 'off'
-              ? `Volumenprofil einschalten (Tage) mit Ansicht ${t}`
-              : `Volumenprofil: Ansicht ${t}`}
+              ? `Volumenprofil einschalten (Tage), Ansicht ${t}: ${tip}`
+              : `Volumenprofil, Ansicht ${t}: ${tip}`}
             onclick={() => setProf(prof.mode === 'off' ? { view: v, mode: 'daily' } : { view: v })}
           >
             {t}
@@ -792,17 +828,31 @@
         <button
           class:active={pro?.selecting}
           aria-pressed={pro?.selecting ?? false}
-          title="Zwei Klicks: Anfang und Ende (Bar-genau, auf Minuten); Esc bricht ab"
+          title={`Bereichsprofil: zwei Klicks in den Chart, Anfang und Ende (Bar-genau); Esc bricht ab. ${
+            prof.mode === 'off'
+              ? 'Das Profil zeigt danach nur den Bereich.'
+              : prof.mode === 'daily'
+                ? 'Das Profil zeigt danach Tage + Bereich.'
+                : ''
+          }`}
           onclick={startSelect}
         >
-          Bereich
+          {pro?.selecting ? 'Bereich … (Esc)' : 'Bereich'}
         </button>
-        {#if prof.range}<button title="Bereichsprofil entfernen" onclick={clearRange}>
-            ✕
+        {#if prof.range}<button
+            title="Bereichsprofil entfernen"
+            aria-label="Bereichsprofil entfernen"
+            onclick={clearRange}
+          >
+            ✕ Bereich
           </button>{/if}
         <details class="menu right">
-          <summary title="Volumenprofil: Modus, Value Area, Tagesbeginn, Zeilengröße">
-            Profil ▾
+          <!-- Modus sichtbar: „Bereich" erweitert ihn (Tage → Tage + Bereich), nie stillschweigend -->
+          <summary
+            data-testid="profile-menu"
+            title="Volumenprofil: Sitzungen, Value Area, Sitzungsbeginn, Zeilenhöhe"
+          >
+            Profil: {modeLabel(prof.mode)} ▾
           </summary>
           <div class="panel">
             <select
@@ -811,26 +861,40 @@
               value={prof.mode}
               onchange={(e) => setProf({ mode: e.currentTarget.value as ProfileMode })}
             >
-              {#each MODES as [m, t] (m)}<option value={m}>Profil: {t}</option>{/each}
+              {#each MODES as [m, t] (m)}<option value={m}>Sitzungen: {t}</option>{/each}
             </select>
-            <div class="group" role="group" aria-label="Profiloptionen">
+            <!-- Value Area: Schalter und Anteil in einer Zeile (P2-3) -->
+            <div class="row">
               <button
+                class="toggle"
                 class:active={prof.showVa}
                 aria-pressed={prof.showVa}
-                title="Value Area (Fläche + VAH/VAL)"
+                title="Value Area anzeigen (Fläche + VAH/VAL)"
                 onclick={() => setProf({ showVa: !prof.showVa })}
               >
-                VA
+                Value Area
               </button>
+              <select
+                aria-label="Value-Area-Anteil"
+                title="Anteil des Volumens in der Value Area (gilt auch für TPO und Bar-VA)"
+                value={String(prof.va)}
+                onchange={(e) => setProf({ va: Number(e.currentTarget.value) })}
+              >
+                {#each [60, 68, 70, 80, 90] as v (v)}<option value={String(v)}>{v} %</option>{/each}
+              </select>
+            </div>
+            <div class="group" role="group" aria-label="Profiloptionen">
               <button
+                class="toggle"
                 class:active={prof.extend}
                 aria-pressed={prof.extend}
                 title="POC/VAH/VAL nach rechts verlängern, bis der Preis sie erreicht (naked)"
                 onclick={() => setProf({ extend: !prof.extend })}
               >
-                verlängern
+                POC/VA verlängern
               </button>
               <button
+                class="toggle"
                 class:active={prof.scale === 'common'}
                 aria-pressed={prof.scale === 'common'}
                 title="Tagesprofile: gemeinsame Skala über die sichtbaren Tage statt je Profil"
@@ -840,18 +904,7 @@
               </button>
             </div>
             <label>
-              VA
-              <select
-                aria-label="Value-Area-Anteil"
-                title="Anteil des Volumens in der Value Area (gilt auch für TPO und Bar-VA)"
-                value={String(prof.va)}
-                onchange={(e) => setProf({ va: Number(e.currentTarget.value) })}
-              >
-                {#each [60, 68, 70, 80, 90] as v (v)}<option value={String(v)}>{v} %</option>{/each}
-              </select>
-            </label>
-            <label>
-              Tag ab
+              Sitzungsbeginn
               <select
                 aria-label="Tagesbeginn (UTC-Offset in Stunden)"
                 title="Sitzungsbeginn (gilt für Profil, TPO, Bar-VA und Stats-CVD)"
@@ -859,12 +912,13 @@
                 onchange={(e) => setProf({ offsetH: Number(e.currentTarget.value) })}
               >
                 {#each OFFSETS as o (o)}<option value={String(o)}>
-                    {String((o + 24) % 24).padStart(2, '0')}:00 UTC
+                    {offsetLabel(o)}
                   </option>{/each}
               </select>
             </label>
+            <span class="hint-small">gilt für Profil, TPO, Bar-VA und Stats-CVD</span>
             <label>
-              Profilzeile
+              Zeilenhöhe
               <select
                 aria-label="Profil-Zeilengröße"
                 title="Preiszeile des Volumenprofils"
@@ -885,6 +939,7 @@
       </div>
       <div class="group" role="group" aria-label="Big Trades">
         <button
+          class="toggle"
           class:active={btOn}
           aria-pressed={btOn}
           data-testid="bt-toggle"
@@ -927,14 +982,16 @@
     {:else}
       <div class="group" role="group" aria-label="TPO">
         <button
+          class="toggle"
           class:active={tpo.split}
           aria-pressed={tpo.split}
-          title="Jeder Buchstabe in seiner eigenen Spalte (Spalte = Block)"
+          title="Split: jeder Buchstabe in seiner eigenen Spalte (Spalte = Block)"
           onclick={() => setTpo({ split: !tpo.split })}
         >
           Split
         </button>
         <button
+          class="toggle"
           class:active={tpo.volume}
           aria-pressed={tpo.volume}
           title="Volumenprofil rechts neben jedem TPO-Profil"
@@ -985,10 +1042,10 @@
               </select>
             </label>
             <span class="hint-small">
-              Tagesbeginn und VA % wie beim Volumenprofil (Profil ▾ in der Chart-Ansicht). Blöcke
-              ohne Bars fehlen (Löcher); ein nur teilweise gefüllter Block (z. B. Loch 2026-10-27
-              00:02–00:30) ist aus den Quell-Bars nicht erkennbar und zählt mit den vorhandenen
-              Trades.
+              Sitzungsbeginn und Value-Area-Anteil wie beim Volumenprofil (Profil ▾ in der
+              Chart-Ansicht). Blöcke ohne Bars fehlen (Löcher); ein nur teilweise gefüllter Block
+              (z. B. Loch 2026-10-27 00:02–00:30) ist aus den Quell-Bars nicht erkennbar und zählt
+              mit den vorhandenen Trades.
             </span>
           </div>
         </details>
@@ -1126,7 +1183,7 @@
       {legendOpen ? '▾' : '▸'} Legende
     </button>
     <button
-      class="diag-toggle"
+      class="diag-toggle diag-btn"
       aria-expanded={diagOpen}
       title="Technische Details (Zeilengröße, Detailstufe, Anfragen) ein-/ausklappen"
       onclick={() => (diagOpen = !diagOpen)}
@@ -1257,9 +1314,77 @@
     padding: 3px 8px;
     font: inherit;
   }
+  button,
+  select,
+  .menu summary {
+    border-radius: 3px;
+  }
+  button:not(:disabled),
+  .menu summary {
+    cursor: pointer;
+  }
+  button:not(:disabled):hover,
+  .menu summary:hover {
+    border-color: #4a5566;
+  }
+  /* aktiv deutlich vom Normalzustand unterscheidbar (P2-12): hellerer Grund, blaue Unterkante,
+     weiße Schrift; Schalter (an/aus) zusätzlich mit Häkchen */
   button.active {
-    background: #2a3a55;
-    border-color: #3d5a88;
+    background: #2d4a75;
+    border-color: #5b8ad6;
+    color: #fff;
+    box-shadow: inset 0 -2px 0 #79b8ff;
+  }
+  button.toggle.active::before {
+    content: '✓ ';
+  }
+  /* sichtbarer Fokusring auf dunklem Grund (P3-3), nur bei Tastaturbedienung */
+  :global(:focus-visible) {
+    outline: 2px solid #79c0ff;
+    outline-offset: 1px;
+  }
+  .chart:focus-visible {
+    outline-offset: -2px;
+  }
+  .glabel {
+    margin-right: -6px;
+    color: #8b949e;
+    font-size: 10px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+  .app-title {
+    color: #8b949e;
+    font-size: 11px;
+  }
+  .hdr-price {
+    font:
+      600 13px/1.4 ui-monospace,
+      Menlo,
+      monospace;
+  }
+  .hdr-price .dot {
+    font-size: 10px;
+    color: #6e7681;
+  }
+  .hdr-price.live-live .dot {
+    color: #3fb950;
+  }
+  .hdr-price.live-delayed .dot {
+    color: #d29922;
+  }
+  .hdr-price.live-disconnected .dot {
+    color: #f85149;
+  }
+  .row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  .stat-rows {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 2px 10px;
   }
   .chart :global(.tpo-canvas) {
     position: absolute;
@@ -1304,6 +1429,7 @@
   }
   button:disabled {
     opacity: 0.45;
+    cursor: not-allowed;
   }
   .chart {
     flex: 1;
@@ -1379,10 +1505,6 @@
       12px/1.5 ui-monospace,
       Menlo,
       monospace;
-  }
-  .tz {
-    color: #8b949e;
-    font-size: 0.9em;
   }
   .sym-select {
     max-width: 9.5em;
@@ -1471,6 +1593,8 @@
     flex-direction: column;
     gap: 6px;
     min-width: 280px;
+    max-height: calc(100vh - 120px);
+    overflow-y: auto;
     padding: 8px;
     background: #12161d;
     border: 1px solid #2a313c;
@@ -1503,6 +1627,11 @@
   }
   .attr {
     margin-left: auto;
+    order: 98;
     color: #8b949e;
+  }
+  /* Diagnose ganz rechts, nicht zwischen den Nutzerinformationen (P3-9) */
+  .diag-btn {
+    order: 99;
   }
 </style>
