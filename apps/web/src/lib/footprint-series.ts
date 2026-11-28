@@ -708,8 +708,33 @@ export class FootprintRenderer implements ICustomSeriesPaneRenderer {
         );
     }
     m.fill(ctx, [UP_COLOR, DOWN_COLOR, POC_COLOR]);
+    // laufende Kerze (vorläufige Live-Minuten, noch ohne Footprint): kurzer Hinweis über dem Docht
+    // (UX-Review P3-7), nur wenn der Bar breit genug für das Wort ist
+    if (d.barSpacing < LIVE_LABEL_MIN_BS) return;
+    let font = false;
+    for (const i of this.fallback) {
+      const bar = d.bars[i]!;
+      if (!bar.originalData.live) continue;
+      if (!font) {
+        ctx.save();
+        ctx.font = `${Math.round(10 * hpr)}px system-ui, sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'bottom';
+        ctx.fillStyle = 'rgba(201, 209, 217, 0.75)';
+        font = true;
+      }
+      ctx.fillText(
+        'laufend',
+        Math.round(bar.x * hpr),
+        Math.round(yU(bar.originalData.h)) - 3 * hpr,
+      );
+    }
+    if (font) ctx.restore();
   }
 }
+
+/** Mindest-Bar-Abstand (CSS-px) für den Hinweis „laufend" an der laufenden Kerze. */
+export const LIVE_LABEL_MIN_BS = 34;
 
 export class FootprintSeriesView implements ICustomSeriesPaneView<
   Time,
