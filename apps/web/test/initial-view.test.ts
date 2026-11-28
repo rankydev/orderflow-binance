@@ -27,16 +27,16 @@ describe('stillInitialView: Auffrischungen verschieben eine Ansicht in der Histo
   it('Bereich ganz rechts hinter dem letzten Bar zählt nicht als „letzter Bar sichtbar"', () => {
     expect(stillInitialView(true, { from: n, to: n + 28 }, n)).toBe(false);
   });
-  it('Symbolwechsel aus der Historie: während der scrollToRealTime-Animation bleibt die Startansicht', () => {
-    // Ablauf wie rebuildWindow: erster Aufbau mit Startanker → initialView = true, scrollToRealTime
-    // (animiert, ≈ 400 ms), Marke bis t0 + EDGE_SCROLL_MS. Weitere Abschnitte bzw. der Live-Strom
-    // des neuen Symbols bauen währenddessen neu auf; getVisibleLogicalRange liefert noch die alte
-    // Position in der Historie.
+  it('Symbolwechsel aus der Historie: solange der Rand-Scroll aussteht, bleibt die Startansicht', () => {
+    // Ablauf wie rebuildWindow: erster Aufbau mit Startanker → initialView = true, scrollToEdge
+    // (nicht animiert, die Bibliothek übernimmt die Position aber erst im nächsten Frame), Marke bis
+    // t0 + EDGE_SCROLL_MS. Weitere Abschnitte bzw. der Live-Strom des neuen Symbols bauen
+    // währenddessen neu auf; getVisibleLogicalRange liefert noch die alte Position in der Historie.
     const t0 = 10_000;
     const until = t0 + EDGE_SCROLL_MS;
     const history = { from: 1319, to: 1347 };
     expect(stillInitialView(true, history, 1400, t0 + 50, until)).toBe(true);
-    expect(stillInitialView(true, { from: 1360, to: 1388 }, 1400, t0 + 300, until)).toBe(true);
+    expect(stillInitialView(true, { from: 1360, to: 1388 }, 1400, t0 + 200, until)).toBe(true);
     // Animation fertig: am Rand → bleibt; danach ohne Geste in die Historie verschoben → endet
     expect(stillInitialView(true, { from: 1373, to: 1401 }, 1400, until + 10, until)).toBe(true);
     expect(stillInitialView(true, history, 1400, until + 10, until)).toBe(false);

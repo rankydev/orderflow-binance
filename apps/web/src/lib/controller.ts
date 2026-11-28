@@ -255,14 +255,27 @@ export class ChartController {
   private firstCandles = false;
   /** Startansicht bis zur ersten Nutzereingabe: rechter Rand, fester Bar-Abstand. */
   private initialView = false;
-  /** scrollToRealTime animiert (≈ 400 ms) bis zu diesem Zeitpunkt (performance.now). */
+  /** Rand-Scroll ausstehend bis zu diesem Zeitpunkt (performance.now), siehe scrollToEdge. */
   private edgeScrollUntil = 0;
 
-  private markEdgeScroll(): void {
+  /**
+   * Einziger Weg an den rechten Rand (Startansicht, Typwechsel, „zum aktuellen Stand"): nicht animiert
+   * (scrollToRealTime animiert ≈ 400 ms mit Zwischenständen). Auch ohne Animation übernimmt die
+   * Bibliothek die Position erst im nächsten Frame – getVisibleLogicalRange liefert bis dahin den alten
+   * Ausschnitt. Darum gilt der Rand-Scroll bis einen Frame + EDGE_SCROLL_MS lang als ausstehend:
+   * Startansicht und Live-Rand gelten als sichtbar, ein Neuaufbau bleibt am Rand.
+   */
+  private scrollToEdge(): void {
+    const ts = this.chart.timeScale();
+    ts.scrollToPosition(ts.options().rightOffset, false);
     this.edgeScrollUntil = performance.now() + EDGE_SCROLL_MS;
     requestAnimationFrame(() => {
       this.edgeScrollUntil = Math.max(this.edgeScrollUntil, performance.now() + EDGE_SCROLL_MS);
     });
+  }
+
+  private edgeScrollPending(): boolean {
+    return performance.now() < this.edgeScrollUntil;
   }
 
   private stillInitial(lr: { from: number; to: number } | null, n: number): boolean {
@@ -821,8 +834,7 @@ export class ChartController {
     if (this.initialView && this.items.length > 0) {
       const ts = this.chart.timeScale();
       ts.applyOptions({ barSpacing: startBarSpacing(t, this.chart.paneSize(0).width || 1200) });
-      ts.scrollToRealTime();
-      this.markEdgeScroll();
+      this.scrollToEdge();
       requestAnimationFrame(() => {
         if (!this.destroyed) this.evaluate();
       });
@@ -1290,8 +1302,6 @@ export class ChartController {
       const spacing = startBarSpacing(this.rc.type, this.chart.paneSize(0).width || 1200);
       ts.applyOptions({ barSpacing: spacing });
       this.centerAt(this.anchor.centerSec, 0, spacing);
-    } else if (this.anchor?.live) {
-      ts.scrollToPosition(ts.options().rightOffset, false); // nicht animiert (Bewertung danach)
     } else if (this.initialView) {
       // Startansicht (Nutzerentscheid, statt §1.4 „~200 Bars"): lesbarer Footprint mit Zahlen, d. h.
       // Bar-Abstand über der L3-Schwelle des Typs, rechter Rand, Preisskala auf die sichtbaren Bars
@@ -1299,8 +1309,11 @@ export class ChartController {
       ts.applyOptions({
         barSpacing: startBarSpacing(this.rc.type, this.chart.paneSize(0).width || 1200),
       });
-      ts.scrollToRealTime();
-      this.markEdgeScroll();
+      this.scrollToEdge();
+    } else if (this.anchor?.live || this.edgeScrollPending()) {
+      // „zum aktuellen Stand", bzw. ein Neuaufbau, bevor die Bibliothek den Rand-Scroll übernommen hat
+      // (lr ist dann noch der alte Ausschnitt): am Rand bleiben, Bar-Abstand bleibt
+      this.scrollToEdge();
     } else {
       this.setRange(range);
     }
@@ -2336,7 +2349,13 @@ export class ChartController {
   /** Ist der Live-Rand (letzter Bar) sichtbar? Solange die Serie lädt: ja (kein Knopf). */
   liveEdgeVisible(): boolean {
     if (!this.sym || this.suspended) return true;
-    return liveEdgeVisible(this.logicalRange(), this.items.length, this.windowHasEnd());
+    return liveEdgeVisible(
+      this.logicalRange(),
+      this.items.length,
+      this.windowHasEnd(),
+      performance.now(),
+      this.edgeScrollUntil,
+    );
   }
 
   /**
@@ -2348,10 +2367,13 @@ export class ChartController {
   goLive(): void {
     if (!this.sym || this.suspended || this.items.length === 0) return;
     if (this.windowHasEnd()) {
-      // nicht animiert (scrollToRealTime animiert 400 ms): danach sofort wie ein Gestenende bewerten
-      const ts = this.chart.timeScale();
-      ts.scrollToPosition(ts.options().rightOffset, false);
-      this.evaluate();
+      this.scrollToEdge();
+      // wie ein Gestenende bewerten, sobald die Bibliothek den neuen Ausschnitt übernommen hat
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => {
+          if (!this.destroyed) this.evaluate();
+        }),
+      );
       return;
     }
     const lr = this.logicalRange();
@@ -2412,22 +2434,9 @@ export const SYMBOLS_REFRESH_MS = 5 * 60_000;
  * ist. `initialView` wird sonst nur von Nutzergesten (Zeiger, Rad) zurückgesetzt; wurde der
  * Ausschnitt ohne Geste verschoben (programmatisch, oder eine Geste vor dem ersten Fensteraufbau),
  * schob jeder spätere Neuaufbau (/symbols mit geänderter Kachelkonfiguration → applyNewSymbols,
- * Live-Neuladen) die Ansicht per scrollToRealTime an den rechten Rand. Ohne Bereich oder Bars
+ * Live-Neuladen) die Ansicht per Rand-Scroll an den rechten Rand. Ohne Bereich oder Bars
  * (Serie lädt noch) bleibt der Zustand.
  */
-/**
- * Ist der Live-Rand sichtbar (Knopf „zum aktuellen Stand" ausblenden)? Gleiche Schwelle wie
- * stillInitialView: der letzte Bar des Fensters ist sichtbar und das Fenster reicht bis zum Datenende.
- * Ohne Bereich oder Bars (Serie lädt) gilt er als sichtbar.
- */
-export function liveEdgeVisible(
-  lr: { from: number; to: number } | null,
-  n: number,
-  windowHasEnd: boolean,
-): boolean {
-  return lr === null || n === 0 || (windowHasEnd && lr.to >= n - 1);
-}
-
 export function stillInitialView(
   initialView: boolean,
   lr: { from: number; to: number } | null,
@@ -2436,14 +2445,39 @@ export function stillInitialView(
   edgeScrollUntil = 0,
 ): boolean {
   if (!initialView) return false;
-  // scrollToRealTime ist animiert: währenddessen liefert getVisibleLogicalRange alte bzw.
-  // Zwischenwerte (z. B. Symbolwechsel aus der Historie) – nicht als „verlassen" werten
+  // Rand-Scroll ausstehend: getVisibleLogicalRange liefert noch den alten Ausschnitt (z. B.
+  // Symbolwechsel aus der Historie) – nicht als „verlassen" werten
   if (now < edgeScrollUntil) return true;
-  return lr === null || n === 0 || (lr.from <= n - 1 && lr.to >= n - 1);
+  return lr === null || n === 0 || lastBarVisible(lr, n);
 }
 
-/** Dauer der scrollToRealTime-Animation (lightweight-charts ≈ 400 ms) plus Reserve. */
-export const EDGE_SCROLL_MS = 500;
+/** Letzter Bar (Index n − 1) im sichtbaren Bereich – eine Definition für Startansicht und Live-Knopf. */
+export function lastBarVisible(lr: { from: number; to: number }, n: number): boolean {
+  return lr.from <= n - 1 && lr.to >= n - 1;
+}
+
+/**
+ * Ist der Live-Rand sichtbar (Knopf „zum aktuellen Stand" ausblenden)? Gleiche Definition wie
+ * stillInitialView (lastBarVisible, ausstehender Rand-Scroll zählt als sichtbar), zusätzlich muss das
+ * Fenster bis zum Datenende reichen. Ohne Bereich oder Bars (Serie lädt) gilt er als sichtbar.
+ */
+export function liveEdgeVisible(
+  lr: { from: number; to: number } | null,
+  n: number,
+  windowHasEnd: boolean,
+  now = 0,
+  edgeScrollUntil = 0,
+): boolean {
+  if (lr === null || n === 0) return true;
+  if (!windowHasEnd) return false;
+  return now < edgeScrollUntil || lastBarVisible(lr, n);
+}
+
+/**
+ * Rand-Scroll gilt so lange (ms) nach dem ersten Frame als ausstehend: die Bibliothek übernimmt die
+ * Position im nächsten Frame (gemessen: 1 Frame); Reserve für langsame Frames.
+ */
+export const EDGE_SCROLL_MS = 250;
 
 /** Nächstes R (logarithmisch) aus einer aufsteigenden Liste. */
 export function nearestR(rs: readonly number[], r: number): number {

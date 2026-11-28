@@ -8,7 +8,12 @@ import {
   loadLegendOpen,
   storeLegendOpen,
 } from '../src/lib/ui-state.ts';
-import { liveEdgeVisible, stillInitialView } from '../src/lib/controller.ts';
+import {
+  EDGE_SCROLL_MS,
+  lastBarVisible,
+  liveEdgeVisible,
+  stillInitialView,
+} from '../src/lib/controller.ts';
 
 const mem = () => {
   const m = new Map<string, string>();
@@ -95,5 +100,17 @@ describe('Knopf „zum aktuellen Stand": sichtbar nur abseits des Live-Rands', (
       expect(liveEdgeVisible({ from: to - 28, to }, n, true)).toBe(
         stillInitialView(true, { from: to - 28, to }, n),
       );
+  });
+  it('Bereich ganz rechts hinter dem letzten Bar zählt nicht (wie stillInitialView, 6323ce9)', () => {
+    expect(liveEdgeVisible({ from: n, to: n + 28 }, n, true)).toBe(false);
+    expect(lastBarVisible({ from: n, to: n + 28 }, n)).toBe(false);
+  });
+  it('ausstehender Rand-Scroll (Bibliothek übernimmt im nächsten Frame) zählt als sichtbar', () => {
+    const t0 = 5_000;
+    const until = t0 + EDGE_SCROLL_MS;
+    expect(liveEdgeVisible({ from: 771, to: 799 }, n, true, t0 + 10, until)).toBe(true);
+    expect(liveEdgeVisible({ from: 771, to: 799 }, n, true, until + 1, until)).toBe(false);
+    // Fenster ohne Datenende: auch während eines Rand-Scrolls nicht am Live-Rand
+    expect(liveEdgeVisible({ from: 771, to: 799 }, n, false, t0 + 10, until)).toBe(false);
   });
 });
