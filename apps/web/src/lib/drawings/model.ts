@@ -1,0 +1,295 @@
+// Zeichnungen (Etappe 3): Datenmodell, Prüfung (Speicher/Import), Datei-Format. Reine Logik ohne DOM,
+// getestet in test/drawings-model.test.ts.
+//
+// Verankerung nie in Pixeln oder Bar-Indizes, sondern in
+//  - Zeit: ms UTC (beliebige Zeit, auch innerhalb eines Bars; der Magnet rastet auf Bar-Beginne),
+//  - Preis: ganzzahlige Preiseinheiten des Symbols (price_unit = 10^−priceDecimals, wie Bars, Kacheln,
+//    Profile und Big Trades der App). Damit sind Etiketten exakt (exactDecimal), der Magnet trifft
+//    O/H/L/C exakt, und Verschieben/Undo erzeugt keine Gleitkomma-Drift. Die Auflösung (1 Einheit, z. B.
+//    0,01 USDT bei BTCUSDT) liegt weit unter einem Pixel.
+
+/** Art einer Zeichnung. */
+export type DrawKind = 'hline' | 'vline' | 'trend' | 'ray' | 'rect';
+export const DRAW_KINDS: readonly DrawKind[] = ['hline', 'vline', 'trend', 'ray', 'rect'];
+
+/** Ankerpunkt: Zeit (ms UTC) und/oder Preis (Ganzzahl-Einheiten). */
+export interface DrawPoint {
+  t?: number;
+  p?: number;
+}
+
+export interface DrawStyle {
+  /** Farbe #rrggbb */
+  color: string;
+  /** Strichstärke 1…4 (CSS-px) */
+  width: number;
+  dash: boolean;
+  /** Rechteck: Fläche halbtransparent füllen */
+  fill?: boolean;
+  /** kurzer Text an der Zeichnung */
+  label?: string;
+}
+
+export interface Drawing {
+  id: string;
+  v: 1;
+  sym: string;
+  kind: DrawKind;
+  /**
+   * hline: [{t, p}] (p = Preis, t = Lage des Griffs); vline: [{t, p}] (t = Zeit, p = Lage des Griffs);
+   * trend/ray: [Anfang, Punkt auf der Linie]; rect: zwei gegenüberliegende Ecken.
+   */
+  pts: DrawPoint[];
+  style: DrawStyle;
+  locked?: boolean;
+  /** ms (Date.now) */
+  created: number;
+  updated: number;
+  /** Löschmarke (für einen späteren Server-Abgleich; nicht gezeichnet) */
+  deleted?: boolean;
+}
+
+export const DRAWING_VERSION = 1;
+
+/** Kleine Palette (gut lesbar auf dunklem Grund; eigene Auswahl). */
+export const PALETTE: readonly string[] = [
+  '#4f9dff',
+  '#f2c94c',
+  '#26a69a',
+  '#ef5350',
+  '#c58af9',
+  '#ff9f43',
+  '#e6edf3',
+];
+export const WIDTHS: readonly number[] = [1, 2, 3];
+
+export function defaultStyle(kind: DrawKind): DrawStyle {
+  return kind === 'rect'
+    ? { color: PALETTE[0]!, width: 1, dash: false, fill: true }
+    : {
+        color: kind === 'hline' ? PALETTE[1]! : PALETTE[0]!,
+        width: kind === 'vline' ? 1 : 2,
+        dash: false,
+      };
+}
+
+/** Anzahl der Punkte, die beim Zeichnen gesetzt werden. */
+export function pointCount(kind: DrawKind): 1 | 2 {
+  return kind === 'hline' || kind === 'vline' ? 1 : 2;
+}
+
+/** Neue, zufällige id (UUID v4; ohne crypto.randomUUID aus getRandomValues). */
+export function newId(): string {
+  const c = globalThis.crypto;
+  if (typeof c?.randomUUID === 'function') return c.randomUUID();
+  const b = new Uint8Array(16);
+  if (c?.getRandomValues) c.getRandomValues(b);
+  else for (let i = 0; i < 16; i++) b[i] = Math.floor(Math.random() * 256);
+  b[6] = (b[6]! & 0x0f) | 0x40;
+  b[8] = (b[8]! & 0x3f) | 0x80;
+  const h = [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+export function makeDrawing(
+  sym: string,
+  kind: DrawKind,
+  pts: DrawPoint[],
+  style: DrawStyle,
+  now: number,
+  id = newId(),
+): Drawing {
+  return {
+    id,
+    v: 1,
+    sym,
+    kind,
+    pts: pts.map((p) => ({ ...p })),
+    style: { ...style },
+    created: now,
+    updated: now,
+  };
+}
+
+/** Kopie mit neuem Stand (updated = now); Felder aus patch überschreiben. */
+export function revise(d: Drawing, patch: Partial<Drawing>, now: number): Drawing {
+  const n: Drawing = {
+    ...d,
+    ...patch,
+    pts: (patch.pts ?? d.pts).map((p) => ({ ...p })),
+    style: { ...(patch.style ?? d.style) },
+    updated: Math.max(now, d.updated + 1),
+  };
+  if (!n.locked) delete n.locked;
+  if (!n.deleted) delete n.deleted;
+  return n;
+}
+
+/** Gewinnt b gegen a (gleiche id)? Neueres updated; bei Gleichstand gewinnt die Löschmarke. */
+export function newer(a: Drawing | undefined, b: Drawing): boolean {
+  if (!a) return true;
+  if (b.updated !== a.updated) return b.updated > a.updated;
+  return !!b.deleted && !a.deleted;
+}
+
+// ------------------------------------------------------------------ Prüfung
+
+const ID_RE = /^[A-Za-z0-9-]{8,64}$/;
+const SYM_RE = /^[A-Z0-9]{2,30}$/;
+const COLOR_RE = /^#[0-9a-f]{6}$/;
+/** Plausible Zeiten: 2000 … 2100 */
+const T_MIN = 946_684_800_000;
+const T_MAX = 4_102_444_800_000;
+const LABEL_MAX = 80;
+
+const isObj = (x: unknown): x is Record<string, unknown> =>
+  typeof x === 'object' && x !== null && !Array.isArray(x);
+const isTime = (x: unknown): x is number =>
+  typeof x === 'number' && Number.isFinite(x) && x >= T_MIN && x <= T_MAX;
+const isPrice = (x: unknown): x is number =>
+  typeof x === 'number' && Number.isSafeInteger(x) && x > 0;
+
+/** Ein Punkt der Art kind: welche Felder Pflicht sind. */
+function checkPoint(kind: DrawKind, raw: unknown): DrawPoint | null {
+  if (!isObj(raw)) return null;
+  const out: DrawPoint = {};
+  if (raw.t !== undefined) {
+    if (!isTime(raw.t)) return null;
+    out.t = Math.round(raw.t);
+  }
+  if (raw.p !== undefined) {
+    if (!isPrice(raw.p)) return null;
+    out.p = raw.p;
+  }
+  if (kind === 'hline' && out.p === undefined) return null;
+  if (kind === 'vline' && out.t === undefined) return null;
+  if (
+    (kind === 'trend' || kind === 'ray' || kind === 'rect') &&
+    (out.t === undefined || out.p === undefined)
+  )
+    return null;
+  return out;
+}
+
+/**
+ * Datensatz aus Speicher oder Datei prüfen und (ältere Fassungen) auf v1 heben; null = unbrauchbar.
+ * Nur bekannte Felder werden übernommen (nichts Fremdes, nichts wird ausgeführt).
+ */
+export function checkDrawing(raw: unknown): Drawing | null {
+  if (!isObj(raw)) return null;
+  const v = raw.v === undefined ? 0 : raw.v;
+  // v0 (vor dem Feld v) ist Form-gleich; spätere Fassungen kennt diese App nicht
+  if (v !== 0 && v !== 1) return null;
+  const { id, sym, kind } = raw;
+  if (typeof id !== 'string' || !ID_RE.test(id)) return null;
+  if (typeof sym !== 'string' || !SYM_RE.test(sym)) return null;
+  if (typeof kind !== 'string' || !(DRAW_KINDS as readonly string[]).includes(kind)) return null;
+  const k = kind as DrawKind;
+  if (!Array.isArray(raw.pts) || raw.pts.length !== pointCount(k)) return null;
+  const pts: DrawPoint[] = [];
+  for (const r of raw.pts) {
+    const p = checkPoint(k, r);
+    if (!p) return null;
+    pts.push(p);
+  }
+  const st = raw.style;
+  if (!isObj(st)) return null;
+  const color = typeof st.color === 'string' ? st.color.toLowerCase() : '';
+  if (!COLOR_RE.test(color)) return null;
+  if (typeof st.width !== 'number' || !Number.isInteger(st.width) || st.width < 1 || st.width > 4)
+    return null;
+  if (typeof st.dash !== 'boolean') return null;
+  const style: DrawStyle = { color, width: st.width, dash: st.dash };
+  if (st.fill !== undefined) {
+    if (typeof st.fill !== 'boolean') return null;
+    if (k === 'rect') style.fill = st.fill;
+  }
+  if (st.label !== undefined) {
+    if (typeof st.label !== 'string') return null;
+    // Steuerzeichen entfernen, Länge begrenzen (reiner Text, wird nur auf das Canvas geschrieben)
+    // eslint-disable-next-line no-control-regex
+    const l = st.label.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, LABEL_MAX);
+    if (l.trim()) style.label = l;
+  }
+  const created = raw.created;
+  const updated = raw.updated;
+  if (!isTime(created) || !isTime(updated)) return null;
+  const d: Drawing = { id, v: 1, sym, kind: k, pts, style, created, updated };
+  if (raw.locked !== undefined) {
+    if (typeof raw.locked !== 'boolean') return null;
+    if (raw.locked) d.locked = true;
+  }
+  if (raw.deleted !== undefined) {
+    if (typeof raw.deleted !== 'boolean') return null;
+    if (raw.deleted) d.deleted = true;
+  }
+  return d;
+}
+
+// ------------------------------------------------------------------ Datei (Export/Import)
+
+export const FILE_FORMAT = 'ofb-drawings';
+export const FILE_VERSION = 1;
+/** Größte Importdatei (Zeichen) und höchste Zahl an Einträgen */
+export const IMPORT_MAX_CHARS = 8_000_000;
+export const IMPORT_MAX_ITEMS = 50_000;
+
+export interface DrawingFile {
+  format: typeof FILE_FORMAT;
+  v: typeof FILE_VERSION;
+  exported: string;
+  items: Drawing[];
+}
+
+export function buildExport(items: readonly Drawing[], now = Date.now()): string {
+  const f: DrawingFile = {
+    format: FILE_FORMAT,
+    v: FILE_VERSION,
+    exported: new Date(now).toISOString(),
+    items: items.filter((d) => !d.deleted).map((d) => ({ ...d })),
+  };
+  return JSON.stringify(f, null, 1);
+}
+
+export type ImportResult =
+  { ok: true; items: Drawing[]; skipped: number } | { ok: false; error: string };
+
+/**
+ * Importdatei lesen: reiner Text, nur JSON.parse (kein eval, keine Funktionen, keine Prototypen –
+ * Datensätze werden feldweise neu aufgebaut). Fremde Formate, falsche Fassung oder kaputtes JSON →
+ * Fehler; einzelne unbrauchbare Einträge werden übersprungen und gezählt.
+ */
+export function parseImport(text: string): ImportResult {
+  if (typeof text !== 'string' || text.length === 0) return { ok: false, error: 'leere Datei' };
+  if (text.length > IMPORT_MAX_CHARS) return { ok: false, error: 'Datei zu groß' };
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    return { ok: false, error: 'kein gültiges JSON' };
+  }
+  if (!isObj(raw) || raw.format !== FILE_FORMAT)
+    return { ok: false, error: 'keine Zeichnungsdatei dieser App (format ≠ ofb-drawings)' };
+  if (raw.v !== FILE_VERSION)
+    return { ok: false, error: `unbekannte Dateifassung ${String(raw.v)}` };
+  if (!Array.isArray(raw.items)) return { ok: false, error: 'items fehlt' };
+  if (raw.items.length > IMPORT_MAX_ITEMS) return { ok: false, error: 'zu viele Einträge' };
+  const items: Drawing[] = [];
+  const seen = new Set<string>();
+  let skipped = 0;
+  for (const r of raw.items) {
+    const d = checkDrawing(r);
+    if (!d || seen.has(d.id)) {
+      skipped++;
+      continue;
+    }
+    seen.add(d.id);
+    items.push(d);
+  }
+  return { ok: true, items, skipped };
+}
+
+/** Dateiname des Exports, z. B. ofb-drawings-2026-11-29.json */
+export function exportFileName(now = Date.now()): string {
+  return `ofb-drawings-${new Date(now).toISOString().slice(0, 10)}.json`;
+}
