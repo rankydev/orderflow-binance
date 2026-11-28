@@ -42,7 +42,9 @@ import {
   HitGrid,
   markStalePending,
   mergeBands,
+  markerScale,
   radiusPx,
+  scaledRadius,
   TIER_ALPHA,
   tierOf,
   vwapPrice,
@@ -89,6 +91,12 @@ export const BIGTRADES_MAX_PIECES = 16;
 const MAX_AUX = 512;
 /** Größen-Label ab Stufe 1 (2,5×), nur wenn höchstens so viele Marker gezeichnet werden. */
 const LABEL_MAX_MARKERS = 300;
+/**
+ * Nach so vielen „zu viele Orders" (422) im sichtbaren Bereich bei derselben Schwelle werden die
+ * übrigen Abschnitte nicht mehr angefragt (keine Flut erwarteter 422-Antworten in der Konsole); sie
+ * gelten wie abgelehnt, bis sich Schwelle, Bereich oder die Ablehnungen ändern (P3-6).
+ */
+export const TOOMANY_STOP = 2;
 /** Höchstzahl gezeichneter Kreise (Ausdünnung vergröbert ihre Zellen darüber). */
 export const MAX_DRAWN = 4000;
 
@@ -184,6 +192,8 @@ export interface BigTradesReadout {
   suggestMinUsdt: number | null;
   /** abgelehnte sichtbare Abschnitte ohne Vorschlag */
   tooManyNoSuggest: boolean;
+  /** sichtbare Abschnitte, die nach TOOMANY_STOP Ablehnungen nicht mehr angefragt wurden */
+  skipped: number;
   error: string;
   requests: number;
   inFlight: number;
@@ -215,6 +225,8 @@ interface State {
   coverage: CoverageSummary | null;
   suggest: number | null;
   tooManyNoSuggest: boolean;
+  /** Abschnitte, die wegen TOOMANY_STOP nicht angefragt wurden */
+  skipped: number;
   /** Zeitpunkt (performance.now), ab dem eine benutzte nicht finale Antwort veraltet ist */
   validUntil: number;
 }
@@ -240,6 +252,8 @@ interface Layout {
   marks: { x: number; kind: DrawKind }[];
   cellW: number;
   cellH: number;
+  /** Deckkraftfaktor der Kreise (dichte Darstellung, markerScale) */
+  alpha: number;
   grid: HitGrid;
 }
 
@@ -259,6 +273,7 @@ const EMPTY_STATE = (key: string): State => ({
   coverage: null,
   suggest: null,
   tooManyNoSuggest: false,
+  skipped: 0,
   validUntil: Infinity,
 });
 
@@ -284,6 +299,8 @@ export class BigTradesLayer implements IPanePrimitive<Time> {
   private hovered: Drawn | null = null;
   /** erhöht bei jeder Änderung von Cache/Ablehnungen/Teilungen/Einstellungen */
   private version = 0;
+  /** Abschnitte, die wegen TOOMANY_STOP nicht angefragt werden (Schlüssel) */
+  private skipped = new Set<string>();
   private state: State = EMPTY_STATE('');
   private layout: Layout | null = null;
   readonly counters = { draws: 0, layouts: 0, collects: 0, filteredFromCache: 0, splits: 0 };
@@ -446,6 +463,7 @@ export class BigTradesLayer implements IPanePrimitive<Time> {
     this.prune(now);
     const wants: Want[] = [];
     const retain = new Set<string>();
+    let tooMany = 0;
     for (const { c, priority } of this.visibleChunks()) {
       const view = this.resolve(s.name, tf, c, min, spanMs, now);
       if (!view.exact) {
@@ -455,7 +473,10 @@ export class BigTradesLayer implements IPanePrimitive<Time> {
       }
       for (const p of view.pieces) {
         if (p.rej) {
-          if (now - p.rej.at < BIGTRADES_REJECT_TTL_MS) continue;
+          if (now - p.rej.at < BIGTRADES_REJECT_TTL_MS) {
+            if (p.rej.kind === 'toomany') tooMany++;
+            continue;
+          }
           this.rejected.delete(p.key);
           this.queue.forgetFailure(p.key);
         }
@@ -473,6 +494,22 @@ export class BigTradesLayer implements IPanePrimitive<Time> {
           reload: p.entry !== null,
         });
       }
+    }
+    // genug „zu viele Orders" bei dieser Schwelle: neue Abschnitte nicht mehr anfragen (nur Erneuerungen)
+    const skipped = new Set<string>();
+    if (tooMany >= TOOMANY_STOP) {
+      for (let i = wants.length - 1; i >= 0; i--)
+        if (!this.cache.has(wants[i]!.key)) {
+          skipped.add(wants[i]!.key);
+          retain.delete(wants[i]!.key);
+          wants.splice(i, 1);
+        }
+    }
+    if (skipped.size !== this.skipped.size || [...skipped].some((k) => !this.skipped.has(k))) {
+      this.skipped = skipped;
+      this.version++;
+      this.redraw();
+      queueMicrotask(() => this.onChange?.());
     }
     if (wants.length > 0 && this.host.busy()) {
       this.holdSince ??= now;
@@ -581,6 +618,8 @@ export class BigTradesLayer implements IPanePrimitive<Time> {
         message: 'zu viele Orders',
         at,
       });
+      // Bedarf sofort neu: ab TOOMANY_STOP keine weiteren Anfragen bei dieser Schwelle
+      queueMicrotask(() => this.frame());
     } else if (status === 422 && reason === 'source_rows_exceeded') {
       if (!this.split(k, j.suggestTo))
         this.rejected.set(key, {
@@ -682,11 +721,18 @@ export class BigTradesLayer implements IPanePrimitive<Time> {
         } else if (this.queue.failing(p.key)) {
           // vorübergehender Fehler (Netz, 5xx): rot markieren, Wiederholung läuft
           if (to > from) raw.push({ from, to, kind: 'failed', reasons: [], floorN: null });
+        } else if (this.skipped.has(p.key)) {
+          // nicht angefragt (TOOMANY_STOP): wie „zu viele Orders" (ohne eigenen Vorschlag)
+          if (to > from) raw.push({ from, to, kind: 'toomany', reasons: [], floorN: null });
+          st.skipped++;
         } else st.loading++;
       }
     }
-    // Live-Rand: neutral, solange er kurz ist; steht die Aufzeichnung, Warnung (stale)
-    st.bands = markStalePending(mergeBands(raw), s.dataTo);
+    // Live-Rand: neutral, solange er kurz ist; steht die Aufzeichnung, Warnung (stale). Bezug ist das
+    // Jetzt, nicht dataTo allein: dataTo aus /symbols ist tagesgenau (Mitternacht UTC, liegt tagsüber in
+    // der Zukunft) und ließ den Live-Rand sonst schon nach 5 min als „nicht aktualisiert" erscheinen,
+    // obwohl die Aufzeichnung lief (UX-Review P2-6)
+    st.bands = markStalePending(mergeBands(raw), Math.min(s.dataTo, Date.now()));
     // gültig, bis eine benutzte oder ersetzbare nicht finale Antwort veraltet (resolve() hängt daran)
     for (const e of this.cache.values())
       if (e.sym === s.name && e.tf === tf && !e.meta.final)
@@ -739,6 +785,7 @@ export class BigTradesLayer implements IPanePrimitive<Time> {
       coverageNote: st.coverage && bt ? coverageNote(st.coverage, bt.notionalDecimals) : '',
       suggestMinUsdt: st.suggest,
       tooManyNoSuggest: st.tooManyNoSuggest,
+      skipped: st.skipped,
       error: this.error || (this.enabled ? this.queue.lastError : ''),
       requests: this.queue.stats.started,
       inFlight: this.queue.stats.inFlight,
@@ -839,6 +886,7 @@ export class BigTradesLayer implements IPanePrimitive<Time> {
     for (const tier of [2, 1, 0])
       for (const j of vis2) if (tierOf(nots[j]!, st.minN) === tier) order.push(j);
     const k = order.length;
+    const scale = markerScale(k);
     const L: Layout = {
       key,
       refs: new Array<Drawn>(k),
@@ -855,6 +903,7 @@ export class BigTradesLayer implements IPanePrimitive<Time> {
       marks: geo.marks,
       cellW: dec.cellW,
       cellH: dec.cellH,
+      alpha: scale.alpha,
       grid: new HitGrid(32),
     };
     const pd = s.priceDecimals;
@@ -863,7 +912,7 @@ export class BigTradesLayer implements IPanePrimitive<Time> {
     const placed: Box[] = [];
     order.forEach((j, q) => {
       const d = all[j]!;
-      const r = radiusPx(nots[j]!, st.minN);
+      const r = scaledRadius(radiusPx(nots[j]!, st.minN), scale.rMax);
       L.refs[q] = d;
       L.x[q] = xs[j]!;
       L.y[q] = ys[j]!;
@@ -929,6 +978,18 @@ export class BigTradesLayer implements IPanePrimitive<Time> {
       const z = Math.min(W, Math.round(f.z * hpr));
       if (z <= a) continue;
       const style = BAND_STYLE[kind];
+      if (kind === 'toomany') {
+        // „zu viele Orders" ist kein Datenfehler: keine Schraffur über den ganzen Chart, nur eine
+        // dünne Linie am unteren Rand; Erklärung und Vorschlag stehen in der Legende (P2-6)
+        ctx.fillStyle = TICK_COLOR.toomany;
+        ctx.fillRect(
+          a,
+          H - Math.max(2, Math.round(TICK_PX * vpr)),
+          z - a,
+          Math.max(2, Math.round(TICK_PX * vpr)),
+        );
+        continue;
+      }
       ctx.fillStyle = style.fill;
       ctx.fillRect(a, 0, z - a, H);
       // Schraffur (diagonal, 10 px Abstand): „keine Daten" ist sichtbar etwas anderes als leere Fläche
@@ -953,9 +1014,7 @@ export class BigTradesLayer implements IPanePrimitive<Time> {
             ? `Big Trades seit ${fmtShown(b.from)} ${zoneLabel(b.from, displayZone())} nicht aktualisiert`
             : kind === 'partial'
               ? `Big Trades erst ab ${fmtUsdtCompact(Math.ceil((b.floorN ?? 0) / 10 ** nd), true)}`
-              : kind === 'toomany'
-                ? 'zu viele Orders – Schwelle erhöhen'
-                : 'Big Trades nicht ladbar';
+              : 'Big Trades nicht ladbar';
       const tw = ctx.measureText(label).width;
       // unten in der Pane (oben liegt die Legende), rechts neben dem Logo der Bibliothek
       const lx = Math.max(a + 4 * hpr, LOGO_PX * hpr);
@@ -1036,15 +1095,15 @@ export class BigTradesLayer implements IPanePrimitive<Time> {
       ctx.beginPath();
       ctx.arc(x, y, L.r[q]! * hpr, 0, 2 * Math.PI);
       // dunkler Ring unter jedem Kreis: Kontrast zu Kerzen und Footprint-Zellen gleicher Farbe
-      ctx.globalAlpha = 0.85;
+      ctx.globalAlpha = 0.85 * L.alpha;
       ctx.strokeStyle = HALO;
       ctx.lineWidth = 2 * hpr;
       ctx.stroke();
-      ctx.globalAlpha = TIER_ALPHA[tier];
+      ctx.globalAlpha = TIER_ALPHA[tier] * L.alpha;
       ctx.fillStyle = color;
       ctx.fill();
       if (tier >= 1) {
-        ctx.globalAlpha = 1;
+        ctx.globalAlpha = L.alpha;
         ctx.lineWidth = tier === 2 ? 1.5 * hpr : 1 * hpr;
         ctx.strokeStyle = tier === 2 ? 'rgba(230, 237, 243, 0.9)' : color;
         ctx.stroke();

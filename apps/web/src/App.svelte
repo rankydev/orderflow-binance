@@ -512,6 +512,26 @@
   const standTitle = (d: DataStand, to: number) =>
     `${d.kind === 'trade' ? 'Zeit des letzten Live-Trades' : d.kind === 'minute' ? 'Letzte belegte volle Minute (geladene Bars bzw. Live-Strom)' : 'Kein minutengenauer Beleg (Live getrennt, Ansicht in der Historie) – nur der Tag'} · Server-Datenende tagesgenau: ${new Date(to).toISOString().slice(0, 10)} (UTC, exklusiv)`;
 
+  /** Tooltip der Big-Trades-Legende: was gezeichnet ist und warum weniger als alle Orders. */
+  function btDetails(b: BigTradesReadout): string {
+    const parts = [
+      `${groupThousands(String(b.markers))} Orders ≥ ${fmtUsdtCompact(b.minUsdt ?? 0)} im sichtbaren Bereich, als Kreise an Bar-Zeit und VWAP (Fläche ∝ Notional; Rand: ≥ 2,5× bzw. ≥ 10× der Schwelle).`,
+    ];
+    if (b.drawn < b.markers)
+      parts.push(
+        `Gezeichnet ${groupThousands(String(b.drawn))}: wo sich Kreise überlagern, je ${b.cellW}×${b.cellH}-px-Feld und Seite nur die größte Order.`,
+      );
+    if (b.omitted > 0)
+      parts.push(
+        `Der Server liefert je Bar und Seite nur die ${b.k ?? '?'} größten Orders; ${groupThousands(String(b.omitted))} kleinere fehlen.`,
+      );
+    if (b.drawn > 300) parts.push('Viele Kreise: kleiner und durchscheinend gezeichnet.');
+    if (b.skipped > 0)
+      parts.push(
+        `${b.skipped} Abschnitte nicht angefragt (zu viele Orders bei dieser Schwelle in den Nachbarabschnitten).`,
+      );
+    return parts.join(' ');
+  }
   function goLive(): void {
     if (view !== 'chart' || !ready) return;
     ctl?.goLive();
@@ -1170,41 +1190,30 @@
         {#if !bro.available}
           <span class="hint">Big Trades für {sym} nicht verfügbar</span>
         {:else if bro.minUsdt !== null}
-          <span>
-            <b>Big Trades</b> ≥ {fmtUsdtCompact(bro.minUsdt)} · {groupThousands(
-              String(bro.markers),
-            )}
-            Marker{bro.drawn < bro.markers
-              ? ` (${groupThousands(String(bro.drawn))} gezeichnet: je ${bro.cellW}×${bro.cellH}-px-Zelle und Seite der größte)`
-              : ''}
+          <!-- Klartext, eine Zeile; Einzelheiten (Ausdünnung, Server-Auslassung) im Tooltip (P2-6) -->
+          <span class="bt-info" title={btDetails(bro)}>
+            <b>Big Trades</b> ≥ {fmtUsdtCompact(bro.minUsdt)} · {groupThousands(String(bro.drawn))}
+            {bro.drawn === 1 ? 'Kreis' : 'Kreise'}{bro.drawn < bro.markers
+              ? ` von ${groupThousands(String(bro.markers))} Orders`
+              : ''}{bro.omitted > 0 ? ' · nur die größten je Bar' : ''} ⓘ
           </span>
           {#if bro.loading > 0}<span class="muted">· lädt …</span>{/if}
-          {#if bro.omitted > 0}
-            <span
-              class="hint"
-              title="Zu viele Orders im Abschnitt: der Server liefert je Bar und Seite nur die k größten"
-            >
-              · {groupThousands(String(bro.omitted))} weitere vom Server ausgelassen (je Bar/Seite die
-              {bro.k} größten)
-            </span>
-          {/if}
           {#if bro.coverageNote}<span class="cov" data-testid="bt-coverage">
               · {bro.coverageNote}
             </span>{/if}
           {#if bro.suggestMinUsdt !== null}
-            <span class="hint">· zu viele Orders ≥ {fmtUsdtCompact(bro.minUsdt)}</span>
+            <!-- dezenter Hinweis statt Schraffur; die Schwelle ändert sich nur mit dem Klick -->
+            <span class="muted">· dafür</span>
             <button
               class="bt-suggest"
               data-testid="bt-suggest"
-              title="Vorschlag des Servers; ändert die Schwelle erst mit diesem Klick"
+              title="Vorschlag des Servers für diesen Ausschnitt; ändert die Schwelle erst mit diesem Klick"
               onclick={() => setBtMin(bro!.suggestMinUsdt!)}
             >
               Schwelle {fmtUsdtCompact(bro.suggestMinUsdt)} laden
             </button>
           {:else if bro.tooManyNoSuggest}
-            <span class="hint">
-              · zu viele Orders – kürzeren Bereich oder höhere Schwelle wählen
-            </span>
+            <span class="muted">· kürzeren Bereich oder höhere Schwelle wählen</span>
           {/if}
           {#if bro.error}<span class="err">· {bro.error}</span>{/if}
         {/if}
@@ -1508,6 +1517,10 @@
   .bt-legend button {
     pointer-events: auto;
     padding: 0 6px;
+  }
+  .bt-legend .bt-info {
+    pointer-events: auto;
+    cursor: help;
   }
   .bt-legend .cov {
     color: #b3bac4;

@@ -119,6 +119,33 @@ export function radiusPx(notional: number, thresholdN: number): number {
   return r < R_MIN ? R_MIN : r > R_MAX ? R_MAX : r;
 }
 
+/** Bis zu so vielen gezeichneten Kreisen volle Größe und Deckkraft (MARKER_DENSE_FROM). */
+export const MARKER_DENSE_FROM = 300;
+/** Kleinster Höchstradius und kleinster Deckkraftfaktor bei sehr vielen Kreisen. */
+export const MARKER_DENSE_R_MAX = 8;
+export const MARKER_DENSE_ALPHA = 0.55;
+
+/**
+ * Dichte Darstellung (hohe Zeitrahmen, UX-Review P2-6): bei mehr als MARKER_DENSE_FROM gezeichneten
+ * Kreisen schrumpfen der Höchstradius und die Deckkraft mit √(300 / n) (bis 8 px bzw. 55 %), damit die
+ * Kreise Kerzen und Profil nicht zudecken. Die Ausdünnung (je Zelle und Seite der größte, höchstens
+ * MAX_DRAWN) bleibt unverändert; nur Größe und Deckkraft des Gezeichneten ändern sich.
+ */
+export function markerScale(drawn: number): { rMax: number; alpha: number } {
+  if (drawn <= MARKER_DENSE_FROM) return { rMax: R_MAX, alpha: 1 };
+  const f = Math.sqrt(MARKER_DENSE_FROM / drawn);
+  return {
+    rMax: Math.max(MARKER_DENSE_R_MAX, R_MAX * f),
+    alpha: Math.max(MARKER_DENSE_ALPHA, f),
+  };
+}
+
+/** Radius r (aus radiusPx, 3…18) linear auf 3…rMax abgebildet: Reihenfolge der Größen bleibt. */
+export function scaledRadius(r: number, rMax: number): number {
+  if (rMax >= R_MAX) return r;
+  return R_MIN + ((r - R_MIN) * (rMax - R_MIN)) / (R_MAX - R_MIN);
+}
+
 /** Stufenfaktoren (Entscheidung 2026-11-26): 1× / 2,5× / 10× der gewählten Schwelle. */
 export const TIER_FACTORS = [1, 2.5, 10] as const;
 /** Deckkraft je Stufe (KONZEPT §6.4). */
@@ -277,7 +304,8 @@ export const PENDING_TOLERANCE_MS = 5 * 60_000;
 
 /**
  * Live-Rand bewerten: `pending`-Bänder (auf den Datenbereich gekürzt) länger als die Toleranz werden
- * zur Warnung `stale` (ganze Spanne ab live_until); kürzere bleiben neutral.
+ * zur Warnung `stale` (ganze Spanne ab live_until); kürzere bleiben neutral. `dataTo` = Bezugsende,
+ * der Aufrufer übergibt min(dataTo, jetzt) – dataTo allein ist tagesgenau und liegt in der Zukunft.
  */
 export function markStalePending(
   bands: readonly Band[],

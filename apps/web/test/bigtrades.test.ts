@@ -24,6 +24,12 @@ import {
   mergeBands,
   parseBigTradesParams,
   radiusPx,
+  markerScale,
+  scaledRadius,
+  R_MAX,
+  R_MIN,
+  MARKER_DENSE_R_MAX,
+  MARKER_DENSE_ALPHA,
   resolveThreshold,
   stepAfter,
   stepsWith,
@@ -42,6 +48,7 @@ import {
   lowerBound,
   overlaps,
   type BigTradesHost,
+  TOOMANY_STOP,
 } from '../src/lib/bigtrades/layer.ts';
 import type { BarItem, SymbolInfo } from '../src/lib/types.ts';
 
@@ -639,8 +646,13 @@ describe('BigTradesLayer: Laden', () => {
     await flush();
     layer.frame();
     await flush();
-    expect(calls).toHaveLength(3);
+    // nach TOOMANY_STOP (2) Ablehnungen wird der dritte Abschnitt nicht mehr angefragt (keine Flut
+    // erwarteter 422 in der Konsole); er gilt wie abgelehnt
+    expect(TOOMANY_STOP).toBe(2);
+    expect(calls).toHaveLength(2);
     const ro = layer.readout();
+    // (der dritte ist hier ein Randabschnitt außerhalb des Sichtbaren: kein „lädt" in der Legende)
+    expect(ro.loading).toBe(0);
     expect(layer.minUsdt).toBe(500_000);
     expect(ro.suggestMinUsdt).toBe(1_000_000);
     expect(ro.coverage).toMatchObject({ toomanyDays: 1 });
@@ -651,6 +663,8 @@ describe('BigTradesLayer: Laden', () => {
     layer.changed();
     await flush();
     expect(layer.readout().suggestMinUsdt).toBeNull();
+    expect(layer.readout().skipped).toBe(0);
+    expect(calls.filter((u) => u.searchParams.get('min') === '1000000')).toHaveLength(3);
   });
 
   it('422 ohne Vorschlag: Hinweis statt Knopf', async () => {
@@ -1078,6 +1092,18 @@ describe('Live-Rand: neutral nur kurz, danach Warnung', () => {
     const st = markStalePending([pend(live, T + D)], live + 300_001)[0]!;
     expect(st).toMatchObject({ kind: 'stale', from: live, to: T + D });
   });
+  it('tagesgenaues dataTo (Mitternacht) mit „jetzt" gekappt: laufende Aufzeichnung bleibt neutral', () => {
+    const live = T + 20 * 3_600_000 + 49 * 60_000; // live_until 20:49
+    const now = live + 55_000; // 20:49:55
+    const dayEnd = T + D; // dataTo aus /symbols: 00:00 UTC des Folgetags
+    // ohne Kappung: Fehlalarm (die Spanne bis Mitternacht ist > 5 min)
+    expect(markStalePending([pend(live, dayEnd)], dayEnd)[0]!.kind).toBe('stale');
+    expect(markStalePending([pend(live, dayEnd)], Math.min(dayEnd, now))[0]!.kind).toBe('pending');
+    // steht die Aufzeichnung wirklich (> 5 min bis jetzt): Warnung
+    expect(markStalePending([pend(live, dayEnd)], Math.min(dayEnd, live + 301_000))[0]!.kind).toBe(
+      'stale',
+    );
+  });
   it('Warnung in Legende, Fläche und Hover', () => {
     const live = T + 18 * 3_600_000;
     const bands = markStalePending([pend(live, T + 21 * 3_600_000)], T + 21 * 3_600_000);
@@ -1264,5 +1290,21 @@ describe('BigTradesLayer: Review 3 (optional)', () => {
     expect(layer.readout().loading).toBe(0);
     now += 61_000;
     expect(layer.readout().loading).toBe(1); // ohne frame(): Filtergrundlage veraltet
+  });
+});
+
+describe('Big Trades: dichte Darstellung (UX Etappe 1, P2-6)', () => {
+  it('bis 300 Kreise volle Größe und Deckkraft; darüber kleiner und blasser, begrenzt', () => {
+    expect(markerScale(300)).toEqual({ rMax: R_MAX, alpha: 1 });
+    const m = markerScale(1200);
+    expect(m.rMax).toBeCloseTo(9, 5); // 18 × √(300/1200)
+    expect(m.alpha).toBeCloseTo(0.55, 5);
+    expect(markerScale(4000)).toEqual({ rMax: MARKER_DENSE_R_MAX, alpha: MARKER_DENSE_ALPHA });
+  });
+  it('Radien linear auf 3…rMax: Reihenfolge der Größen bleibt, Mindestgröße bleibt', () => {
+    expect(scaledRadius(R_MIN, 8)).toBe(R_MIN);
+    expect(scaledRadius(R_MAX, 8)).toBe(8);
+    expect(scaledRadius(10, 8)).toBeLessThan(scaledRadius(12, 8));
+    expect(scaledRadius(10, R_MAX)).toBe(10);
   });
 });
