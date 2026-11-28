@@ -647,6 +647,7 @@
       <select
         class="sym-select"
         aria-label="Symbol"
+        title="Symbol (Binance USDT-M Futures)"
         value={sym}
         onchange={(e) => chooseSym(e.currentTarget.value)}
       >
@@ -868,14 +869,18 @@
                 {#each stackOptions as n (n)}<option value={String(n)}>{n} Zeilen</option>{/each}
               </select>
             </label>
-            <label>
+            <label
+              title="Auch eine Gegenseite ohne Volumen (0) zählt als Imbalance, wenn die Mindestdifferenz erreicht ist"
+            >
               <input
                 type="checkbox"
                 checked={fpo.imb.includeZero}
                 onchange={(e) => setImb({ includeZero: e.currentTarget.checked })}
               /> Gegenseite 0 zählt
             </label>
-            <label>
+            <label
+              title="Ask und Bid derselben Preiszeile vergleichen statt diagonal (Ask gegen Bid eine Zeile tiefer)"
+            >
               <input
                 type="checkbox"
                 checked={fpo.imb.horizontal}
