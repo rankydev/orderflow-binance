@@ -75,6 +75,10 @@ import {
 import type { FootprintOptions } from './footprint-options.ts';
 import { ProfileLayer } from './profile/layer.ts';
 import { BigTradesLayer } from './bigtrades/layer.ts';
+import { DrawingAxisLabels, DrawingLayer, type LayerView } from './drawings/layer.ts';
+import type { DrawHost, DrawHostSource } from './drawings/host.ts';
+import type { SnapBar } from './drawings/geometry.ts';
+import { axisMapOf, fracLogical, timeOfFracLogical } from './time-axis.ts';
 import {
   computeStats,
   CVD_UNALIGNED_NOTE,
@@ -112,6 +116,15 @@ import {
 } from './live.ts';
 
 export type Mode = 'footprint' | 'candle';
+
+const NO_DRAWINGS: LayerView = {
+  items: [],
+  override: null,
+  draft: null,
+  selected: null,
+  hover: null,
+  visible: false,
+};
 
 /** Höchstzahl sichtbarer Footprint-Kacheln, die gleichzeitig angefordert werden (W1). */
 // N6: an die tatsächliche Sichtbarkeit gekoppelt – bei n = 32 und bs ≥ 6 px deckt 24 bis ≈ 4 600 px
@@ -216,6 +229,14 @@ export class ChartController {
   readonly profile: ProfileLayer;
   /** Big Trades (P5): Marker je Order als Pane-Primitive über den Kerzen/Zellen. */
   readonly bigTrades: BigTradesLayer;
+  /** Zeichnungen (Etappe 3): Pane-Primitive über allem, Achsenetiketten an beiden Serien. */
+  readonly drawings: DrawingLayer;
+  /** Was die Zeichnungs-Schicht zeichnet (vom Panel gesetzt: Store + Bedienung) */
+  drawView: () => LayerView = () => NO_DRAWINGS;
+  /** Hat die Zeichenbedienung den laufenden Zeigerdruck übernommen? Dann ist er keine Chart-Geste. */
+  drawClaimed: (() => boolean) | null = null;
+  /** Abbildung Zeit/Preis ↔ Pixel für Zeichnungen, je Frame bzw. Zeigerereignis frisch */
+  readonly drawSource: DrawHostSource = { frame: () => this.drawHost() };
   /** Größte Big-Trades-Schwelle aus /symbols (limits.bigtrades.maxMinUsdt) oder null */
   bigTradesMaxMin: number | null = null;
   private readonly api: ApiClient;
@@ -433,6 +454,22 @@ export class ChartController {
       },
     });
     this.chart.panes()[0]!.attachPrimitive(this.bigTrades);
+    this.drawings = new DrawingLayer(this.drawSource, () => this.drawView());
+    this.chart.panes()[0]!.attachPrimitive(this.drawings);
+    this.candle.attachPrimitive(
+      new DrawingAxisLabels(
+        this.drawSource,
+        () => this.drawView(),
+        () => this.mode === 'candle',
+      ),
+    );
+    this.fp.attachPrimitive(
+      new DrawingAxisLabels(
+        this.drawSource,
+        () => this.drawView(),
+        () => this.mode === 'footprint',
+      ),
+    );
     // Stats-Grid: High/Low Ratio aus den Leveln der gezeichneten Zeilengröße
     this.statsCtx.hlRatio = (t) => {
       // W-1: bei „nur Kerzen" keine Ratios aus noch gehaltenen Kacheln
@@ -485,6 +522,8 @@ export class ChartController {
     // Gesten (N1/K3/W7): Regeln in gesture.ts
     const g = this.gesture;
     on(container, 'pointerdown', () => {
+      // von der Zeichenbedienung übernommen (Zeichnen, Griff ziehen): kein Pannen, keine Geste
+      if (this.drawClaimed?.()) return;
       g.pointerDown();
       this.statsPointer(true);
     });
@@ -634,6 +673,92 @@ export class ChartController {
       if (bi !== undefined && bi >= 0) return [st, bi, width];
     }
     return null;
+  }
+
+  // ---------------------------------------------------------------- Zeichnungen
+
+  /**
+   * Abbildung für Zeichnungen in diesem Moment: Zeit ↔ x über die Bars des Fensters (lib/time-axis.ts,
+   * Anteil innerhalb des Bars, außerhalb linear), Preis ↔ y über die sichtbare Serie. null, solange
+   * nichts gezeichnet ist (keine Bars, TPO-Ansicht).
+   */
+  private drawHost(): DrawHost | null {
+    if (this.suspended || !this.sym || this.items.length === 0) return null;
+    const ts = this.chart.timeScale();
+    const map = axisMapOf((l) => ts.logicalToCoordinate(l as never));
+    if (!map) return null;
+    const items = this.items;
+    const tf = this.tfSec;
+    const series = this.mode === 'footprint' ? this.fp : this.candle;
+    const scale = this.rc.priceScale;
+    const pane = this.chart.paneSize(0);
+    const pd = this.sym.priceDecimals;
+    const footprint = this.mode === 'footprint';
+    const host: DrawHost = {
+      xOfTime: (t) => {
+        const L = fracLogical(items, t / 1000, tf);
+        return L === null ? null : map.x0 + L * map.bs;
+      },
+      timeOfX: (x) => {
+        const t = timeOfFracLogical(items, (x - map.x0) / map.bs, tf);
+        return t === null ? null : t * 1000;
+      },
+      yOfPrice: (u) => series.priceToCoordinate(u / scale),
+      priceOfY: (y) => {
+        const p = series.coordinateToPrice(y);
+        return p === null ? null : p * scale;
+      },
+      size: () => ({ w: pane.width, h: pane.height }),
+      snapBar: (t, y) => {
+        const i = indexAtOrBefore(items, t / 1000);
+        const it = items[i];
+        if (!it || t / 1000 >= it.time + tf) return null;
+        const bar: SnapBar = { t: it.time * 1000, o: it.o, h: it.h, l: it.l, c: it.c };
+        // Footprint: zusätzlich POC und die Mitte der Zeile unter dem Zeiger (aus der Kachel, O(1))
+        const hit = footprint ? this.lookupBar(it.time) : null;
+        if (hit) {
+          const [tile, bi, w] = hit;
+          const extra = [Math.round((tile.poc[bi]! + 0.5) * w)];
+          const u = host.priceOfY(y);
+          if (u !== null) extra.push(Math.round((Math.floor(u / w) + 0.5) * w));
+          bar.extra = extra;
+        }
+        return bar;
+      },
+      fmtPrice: (u) => exactDecimal(Math.round(u), pd),
+      fmtTime: (t) => fmtShown(t),
+    };
+    return host;
+  }
+
+  private savedHandles: {
+    scroll: ReturnType<IChartApi['options']>['handleScroll'];
+    scale: ReturnType<IChartApi['options']>['handleScale'];
+  } | null = null;
+
+  /**
+   * Scrollen/Zoomen des Charts sperren (Zeichnen, Griff ziehen) bzw. die vorigen Einstellungen genau
+   * wiederherstellen. Idempotent; die Bedienung gibt bei Abbruch (pointercancel, Fensterwechsel, Esc)
+   * immer frei.
+   */
+  lockInteraction(on: boolean): void {
+    if (on) {
+      if (this.savedHandles) return;
+      const o = this.chart.options();
+      this.savedHandles = {
+        scroll: structuredClone(o.handleScroll),
+        scale: structuredClone(o.handleScale),
+      };
+      this.chart.applyOptions({ handleScroll: false, handleScale: false });
+    } else if (this.savedHandles) {
+      const s = this.savedHandles;
+      this.savedHandles = null;
+      this.chart.applyOptions({ handleScroll: s.scroll, handleScale: s.scale });
+    }
+  }
+
+  get interactionLocked(): boolean {
+    return this.savedHandles !== null;
   }
 
   destroy(): void {

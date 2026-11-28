@@ -18,13 +18,9 @@ import { MAX_MIN_USDT } from './bigtrades/model.ts';
 import type { TpoReadout } from './tpo/view.ts';
 import { loadProfileLastMode, storeProfileLastMode, type DataStand } from './ui-state.ts';
 import { parsePanelUrl, panelQuery, type PanelUrl, type PanelViewKind } from './url-state.ts';
+import { isDrawTool, type Tool } from './tools.ts';
 
-/**
- * Werkzeug im Chart. 'range' = Bereich messen (zwei Klicks); später kommen Zeichenwerkzeuge dazu
- * (Etappe 3). Immer genau ein Werkzeug: nie zwei Modi, die gleichzeitig Klicks verbrauchen.
- */
-export type Tool = 'none' | 'range';
-
+export type { Tool } from './tools.ts';
 export class PanelState {
   /** URL-Präfix ('' = erstes Panel mit den bisherigen Parameternamen) */
   readonly prefix: string;
@@ -50,6 +46,8 @@ export class PanelState {
 
   // ---------------------------------------------------------------- Werkzeug und Ansicht
   tool = $state<Tool>('none');
+  /** „Werkzeug behalten": nach dem Zeichnen bleibt das Zeichenwerkzeug aktiv (Doppelklick/Schalter) */
+  keepTool = $state(false);
   /** Karte der Bereichszusammenfassung geschlossen (bis zum nächsten Bereich) */
   summaryHidden = $state(false);
   /** Controller gestartet (Symbol und Zeitrahmen bekannt) */
@@ -188,15 +186,29 @@ export class PanelState {
 
   // ---------------------------------------------------------------- Werkzeug
 
-  /** Werkzeug wählen; 'range' nur in der Chart-Ansicht mit gestartetem Controller. */
+  /**
+   * Werkzeug wählen. 'range' und die Zeichenwerkzeuge nur in der Chart-Ansicht mit gestartetem
+   * Controller (sonst Zeiger 'none'); ein neues Werkzeug ersetzt das alte (nie zwei zugleich).
+   */
   setTool(t: Tool): Tool {
-    this.tool = t === 'range' && (this.view !== 'chart' || !this.ready) ? 'none' : t;
+    const needsChart = t === 'range' || isDrawTool(t);
+    this.tool = needsChart && (this.view !== 'chart' || !this.ready) ? 'none' : t;
     return this.tool;
   }
 
-  /** Knopf eines Werkzeugs: aktiv → keins, sonst dieses. */
+  /** Knopf eines Werkzeugs: aktiv → Zeiger, sonst dieses. */
   toggleTool(t: Exclude<Tool, 'none'>): Tool {
-    return this.setTool(this.tool === t ? 'none' : t);
+    if (this.tool === t) return this.setTool(isDrawTool(t) ? 'select' : 'none');
+    return this.setTool(t);
+  }
+
+  /**
+   * Zeichnung fertig: zurück auf Auswahl, außer „Werkzeug behalten" (keepTool) ist an. Liefert das
+   * danach geltende Werkzeug.
+   */
+  drawingFinished(): Tool {
+    if (isDrawTool(this.tool) && !this.keepTool) this.tool = 'select';
+    return this.tool;
   }
 
   // ---------------------------------------------------------------- Hover

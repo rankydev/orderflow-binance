@@ -1,0 +1,629 @@
+// Bedienung der Zeichnungen (Etappe 3): Zeichnen (Klick-Klick und Ziehen, Touch Tippen-Tippen),
+// Auswahl, Griffe, Körper verschieben, Schloss, Löschen, Esc, Magnet, Umschalt-Beschränkung, Cursor.
+// DrawInteraction ist eine reine Zustandsmaschine über Zeigereingaben in CSS-px der Pane (ohne DOM,
+// getestet in test/drawings-interaction.test.ts); bindPointer() hängt sie an das Chart-Element.
+//
+// Regeln:
+//  - Welches Werkzeug gilt, entscheidet allein der Werkzeugzustand des Panels (deps.tool()); nie zwei
+//    Modi, die gleichzeitig Klicks verbrauchen. Mit „Bereich messen" (range) ist die Zeichenbedienung
+//    ganz aus.
+//  - Ein Druck, den die Bedienung übernimmt (Zeichnen, Griff/Körper ziehen), sperrt Scrollen/Zoomen des
+//    Charts (deps.lockChart) bis zum Loslassen bzw. Abbruch (pointercancel, Fensterwechsel, Esc); er
+//    zählt nicht als Chart-Geste (claimed).
+//  - Ein Druck ohne Treffer gehört dem Chart (Pannen) und hebt die Auswahl auf.
+import {
+  constrainAngle,
+  constrainSquare,
+  hitTest,
+  snap,
+  type Hit,
+  type Pt,
+  type ScreenShape,
+} from './geometry.ts';
+import type { DrawHost, DrawHostSource } from './host.ts';
+import { shapeOf, type LayerView } from './layer.ts';
+import {
+  makeDrawing,
+  pointCount,
+  revise,
+  type DrawKind,
+  type DrawPoint,
+  type DrawStyle,
+  type Drawing,
+} from './model.ts';
+import { isDrawTool, type Tool } from '../tools.ts';
+
+/** Zeigereingabe in CSS-px der Pane. */
+export interface PointerIn {
+  x: number;
+  y: number;
+  shift: boolean;
+  /** Strg/Cmd gedrückt: Magnet kurz aus */
+  mod: boolean;
+  pointerType?: string;
+}
+
+/** Was die Bedienung vom Panel/Store braucht. */
+export interface InteractionDeps {
+  source: DrawHostSource;
+  sym(): string | null;
+  list(sym: string): readonly Drawing[];
+  add(d: Drawing): void;
+  replace(sym: string, next: Drawing[], label: string): void;
+  remove(sym: string, ids: string[]): void;
+  tool(): Tool;
+  /** Zeichnen beendet: Werkzeug zurück auf Auswahl (außer „Werkzeug behalten") */
+  finished(): void;
+  magnet(): boolean;
+  visible(): boolean;
+  style(kind: DrawKind): DrawStyle;
+  now(): number;
+  /** Zustand geändert (neu zeichnen, Auswahl/Cursor anzeigen) */
+  changed(): void;
+  /** Scrollen/Zoomen des Charts sperren (true) bzw. wieder freigeben */
+  lockChart(on: boolean): void;
+}
+
+/** Zeiger muss sich so weit bewegen (CSS-px), bis aus einem Druck ein Ziehen wird. */
+export const DRAG_PX = 4;
+
+type Phase =
+  /** erster Punkt gedrückt (noch kein Ziehen) */
+  | 'down'
+  /** Ziehen vom ersten Punkt aus */
+  | 'drag'
+  /** Klick-Klick: erster Punkt gesetzt, wartet auf den zweiten Klick (Vorschau folgt dem Zeiger) */
+  | 'await'
+  /** zweiter Klick gedrückt */
+  | 'second';
+
+interface Edit {
+  mode: 'handle' | 'body';
+  index: number;
+  id: string;
+  start: Pt;
+  orig: Drawing;
+  moved: boolean;
+}
+
+export class DrawInteraction {
+  selected: string | null = null;
+  hover: string | null = null;
+  cursor = '';
+  private draft: Drawing | null = null;
+  private phase: Phase | null = null;
+  private downAt: Pt | null = null;
+  private edit: Edit | null = null;
+  private override: Drawing | null = null;
+  private locked = false;
+
+  private readonly deps: InteractionDeps;
+
+  constructor(deps: InteractionDeps) {
+    this.deps = deps;
+  }
+
+  /** Für die Schicht: was zu zeichnen ist. */
+  view(): LayerView {
+    const sym = this.deps.sym();
+    return {
+      items: sym ? this.deps.list(sym) : [],
+      override: this.override,
+      draft: this.draft,
+      selected: this.selected,
+      hover: this.hover,
+      visible: this.deps.visible(),
+    };
+  }
+
+  /** Läuft gerade eine Zeichen- oder Ziehbedienung (Zeiger gehört nicht dem Chart)? */
+  get busy(): boolean {
+    return this.phase !== null || this.edit !== null;
+  }
+  get drawing(): boolean {
+    return this.phase !== null;
+  }
+  /** Erster Punkt gesetzt, zweiter Klick ausstehend (Hinweis im Chart) */
+  get awaiting(): boolean {
+    return this.phase === 'await';
+  }
+
+  /** Ausgewählte Zeichnung (gespeicherter Stand) */
+  selection(): Drawing | null {
+    const sym = this.deps.sym();
+    if (!sym || !this.selected) return null;
+    return this.deps.list(sym).find((d) => d.id === this.selected) ?? null;
+  }
+
+  // ---------------------------------------------------------------- Zeiger
+
+  /** Druck (Haupttaste/Finger). true = übernommen (Chart pannt nicht, keine Chart-Geste). */
+  down(p: PointerIn): boolean {
+    const sym = this.deps.sym();
+    const tool = this.deps.tool();
+    if (!sym || tool === 'range') return false;
+    const h = this.deps.source.frame();
+    if (!h) return false;
+    if (isDrawTool(tool)) {
+      if (this.phase === 'await' && this.draft) {
+        this.phase = 'second';
+        this.lock(true);
+        this.moveDraft(h, p);
+        this.emit();
+        return true;
+      }
+      const kind = tool;
+      const a = this.anchor(h, p, kind, null);
+      if (!a) return false;
+      const pts: DrawPoint[] = pointCount(kind) === 1 ? [a] : [a, { ...a }];
+      this.draft = makeDrawing(sym, kind, pts, this.deps.style(kind), this.deps.now());
+      this.phase = 'down';
+      this.downAt = { x: p.x, y: p.y };
+      this.selected = null;
+      this.lock(true);
+      this.emit();
+      return true;
+    }
+    // Zeiger: Auswahl, Griff, Körper
+    if (!this.deps.visible()) return false;
+    const hit = this.hitAt(h, p);
+    if (!hit) {
+      if (this.selected) {
+        this.selected = null;
+        this.emit();
+      }
+      return false;
+    }
+    this.selected = hit.id;
+    const d = this.deps.list(sym).find((x) => x.id === hit.id);
+    if (!d || d.locked) {
+      this.emit();
+      return false; // gesperrt: nur auswählen, der Chart pannt weiter
+    }
+    this.edit = {
+      mode: hit.part === 'handle' ? 'handle' : 'body',
+      index: hit.part === 'handle' ? hit.index : -1,
+      id: d.id,
+      start: { x: p.x, y: p.y },
+      orig: d,
+      moved: false,
+    };
+    this.lock(true);
+    this.cursor = 'grabbing';
+    this.emit();
+    return true;
+  }
+
+  /** Zeigerbewegung; pressed = Taste/Finger unten. */
+  move(p: PointerIn, pressed: boolean): void {
+    const h = this.deps.source.frame();
+    if (!h) return;
+    if (this.phase && this.draft) {
+      if (this.phase === 'down') {
+        if (!pressed || !this.downAt) return;
+        if (Math.hypot(p.x - this.downAt.x, p.y - this.downAt.y) < DRAG_PX) return;
+        this.phase = 'drag';
+      }
+      this.moveDraft(h, p);
+      this.emit();
+      return;
+    }
+    if (this.edit) {
+      if (!pressed) return;
+      const e = this.edit;
+      if (!e.moved && Math.hypot(p.x - e.start.x, p.y - e.start.y) < DRAG_PX / 2) return;
+      e.moved = true;
+      const next = e.mode === 'body' ? this.moved(h, e, p) : this.reshaped(h, e, p);
+      if (next) this.override = next;
+      this.emit();
+      return;
+    }
+    if (!pressed) this.hoverAt(h, p);
+  }
+
+  /** Loslassen. */
+  up(p: PointerIn): void {
+    if (this.phase && this.draft) {
+      const h = this.deps.source.frame();
+      if (this.phase === 'down') {
+        // Klick ohne Ziehen: Ein-Punkt-Werkzeuge fertig, sonst auf den zweiten Klick warten
+        if (pointCount(this.draft.kind) === 1) this.finish();
+        else {
+          this.phase = 'await';
+          this.lock(false); // zwischen den Klicks: Rad-Zoom/Scrollen frei
+          this.emit();
+        }
+        return;
+      }
+      if (h) this.moveDraft(h, p);
+      if (this.phase === 'drag' && this.tooShort(h)) {
+        // kaum gezogen: wie ein Klick behandeln
+        this.phase = 'await';
+        this.lock(false);
+        this.emit();
+        return;
+      }
+      this.finish();
+      return;
+    }
+    if (this.edit) {
+      const e = this.edit;
+      const sym = this.deps.sym();
+      this.edit = null;
+      if (e.moved && this.override && sym)
+        this.deps.replace(sym, [this.override], e.mode === 'body' ? 'Verschieben' : 'Punkt ändern');
+      this.override = null;
+      this.lock(false);
+      this.cursor = '';
+      this.emit();
+    }
+  }
+
+  /** Abbruch (pointercancel, Fensterwechsel, Werkzeug-/Symbolwechsel): nichts übernehmen. */
+  cancel(): void {
+    const had = this.busy || this.override !== null;
+    this.draft = null;
+    this.phase = null;
+    this.downAt = null;
+    this.edit = null;
+    this.override = null;
+    this.lock(false);
+    if (had) {
+      this.cursor = '';
+      this.emit();
+    }
+  }
+
+  /** Esc: laufendes Zeichnen/Ziehen abbrechen, sonst Auswahl aufheben. true = verbraucht. */
+  escape(): boolean {
+    if (this.busy) {
+      this.cancel();
+      return true;
+    }
+    if (this.selected) {
+      this.selected = null;
+      this.emit();
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Werkzeug gewechselt: ein Entwurf eines anderen Werkzeugs endet (ein Ziehen am Griff läuft weiter);
+   * Cursor neu.
+   */
+  toolChanged(): void {
+    const t = this.deps.tool();
+    if (this.draft && t !== this.draft.kind) {
+      this.draft = null;
+      this.phase = null;
+      this.downAt = null;
+      this.lock(false);
+    }
+    if (isDrawTool(t) || t === 'range') {
+      this.hover = null;
+      this.hoverPart = '';
+    }
+    this.emit();
+  }
+
+  /** Symbolwechsel: alles zurücksetzen. */
+  reset(): void {
+    this.cancel();
+    this.selected = null;
+    this.hover = null;
+    this.emit();
+  }
+
+  /** Entf/Rücktaste: ausgewählte (nicht gesperrte) Zeichnung löschen. */
+  deleteSelected(): boolean {
+    const d = this.selection();
+    const sym = this.deps.sym();
+    if (!d || !sym || d.locked || this.busy) return false;
+    this.deps.remove(sym, [d.id]);
+    this.selected = null;
+    this.hover = null;
+    this.emit();
+    return true;
+  }
+
+  select(id: string | null): void {
+    this.selected = id;
+    this.emit();
+  }
+
+  // ---------------------------------------------------------------- intern
+
+  private emit(): void {
+    this.updateCursor();
+    this.deps.changed();
+  }
+
+  private updateCursor(): void {
+    if (this.edit) this.cursor = 'grabbing';
+    else if (isDrawTool(this.deps.tool())) this.cursor = 'crosshair';
+    else if (this.edit === null && this.hoverPart) this.cursor = this.hoverPart;
+    else this.cursor = '';
+  }
+  private hoverPart = '';
+
+  private lock(on: boolean): void {
+    if (on === this.locked) return;
+    this.locked = on;
+    this.deps.lockChart(on);
+  }
+
+  private shapes(h: DrawHost): ScreenShape[] {
+    const sym = this.deps.sym();
+    if (!sym) return [];
+    const out: ScreenShape[] = [];
+    for (const d of this.deps.list(sym)) {
+      const s = shapeOf(d, h);
+      if (s) out.push(s);
+    }
+    return out;
+  }
+
+  private hitAt(h: DrawHost, p: Pt): Hit | null {
+    return hitTest(this.shapes(h), p, this.selected);
+  }
+
+  private hoverAt(h: DrawHost, p: Pt): void {
+    if (isDrawTool(this.deps.tool()) || this.deps.tool() === 'range' || !this.deps.visible()) {
+      if (this.hover !== null || this.hoverPart) {
+        this.hover = null;
+        this.hoverPart = '';
+        this.emit();
+      }
+      return;
+    }
+    const hit = this.hitAt(h, p);
+    const sym = this.deps.sym();
+    const d = hit && sym ? this.deps.list(sym).find((x) => x.id === hit.id) : undefined;
+    const id = hit?.id ?? null;
+    const part = !hit ? '' : d?.locked ? 'pointer' : hit.part === 'handle' ? 'move' : 'grab';
+    if (id === this.hover && part === this.hoverPart) return;
+    this.hover = id;
+    this.hoverPart = part;
+    this.emit();
+  }
+
+  /**
+   * Ankerpunkt an der Zeigerposition: Zeit (ms) und Preis (Einheiten) für die Art; Magnet (wenn an und
+   * Strg/Cmd nicht gedrückt), ohne Umschalt-Beschränkung (die macht der Aufrufer im Pixelraum).
+   */
+  private anchor(
+    h: DrawHost,
+    p: PointerIn,
+    kind: DrawKind,
+    constrained: Pt | null,
+  ): DrawPoint | null {
+    const at = constrained ?? p;
+    let t = h.timeOfX(at.x);
+    let u = h.priceOfY(at.y);
+    if (t === null || u === null || !Number.isFinite(t) || !Number.isFinite(u)) return null;
+    t = Math.round(t);
+    u = Math.round(u);
+    if (!constrained && this.deps.magnet() && !p.mod && h.snapBar) {
+      const bar = h.snapBar(t, at.y);
+      if (bar) {
+        const r = snap({
+          x: at.x,
+          y: at.y,
+          bar,
+          xOfBar: h.xOfTime(bar.t),
+          yOfPrice: (v) => h.yOfPrice(v),
+        });
+        if (r.t !== null) t = r.t;
+        if (r.p !== null) u = r.p;
+      }
+    }
+    if (u < 1) u = 1;
+    // alle Arten speichern Zeit und Preis (hline: Zeit = Lage des Griffs, vline: Preis = Lage des Griffs)
+    void kind;
+    return { t, p: u };
+  }
+
+  /** Zweiten Punkt (bzw. den einzigen) des Entwurfs an den Zeiger setzen. */
+  private moveDraft(h: DrawHost, p: PointerIn): void {
+    const d = this.draft!;
+    if (pointCount(d.kind) === 1) {
+      const a = this.anchor(h, p, d.kind, null);
+      if (a) this.draft = { ...d, pts: [a] };
+      return;
+    }
+    const first = d.pts[0]!;
+    const c = this.constrain(h, d.kind, first, p);
+    const a = this.anchor(h, p, d.kind, c);
+    if (a) this.draft = { ...d, pts: [first, a] };
+  }
+
+  /** Umschalt: Pixel des beschränkten Punkts relativ zum festen Punkt fixed, sonst null. */
+  private constrain(h: DrawHost, kind: DrawKind, fixed: DrawPoint, p: PointerIn): Pt | null {
+    if (!p.shift || fixed.t === undefined || fixed.p === undefined) return null;
+    const x = h.xOfTime(fixed.t);
+    const y = h.yOfPrice(fixed.p);
+    if (x === null || y === null) return null;
+    if (kind === 'trend' || kind === 'ray') return constrainAngle({ x, y }, p);
+    if (kind === 'rect') return constrainSquare({ x, y }, p);
+    return null;
+  }
+
+  private tooShort(h: DrawHost | null): boolean {
+    if (!h || !this.draft || pointCount(this.draft.kind) === 1) return false;
+    const s = shapeOf(this.draft, h);
+    if (!s) return true;
+    const [a, b] = s.pts as [Pt, Pt];
+    return Math.hypot(b.x - a.x, b.y - a.y) < DRAG_PX;
+  }
+
+  private finish(): void {
+    const d = this.draft;
+    this.draft = null;
+    this.phase = null;
+    this.downAt = null;
+    this.lock(false);
+    if (d) {
+      const now = this.deps.now();
+      const done = { ...d, created: now, updated: now };
+      this.deps.add(done);
+      this.selected = done.id;
+    }
+    this.deps.finished();
+    this.emit();
+  }
+
+  /** Körper verschieben: alle Punkte um den Zeigerweg (Pixel) versetzt, zurück in Zeit/Preis. */
+  private moved(h: DrawHost, e: Edit, p: PointerIn): Drawing | null {
+    const dx = p.x - e.start.x;
+    const dy = p.y - e.start.y;
+    const pts: DrawPoint[] = [];
+    for (const q of e.orig.pts) {
+      const n: DrawPoint = {};
+      if (q.t !== undefined) {
+        const x = h.xOfTime(q.t);
+        const t = x === null ? null : h.timeOfX(x + dx);
+        if (t === null) return null;
+        n.t = Math.round(t);
+      }
+      if (q.p !== undefined) {
+        const y = h.yOfPrice(q.p);
+        const u = y === null ? null : h.priceOfY(y + dy);
+        if (u === null) return null;
+        n.p = Math.max(1, Math.round(u));
+      }
+      pts.push(n);
+    }
+    // horizontale Linie: nur der Preis wandert sichtbar (die Zeit hält nur den Griff); vertikal umgekehrt
+    return revise(e.orig, { pts }, this.deps.now());
+  }
+
+  /** Griff ziehen: Punkt bzw. Ecke an den Zeiger (Magnet, Umschalt relativ zum Gegenpunkt). */
+  private reshaped(h: DrawHost, e: Edit, p: PointerIn): Drawing | null {
+    const d = e.orig;
+    const pts = d.pts.map((q) => ({ ...q }));
+    if (d.kind === 'hline' || d.kind === 'vline') {
+      const a = this.anchor(h, p, d.kind, null);
+      if (!a) return null;
+      pts[0] = a;
+    } else if (d.kind === 'trend' || d.kind === 'ray') {
+      const other = pts[e.index === 0 ? 1 : 0]!;
+      const c = this.constrain(h, d.kind, other, p);
+      const a = this.anchor(h, p, d.kind, c);
+      if (!a) return null;
+      pts[e.index] = a;
+    } else {
+      // Ecken: 0 = pts0, 1 = pts1, 2 = (t0, p1), 3 = (t1, p0); Gegenecke 0↔1, 2↔3
+      const opp = [1, 0, 3, 2][e.index]!;
+      const [p0, p1] = pts as [Required<DrawPoint>, Required<DrawPoint>];
+      const corner = (i: number): DrawPoint =>
+        i === 0 ? p0 : i === 1 ? p1 : i === 2 ? { t: p0.t, p: p1.p } : { t: p1.t, p: p0.p };
+      const c = this.constrain(h, d.kind, corner(opp), p);
+      const a = this.anchor(h, p, d.kind, c);
+      if (!a || a.t === undefined || a.p === undefined) return null;
+      if (e.index === 0) pts[0] = a;
+      else if (e.index === 1) pts[1] = a;
+      else if (e.index === 2) {
+        pts[0] = { t: a.t, p: p0.p };
+        pts[1] = { t: p1.t, p: a.p };
+      } else {
+        pts[1] = { t: a.t, p: p1.p };
+        pts[0] = { t: p0.t, p: a.p };
+      }
+    }
+    return revise(d, { pts }, this.deps.now());
+  }
+}
+
+// ------------------------------------------------------------------ DOM
+
+export interface BindOptions {
+  /** Pane-Bereich (CSS-px relativ zum Element), in dem gezeichnet wird */
+  pane(): { w: number; h: number };
+  /** Klick hat nur ein Menü geschlossen (Touch) */
+  blocked(): boolean;
+  /** Ziel ist ein Bedienelement im Chart (Knopf, Eigenschaften-Leiste): nicht übernehmen */
+  isControl(t: EventTarget | null): boolean;
+}
+
+/**
+ * Zeigerereignisse des Chart-Elements an die Bedienung: Druck in der Erfassungsphase (vor der
+ * Bibliothek und der Gestenerkennung), Bewegen/Loslassen am Fenster (auch außerhalb weiterziehen),
+ * Abbruch bei pointercancel, Fensterwechsel und verborgener Seite. Liefert claimed() für die
+ * Gestenerkennung und eine Abmeldefunktion.
+ */
+export function bindPointer(
+  el: HTMLElement,
+  ia: DrawInteraction,
+  o: BindOptions,
+): { claimed: () => boolean; dispose: () => void } {
+  let claimed = false;
+  let active: number | null = null;
+  const local = (e: PointerEvent): PointerIn => {
+    const r = el.getBoundingClientRect();
+    return {
+      x: e.clientX - r.left,
+      y: e.clientY - r.top,
+      shift: e.shiftKey,
+      mod: e.ctrlKey || e.metaKey,
+      pointerType: e.pointerType,
+    };
+  };
+  const inPane = (p: PointerIn) => {
+    const s = o.pane();
+    return p.x >= 0 && p.y >= 0 && p.x < s.w && p.y < s.h;
+  };
+  const onDown = (e: PointerEvent) => {
+    claimed = false;
+    if (e.button !== 0 || !e.isPrimary || o.isControl(e.target) || o.blocked()) return;
+    const p = local(e);
+    if (!inPane(p)) return;
+    if (ia.down(p)) {
+      claimed = true;
+      active = e.pointerId;
+    }
+  };
+  const onMove = (e: PointerEvent) => {
+    if (active !== null && e.pointerId !== active) return;
+    const p = local(e);
+    // Hover nur über der Pane; Ziehen/Zeichnen auch außerhalb weiter
+    if (active === null && !ia.awaiting && !inPane(p)) return;
+    ia.move(p, e.buttons !== 0 || (e.pointerType !== 'mouse' && active !== null));
+  };
+  const onUp = (e: PointerEvent) => {
+    if (active === null || e.pointerId !== active) return;
+    active = null;
+    ia.up(local(e));
+  };
+  const onCancel = () => {
+    active = null;
+    claimed = false;
+    ia.cancel();
+  };
+  const onVis = () => {
+    if (document.visibilityState !== 'visible') onCancel();
+  };
+  const onLeave = () => {
+    if (active === null && !ia.awaiting)
+      ia.move({ x: -1e6, y: -1e6, shift: false, mod: false }, false);
+  };
+  el.addEventListener('pointerdown', onDown, true);
+  el.addEventListener('pointerleave', onLeave);
+  window.addEventListener('pointermove', onMove, { passive: true });
+  window.addEventListener('pointerup', onUp, true);
+  window.addEventListener('pointercancel', onCancel, true);
+  window.addEventListener('blur', onCancel);
+  document.addEventListener('visibilitychange', onVis);
+  return {
+    claimed: () => claimed,
+    dispose: () => {
+      el.removeEventListener('pointerdown', onDown, true);
+      el.removeEventListener('pointerleave', onLeave);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp, true);
+      window.removeEventListener('pointercancel', onCancel, true);
+      window.removeEventListener('blur', onCancel);
+      document.removeEventListener('visibilitychange', onVis);
+    },
+  };
+}
