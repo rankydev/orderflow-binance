@@ -6,15 +6,24 @@
   import type { ColorMode, ColorScope, FootprintType, SymbolInfo } from './lib/types.ts';
   import type { ProfileReadout, RangeSummary } from './lib/profile/layer.ts';
   import {
+    chartStyleOf,
+    chartStylePatch,
     footprintParamsQuery,
     parseFootprintParams,
+    type ChartStyle,
     type FootprintOptions,
   } from './lib/footprint-options.ts';
+  import {
+    dataStand,
+    fmtDataStand,
+    loadLegendOpen,
+    storeLegendOpen,
+    type DataStand,
+  } from './lib/ui-state.ts';
   import { STAT_ROWS, type StatRow } from './lib/stats-grid.ts';
   import { ApiClient } from './lib/api.ts';
   import {
     browserZoneName,
-    fmtShown,
     parseZoneSetting,
     setDisplayZone,
     zoneLabel,
@@ -104,8 +113,17 @@
   );
 
   let el: HTMLDivElement;
-  // Hover-Text: höchstens einmal je Animation-Frame gesetzt (Controller bündelt per rAF)
+  // Hover-Text: höchstens einmal je Animation-Frame gesetzt (Controller bündelt per rAF). Eigene Zeile
+  // fester Höhe (eine Zeile, Rest per Ellipse, voller Text im Tooltip): die Chart-Höhe ändert sich beim
+  // Hovern nie (sonst sprang der Chart bei jedem Wechsel ein-/zweizeilig, UX-Review P1-1).
   let hover = $state('');
+  // Datenstand der Statuszeile (nie in der Zukunft) und Sichtbarkeit des Live-Rands, 4×/s
+  let stand = $state.raw<DataStand | null>(null);
+  let atLiveEdge = $state(true);
+  // Legende: standardmäßig eingeklappt, Zustand je Gerät gemerkt
+  let legendOpen = $state(loadLegendOpen());
+  const base = $derived(sym.replace(/USDT$/, ''));
+  const style = $derived(chartStyleOf(fpo));
   let ready = $state(false);
   let ctl: ChartController | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -138,6 +156,18 @@
     window.addEventListener('pointerdown', onDown);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') closeMenus();
+      // Ende: zum aktuellen Stand (nicht beim Tippen in Feldern/Auswahllisten)
+      const tag = (e.target as Element | null)?.tagName ?? '';
+      if (
+        e.key === 'End' &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !/^(INPUT|SELECT|TEXTAREA)$/.test(tag)
+      ) {
+        e.preventDefault();
+        goLive();
+      }
       if (e.key === 'Escape' && ctl?.profile.selecting) {
         ctl.profile.cancelSelect();
         pro = ctl.profile.readout();
@@ -198,6 +228,14 @@
       if (tpoView) tro = tpoView.readout();
       pro = ctl.profile.readout();
       bro = ctl.bigTrades.readout();
+      atLiveEdge = ctl.liveEdgeVisible();
+      stand = dataStand({
+        dataToMs: ctl.dataTo(),
+        nowMs: Date.now(),
+        lastTradeMs: view === 'chart' ? (live?.lastTradeMs ?? null) : null,
+        liveEdgeMs: ctl.liveEdge(),
+        lastBarEndMs: ctl.lastBarEndMs(),
+      });
       // Auswahl, URL und Controller konsistent halten: angezeigt wird das wirksame R
       const eff = ro.rAuto ? 'auto' : String(ro.R);
       if (ready && eff !== rMode && (ro.rAuto || rOptions.includes(ro.R))) {
@@ -315,11 +353,11 @@
     );
     if (rows.length > 0) setFp({ statsRows: rows });
   }
-  const TYPES: [FootprintType, string][] = [
-    ['delta', 'Delta'],
-    ['bidask', 'Bid×Ask'],
-    ['volume', 'Volume'],
-    ['deltavol', 'Δ + Vol'],
+  const TYPES: [FootprintType, string, string][] = [
+    ['delta', 'Delta', 'Footprint: Delta (Ask − Bid) je Preiszeile'],
+    ['bidask', 'Bid×Ask', 'Footprint: Bid links, Ask rechts je Preiszeile'],
+    ['volume', 'Volume', 'Footprint: Volumen (Bid + Ask) je Preiszeile'],
+    ['deltavol', 'Δ + Vol', 'Footprint: Delta links, Volumen rechts je Preiszeile'],
   ];
   const RATIOS = [150, 200, 250, 300, 400, 500];
   const MINDIFF_BASE = [0, 0.1, 0.5, 1, 5, 10];
@@ -379,9 +417,19 @@
     document.title = `${sym} ${tf} · ${APP_TITLE}`;
   }
 
-  /** „Daten bis": letzte volle Minute vor dataTo (exklusiv), in der Anzeigezone mit Zonenangabe. */
-  const fmtDataTo = (ms: number, z: ZoneSetting) =>
-    ms > 0 ? `${fmtShown(ms - 60_000)} ${zoneLabel(ms - 60_000, zoneOf(z))}` : '';
+  /** Tooltip des Datenstands: was gezeigt wird und das (tagesgenaue) Datenende des Servers. */
+  const standTitle = (d: DataStand, to: number) =>
+    `${d.kind === 'trade' ? 'Zeit des letzten Live-Trades' : 'Letzte volle Minute mit Daten'} · Server-Datenende tagesgenau: ${new Date(to).toISOString().slice(0, 10)} (UTC, exklusiv)`;
+
+  function goLive(): void {
+    if (view !== 'chart' || !ready) return;
+    ctl?.goLive();
+    if (ctl) atLiveEdge = ctl.liveEdgeVisible();
+  }
+  function toggleLegend(): void {
+    legendOpen = !legendOpen;
+    storeLegendOpen(legendOpen);
+  }
 
   function toggleZone(): void {
     tzSet = tzSet === 'local' ? 'utc' : 'local';
@@ -413,8 +461,10 @@
     resolveBt(v, false);
     syncUrl();
   }
-  function chooseType(v: FootprintType): void {
-    setFp({ type: v });
+  /** Auswahl „Kerzen | Delta | …": immer genau eine aktiv; Kerzen merkt den Typ (URL type, fp=0). */
+  function chooseStyle(v: ChartStyle): void {
+    if (v === style) return;
+    setFp(chartStylePatch(v));
   }
   function chooseR(v: string): void {
     if (!ready) return;
@@ -472,6 +522,7 @@
       <button
         class:active={view === 'chart'}
         aria-pressed={view === 'chart'}
+        title="Chart: Kerzen/Footprint mit Volumenprofil, Stats und Big Trades"
         onclick={() => setView('chart')}
       >
         Chart
@@ -500,20 +551,35 @@
     {#if view === 'chart'}
       <div class="group" role="group" aria-label="Zeitrahmen">
         {#each timeframes as t (t)}
-          <button class:active={tf === t} onclick={() => chooseTf(t)}>{t}</button>
+          <button
+            class:active={tf === t}
+            aria-pressed={tf === t}
+            title={`Zeitrahmen ${t} (Bar-Dauer)`}
+            onclick={() => chooseTf(t)}
+          >
+            {t}
+          </button>
         {/each}
       </div>
-      <div class="group" role="group" aria-label="Footprint-Typ">
+      <!-- Eine Auswahl (P1-4): genau eine Darstellung aktiv; Kerzen = Footprint aus, Typ bleibt gemerkt -->
+      <div class="group" role="group" aria-label="Darstellung">
         <button
-          class:active={!fpo.footprint}
-          aria-pressed={!fpo.footprint}
+          class:active={style === 'candles'}
+          aria-pressed={style === 'candles'}
+          data-testid="style-candles"
           title="Nur OHLC-Kerzen in jeder Zoomstufe (Footprint aus, keine Kachel-Anfragen); Profil und Stats bleiben"
-          onclick={() => setFp({ footprint: !fpo.footprint })}
+          onclick={() => chooseStyle('candles')}
         >
           Kerzen
         </button>
-        {#each TYPES as [t, l] (t)}
-          <button class:active={type === t} aria-pressed={type === t} onclick={() => chooseType(t)}>
+        {#each TYPES as [t, l, tip] (t)}
+          <button
+            class:active={style === t}
+            aria-pressed={style === t}
+            data-testid={`style-${t}`}
+            title={tip}
+            onclick={() => chooseStyle(t)}
+          >
             {l}
           </button>
         {/each}
@@ -545,7 +611,9 @@
           Stats
         </button>
         <details class="menu">
-          <summary>Footprint ▾</summary>
+          <summary title="Footprint-Marken, Farbe, Imbalance-Parameter und Stats-Zeilen">
+            Footprint ▾
+          </summary>
           <div class="panel">
             <div class="group" role="group" aria-label="Marken je Bar">
               <button
@@ -585,6 +653,7 @@
               Farbe
               <select
                 aria-label="Farbmodus"
+                title="Färbung der Footprint-Zellen"
                 value={colorMode}
                 onchange={(e) => {
                   colorMode = e.currentTarget.value as ColorMode;
@@ -597,6 +666,7 @@
               </select>
               <select
                 aria-label="Farbbereich"
+                title="Bezug der Färbung: sichtbarer Bereich oder je Bar"
                 value={colorScope}
                 onchange={(e) => {
                   colorScope = e.currentTarget.value as ColorScope;
@@ -612,6 +682,7 @@
               Faktor
               <select
                 aria-label="Imbalance-Faktor"
+                title="Imbalance ab diesem Verhältnis Ask : Bid (diagonal)"
                 value={String(fpo.imb.ratio)}
                 onchange={(e) => setImb({ ratio: Number(e.currentTarget.value) })}
               >
@@ -622,6 +693,7 @@
               Mindestdifferenz
               <select
                 aria-label="Imbalance-Mindestdifferenz"
+                title="Mindestdifferenz Ask − Bid für eine Imbalance"
                 value={String(fpo.imb.minDiff)}
                 onchange={(e) => setImb({ minDiff: Number(e.currentTarget.value) })}
               >
@@ -635,6 +707,7 @@
               Stacked ab
               <select
                 aria-label="Stacked-Länge"
+                title="Stacked Imbalance ab so vielen aufeinanderfolgenden Zeilen"
                 value={String(fpo.imb.stack)}
                 onchange={(e) => setImb({ stack: Number(e.currentTarget.value) })}
               >
@@ -694,10 +767,13 @@
             ✕
           </button>{/if}
         <details class="menu right">
-          <summary>Profil ▾</summary>
+          <summary title="Volumenprofil: Modus, Value Area, Tagesbeginn, Zeilengröße">
+            Profil ▾
+          </summary>
           <div class="panel">
             <select
               aria-label="Profilmodus"
+              title="Tagesprofile, Bereichsprofil oder beides"
               value={prof.mode}
               onchange={(e) => setProf({ mode: e.currentTarget.value as ProfileMode })}
             >
@@ -733,6 +809,7 @@
               VA
               <select
                 aria-label="Value-Area-Anteil"
+                title="Anteil des Volumens in der Value Area (gilt auch für TPO und Bar-VA)"
                 value={String(prof.va)}
                 onchange={(e) => setProf({ va: Number(e.currentTarget.value) })}
               >
@@ -743,6 +820,7 @@
               Tag ab
               <select
                 aria-label="Tagesbeginn (UTC-Offset in Stunden)"
+                title="Sitzungsbeginn (gilt für Profil, TPO, Bar-VA und Stats-CVD)"
                 value={String(prof.offsetH)}
                 onchange={(e) => setProf({ offsetH: Number(e.currentTarget.value) })}
               >
@@ -755,6 +833,7 @@
               Profilzeile
               <select
                 aria-label="Profil-Zeilengröße"
+                title="Preiszeile des Volumenprofils"
                 value={prof.R === null ? 'auto' : String(prof.R)}
                 onchange={(e) =>
                   setProf({
@@ -830,12 +909,13 @@
           Volumen
         </button>
         <details class="menu">
-          <summary>TPO ▾</summary>
+          <summary title="TPO: Blockgröße, Initial Balance, Zeilengröße">TPO ▾</summary>
           <div class="panel">
             <label>
               Block
               <select
                 aria-label="TPO-Blockgröße"
+                title="Dauer eines TPO-Blocks (ein Buchstabe)"
                 value={String(tpo.blockMin)}
                 onchange={(e) => setTpo({ blockMin: Number(e.currentTarget.value) })}
               >
@@ -848,6 +928,7 @@
               Initial Balance
               <select
                 aria-label="Initial Balance (Minuten)"
+                title="Dauer der Initial Balance ab Sitzungsbeginn"
                 value={String(tpo.ibMin)}
                 onchange={(e) => setTpo({ ibMin: Number(e.currentTarget.value) })}
               >
@@ -858,6 +939,7 @@
               Zeilengröße
               <select
                 aria-label="TPO-Zeilengröße"
+                title="Preiszeile der TPO-Profile"
                 value={tpo.R === null ? 'auto' : String(tpo.R)}
                 onchange={(e) =>
                   setTpo({
@@ -881,6 +963,22 @@
   </header>
 
   <div class="chart" bind:this={el}>
+    {#if !error && view === 'chart' && (!ready || !ro || ro.windowBars === 0)}
+      <!-- Ladehinweis statt leerer Fläche (erstes Laden, Symbol-/Zeitrahmenwechsel) -->
+      <div class="loading" role="status" data-testid="loading">lädt {sym} {tf} …</div>
+    {/if}
+    {#if view === 'chart' && ready && !atLiveEdge}
+      <!-- nur, wenn der Live-Rand nicht sichtbar ist; Bar-Abstand bleibt -->
+      <button
+        class="go-live"
+        data-testid="go-live"
+        title="Zum aktuellen Stand (rechter Rand) – Taste Ende"
+        aria-label="Zum aktuellen Stand"
+        onclick={goLive}
+      >
+        aktuell »
+      </button>
+    {/if}
     {#if (ro && ro.blocked) || error}
       <!-- A: nicht zoombedingte Gründe ohne Footprint dauerhaft sichtbar -->
       <div class="banner" role="alert">{error || ro?.blocked}</div>
@@ -941,6 +1039,8 @@
     {/if}
   </div>
 
+  <div class="hover" data-testid="hover" title={hover}>{hover}</div>
+
   {#if summary}
     <div class="summary" data-testid="range-summary">
       <b>Bereich</b>
@@ -971,10 +1071,29 @@
           ? ` · V ${live.vol} · Δ ${live.delta}`
           : ''}
       </span>{/if}
-    {#if dataTo}<span class="datato" title="Ende der Daten">
-        Daten bis {fmtDataTo(dataTo, tzSet)}
+    {#if stand && dataTo}<span
+        class="datato"
+        data-testid="data-stand"
+        data-kind={stand.kind}
+        title={standTitle(stand, dataTo)}
+      >
+        {fmtDataStand(stand, zoneOf(tzSet))}
       </span>{/if}
-    <button class="diag-toggle" aria-expanded={diagOpen} onclick={() => (diagOpen = !diagOpen)}>
+    <button
+      class="diag-toggle"
+      aria-expanded={legendOpen}
+      data-testid="legend-toggle"
+      title="Legende der aktuellen Ansicht ein-/ausklappen"
+      onclick={toggleLegend}
+    >
+      {legendOpen ? '▾' : '▸'} Legende
+    </button>
+    <button
+      class="diag-toggle"
+      aria-expanded={diagOpen}
+      title="Technische Details (Zeilengröße, Detailstufe, Anfragen) ein-/ausklappen"
+      onclick={() => (diagOpen = !diagOpen)}
+    >
       {diagOpen ? '▾' : '▸'} Diagnose
     </button>
     {#if view === 'tpo' && tro}
@@ -1038,20 +1157,28 @@
           </button>{/if}
       {/if}
     {/if}
-    <span class="legend">
-      Mengen in Basiswährung (BTC) · Delta = Ask − Bid · Bid×Ask: Bid links, Ask rechts · Δ + Vol:
-      Delta links, Volumen (blau) rechts · gelber Rahmen = POC · türkis/orange Rahmen = Δ-POC (+/−)
-      · Imbalance: grüner Strich rechts = Ask dominiert (diagonal gegen Bid eine Zeile tiefer),
-      roter Strich links = Bid dominiert, breit + Fläche = Stacked (nach rechts bis zur Berührung) ·
-      Bar-VA: Balken links der Spalte · Minuten ohne Trades fehlen in den Daten (z. B. Loch
-      2026-10-27): der Tages-CVD summiert die vorhandenen Bars, „–" nach einem fehlenden
-      Datenabschnitt bzw. wenn die Tagesgrenze nicht auf einer Bar-Grenze liegt · Profil: Bid (rot)
-      links, Ask (grün) rechts; Delta grün/rot nach Vorzeichen; gelbe Linie = POC, graue Linien =
-      VAH/VAL; Skala {prof.scale === 'common'
-        ? 'gemeinsam über die sichtbaren Tage'
-        : 'je Profil (längster Balken = größte Zeile des Tages)'}
-    </span>
-    <span class="hover">{hover}</span>
+    {#if legendOpen}
+      <span class="legend" data-testid="legend">
+        {#if view === 'tpo'}
+          TPO: Buchstaben = Blöcke ab Sitzungsbeginn (A = erster Block), Farbe früh (blau) → spät
+          (orange) · gelber Rahmen = POC · helle Linien = VAH/VAL ({prof.va} %) · türkiser Balken links
+          = Initial Balance · oranger Strich rechts = Single Prints · violett gestrichelt = Poor High/Low
+          · heller Strich links = Open, roter Strich rechts = Close{tpo.volume
+            ? ' · Volumenprofil rechts: Bid (rot) links, Ask (grün) rechts'
+            : ''} · Blöcke ohne Bars fehlen (Löcher)
+        {:else}
+          Mengen in Basiswährung ({base}){fpo.footprint
+            ? ' · Delta = Ask − Bid · Bid×Ask: Bid links, Ask rechts · Δ + Vol: Delta links, Volumen (blau) rechts · gelber Rahmen = POC · türkis/orange Rahmen = Δ-POC (+/−)'
+            : ' · Kerzen: OHLC, Footprint aus'}{fpo.footprint && fpo.imbalance
+            ? ' · Imbalance: grüner Strich rechts = Ask dominiert (diagonal gegen Bid eine Zeile tiefer), roter Strich links = Bid dominiert, breit + Fläche = Stacked (nach rechts bis zur Berührung)'
+            : ''}{fpo.footprint && fpo.barVa ? ' · Bar-VA: Balken links der Spalte' : ''}{fpo.stats
+            ? ' · Stats: Minuten ohne Trades fehlen in den Daten (z. B. Loch 2026-10-27): der Tages-CVD summiert die vorhandenen Bars, „–" nach einem fehlenden Datenabschnitt bzw. wenn die Tagesgrenze nicht auf einer Bar-Grenze liegt'
+            : ''}{prof.mode !== 'off'
+            ? ` · Profil: Bid (rot) links, Ask (grün) rechts; Delta grün/rot nach Vorzeichen; gelbe Linie = POC, graue Linien = VAH/VAL; Skala ${prof.scale === 'common' ? 'gemeinsam über die sichtbaren Tage' : 'je Profil (längster Balken = größte Zeile des Tages)'}`
+            : ''}
+        {/if}
+      </span>
+    {/if}
     <a class="attr" href={CHARTS_URL} rel="noreferrer">{CHARTS_ATTRIBUTION}</a>
   </footer>
 </main>
@@ -1232,12 +1359,47 @@
     font: inherit;
   }
   .legend {
+    flex-basis: 100%;
     color: #8b949e;
   }
+  /* Hover-Zeile: feste Höhe, eine Zeile, Rest per Ellipse (voller Text im Tooltip) – die Chart-Höhe
+     hängt nie vom Hover-Text ab */
   .hover {
-    flex-basis: 100%;
-    min-height: 1.5em;
+    flex: none;
+    height: 18px;
+    padding: 1px 10px;
+    border-top: 1px solid #222934;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
     color: #e6edf3;
+    font:
+      12px/18px ui-monospace,
+      Menlo,
+      monospace;
+  }
+  .loading {
+    position: absolute;
+    z-index: 3;
+    top: 45%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    padding: 6px 14px;
+    color: #8b949e;
+    background: rgba(15, 18, 23, 0.85);
+    border: 1px solid #222934;
+    pointer-events: none;
+  }
+  .go-live {
+    position: absolute;
+    z-index: 4;
+    right: 76px;
+    bottom: 34px;
+    padding: 2px 10px;
+    background: #2a3a55;
+    border-color: #3d5a88;
+    border-radius: 3px;
+    cursor: pointer;
   }
   .menu {
     position: relative;

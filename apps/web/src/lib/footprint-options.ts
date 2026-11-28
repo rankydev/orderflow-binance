@@ -89,3 +89,19 @@ export function footprintParamsQuery(o: FootprintOptions): string {
   if (o.statsRows.join(',') !== d.statsRows.join(',')) q += `&sgr=${o.statsRows.join(',')}`;
   return q;
 }
+
+/** Darstellung im Chart: 'candles' (Footprint aus) oder der Footprint-Typ – immer genau eine. */
+export type ChartStyle = 'candles' | FootprintType;
+
+/**
+ * Aktive Darstellung der Auswahl „Kerzen | Delta | Bid×Ask | Volume | Δ + Vol". Bei „Kerzen" bleibt
+ * der Typ gemerkt (URL type=…, fp=0) und gilt beim Zurückschalten wieder; aktiv ist dann nur „Kerzen".
+ */
+export function chartStyleOf(o: Pick<FootprintOptions, 'footprint' | 'type'>): ChartStyle {
+  return o.footprint ? o.type : 'candles';
+}
+
+/** Änderung für eine gewählte Darstellung (Auswahl, kein Umschalter: erneuter Klick ändert nichts). */
+export function chartStylePatch(s: ChartStyle): Partial<FootprintOptions> {
+  return s === 'candles' ? { footprint: false } : { footprint: true, type: s };
+}
