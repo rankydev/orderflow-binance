@@ -25,6 +25,7 @@ import {
   parseBigTradesParams,
   radiusPx,
   markerScale,
+  SKIPPED_REASON,
   scaledRadius,
   R_MAX,
   R_MIN,
@@ -646,12 +647,9 @@ describe('BigTradesLayer: Laden', () => {
     await flush();
     layer.frame();
     await flush();
-    // nach TOOMANY_STOP (2) Ablehnungen wird der dritte Abschnitt nicht mehr angefragt (keine Flut
-    // erwarteter 422 in der Konsole); er gilt wie abgelehnt
-    expect(TOOMANY_STOP).toBe(2);
-    expect(calls).toHaveLength(2);
+    // ein sichtbarer Abschnitt: Randabschnitte zählen nicht für TOOMANY_STOP, alle drei angefragt
+    expect(calls).toHaveLength(3);
     const ro = layer.readout();
-    // (der dritte ist hier ein Randabschnitt außerhalb des Sichtbaren: kein „lädt" in der Legende)
     expect(ro.loading).toBe(0);
     expect(layer.minUsdt).toBe(500_000);
     expect(ro.suggestMinUsdt).toBe(1_000_000);
@@ -665,6 +663,37 @@ describe('BigTradesLayer: Laden', () => {
     expect(layer.readout().suggestMinUsdt).toBeNull();
     expect(layer.readout().skipped).toBe(0);
     expect(calls.filter((u) => u.searchParams.get('min') === '1000000')).toHaveLength(3);
+  });
+
+  it('TOOMANY_STOP: nach 2 Ablehnungen im Bild keine weiteren Anfragen; Rest gilt als nicht angefragt', async () => {
+    const tooMany = () =>
+      json({ error: 'zu viele', reason: 'matched_rows_exceeded', suggestMinUsdt: 1_000_000 }, 422);
+    const { layer, calls } = setup(
+      (u) => (u.searchParams.get('min') === '500000' ? tooMany() : body(u, ORDERS)),
+      {
+        // sichtbar: 4 Abschnitte
+        visibleTimeRange: () => [C0 / 1000, (C0 + 4 * SPAN_MS - 60_000) / 1000],
+      },
+    );
+    for (let i = 0; i < 6; i++) {
+      layer.frame();
+      await flush();
+    }
+    expect(TOOMANY_STOP).toBe(2);
+    const ro = layer.readout();
+    // 4 sichtbare + 2 Randabschnitte; angefragt höchstens 2 sichtbare plus laufende (nie abgebrochen)
+    expect(calls.length).toBeLessThan(6);
+    expect(ro.skipped).toBeGreaterThan(0);
+    expect(ro.loading).toBe(0);
+    expect(ro.suggestMinUsdt).toBe(1_000_000);
+    // neue Schwelle: alles wird wieder angefragt
+    layer.minUsdt = 1_000_000;
+    layer.changed();
+    for (let i = 0; i < 4; i++) {
+      layer.frame();
+      await flush();
+    }
+    expect(layer.readout().skipped).toBe(0);
   });
 
   it('422 ohne Vorschlag: Hinweis statt Knopf', async () => {
@@ -1306,5 +1335,21 @@ describe('Big Trades: dichte Darstellung (UX Etappe 1, P2-6)', () => {
     expect(scaledRadius(R_MAX, 8)).toBe(8);
     expect(scaledRadius(10, 8)).toBeLessThan(scaledRadius(12, 8));
     expect(scaledRadius(10, R_MAX)).toBe(10);
+  });
+});
+
+describe('Big Trades: nicht angefragte Abschnitte (TOOMANY_STOP) im Hover', () => {
+  it('„nicht angefragt" statt einer behaupteten Server-Ablehnung', () => {
+    const T = Date.UTC(2026, 10, 25);
+    const H = 3_600_000;
+    const b = (reasons: string[]) => [
+      { from: T, to: T + H, kind: 'toomany' as const, reasons, floorN: null },
+    ];
+    expect(barCoverageText(b([SKIPPED_REASON]), T, H, 5)).toBe(
+      'Big Trades: im ganzen Bar nicht angefragt (zu viele Orders in den Nachbarabschnitten)',
+    );
+    expect(barCoverageText(b([]), T, H, 5)).toBe(
+      'Big Trades: im ganzen Bar nicht geladen (zu viele Orders)',
+    );
   });
 });

@@ -161,5 +161,8 @@ export function fmtQty(lots: number, qtyDecimals: number, signed = false): strin
 
 /** Preisschritt (z. B. Zeilengröße) ohne überflüssige Nullen: „5 USDT", „0.5 USDT", „10 USDT". */
 export function priceStepLabel(units: number, priceDecimals: number, quote = 'USDT'): string {
-  return `${Number((units / 10 ** priceDecimals).toPrecision(6))} ${quote}`.trim();
+  // exakt (ganzzahlige Einheiten), nur Nullen am Ende und ein dann loser Punkt entfallen
+  const t = exactDecimal(units, priceDecimals);
+  const v = t.includes('.') ? t.replace(/0+$/, '').replace(/\.$/, '') : t;
+  return `${v} ${quote}`.trim();
 }

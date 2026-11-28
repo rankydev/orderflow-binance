@@ -290,6 +290,9 @@ export class HitGrid {
  * none/partial aus der Abdeckung; pending = Live-Rand (noch nicht geschrieben, neutral: weder Band
  * noch Warnung, nur im Hover); toomany/failed = Abschnitt nicht geladen (422 bzw. Fehler).
  */
+/** Grund eines `toomany`-Bands, das nie angefragt wurde (TOOMANY_STOP), statt einer Server-Ablehnung. */
+export const SKIPPED_REASON = 'skipped';
+
 export type BandKind = 'none' | 'partial' | 'pending' | 'stale' | 'toomany' | 'failed';
 
 /**
@@ -670,7 +673,12 @@ export function barCoverageText(
         `${t} erst ab ${fmtUsdtCompact(Math.ceil(a.floorN / 10 ** notionalDecimals), true)} gespeichert`,
       );
     else if (k === 'stale') out.push(`${t} nicht aktualisiert (Aufzeichnung steht)`);
-    else if (k === 'toomany') out.push(`${t} nicht geladen (zu viele Orders)`);
+    else if (k === 'toomany')
+      out.push(
+        a.reasons.includes(SKIPPED_REASON)
+          ? `${t} nicht angefragt (zu viele Orders in den Nachbarabschnitten)`
+          : `${t} nicht geladen (zu viele Orders)`,
+      );
     else out.push(`${t} nicht ladbar`);
   }
   return out.length ? `Big Trades: ${out.join(', ')}` : '';

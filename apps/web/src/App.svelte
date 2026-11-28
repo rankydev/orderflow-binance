@@ -107,14 +107,6 @@
   let summary = $state.raw<RangeSummary | null>(null);
   // Karte der Bereichszusammenfassung geschlossen (bis zum nächsten Bereich)
   let summaryHidden = $state(false);
-  let summaryRange = '';
-  $effect(() => {
-    const r = summary?.range ?? '';
-    if (r !== summaryRange) {
-      summaryRange = r;
-      summaryHidden = false;
-    }
-  });
   let profLadder = $state.raw<number[]>([]);
   // Big Trades (URL: bt=1, btmin=<USDT>; Schwelle zusätzlich je Symbol in localStorage)
   const btInit = parseBigTradesParams(params);
@@ -148,7 +140,6 @@
   let tipEl: HTMLDivElement | null = $state(null);
   let tipPtr: { x: number; y: number } | null = $state(null);
   let tipDrag = $state(false);
-  let tipReq = 0;
   const tipShow = $derived(tipOn && !!hover && !hoverStale && tipPtr !== null && !tipDrag);
   // Legende: standardmäßig eingeklappt, Zustand je Gerät gemerkt
   let legendOpen = $state(loadLegendOpen());
@@ -216,13 +207,15 @@
     };
     window.addEventListener('keydown', onKey);
     // Zeigerposition für den schwebenden Tooltip (passiv; Lage per rAF, nur transform)
+    // Zeigerposition (Client-Koordinaten); umgerechnet und platziert wird im $effect unten
     const onMove = (e: PointerEvent) => {
-      const r = el.getBoundingClientRect();
-      tipPtr = { x: e.clientX - r.left, y: e.clientY - r.top };
+      tipPtr = { x: e.clientX, y: e.clientY };
       tipDrag = e.buttons !== 0; // beim Ziehen (Pannen, Trenner) kein Tooltip
-      scheduleTip();
     };
-    const onLeave = () => (tipPtr = null);
+    const onLeave = () => {
+      tipPtr = null;
+      if (tipEl) tipEl.style.transform = 'translate(0px, 0px)';
+    };
     el.addEventListener('pointermove', onMove, { passive: true });
     el.addEventListener('pointerleave', onLeave, { passive: true });
     removeKey = () => {
@@ -230,7 +223,6 @@
       window.removeEventListener('pointerdown', onDown);
       el.removeEventListener('pointermove', onMove);
       el.removeEventListener('pointerleave', onLeave);
-      if (tipReq) cancelAnimationFrame(tipReq);
     };
     ctl.onHover = onHoverText;
     ctl.onSymbols = () => {
@@ -342,6 +334,9 @@
   function readProfile(): void {
     if (!ctl) return;
     const p = ctl.profile;
+    // neuer Bereich gewählt: Karte wieder zeigen (an die Aktion gekoppelt, nicht an den Text)
+    if (p.range && (p.range[0] !== prof.range?.[0] || p.range[1] !== prof.range?.[1]))
+      summaryHidden = false;
     prof = { ...prof, mode: p.mode, range: p.range };
     pro = p.readout();
     summary = p.summary();
@@ -379,31 +374,29 @@
       hover = t;
       hoverStale = false;
     } else hoverStale = true;
-    scheduleTip();
   }
-  /** Lage des schwebenden Tooltips im nächsten Frame (höchstens einmal je Frame). */
-  function scheduleTip(): void {
-    if (tipReq || !tipOn) return;
-    tipReq = requestAnimationFrame(() => {
-      tipReq = 0;
-      const t = tipEl;
-      const p = tipPtr;
-      if (!t || !p) return;
-      const { x, y } = placeTip(
-        p.x,
-        p.y,
-        t.offsetWidth,
-        t.offsetHeight,
-        el.clientWidth,
-        el.clientHeight,
-      );
-      t.style.transform = `translate(${x}px, ${y}px)`;
-    });
-  }
+  // Lage des schwebenden Tooltips: nach dem DOM-Update von Text bzw. Zeiger (Effekte laufen danach),
+  // also immer mit der Größe des aktuellen Texts – kein Frame mit alter Größe an neuer Stelle.
+  // Höchstens einmal je Hover-Frame bzw. pointermove (Chrome bündelt diese je Frame).
+  $effect(() => {
+    const p = tipPtr;
+    const t = tipEl;
+    void hover;
+    if (!tipShow || !t || !p) return;
+    const r = el.getBoundingClientRect();
+    const { x, y } = placeTip(
+      p.x - r.left,
+      p.y - r.top,
+      t.offsetWidth,
+      t.offsetHeight,
+      el.clientWidth,
+      el.clientHeight,
+    );
+    t.style.transform = `translate(${x}px, ${y}px)`;
+  });
   function toggleTip(): void {
     tipOn = !tipOn;
     storeTooltipOn(tipOn);
-    scheduleTip();
   }
   /** Nach Symbol-/Zeitrahmen-/Ansichtswechsel: Hover leeren, Live-Knopf und Ladezustand sofort neu. */
   function seriesChanged(): void {
@@ -656,10 +649,15 @@
     {:else}
       <span class="sym">{sym}</span>
     {/if}
-    {#if view === 'chart' && live?.price}
-      <!-- P3-8: Symbol mit Live-Preis statt großem App-Titel -->
-      <span class="hdr-price live-{live.state}" data-testid="hdr-price" title={live.title}>
-        {live.price} <span class="dot">●</span>
+    {#if view === 'chart'}
+      <!-- P3-8: Symbol mit Live-Preis statt großem App-Titel; Platz fest reserviert (kein Umbruch der
+           Leiste, wenn der Preis erscheint/verschwindet oder Stellen dazukommen) -->
+      <span
+        class="hdr-price live-{live?.state ?? 'none'}"
+        data-testid="hdr-price"
+        title={live?.title ?? 'Live-Preis (noch nicht verbunden)'}
+      >
+        {live?.price || '–'} <span class="dot">●</span>
       </span>
     {/if}
     <div class="group" role="group" aria-label="Ansicht">
@@ -1489,6 +1487,10 @@
     font-size: 11px;
   }
   .hdr-price {
+    display: inline-block;
+    min-width: 11ch;
+    white-space: nowrap;
+    text-align: right;
     font:
       600 13px/1.4 ui-monospace,
       Menlo,
@@ -1570,6 +1572,8 @@
     flex: 1;
     min-height: 0;
     position: relative;
+    /* nichts im Chart (z. B. ein versteckter Tooltip) erzeugt Überlauf/Scrollbalken */
+    overflow: hidden;
   }
   .readout {
     display: flex;
@@ -1773,6 +1777,7 @@
     pointer-events: none;
   }
   .summary {
+    pointer-events: none; /* Crosshair, Pannen und Auswahlklicks gehen durch die Karte */
     position: absolute;
     z-index: 5;
     top: 34px;
@@ -1797,6 +1802,7 @@
     align-items: baseline;
   }
   .summary-head .dismiss {
+    pointer-events: auto;
     margin-left: auto;
   }
   .buy {

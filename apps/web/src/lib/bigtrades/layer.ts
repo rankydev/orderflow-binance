@@ -43,6 +43,7 @@ import {
   markStalePending,
   mergeBands,
   markerScale,
+  SKIPPED_REASON,
   radiusPx,
   scaledRadius,
   TIER_ALPHA,
@@ -474,7 +475,8 @@ export class BigTradesLayer implements IPanePrimitive<Time> {
       for (const p of view.pieces) {
         if (p.rej) {
           if (now - p.rej.at < BIGTRADES_REJECT_TTL_MS) {
-            if (p.rej.kind === 'toomany') tooMany++;
+            // nur Ablehnungen im Bild zählen (Randabschnitte außerhalb nicht)
+            if (p.rej.kind === 'toomany' && priority === 0) tooMany++;
             continue;
           }
           this.rejected.delete(p.key);
@@ -495,11 +497,12 @@ export class BigTradesLayer implements IPanePrimitive<Time> {
         });
       }
     }
-    // genug „zu viele Orders" bei dieser Schwelle: neue Abschnitte nicht mehr anfragen (nur Erneuerungen)
+    // genug „zu viele Orders" im Bild bei dieser Schwelle: neue Abschnitte nicht mehr anfragen (nur
+    // Erneuerungen); eine schon laufende Anfrage wird nie abgebrochen (ihre Antwort zählt)
     const skipped = new Set<string>();
     if (tooMany >= TOOMANY_STOP) {
       for (let i = wants.length - 1; i >= 0; i--)
-        if (!this.cache.has(wants[i]!.key)) {
+        if (!this.cache.has(wants[i]!.key) && !this.queue.isPending(wants[i]!.key)) {
           skipped.add(wants[i]!.key);
           retain.delete(wants[i]!.key);
           wants.splice(i, 1);
@@ -723,7 +726,8 @@ export class BigTradesLayer implements IPanePrimitive<Time> {
           if (to > from) raw.push({ from, to, kind: 'failed', reasons: [], floorN: null });
         } else if (this.skipped.has(p.key)) {
           // nicht angefragt (TOOMANY_STOP): wie „zu viele Orders" (ohne eigenen Vorschlag)
-          if (to > from) raw.push({ from, to, kind: 'toomany', reasons: [], floorN: null });
+          if (to > from)
+            raw.push({ from, to, kind: 'toomany', reasons: [SKIPPED_REASON], floorN: null });
           st.skipped++;
         } else st.loading++;
       }

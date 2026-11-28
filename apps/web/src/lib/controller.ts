@@ -194,6 +194,8 @@ interface Anchor {
   at?: boolean;
   /** „Zum aktuellen Stand": Fenster am Datenende, Ansicht an den rechten Rand, Bar-Abstand bleibt. */
   live?: boolean;
+  /** Pos1: Fenster am Datenanfang, Ansicht ab dem ersten Bar (nie vor ihm zentriert) */
+  start?: boolean;
 }
 
 export class ChartController {
@@ -1311,7 +1313,10 @@ export class ChartController {
     // K1: neuer Ausschnitt aus der Zeit der Bildmitte (auch weit außerhalb des alten Fensters),
     // begrenzt auf das neue Fenster (rangeAfterRebuild, getestet)
     let range: { from: number; to: number };
-    if (this.anchor || !lr || oldItems.length === 0) {
+    if (this.anchor?.start) {
+      // Pos1: ab dem ersten Bar (eine Lücke zwischen dataFrom und dem ersten Bar zeigt nie ein leeres Bild)
+      range = { from: -1, to: this.anchor.logicalWidth - 1 };
+    } else if (this.anchor || !lr || oldItems.length === 0) {
       const a = this.anchor ?? { centerSec: this.dataRangeSec()[1], logicalWidth: 200 };
       const c = logicalIndexOfTime(items, a.centerSec, this.tfSec);
       range = { from: c - a.logicalWidth / 2, to: c + a.logicalWidth / 2 };
@@ -2463,12 +2468,12 @@ export class ChartController {
     this.gesture.wheel();
     const w = lr.to - lr.from;
     const df = this.dataRangeSec()[0];
-    if (this.win && this.items[0]!.time <= df + this.tfSec) {
-      // Anfang ist im Fenster: nur verschieben
+    if (this.win && this.win[0] <= chunkIndexAt(df, this.tfSec)) {
+      // erster Datenabschnitt ist im Fenster (der erste Bar kann nach dataFrom liegen): nur verschieben
       this.setRange({ from: -1, to: w - 1 });
       return;
     }
-    this.anchor = { centerSec: df + (w / 2) * this.tfSec, logicalWidth: w };
+    this.anchor = { centerSec: df + (w / 2) * this.tfSec, logicalWidth: w, start: true };
     this.ensureWindow(true);
   }
 

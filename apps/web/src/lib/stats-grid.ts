@@ -628,9 +628,11 @@ class StatsRenderer implements ICustomSeriesPaneRenderer {
     const rows = sc.rows.map((id) => STAT_ROWS.find((r) => r.id === id)!).filter(Boolean);
     // Zeilenhöhe und Schrift aus der Pane-Höhe (wächst mit dem gezogenen Trenner)
     const { rowPx, fontPx } = statsLayout(scope.bitmapSize.height / vpr, rows.length, bs);
-    sc.stats.rowPx = rowPx;
     sc.stats.fontPx = fontPx;
     const rh = Math.round(rowPx * vpr);
+    // tatsächlich gezeichnete Zeilenhöhe in CSS-px (gerundet auf Bitmap-px): gleiche Grundlage für
+    // Hover und ausgeblendete Zeilen wie fürs Zeichnen, auch bei gebrochenem Pixelverhältnis
+    sc.stats.rowPx = rh / vpr;
     ctx.font = `${Math.round(fontPx * vpr)}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
     ctx.textBaseline = 'middle';
     // Schriftmaße und Etikettenbreite nur bei geänderter Schrift/Zeilen messen, nicht je Frame
@@ -744,7 +746,7 @@ class StatsRenderer implements ICustomSeriesPaneRenderer {
       ctx.fillRect(0, y + rh - 1, scope.bitmapSize.width, 1);
     });
     // Fenster zu klein: untere Zeilen abgeschnitten – dezent rechts in der letzten sichtbaren Zeile
-    const hidden = statsHiddenRows(scope.bitmapSize.height / vpr, rows.length, rowPx);
+    const hidden = statsHiddenRows(scope.bitmapSize.height / vpr, rows.length, rh / vpr);
     sc.stats.hiddenRows = hidden;
     if (hidden > 0 && hidden < rows.length) {
       const text = `+${hidden} ${hidden === 1 ? 'Zeile' : 'Zeilen'} ausgeblendet (Fenster zu klein)`;

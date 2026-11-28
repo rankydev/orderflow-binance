@@ -20,6 +20,10 @@ describe('Zahlenformate', () => {
     expect(priceStepLabel(500, 2)).toBe('5 USDT'); // BTC: 5.00 → 5
     expect(priceStepLabel(10_000, 3)).toBe('10 USDT'); // ETH: 10.000 → 10
     expect(priceStepLabel(50, 2)).toBe('0.5 USDT');
+    // exakt, nie Exponentenschreibweise, keine Rundung auf 6 Stellen
+    expect(priceStepLabel(1, 8)).toBe('0.00000001 USDT');
+    expect(priceStepLabel(1_234_567, 3)).toBe('1234.567 USDT');
+    expect(priceStepLabel(500, 0)).toBe('500 USDT');
     expect(rowLabel(50, { tickRefUnits: 10, priceDecimals: 2, name: 'BTCUSDT' })).toBe('5 USDT');
   });
 });
