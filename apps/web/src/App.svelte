@@ -18,7 +18,10 @@
     dataStand,
     fmtDataStand,
     loadLegendOpen,
+    loadTooltipOn,
+    placeTip,
     storeLegendOpen,
+    storeTooltipOn,
     type DataStand,
   } from './lib/ui-state.ts';
   import { STAT_ROWS, type StatRow } from './lib/stats-grid.ts';
@@ -128,6 +131,15 @@
   let loadSince = 0;
   let noData = $state(false);
   const NO_DATA_MS = 15_000;
+  // Schwebender Tooltip am Zeiger (P1-1 b, P2-5): ein absolut positioniertes Element im Chart, das
+  // das Layout nie verändert (pointer-events none, nur transform), höchstens einmal je Frame gesetzt;
+  // abschaltbar (je Gerät gemerkt). Die Hover-Zeile darunter bleibt.
+  let tipOn = $state(loadTooltipOn());
+  let tipEl: HTMLDivElement | null = $state(null);
+  let tipPtr: { x: number; y: number } | null = $state(null);
+  let tipDrag = $state(false);
+  let tipReq = 0;
+  const tipShow = $derived(tipOn && !!hover && !hoverStale && tipPtr !== null && !tipDrag);
   // Legende: standardmäßig eingeklappt, Zustand je Gerät gemerkt
   let legendOpen = $state(loadLegendOpen());
   const base = $derived(sym.replace(/USDT$/, ''));
@@ -193,9 +205,22 @@
       }
     };
     window.addEventListener('keydown', onKey);
+    // Zeigerposition für den schwebenden Tooltip (passiv; Lage per rAF, nur transform)
+    const onMove = (e: PointerEvent) => {
+      const r = el.getBoundingClientRect();
+      tipPtr = { x: e.clientX - r.left, y: e.clientY - r.top };
+      tipDrag = e.buttons !== 0; // beim Ziehen (Pannen, Trenner) kein Tooltip
+      scheduleTip();
+    };
+    const onLeave = () => (tipPtr = null);
+    el.addEventListener('pointermove', onMove, { passive: true });
+    el.addEventListener('pointerleave', onLeave, { passive: true });
     removeKey = () => {
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('pointerdown', onDown);
+      el.removeEventListener('pointermove', onMove);
+      el.removeEventListener('pointerleave', onLeave);
+      if (tipReq) cancelAnimationFrame(tipReq);
     };
     ctl.onHover = onHoverText;
     ctl.onSymbols = () => {
@@ -344,6 +369,31 @@
       hover = t;
       hoverStale = false;
     } else hoverStale = true;
+    scheduleTip();
+  }
+  /** Lage des schwebenden Tooltips im nächsten Frame (höchstens einmal je Frame). */
+  function scheduleTip(): void {
+    if (tipReq || !tipOn) return;
+    tipReq = requestAnimationFrame(() => {
+      tipReq = 0;
+      const t = tipEl;
+      const p = tipPtr;
+      if (!t || !p) return;
+      const { x, y } = placeTip(
+        p.x,
+        p.y,
+        t.offsetWidth,
+        t.offsetHeight,
+        el.clientWidth,
+        el.clientHeight,
+      );
+      t.style.transform = `translate(${x}px, ${y}px)`;
+    });
+  }
+  function toggleTip(): void {
+    tipOn = !tipOn;
+    storeTooltipOn(tipOn);
+    scheduleTip();
   }
   /** Nach Symbol-/Zeitrahmen-/Ansichtswechsel: Hover leeren, Live-Knopf und Ladezustand sofort neu. */
   function seriesChanged(): void {
@@ -1071,6 +1121,18 @@
     role="application"
     aria-label="Chart – Pfeiltasten verschieben, Plus/Minus zoomen, Pos1/Ende springen, Esc bricht ab"
   >
+    {#if tipOn}
+      <!-- schwebender Tooltip: absolut, ohne Einfluss auf das Layout, nie Ziel von Zeigerereignissen -->
+      <div
+        class="ftip"
+        class:show={tipShow}
+        bind:this={tipEl}
+        data-testid="float-tip"
+        aria-hidden="true"
+      >
+        {hover}
+      </div>
+    {/if}
     {#if !error && view === 'chart' && !ro?.error && !ro?.blocked && (!ready || !ro || ro.windowBars === 0)}
       <!-- Ladehinweis statt leerer Fläche (erstes Laden, Symbol-/Zeitrahmenwechsel); nach 15 s ohne
            Bars „noch keine Daten" – ohne Fehler wird weiter geladen, das sagt der Text auch -->
@@ -1190,6 +1252,15 @@
       >
         {fmtDataStand(stand, zoneOf(tzSet))}
       </span>{/if}
+    <button
+      class="diag-toggle"
+      aria-pressed={tipOn}
+      data-testid="tip-toggle"
+      title="Werte unter dem Zeiger zusätzlich als schwebenden Tooltip am Zeiger zeigen (je Gerät gemerkt)"
+      onclick={toggleTip}
+    >
+      {tipOn ? '☑' : '☐'} Tooltip
+    </button>
     <button
       class="diag-toggle"
       aria-expanded={legendOpen}
@@ -1553,6 +1624,29 @@
       12px/18px ui-monospace,
       Menlo,
       monospace;
+  }
+  .ftip {
+    position: absolute;
+    z-index: 6;
+    top: 0;
+    left: 0;
+    max-width: min(380px, 70%);
+    padding: 4px 8px;
+    background: rgba(18, 22, 29, 0.94);
+    border: 1px solid #3a4452;
+    border-radius: 3px;
+    color: #e6edf3;
+    font:
+      12px/1.45 ui-monospace,
+      Menlo,
+      monospace;
+    white-space: normal;
+    pointer-events: none;
+    visibility: hidden;
+    will-change: transform;
+  }
+  .ftip.show {
+    visibility: visible;
   }
   .hover.stale {
     color: #8b949e;

@@ -38,6 +38,50 @@ export function storeStatsHeight(px: number, store: KV | null = defaultStorage()
   }
 }
 
+/** Schlüssel: schwebender Tooltip am Zeiger an ('1', Standard) oder aus ('0'). */
+export const TOOLTIP_ON_KEY = 'ofb.tooltip.on';
+
+export function loadTooltipOn(store: KV | null = defaultStorage()): boolean {
+  try {
+    return store?.getItem(TOOLTIP_ON_KEY) !== '0';
+  } catch {
+    return true;
+  }
+}
+
+export function storeTooltipOn(on: boolean, store: KV | null = defaultStorage()): void {
+  try {
+    store?.setItem(TOOLTIP_ON_KEY, on ? '1' : '0');
+  } catch {
+    // ohne Speicher gilt der Standard (an) beim nächsten Laden
+  }
+}
+
+/** Abstand des Tooltips zum Zeiger und zum Rand des Charts (CSS-px). */
+export const TIP_GAP_PX = 14;
+export const TIP_EDGE_PX = 4;
+
+/**
+ * Lage des schwebenden Tooltips (linke obere Ecke, CSS-px relativ zum Chart) zum Zeiger (px, py):
+ * rechts unterhalb, an den Rändern auf die andere Seite gespiegelt und immer ganz im Chart (cw × ch)
+ * gehalten. tw/th = Größe des Tooltips.
+ */
+export function placeTip(
+  px: number,
+  py: number,
+  tw: number,
+  th: number,
+  cw: number,
+  ch: number,
+): { x: number; y: number } {
+  const fit = (p: number, size: number, room: number): number => {
+    let v = p + TIP_GAP_PX;
+    if (v + size > room - TIP_EDGE_PX) v = p - TIP_GAP_PX - size;
+    return Math.max(TIP_EDGE_PX, Math.min(v, room - TIP_EDGE_PX - size));
+  };
+  return { x: Math.round(fit(px, tw, cw)), y: Math.round(fit(py, th, ch)) };
+}
+
 export function loadLegendOpen(store: KV | null = defaultStorage()): boolean {
   try {
     return store?.getItem(LEGEND_OPEN_KEY) === '1';

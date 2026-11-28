@@ -1,0 +1,78 @@
+// UX Etappe 1 (UX-Review P1-1 b / P2-5): schwebender Tooltip am Zeiger – Lage und Schalter.
+import { describe, expect, it } from 'vitest';
+import {
+  loadTooltipOn,
+  placeTip,
+  storeTooltipOn,
+  TIP_EDGE_PX,
+  TIP_GAP_PX,
+  TOOLTIP_ON_KEY,
+} from '../src/lib/ui-state.ts';
+import { statsHoverText } from '../src/lib/stats-grid.ts';
+
+describe('schwebender Tooltip: Lage', () => {
+  it('rechts unterhalb des Zeigers', () => {
+    expect(placeTip(100, 100, 200, 40, 1000, 600)).toEqual({
+      x: 100 + TIP_GAP_PX,
+      y: 100 + TIP_GAP_PX,
+    });
+  });
+  it('am rechten/unteren Rand auf die andere Seite gespiegelt', () => {
+    expect(placeTip(900, 580, 200, 40, 1000, 600)).toEqual({
+      x: 900 - TIP_GAP_PX - 200,
+      y: 580 - TIP_GAP_PX - 40,
+    });
+  });
+  it('immer ganz im Chart, auch wenn er breiter ist als der Platz auf beiden Seiten', () => {
+    const p = placeTip(150, 10, 400, 40, 500, 300);
+    expect(p.x).toBeGreaterThanOrEqual(TIP_EDGE_PX);
+    expect(p.x + 400).toBeLessThanOrEqual(500 - TIP_EDGE_PX);
+    // größer als der Chart: links/oben bündig
+    expect(placeTip(10, 10, 800, 40, 500, 300).x).toBe(TIP_EDGE_PX);
+  });
+});
+
+describe('schwebender Tooltip: abschaltbar, je Gerät gemerkt', () => {
+  it('Standard an; aus/an gespeichert; ohne Speicher an', () => {
+    const m = new Map<string, string>();
+    const s = {
+      getItem: (k: string) => m.get(k) ?? null,
+      setItem: (k: string, v: string) => void m.set(k, v),
+    };
+    expect(loadTooltipOn(s)).toBe(true);
+    storeTooltipOn(false, s);
+    expect(m.get(TOOLTIP_ON_KEY)).toBe('0');
+    expect(loadTooltipOn(s)).toBe(false);
+    storeTooltipOn(true, s);
+    expect(loadTooltipOn(s)).toBe(true);
+    expect(loadTooltipOn(null)).toBe(true);
+  });
+});
+
+describe('Hover über dem Stats-Grid', () => {
+  const rows = ['vol', 'delta', 'deltaPct', 'cvd'] as const;
+  const vals: Record<string, number> = {
+    vol: 12_345,
+    delta: 1_234,
+    deltaPct: -12.34,
+    cvd: Number.NaN,
+  };
+  const v = (id: string) => vals[id] ?? null;
+  it('Zeile aus y und Zeilenhöhe, exakter Wert mit Vorzeichen und Einheit', () => {
+    expect(statsHoverText([...rows], 5, 20, v, {}, 3, 'BTC')).toMatch(
+      /^Stats Volumen: 12\.345 BTC · /,
+    );
+    expect(statsHoverText([...rows], 25, 20, v, {}, 3, 'BTC')).toMatch(
+      /^Stats Delta: \+1\.234 BTC/,
+    );
+    expect(statsHoverText([...rows], 45, 20, v, {}, 3, 'BTC')).toMatch(/^Stats Delta %: -12\.3 %/);
+  });
+  it('ohne Wert: Hinweis bzw. „–"; außerhalb der Zeilen: nichts', () => {
+    expect(statsHoverText([...rows], 65, 20, v, { cvd: 'CVD: Grenze' }, 3, 'BTC')).toMatch(
+      /^Stats CVD Tag: CVD: Grenze/,
+    );
+    expect(statsHoverText([...rows], 65, 20, v, {}, 3, 'BTC')).toMatch(/^Stats CVD Tag: – /);
+    expect(statsHoverText([...rows], 85, 20, v, {}, 3, 'BTC')).toBe('');
+    expect(statsHoverText([...rows], 5, 0, v, {}, 3, 'BTC')).toBe('');
+  });
+});

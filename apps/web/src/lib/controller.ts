@@ -86,6 +86,7 @@ import {
   StatsContext,
   statsPaneHeight,
   StatsSeriesView,
+  statsHoverText,
   type StatRow,
   type StatsItem,
 } from './stats-grid.ts';
@@ -541,6 +542,30 @@ export class ChartController {
       this.bigTrades.hoverText(Number.NaN, Number.NaN); // Hervorhebung aufheben
       return '';
     }
+    const time = `${fmtShown(p.t * 1000)} ${zoneLabel(p.t * 1000, displayZone())}`;
+    // Stats-Grid (zweite Pane, y relativ zur Pane): Zeile und exakter Wert des Bars
+    if (p.pane === 1 && this.statsSeries) {
+      this.bigTrades.hoverText(Number.NaN, Number.NaN);
+      const i = indexAtOrBefore(this.items, p.t);
+      const it = this.items[i];
+      if (!it || it.time !== p.t) return time;
+      const txt = statsHoverText(
+        this.statsCtx.rows,
+        p.y,
+        this.statsCtx.stats.rowPx,
+        (id) => {
+          if (id === 'hiRatio' || id === 'loRatio') {
+            const r = this.statsCtx.hlRatio?.(p.t);
+            return r ? r[id === 'hiRatio' ? 0 : 1] : null;
+          }
+          return this.statsCtx.cols[id]?.[i] ?? null;
+        },
+        this.statsCtx.notes,
+        this.sym.qtyDecimals,
+        this.sym.name.replace(/USDT$/, ''),
+      );
+      return txt ? `${txt} · ${time}` : time;
+    }
     // über einem Big-Trade-Marker (Hauptpane): dessen Werte (exakt)
     const big = p.pane === 0 ? this.bigTrades.hoverText(p.x, p.y) : '';
     if (big) return big;
@@ -548,7 +573,6 @@ export class ChartController {
     const price = s.coordinateToPrice(p.y);
     if (price === null) return '';
     const unit = Math.round(price * this.rc.priceScale);
-    const time = `${fmtShown(p.t * 1000)} ${zoneLabel(p.t * 1000, displayZone())}`;
     // über einem gezeichneten Profil: dessen Zeile (exakte Werte)
     const prof = this.profile.hoverText(p.x, unit);
     // Profil: Datum steht im Sitzungsetikett, hier nur die Uhrzeit des Bars

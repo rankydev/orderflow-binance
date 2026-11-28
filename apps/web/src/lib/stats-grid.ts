@@ -428,6 +428,44 @@ export function highLowRatio(
   ];
 }
 
+/**
+ * Hover über dem Stats-Grid (y in CSS-px der Stats-Pane): Zeile und exakter Wert des Bars, sonst ''.
+ * value(id) liefert den Wert der Zeile für den Bar (NaN/null = keiner); notes = Hinweise statt Werten.
+ */
+export function statsHoverText(
+  rows: readonly StatRow[],
+  y: number,
+  rowPx: number,
+  value: (id: StatRow) => number | null,
+  notes: Partial<Record<StatRow, string>>,
+  qtyDecimals: number,
+  base: string,
+): string {
+  if (!(rowPx > 0) || y < 0) return '';
+  const id = rows[Math.floor(y / rowPx)];
+  const def = id ? STAT_ROWS.find((r) => r.id === id) : undefined;
+  if (!def) return '';
+  const v = value(def.id);
+  let txt: string;
+  if (notes[def.id] && (v === null || !Number.isFinite(v))) txt = notes[def.id]!;
+  else if (v === null || !Number.isFinite(v)) txt = '–';
+  else {
+    const sign = def.signed && v > 0 ? '+' : '';
+    const q = (lots: number) => (lots / 10 ** qtyDecimals).toFixed(qtyDecimals);
+    txt =
+      def.unit === 'pct'
+        ? `${sign}${v.toFixed(1)} %`
+        : def.unit === 'ratio'
+          ? v.toFixed(2)
+          : def.unit === 'count'
+            ? `${sign}${Math.round(v)}`
+            : def.unit === 'qtyPerSec'
+              ? `${q(v)} ${base}/s`
+              : `${sign}${q(v)} ${base}`;
+  }
+  return `Stats ${def.label}: ${txt} · ${def.title}`;
+}
+
 /** K-/M-Formatierung (§6.2): Menge in Lots → Basiswährung, kurz. */
 export function formatStat(v: number, unit: Unit, qtyDecimals: number): string {
   if (!Number.isFinite(v)) return '–';
