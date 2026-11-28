@@ -34,6 +34,17 @@
     thresholdSteps,
   } from '../bigtrades/model.ts';
   import { APP_TITLE } from '../../app-info.ts';
+  import { popovers } from '../ui/popover-registry.svelte.ts';
+  import {
+    FIT_START,
+    fitStep,
+    ROW1_MAX,
+    row1MinLevel,
+    ROW2_CHART_MAX,
+    row2ChartMinLevel,
+    ROW2_TPO_MAX,
+    type FitState,
+  } from '../toolbar-fit.ts';
 
   interface Props {
     ps: PanelState;
@@ -46,36 +57,65 @@
   }
   let { ps, app, act, width, tzNow }: Props = $props();
 
-  /** Unter dieser Panelbreite klappt EBENEN in ein Menü, unter COLLAPSE_STYLE auch DARSTELLUNG. */
-  const COLLAPSE_LAYERS = 1100;
-  const COLLAPSE_STYLE = 700;
-  // Sicherheitsnetz: läuft Zeile 2 trotzdem über (lange Beschriftungen, z. B. anderes Symbol), klappt
-  // EBENEN schon ab dieser gemessenen Breite ein – nie abgeschnittene Knöpfe
-  let overflowBelow = $state(0);
-  // nur bei geänderter Beschriftung neu messen (ps.ro wechselt 4×/s)
-  const rLabelNow = $derived(ps.ro?.rLabel ?? '');
+  // Einklappen messbasiert und mehrstufig (lib/toolbar-fit.ts): nach jedem Layout prüfen, ob eine Zeile
+  // überläuft, dann eine Stufe weiter einklappen; zurück erst mit Hysterese. Solange ein Menü offen ist,
+  // wird nie umgebaut (es schlösse sonst kommentarlos).
+  let row1: HTMLDivElement;
   let row2: HTMLDivElement;
-  const layersCollapsed = $derived(width < Math.max(COLLAPSE_LAYERS, overflowBelow));
-  // Inhalt geändert (Symbol, Bereich, Zeilen-Beschriftung): Sicherheitsnetz zurücksetzen und neu messen
+  let fit1 = $state<FitState>(FIT_START);
+  let fit2 = $state<FitState>(FIT_START);
+  const l1 = $derived(fit1.level);
+  const l2 = $derived(fit2.level);
+  // Inhalt, der die Breite einer Zeile ändert (nicht die 4×/s wechselnden Anzeigewerte)
   const contentKey = $derived(
-    `${ps.sym}|${ps.prof.range?.join('-') ?? ''}|${rLabelNow}|${ps.view}`,
+    `${ps.sym}|${ps.view}|${ps.prof.range ? 1 : 0}|${ps.timeframes.length}|${ps.symbols.length}|${app.tz}|${ps.ready}`,
   );
-  let measuredKey = '';
-  $effect(() => {
-    void width;
-    const key = contentKey;
-    if (key !== measuredKey) {
-      measuredKey = key;
-      if (overflowBelow !== 0) {
-        overflowBelow = 0; // nächster Lauf misst die ausgeklappte Zeile
-        return;
-      }
+  /** Läuft die Zeile über? Rechte Kante des äußersten sichtbaren Elements gegen die Innenkante. */
+  function overflows(row: HTMLElement): boolean {
+    const r = row.getBoundingClientRect();
+    const inner = r.right - parseFloat(getComputedStyle(row).paddingRight);
+    let right = r.left;
+    for (const c of row.children) {
+      if ((c as HTMLElement).dataset?.popover !== undefined) continue;
+      const cr = c.getBoundingClientRect();
+      if (cr.width > 0) right = Math.max(right, cr.right);
     }
-    if (layersCollapsed || !row2) return;
-    if (row2.scrollWidth > row2.clientWidth + 1) overflowBelow = width + 1;
+    return right > inner + 0.5;
+  }
+  $effect(() => {
+    void contentKey;
+    const w = width;
+    const s1 = fit1;
+    const s2 = fit2;
+    if (popovers.open > 0 || !row1 || !row2 || w <= 0) return;
+    const n1 = fitStep(s1, w, overflows(row1), row1MinLevel(w), ROW1_MAX);
+    const chart = ps.view === 'chart';
+    const n2 = fitStep(
+      s2,
+      w,
+      overflows(row2),
+      chart ? row2ChartMinLevel(w) : 0,
+      chart ? ROW2_CHART_MAX : ROW2_TPO_MAX,
+    );
+    if (n1 !== s1) fit1 = n1;
+    if (n2 !== s2) fit2 = n2;
   });
-
-  const styleCollapsed = $derived(width < COLLAPSE_STYLE);
+  // Ansichtswechsel: Zeile 2 hat andere Stufen – neu einpassen
+  let lastView = '';
+  $effect(() => {
+    const v = ps.view;
+    if (lastView && v !== lastView) fit2 = FIT_START;
+    lastView = v;
+  });
+  const layersCollapsed = $derived(ps.view === 'chart' && l2 >= 1);
+  const styleCollapsed = $derived(ps.view === 'chart' && l2 >= 2);
+  const toolCompact = $derived(ps.view === 'chart' && l2 >= 3);
+  const noLabels = $derived(ps.view === 'chart' ? l2 >= 4 : l2 >= 1);
+  const tpoTogglesInMenu = $derived(ps.view === 'tpo' && l2 >= 2);
+  const tfAsSelect = $derived(l1 >= 1);
+  const zoneInMore = $derived(l1 >= 2);
+  const legendInMore = $derived(l1 >= 3);
+  const priceHidden = $derived(l1 >= 4);
 
   const fpo = $derived(ps.fpo);
   const prof = $derived(ps.prof);
@@ -276,7 +316,7 @@
   }
 </script>
 
-<div class="tb-row row1" data-testid="toolbar-row1">
+<div class="tb-row row1" data-testid="toolbar-row1" bind:this={row1}>
   {#if ps.symbols.length > 1}
     <select
       class="sym-select"
@@ -292,16 +332,18 @@
     <span class="sym" title="Symbol (Binance USDT-M Futures)">{ps.sym}</span>
   {/if}
   <!-- P3-8: Symbol mit Live-Preis; Platz fest reserviert (auch in der TPO-Ansicht), damit nichts springt -->
-  <span
-    class="hdr-price live-{ps.live?.state ?? 'none'}"
-    class:hidden={ps.view !== 'chart'}
-    data-testid="hdr-price"
-    title={ps.live?.title ?? 'Live-Preis (noch nicht verbunden)'}
-  >
-    {ps.live?.price || '–'} <span class="dot">●</span>
-  </span>
+  {#if !priceHidden}
+    <span
+      class="hdr-price live-{ps.live?.state ?? 'none'}"
+      class:hidden={ps.view !== 'chart'}
+      data-testid="hdr-price"
+      title={ps.live?.title ?? 'Live-Preis (noch nicht verbunden)'}
+    >
+      {ps.live?.price || '–'} <span class="dot">●</span>
+    </span>
+  {/if}
   {#if ps.view === 'chart'}
-    {#if styleCollapsed}
+    {#if tfAsSelect}
       <!-- schmal: Zeitrahmen als Auswahlliste, damit Zeile 1 nie abgeschnitten wird -->
       <select
         class="tf-select"
@@ -314,15 +356,14 @@
         {#each ps.timeframes as t (t)}<option value={t}>{t}</option>{/each}
       </select>
     {:else}
-      <div class="tf-wrap">
-        <Segmented
-          options={tfOpts}
-          value={ps.tf}
-          label="Zeitrahmen"
-          testid="tf-group"
-          onchange={(v) => act.chooseTf(v)}
-        />
-      </div>
+      <Segmented
+        options={tfOpts}
+        value={ps.tf}
+        label="Zeitrahmen"
+        testid="tf-group"
+        manual
+        onchange={(v) => act.chooseTf(v)}
+      />
     {/if}
   {/if}
   <Segmented
@@ -330,50 +371,55 @@
     value={ps.view}
     label="Ansicht"
     testid="view-group"
+    manual
     onchange={(v) => act.setView(v)}
   />
   <span class="spacer"></span>
   <!-- Platz für „Split" (Etappe 6): <span class="split-slot"></span> – bewusst noch nicht angezeigt -->
-  <Popover
-    label="Zeitzone"
-    title={app.tz === 'local'
-      ? `Zeiten in Ortszeit (${browserZoneName()}, ${tzNow}). Der Sitzungsbeginn (Profil ▾) ist in UTC festgelegt und wird in der Anzeigezone gezeigt.`
-      : `Zeiten in UTC (Ortszeit: ${browserZoneName()})`}
-    testid="tz-toggle"
-    align="end"
-  >
-    {#snippet trigger()}🕐 {app.tz === 'local' ? tzNow : 'UTC'} ▾{/snippet}
-    <span class="sec">Zeitanzeige</span>
-    <Segmented
-      options={zoneOpts}
-      value={app.tz}
-      label="Zeitanzeige"
-      onchange={(v) => act.setZone(v)}
-    />
-    <span class="hint-small">
-      Nur die Anzeige; Daten, Tagesgrenzen und URL bleiben in UTC. Der Sitzungsbeginn ist in UTC
-      festgelegt (Profil ▾).
-    </span>
-  </Popover>
-  <Popover
-    label="Legende"
-    title="Legende der aktuellen Ansicht"
-    testid="legend-toggle"
-    triggerClass="icon"
-    pressed={app.legendPinned}
-    align="end"
-  >
-    {#snippet trigger()}?{/snippet}
-    <span class="sec">Legende · {ps.view === 'tpo' ? 'TPO' : 'Chart'}</span>
-    <div class="legend-pop" data-testid="legend-pop"><Legend {ps} /></div>
-    <Toggle
-      on={app.legendPinned}
-      label="In der Fußzeile anheften"
-      title="Legende dauerhaft unter dem Chart zeigen (je Gerät gemerkt)"
-      testid="legend-pin"
-      onclick={() => act.toggleLegendPin()}
-    />
-  </Popover>
+  {#if !zoneInMore}
+    <Popover
+      label="Zeitzone"
+      title={app.tz === 'local'
+        ? `Zeiten in Ortszeit (${browserZoneName()}, ${tzNow}). Der Sitzungsbeginn (Profil ▾) ist in UTC festgelegt und wird in der Anzeigezone gezeigt.`
+        : `Zeiten in UTC (Ortszeit: ${browserZoneName()})`}
+      testid="tz-toggle"
+      align="end"
+    >
+      {#snippet trigger()}🕐 {app.tz === 'local' ? tzNow : 'UTC'} ▾{/snippet}
+      <span class="sec">Zeitanzeige</span>
+      <Segmented
+        options={zoneOpts}
+        value={app.tz}
+        label="Zeitanzeige"
+        onchange={(v) => act.setZone(v)}
+      />
+      <span class="hint-small">
+        Nur die Anzeige; Daten, Tagesgrenzen und URL bleiben in UTC. Der Sitzungsbeginn ist in UTC
+        festgelegt (Profil ▾).
+      </span>
+    </Popover>
+  {/if}
+  {#if !legendInMore}
+    <Popover
+      label="Legende"
+      title="Legende der aktuellen Ansicht"
+      testid="legend-toggle"
+      triggerClass="icon"
+      pressed={app.legendPinned}
+      align="end"
+    >
+      {#snippet trigger()}?{/snippet}
+      <span class="sec">Legende · {ps.view === 'tpo' ? 'TPO' : 'Chart'}</span>
+      <div class="legend-pop" data-testid="legend-pop"><Legend {ps} /></div>
+      <Toggle
+        on={app.legendPinned}
+        label="In der Fußzeile anheften"
+        title="Legende dauerhaft unter dem Chart zeigen (je Gerät gemerkt)"
+        testid="legend-pin"
+        onclick={() => act.toggleLegendPin()}
+      />
+    </Popover>
+  {/if}
   <Popover
     label="Weitere Funktionen"
     title="Weitere Funktionen"
@@ -383,6 +429,28 @@
   >
     {#snippet trigger()}⋯{/snippet}
     <span class="sec">{APP_TITLE}</span>
+    {#if zoneInMore}
+      <span class="sec">Zeitanzeige</span>
+      <Segmented
+        options={zoneOpts}
+        value={app.tz}
+        label="Zeitanzeige"
+        testid="tz-more"
+        onchange={(v) => act.setZone(v)}
+      />
+    {/if}
+    {#if legendInMore}
+      <span class="sec">Legende · {ps.view === 'tpo' ? 'TPO' : 'Chart'}</span>
+      <div class="legend-pop" data-testid="legend-pop"><Legend {ps} /></div>
+      <Toggle
+        on={app.legendPinned}
+        label="Legende in der Fußzeile anheften"
+        title="Legende dauerhaft unter dem Chart zeigen (je Gerät gemerkt)"
+        testid="legend-pin"
+        onclick={() => act.toggleLegendPin()}
+      />
+      <span class="sec">Weitere</span>
+    {/if}
     <Toggle
       on={app.tipOn}
       label="Tooltip am Zeiger"
@@ -418,7 +486,7 @@
 
 <div class="tb-row row2" data-testid="toolbar-row2" bind:this={row2}>
   {#if ps.view === 'chart'}
-    <span class="glabel">Darstellung</span>
+    {#if !noLabels}<span class="glabel">Darstellung</span>{/if}
     {#if styleCollapsed}
       <Popover
         label="Darstellung"
@@ -449,7 +517,7 @@
         {@render marks()}
       </Popover>
     {/if}
-    <span class="glabel">Ebenen</span>
+    {#if !noLabels}<span class="glabel">Ebenen</span>{/if}
     {#if layersCollapsed}
       <Popover
         label="Ebenen"
@@ -465,7 +533,7 @@
     {:else}
       {@render layers(false)}
     {/if}
-    <span class="glabel">Werkzeug</span>
+    {#if !noLabels}<span class="glabel">Werkzeug</span>{/if}
     <button
       class="tool"
       class:active={ps.tool === 'range'}
@@ -479,9 +547,10 @@
             ? 'Das Profil zeigt danach Tage + Bereich.'
             : ''
       }`}
+      aria-label="Bereich messen"
       onclick={() => act.toggleRange()}
     >
-      ⟷ Bereich messen
+      {toolCompact ? '⟷' : '⟷ Bereich messen'}
     </button>
     {#if prof.range}
       <button
@@ -495,28 +564,30 @@
       </button>
     {/if}
   {:else}
-    <span class="glabel">Darstellung</span>
+    {#if !noLabels}<span class="glabel">Darstellung</span>{/if}
     <Segmented
       options={TPO_LOD_OPTS}
       value={ps.tpo.blocks ? 'blocks' : 'letters'}
       label="TPO-Darstellung"
       onchange={(v) => act.setTpo({ blocks: v === 'blocks' })}
     />
-    <Toggle
-      on={ps.tpo.split}
-      label="Split"
-      title="Split: jeder Buchstabe in seiner eigenen Spalte (Spalte = Block)"
-      testid="tpo-split"
-      onclick={() => act.setTpo({ split: !ps.tpo.split })}
-    />
-    <span class="glabel">Ebenen</span>
-    <Toggle
-      on={ps.tpo.volume}
-      label="Volumen"
-      title="Volumenprofil rechts neben jedem TPO-Profil"
-      testid="tpo-volume"
-      onclick={() => act.setTpo({ volume: !ps.tpo.volume })}
-    />
+    {#if !tpoTogglesInMenu}
+      <Toggle
+        on={ps.tpo.split}
+        label="Split"
+        title="Split: jeder Buchstabe in seiner eigenen Spalte (Spalte = Block)"
+        testid="tpo-split"
+        onclick={() => act.setTpo({ split: !ps.tpo.split })}
+      />
+      {#if !noLabels}<span class="glabel">Ebenen</span>{/if}
+      <Toggle
+        on={ps.tpo.volume}
+        label="Volumen"
+        title="Volumenprofil rechts neben jedem TPO-Profil"
+        testid="tpo-volume"
+        onclick={() => act.setTpo({ volume: !ps.tpo.volume })}
+      />
+    {/if}
     <Popover
       label="TPO-Einstellungen"
       title="TPO: Blockgröße, Initial Balance, Zeilengröße"
@@ -524,6 +595,22 @@
     >
       {#snippet trigger()}TPO ▾{/snippet}
       <span class="sec">TPO</span>
+      {#if tpoTogglesInMenu}
+        <Toggle
+          on={ps.tpo.split}
+          label="Split"
+          title="Split: jeder Buchstabe in seiner eigenen Spalte (Spalte = Block)"
+          testid="tpo-split"
+          onclick={() => act.setTpo({ split: !ps.tpo.split })}
+        />
+        <Toggle
+          on={ps.tpo.volume}
+          label="Volumen"
+          title="Volumenprofil rechts neben jedem TPO-Profil"
+          testid="tpo-volume"
+          onclick={() => act.setTpo({ volume: !ps.tpo.volume })}
+        />
+      {/if}
       <label class="fld">
         Block
         <select
@@ -593,6 +680,7 @@
     <span class="inl-l">Zeile</span>
     <select
       aria-label="Zeilengröße"
+      class="row-select"
       data-testid="row-select"
       disabled={candles}
       value={ps.rMode}
@@ -936,7 +1024,11 @@
     height: 36px;
     min-width: 0;
     padding: 0 8px;
-    overflow: hidden;
+    /* nie scrollbar (auch nicht per Fokus): was nicht passt, klappt vorher ein (toolbar-fit) */
+    overflow: clip;
+  }
+  .tb-row > :global(*) {
+    flex: none;
   }
   .row1 {
     border-bottom: 1px solid #1a1f27;
@@ -944,18 +1036,12 @@
   .row2 {
     border-bottom: 1px solid #222934;
   }
-  .spacer {
+  .tb-row > .spacer {
     flex: 1 1 0;
     min-width: 0;
   }
   .tf-select {
     flex: none;
-  }
-  .tf-wrap {
-    min-width: 0;
-    flex: 0 1 auto;
-    overflow-x: auto;
-    scrollbar-width: none;
   }
   .glabel {
     flex: none;
@@ -1015,6 +1101,11 @@
     flex: none;
     align-items: center;
     gap: 4px;
+  }
+  /* feste Breite: die wechselnde Auto-Beschriftung ändert das Layout nie */
+  .row-select {
+    width: 10.5em;
+    text-overflow: ellipsis;
   }
   .inl-l {
     color: #8b949e;

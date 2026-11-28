@@ -16,7 +16,7 @@ import type { ProfileReadout, RangeSummary } from './profile/layer.ts';
 import type { BigTradesReadout } from './bigtrades/layer.ts';
 import { MAX_MIN_USDT } from './bigtrades/model.ts';
 import type { TpoReadout } from './tpo/view.ts';
-import type { DataStand } from './ui-state.ts';
+import { loadProfileLastMode, storeProfileLastMode, type DataStand } from './ui-state.ts';
 import { parsePanelUrl, panelQuery, type PanelUrl, type PanelViewKind } from './url-state.ts';
 
 /**
@@ -84,7 +84,10 @@ export class PanelState {
   readonly profileOn: boolean = $derived(this.prof.mode !== 'off');
   readonly btFloor: number | null = $derived(this.symInfo?.bigTrades?.minUsdt ?? null);
 
-  constructor(url: PanelUrl, prefix = '') {
+  /** Speicher für den gemerkten Profilmodus (Tests: eigener Speicher) */
+  private store: Pick<Storage, 'getItem' | 'setItem'> | null | undefined;
+
+  constructor(url: PanelUrl, prefix = '', store?: Pick<Storage, 'getItem' | 'setItem'> | null) {
     this.prefix = prefix;
     this.init = url;
     this.sym = url.sym;
@@ -95,11 +98,18 @@ export class PanelState {
     this.view = url.view;
     this.tpo = url.tpo;
     this.btOn = url.bt.on;
+    // gemerkter Modus des Hauptklicks: aus der URL, sonst je Gerät (überlebt einen Reload)
     if (url.prof.mode !== 'off') this.lastProfileMode = url.prof.mode;
+    else this.lastProfileMode = loadProfileLastMode(store) ?? 'daily';
+    this.store = store;
   }
 
-  static fromSearch(q: URLSearchParams, prefix = ''): PanelState {
-    return new PanelState(parsePanelUrl(q, prefix), prefix);
+  static fromSearch(
+    q: URLSearchParams,
+    prefix = '',
+    store?: Pick<Storage, 'getItem' | 'setItem'> | null,
+  ): PanelState {
+    return new PanelState(parsePanelUrl(q, prefix), prefix, store);
   }
 
   // ---------------------------------------------------------------- Footprint
@@ -134,7 +144,10 @@ export class PanelState {
 
   patchProf(patch: Partial<ProfileParams>): void {
     const next = { ...this.prof, ...patch };
-    if (next.mode !== 'off') this.lastProfileMode = next.mode;
+    if (next.mode !== 'off' && next.mode !== this.lastProfileMode) {
+      this.lastProfileMode = next.mode;
+      storeProfileLastMode(next.mode, this.store);
+    }
     this.prof = next;
   }
 

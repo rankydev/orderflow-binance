@@ -174,3 +174,25 @@ export function fmtDataStand(d: DataStand, zone: Zone): string {
   const s = String(Math.floor(d.ms / 1000) % 60).padStart(2, '0');
   return `letzter Trade ${formatDateTime(d.ms, zone).slice(11)}:${s} ${z}`;
 }
+
+/** Schlüssel: zuletzt eingeschalteter Profilmodus (Hauptklick „Profil" an/aus), je Gerät. */
+export const PROFILE_LAST_MODE_KEY = 'ofb.profile.lastMode';
+const PROFILE_ON_MODES = ['daily', 'range', 'both'] as const;
+export type ProfileOnMode = (typeof PROFILE_ON_MODES)[number];
+
+export function loadProfileLastMode(store: KV | null = defaultStorage()): ProfileOnMode | null {
+  try {
+    const v = store?.getItem(PROFILE_LAST_MODE_KEY) ?? null;
+    return (PROFILE_ON_MODES as readonly string[]).includes(v ?? '') ? (v as ProfileOnMode) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function storeProfileLastMode(m: ProfileOnMode, store: KV | null = defaultStorage()): void {
+  try {
+    store?.setItem(PROFILE_LAST_MODE_KEY, m);
+  } catch {
+    // ohne Speicher gilt beim nächsten Laden „Tage"
+  }
+}

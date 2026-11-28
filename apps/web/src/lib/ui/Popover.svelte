@@ -8,7 +8,8 @@
   - data-popover markiert offene Felder: die Chart-Tastatur bleibt darin aus (chart-keys inMenu).
 -->
 <script lang="ts">
-  import { tick, type Snippet } from 'svelte';
+  import { tick, untrack, type Snippet } from 'svelte';
+  import { popovers } from './popover-registry.svelte.ts';
 
   interface Props {
     /** Inhalt des Knopfs */
@@ -64,7 +65,8 @@
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     const maxW = Math.max(160, vw - 2 * EDGE);
-    pos = { ...pos, maxW };
+    // Breitenbegrenzung vor dem Messen anwenden (sonst ist die erste Lage zu breit gemessen)
+    pane.style.maxWidth = `${maxW}px`;
     const w = Math.min(pane.offsetWidth, maxW);
     let left = align === 'end' ? r.right - w : r.left;
     left = Math.max(EDGE, Math.min(left, vw - EDGE - w));
@@ -75,7 +77,12 @@
       maxH = r.top - 4 - EDGE;
       top = Math.max(EDGE, r.top - 4 - Math.min(pane.scrollHeight, maxH));
     }
-    pos = { left: Math.round(left), top: Math.round(top), maxH: Math.max(80, maxH), maxW };
+    // sehr kleines Fenster: Mindesthöhe, aber nie unter den Fensterrand
+    if (maxH < 80) {
+      maxH = 80;
+      top = Math.max(EDGE, Math.min(top, vh - EDGE - maxH));
+    }
+    pos = { left: Math.round(left), top: Math.round(top), maxH, maxW };
   }
 
   async function show(focusFirst: boolean): Promise<void> {
@@ -133,11 +140,34 @@
     if (to && !pane?.contains(to) && !btn?.contains(to)) close();
   }
 
+  /** Die übrigen Ereignisse dieses Klicks (mousedown … click) abfangen, höchstens 800 ms lang. */
+  function swallowRest(): void {
+    const evs = ['mousedown', 'pointerup', 'mouseup', 'click'] as const;
+    const stop = (e: Event) => {
+      e.stopPropagation();
+      e.preventDefault();
+      if (e.type === 'click') done();
+    };
+    const done = () => {
+      clearTimeout(timer);
+      for (const ev of evs) window.removeEventListener(ev, stop, true);
+    };
+    for (const ev of evs) window.addEventListener(ev, stop, true);
+    const timer = setTimeout(done, 800);
+  }
+
   $effect(() => {
     if (!open) return;
+    untrack(() => popovers.open++);
     const onDown = (e: PointerEvent) => {
-      const t = e.target as Node | null;
+      const t = e.target as Element | null;
       if (t && (pane?.contains(t) || btn?.contains(t))) return;
+      // Klick außerhalb schließt; im Chart wird er verschluckt (setzt z. B. keinen Anker beim Messen)
+      if (t?.closest?.('.chart')) {
+        e.stopPropagation();
+        e.preventDefault();
+        swallowRest();
+      }
       close();
     };
     // Erfassungsphase: Esc schließt zuerst das Feld (preventDefault), erst ein weiteres Esc erreicht
@@ -155,6 +185,7 @@
     window.addEventListener('keydown', onKey, true);
     window.addEventListener('resize', onResize);
     return () => {
+      untrack(() => popovers.open--);
       window.removeEventListener('pointerdown', onDown, true);
       window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('resize', onResize);

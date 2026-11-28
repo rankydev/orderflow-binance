@@ -8,7 +8,7 @@
   Zeichenwerkzeuge (Etappe 3, Spalte `tools`, heute 0 px breit) – ohne Umbau ergänzbar.
 -->
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, untrack } from 'svelte';
   import { CHARTS_ATTRIBUTION, CHARTS_URL } from '../../app-info.ts';
   import { ChartController } from '../controller.ts';
   import { chartKeyAction } from '../chart-keys.ts';
@@ -156,6 +156,7 @@
         ps.init.at ?? undefined, // Prüfung/Klemmung in parseAt
       )
         .then(() => {
+          if (ctl !== c) return; // Panel inzwischen zerstört
           ps.error = '';
           ps.sym = c.readout().sym;
           ps.tf = c.readout().tf;
@@ -171,6 +172,7 @@
           onurl();
         })
         .catch((e: unknown) => {
+          if (ctl !== c) return;
           ps.error = `${e instanceof Error ? e.message : String(e)} – neuer Versuch in 10 s`;
           retryTimer = setTimeout(start, 10_000);
         });
@@ -185,7 +187,6 @@
       ps.pro = c.profile.readout();
       ps.bro = c.bigTrades.readout();
       ps.atLiveEdge = c.liveEdgeVisible();
-      syncToolFromLayer();
       ps.stand = dataStand({
         dataToMs: c.dataTo(),
         nowMs: Date.now(),
@@ -242,16 +243,28 @@
 
   // ---------------------------------------------------------------- Werkzeug (Bereich messen)
 
-  /** Werkzeug setzen und die Bereichsauswahl der Profilschicht danach ausrichten (eine Quelle: ps.tool). */
-  function setTool(t: Tool): void {
-    const now = ps.setTool(t);
+  // Eine Quelle der Wahrheit: ps.tool. Die Bereichsauswahl der Profilschicht (profile.selecting) wird
+  // daraus abgeleitet – bei jeder Änderung von ps.tool, gleich wer sie schreibt.
+  function applyTool(): void {
     if (!ctl) return;
-    if (now === 'range') {
+    if (ps.tool === 'range') {
       if (!ctl.profile.selecting) ctl.profile.startSelect();
     } else if (ctl.profile.selecting) ctl.profile.cancelSelect();
     ps.pro = ctl.profile.readout();
   }
-  /** Die Profilschicht hat die Auswahl selbst beendet (zweiter Klick, Zeitrahmenwechsel): Werkzeug aus. */
+  $effect(() => {
+    void ps.tool;
+    untrack(applyTool);
+  });
+  /** Werkzeug setzen und sofort anwenden (der Effekt oben hält es danach in Deckung). */
+  function setTool(t: Tool): void {
+    ps.setTool(t);
+    applyTool();
+  }
+  /**
+   * Die Profilschicht meldet das Ende der Auswahl (zweiter Klick, Zeitrahmenwechsel): das Werkzeug ist
+   * damit erledigt – ps.tool zurücksetzen (Ereignis, keine zweite Quelle).
+   */
   function syncToolFromLayer(): void {
     if (ps.tool === 'range' && ctl && !ctl.profile.selecting) ps.tool = 'none';
   }
@@ -874,10 +887,13 @@
       Menlo,
       monospace;
   }
+  /* feste Höhe auch mit Diagnose/Legende: die 4×/s wechselnde Diagnose ändert die Chart-Höhe nie
+     (Bildlauf in der Fläche) */
   .panel.expanded .readout {
     flex-wrap: wrap;
-    height: auto;
-    min-height: 26px;
+    align-content: flex-start;
+    height: 74px;
+    overflow-y: auto;
     padding: 3px 10px;
     white-space: normal;
   }

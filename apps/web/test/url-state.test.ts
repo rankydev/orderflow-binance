@@ -12,7 +12,12 @@ import {
   type PanelUrl,
 } from '../src/lib/url-state.ts';
 import { FOOTPRINT_DEFAULTS } from '../src/lib/footprint-options.ts';
-import { TPO_DEFAULTS } from '../src/lib/tpo/model.ts';
+import { footprintParamsQuery, type FootprintOptions } from '../src/lib/footprint-options.ts';
+import { TPO_DEFAULTS, tpoParamsQuery, type TpoOptions } from '../src/lib/tpo/model.ts';
+import { profileParamsQuery, type ProfileParams } from '../src/lib/profile/model.ts';
+import { bigTradesParamsQuery } from '../src/lib/bigtrades/model.ts';
+import { zoneSettingQuery, type ZoneSetting } from '../src/lib/time-format.ts';
+import { STAT_ROWS } from '../src/lib/stats-grid.ts';
 
 /** Was ein Panel aus seinem gelesenen Zustand schreibt (wie PanelState.query nach dem Start). */
 function serialize(u: PanelUrl, prefix = '', btFloor: number | null = null): string {
@@ -163,5 +168,117 @@ describe('URL-Codec je Panel', () => {
     expect(u.sym).toBe('1000PEPE&X');
     const q = serialize(u, PANEL_PREFIX.b);
     expect(parsePanelUrl(new URLSearchParams(q), PANEL_PREFIX.b).sym).toBe('1000PEPE&X');
+  });
+});
+
+// Alte Formel aus App.svelte (38593fe, syncUrl) – Wort für Wort, zum Vergleich
+function oldSyncUrl(x: {
+  sym: string;
+  tf: string;
+  rMode: string;
+  fpo: FootprintOptions;
+  prof: ProfileParams;
+  bt: { on: boolean; min: number | null };
+  btFloor: number | null;
+  view: 'chart' | 'tpo';
+  tpo: TpoOptions;
+  tz: ZoneSetting;
+  debug: boolean;
+}): string {
+  const bt = bigTradesParamsQuery(x.bt, x.btFloor);
+  return `?sym=${encodeURIComponent(x.sym)}&tf=${x.tf}&type=${x.fpo.type}&r=${x.rMode}${footprintParamsQuery(x.fpo)}${profileParamsQuery(x.prof)}${bt}${tpoParamsQuery(x.view, x.tpo)}${zoneSettingQuery(x.tz)}${x.debug ? '&debug' : ''}`;
+}
+
+describe('buildSearch gegen die alte syncUrl-Formel', () => {
+  it('1000 zufällige Zustände ergeben dieselbe URL', () => {
+    let seed = 42;
+    const rnd = () => (seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31;
+    const pick = <T>(a: readonly T[]): T => a[Math.floor(rnd() * a.length)]!;
+    const bool = () => rnd() < 0.5;
+    for (let i = 0; i < 1000; i++) {
+      const rows = STAT_ROWS.map((r) => r.id).filter(() => rnd() < 0.3);
+      const fpo: FootprintOptions = {
+        footprint: bool(),
+        type: pick(['delta', 'bidask', 'volume', 'deltavol'] as const),
+        mode: pick(['box', 'profile'] as const),
+        poc: bool(),
+        deltaPoc: bool(),
+        barVa: bool(),
+        imbalance: bool(),
+        imb: {
+          ratio: pick([150, 300, 400, 777]),
+          minDiff: pick([0, 100, 5000]),
+          includeZero: bool(),
+          horizontal: bool(),
+          stack: pick([2, 3, 6]),
+        },
+        stats: bool(),
+        statsRows: rows.length ? rows : ['vol'],
+      };
+      const mode = pick(['off', 'daily', 'range', 'both'] as const);
+      const prof: ProfileParams = {
+        mode,
+        view: pick(['total', 'buysell', 'delta'] as const),
+        va: pick([60, 70, 85]),
+        offsetH: pick([-11, -5, 0, 3, 12]),
+        R: pick([null, 1, 20, 500]),
+        extend: bool(),
+        showVa: bool(),
+        scale: pick(['profile', 'common'] as const),
+        range: bool() ? [1761552000000, 1761552000000 + 60_000 * Math.ceil(rnd() * 5000)] : null,
+        rangeNote: '',
+      };
+      const tpo: TpoOptions = {
+        ...TPO_DEFAULTS,
+        blockMin: pick([5, 30, 240]),
+        ibMin: pick([30, 60, 120]),
+        split: bool(),
+        volume: bool(),
+        blocks: bool(),
+        R: pick([null, 10, 200]),
+      };
+      const x = {
+        sym: pick(['BTCUSDT', 'ETHUSDT', '1000PEPEUSDT']),
+        tf: pick(['1m', '5m', '1h', '1d']),
+        rMode: pick(['auto', '20', '100']),
+        fpo,
+        prof,
+        bt: { on: bool(), min: pick([null, 100_000, 500_000]) },
+        btFloor: pick([null, 100_000]),
+        view: pick(['chart', 'tpo'] as const),
+        tpo,
+        tz: pick(['local', 'utc'] as const),
+        debug: bool(),
+      };
+      const now = buildSearch(
+        [
+          panelQuery({
+            sym: x.sym,
+            tf: x.tf,
+            r: x.rMode,
+            fpo,
+            prof,
+            bt: x.bt,
+            btFloor: x.btFloor,
+            view: x.view,
+            tpo,
+          }),
+        ],
+        { tz: x.tz, debug: x.debug },
+      );
+      expect(now).toBe(oldSyncUrl(x));
+    }
+  });
+
+  it('at= leer, tf mit Sonderzeichen', () => {
+    expect(parsePanelUrl(new URLSearchParams('at=')).at).toBeNull();
+    expect(parsePanelUrl(new URLSearchParams('at')).at).toBeNull();
+    const u = parsePanelUrl(new URLSearchParams('tf=1m%26x%3D1'));
+    expect(u.tf).toBe('1m&x=1');
+    const q = serialize(u);
+    expect(q).toContain('&tf=1m%26x%3D1&');
+    expect(parsePanelUrl(new URLSearchParams(q)).tf).toBe('1m&x=1');
+    // Präfix-Variante ebenso
+    expect(parsePanelUrl(new URLSearchParams(serialize(u, 'b.')), 'b.').tf).toBe('1m&x=1');
   });
 });

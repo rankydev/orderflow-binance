@@ -115,3 +115,28 @@ describe('PanelState', () => {
     expect(again.view).toBe('tpo');
   });
 });
+
+describe('PanelState: gemerkter Profilmodus je Gerät', () => {
+  it('überlebt einen Reload (Speicher), die URL bleibt wie heute', () => {
+    const mem = new Map<string, string>();
+    const store = {
+      getItem: (k: string) => mem.get(k) ?? null,
+      setItem: (k: string, v: string) => void mem.set(k, v),
+    };
+    const a = PanelState.fromSearch(new URLSearchParams(''), '', store);
+    a.patchProf({ mode: 'both' });
+    a.toggleProfile();
+    expect(a.query()).toContain('&pm=off');
+    expect(mem.get('ofb.profile.lastMode')).toBe('both');
+    // „Reload" mit pm=off
+    const b = PanelState.fromSearch(new URLSearchParams(a.query()), '', store);
+    expect(b.prof.mode).toBe('off');
+    b.toggleProfile();
+    expect(b.prof.mode).toBe('both');
+    // ungültiger Speicherwert → Tage
+    mem.set('ofb.profile.lastMode', 'x');
+    const c = PanelState.fromSearch(new URLSearchParams('pm=off'), '', store);
+    c.toggleProfile();
+    expect(c.prof.mode).toBe('daily');
+  });
+});
