@@ -96,6 +96,8 @@ export const PROFILE_COLORS: Record<Paint, string> = {
   [Paint.DeltaNeg]: 'rgba(239, 83, 80, 0.55)',
 };
 const PAINT_ORDER = [Paint.Total, Paint.Sell, Paint.Buy, Paint.DeltaPos, Paint.DeltaNeg] as const;
+/** Deckkraftfaktor der Profilbalken, solange Footprint-Zellen gezeichnet werden (P2-9). */
+export const FOOTPRINT_PROFILE_ALPHA = 0.6;
 export const POC_COLOR = 'rgba(242, 201, 76, 0.95)';
 const VA_LINE = 'rgba(190, 200, 220, 0.70)';
 const VA_FILL = 'rgba(190, 200, 220, 0.06)';
@@ -193,6 +195,8 @@ export interface ProfileReadout {
   /** Fehler bleibt bis Symbolwechsel/Schließen stehen (Querprüfung) */
   sticky: boolean;
   selecting: boolean;
+  /** Auswahl: Anfang bereits gesetzt (nächster Klick = Ende) */
+  selectAnchored: boolean;
   requests: number;
   inFlight: number;
   aborted: number;
@@ -853,6 +857,7 @@ export class ProfileLayer implements IPanePrimitive<Time> {
       error: this.stickyError || this.error || this.queue.lastError,
       sticky: this.stickyError !== '',
       selecting: this.selecting,
+      selectAnchored: this.selecting && this.selectAnchor !== null,
       requests: this.queue.stats.started,
       inFlight: this.queue.stats.inFlight,
       aborted: this.queue.stats.aborted,
@@ -1157,7 +1162,10 @@ export class ProfileLayer implements IPanePrimitive<Time> {
       }
       if (any) {
         ctx.fillStyle = PROFILE_COLORS[paint];
+        // über Footprint-Zellen blasser (UX-Review P2-9): die Zahlen der Zellen bleiben lesbar
+        ctx.globalAlpha = this.host.footprintActive() ? FOOTPRINT_PROFILE_ALPHA : 1;
         ctx.fill();
+        ctx.globalAlpha = 1;
       }
     }
     const lw = Math.max(1, Math.floor(vpr));

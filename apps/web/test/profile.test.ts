@@ -481,8 +481,12 @@ describe('ProfileLayer', () => {
     );
     layer.manualR = 2;
     layer.startSelect();
+    // Hinweis im Chart: erst „Anfang", nach dem ersten Klick „Ende" (P3-5)
+    expect(layer.readout()).toMatchObject({ selecting: true, selectAnchored: false });
     expect(layer.click(T0 / 1000 + 7200)).toBe(true);
+    expect(layer.readout()).toMatchObject({ selecting: true, selectAnchored: true });
     expect(layer.click(T0 / 1000)).toBe(true);
+    expect(layer.readout()).toMatchObject({ selecting: false, selectAnchored: false });
     expect(layer.mode).toBe('both');
     expect(layer.range).toEqual([T0, T0 + 3 * H]);
     await flush();

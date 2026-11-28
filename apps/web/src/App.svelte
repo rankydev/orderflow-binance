@@ -105,6 +105,16 @@
   let prof = $state<ProfileParams>(parseProfileParams(params));
   let pro = $state.raw<ProfileReadout | null>(null);
   let summary = $state.raw<RangeSummary | null>(null);
+  // Karte der Bereichszusammenfassung geschlossen (bis zum nächsten Bereich)
+  let summaryHidden = $state(false);
+  let summaryRange = '';
+  $effect(() => {
+    const r = summary?.range ?? '';
+    if (r !== summaryRange) {
+      summaryRange = r;
+      summaryHidden = false;
+    }
+  });
   let profLadder = $state.raw<number[]>([]);
   // Big Trades (URL: bt=1, btmin=<USDT>; Schwelle zusätzlich je Symbol in localStorage)
   const btInit = parseBigTradesParams(params);
@@ -1136,6 +1146,7 @@
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <div
     class="chart"
+    class:selecting={pro?.selecting}
     bind:this={el}
     tabindex="0"
     role="application"
@@ -1184,6 +1195,41 @@
           : 'Laufender Tag eingefroren – keine Live-Daten'}
       </div>
     {/if}
+    {#if pro?.selecting}
+      <!-- Bereichsauswahl: Hinweis im Chart, Fadenkreuz-Cursor (P3-5) -->
+      <div class="select-hint" role="status" data-testid="select-hint">
+        Bereich: {pro.selectAnchored ? 'Ende' : 'Anfang'} anklicken · Esc bricht ab
+      </div>
+    {/if}
+    {#if summary && !summaryHidden}
+      <!-- Zusammenfassung als Karte im Chart: kein Layout-Sprung (P2-11), schließbar -->
+      <div class="summary" data-testid="range-summary">
+        <div class="summary-head">
+          <b>Bereich</b>
+          {summary.range}
+          <button
+            class="dismiss"
+            title="Karte schließen (das Bereichsprofil bleibt; entfernen mit „✕ Bereich“)"
+            aria-label="Zusammenfassung schließen"
+            onclick={() => (summaryHidden = true)}
+          >
+            ✕
+          </button>
+        </div>
+        {#if summary.loading}<span class="hint">wird geladen …</span>
+        {:else}
+          <span>Gesamt {summary.total}</span>
+          <span class="buy">Ask (Käufer) {summary.buy}</span>
+          <span class="sell">Bid (Verkäufer) {summary.sell}</span>
+          <span>Delta {summary.delta}</span>
+          <span class="poc">POC {summary.poc}</span>
+          <span>VA {summary.va}</span>
+          <span title="Notional / Volumen (Anzeige; exakt ist das Notional)">
+            VWAP {summary.vwap}
+          </span>
+        {/if}
+      </div>
+    {/if}
     {#if view === 'chart' && btOn && bro}
       <!-- Legende Big Trades: Schwelle, Marker, Ausdünnung, Abdeckung (keine Daten ≠ keine Big Trades) -->
       <div class="bt-legend" data-testid="bt-legend">
@@ -1222,23 +1268,6 @@
   </div>
 
   <div class="hover" class:stale={hoverStale} data-testid="hover" title={hover}>{hover}</div>
-
-  {#if summary}
-    <div class="summary" data-testid="range-summary">
-      <b>Bereich</b>
-      {summary.range}
-      {#if summary.loading}<span class="hint">wird geladen …</span>
-      {:else}
-        <span>gesamt {summary.total}</span>
-        <span class="buy">Ask (Käufer) {summary.buy}</span>
-        <span class="sell">Bid (Verkäufer) {summary.sell}</span>
-        <span>Delta {summary.delta}</span>
-        <span class="poc">POC {summary.poc}</span>
-        <span>VA {summary.va}</span>
-        <span title="notional / Volumen (Anzeige; exakt ist notional)">VWAP {summary.vwap}</span>
-      {/if}
-    </div>
-  {/if}
 
   <footer class="readout" data-testid="readout">
     {#if error}<span class="err">{error}</span>{/if}
@@ -1723,16 +1752,47 @@
     background: #12161d;
     border: 1px solid #2a313c;
   }
+  .chart.selecting :global(canvas) {
+    cursor: crosshair !important;
+  }
+  .select-hint {
+    position: absolute;
+    z-index: 5;
+    top: 34px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 3px 10px;
+    background: rgba(22, 34, 56, 0.92);
+    border: 1px solid #5b8ad6;
+    color: #e6edf3;
+    pointer-events: none;
+  }
   .summary {
+    position: absolute;
+    z-index: 5;
+    top: 34px;
+    right: 80px;
+    max-width: min(440px, 60%);
     display: flex;
     flex-wrap: wrap;
-    gap: 14px;
-    padding: 4px 10px;
-    border-top: 1px solid #222934;
+    gap: 2px 12px;
+    padding: 4px 8px;
+    background: rgba(15, 18, 23, 0.92);
+    border: 1px solid #2f3a4a;
+    border-radius: 3px;
     font:
       12px/1.5 ui-monospace,
       Menlo,
       monospace;
+  }
+  .summary-head {
+    flex-basis: 100%;
+    display: flex;
+    gap: 8px;
+    align-items: baseline;
+  }
+  .summary-head .dismiss {
+    margin-left: auto;
   }
   .buy {
     color: #26a69a;
