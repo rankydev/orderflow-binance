@@ -1,0 +1,484 @@
+<!--
+  Werkzeugspalte der Zeichnungen (Etappe 3), links neben dem Chart (32 px, Raster-Bereich `tools` des
+  Panels): Auswahl · horizontale Linie · Trendlinie/Strahl (Untermenü) · Rechteck · vertikale Linie ·
+  Magnet · ein-/ausblenden · „⋯" (Werkzeug behalten, Export, Import, alle löschen).
+  Doppelklick auf ein Zeichenwerkzeug = „Werkzeug behalten" (bleibt nach dem Zeichnen aktiv).
+  Schmal (collapsed): ein einzelner Knopf „✎ ▾" mit allem im Aufklappfeld. Die Spalte hat eine feste
+  Breite und beeinflusst die Chart-Höhe nie (überlaufender Inhalt wird abgeschnitten/rollt).
+-->
+<script lang="ts" module>
+  import type { DrawTool, Tool } from '../tools.ts';
+
+  export interface DrawActions {
+    setTool(t: Tool): void;
+    /** Doppelklick: Werkzeug wählen und behalten */
+    keep(t: DrawTool): void;
+    toggleKeep(): void;
+    toggleMagnet(): void;
+    toggleVisible(): void;
+    exportFile(): void;
+    importFile(): void;
+    /** alle Zeichnungen des Symbols löschen (nach Rückfrage) */
+    clearAll(): void;
+  }
+</script>
+
+<script lang="ts">
+  import Popover from '../ui/Popover.svelte';
+  import Toggle from '../ui/Toggle.svelte';
+  import ToolIcon, { type IconName } from './ToolIcon.svelte';
+  import type { PanelState } from '../panel-state.svelte.ts';
+  import type { AppState } from '../app-state.svelte.ts';
+  import { isDrawTool, isPointerTool, TOOL_NAMES } from '../tools.ts';
+
+  interface Props {
+    ps: PanelState;
+    app: AppState;
+    da: DrawActions;
+    collapsed: boolean;
+    /** Zahl der Zeichnungen des Symbols */
+    count: number;
+    /** Hinweis zum Speicher (z. B. „nur bis zum Neuladen") oder '' */
+    storeNote: string;
+  }
+  let { ps, app, da, collapsed, count, storeNote }: Props = $props();
+
+  const enabled = $derived(ps.view === 'chart' && ps.ready);
+  /** zuletzt gewählte Variante der Linie (Trendlinie/Strahl) für den Hauptknopf */
+  let lineKind = $state<'trend' | 'ray'>('trend');
+  $effect(() => {
+    if (ps.tool === 'trend' || ps.tool === 'ray') lineKind = ps.tool;
+  });
+  let confirmClear = $state(false);
+  let lineMenu = $state(false);
+  let moreMenu = $state(false);
+  let compactMenu = $state(false);
+
+  const KEYS: Partial<Record<Tool, string>> = {
+    hline: 'Alt+H',
+    vline: 'Alt+V',
+    trend: 'Alt+T',
+    ray: 'Umschalt+Alt+T',
+    rect: 'Alt+R',
+    select: 'Esc',
+  };
+  const tip = (t: Tool) =>
+    `${TOOL_NAMES[t]}${KEYS[t] ? ` (${KEYS[t]})` : ''}${
+      isDrawTool(t)
+        ? ' – Klick-Klick oder Ziehen; Doppelklick: Werkzeug behalten; Umschalt: 0/45/90° bzw. Quadrat'
+        : ' – Zeichnungen auswählen, Griffe ziehen, verschieben; Entf löscht'
+    }`;
+  const active = (t: Tool) => (isPointerTool(t) ? isPointerTool(ps.tool) : ps.tool === t);
+  function pick(t: Tool): void {
+    da.setTool(t);
+  }
+  function pickClose(t: Tool): void {
+    da.setTool(t);
+    lineMenu = false;
+    compactMenu = false;
+  }
+  const LIST: { t: Tool; icon: IconName }[] = [
+    { t: 'select', icon: 'select' },
+    { t: 'hline', icon: 'hline' },
+    { t: 'trend', icon: 'trend' },
+    { t: 'ray', icon: 'ray' },
+    { t: 'rect', icon: 'rect' },
+    { t: 'vline', icon: 'vline' },
+  ];
+  const compactIcon = $derived<IconName>(isDrawTool(ps.tool) ? (ps.tool as IconName) : 'pen');
+</script>
+
+{#snippet moreItems()}
+  <Toggle
+    on={ps.keepTool}
+    label="Werkzeug behalten"
+    title="Nach dem Zeichnen bleibt das Werkzeug aktiv (sonst zurück auf Auswahl). Auch per Doppelklick auf ein Werkzeug."
+    testid="draw-keep"
+    onclick={() => da.toggleKeep()}
+  />
+  <span class="sec">Datei (alle Symbole)</span>
+  <div class="row">
+    <button
+      data-testid="draw-export"
+      title="Alle Zeichnungen aller Symbole als JSON-Datei speichern"
+      onclick={() => da.exportFile()}
+    >
+      Exportieren …
+    </button>
+    <button
+      data-testid="draw-import"
+      title="Zeichnungen aus einer JSON-Datei dieser App übernehmen (je Zeichnung gewinnt der neuere Stand; rückgängig machbar)"
+      onclick={() => da.importFile()}
+    >
+      Importieren …
+    </button>
+  </div>
+  <span class="sec">{ps.sym}</span>
+  {#if confirmClear}
+    <div class="confirm" role="alert">
+      <span>{count} {count === 1 ? 'Zeichnung' : 'Zeichnungen'} von {ps.sym} löschen?</span>
+      <div class="row">
+        <button
+          class="danger"
+          data-testid="draw-clear-confirm"
+          onclick={() => {
+            confirmClear = false;
+            moreMenu = false;
+            compactMenu = false;
+            da.clearAll();
+          }}
+        >
+          Löschen
+        </button>
+        <button onclick={() => (confirmClear = false)}>Abbrechen</button>
+      </div>
+      <span class="hint-small">Rückgängig mit Strg/Cmd+Z oder dem Hinweis im Chart.</span>
+    </div>
+  {:else}
+    <button
+      data-testid="draw-clear"
+      disabled={count === 0}
+      title="Alle Zeichnungen dieses Symbols löschen (mit Rückfrage, rückgängig machbar)"
+      onclick={() => (confirmClear = true)}
+    >
+      Alle Zeichnungen löschen ({count})
+    </button>
+  {/if}
+  {#if storeNote}<span class="hint-small" data-testid="draw-store-note">{storeNote}</span>{/if}
+{/snippet}
+
+{#if collapsed}
+  <div class="compact" data-testid="draw-compact">
+    <Popover
+      label="Zeichenwerkzeuge"
+      title="Zeichenwerkzeuge"
+      testid="draw-compact-menu"
+      triggerClass={isDrawTool(ps.tool) ? 'pen active' : 'pen'}
+      disabled={!enabled}
+      bind:open={compactMenu}
+    >
+      {#snippet trigger()}<span class="pen-in"><ToolIcon name={compactIcon} /> ▾</span>{/snippet}
+      <span class="sec">Zeichnen</span>
+      <div class="list">
+        {#each LIST as it (it.t)}
+          <button
+            class="item"
+            class:active={active(it.t)}
+            aria-pressed={active(it.t)}
+            data-testid="draw-tool-{it.t}"
+            title={tip(it.t)}
+            onclick={() => pickClose(it.t)}
+          >
+            <ToolIcon name={it.icon} />
+            {TOOL_NAMES[it.t]}
+          </button>
+        {/each}
+      </div>
+      <Toggle
+        on={app.drawMagnet}
+        label="Magnet"
+        title="Magnet: Zeit rastet auf Bar-Beginne, Preis auf O/H/L/C (Footprint: POC, Zeilenmitte); Strg/Cmd halten: kurz aus (Alt+M)"
+        testid="draw-magnet"
+        onclick={() => da.toggleMagnet()}
+      />
+      <Toggle
+        on={app.drawVisible}
+        label="Zeichnungen zeigen"
+        title="Zeichnungen ein-/ausblenden (je Gerät gemerkt)"
+        testid="draw-visible"
+        onclick={() => da.toggleVisible()}
+      />
+      {@render moreItems()}
+    </Popover>
+  </div>
+{:else}
+  <nav class="col" aria-label="Zeichenwerkzeuge" data-testid="draw-tools">
+    <button
+      class="tb"
+      class:active={active('select')}
+      aria-pressed={active('select')}
+      aria-label={TOOL_NAMES.select}
+      data-testid="draw-tool-select"
+      title={tip('select')}
+      disabled={!enabled}
+      onclick={() => pick('select')}
+    >
+      <ToolIcon name="select" />
+    </button>
+    {#each ['hline'] as const as t (t)}
+      <button
+        class="tb"
+        class:active={active(t)}
+        class:kept={active(t) && ps.keepTool}
+        aria-pressed={active(t)}
+        aria-label={TOOL_NAMES[t]}
+        data-testid="draw-tool-{t}"
+        title={tip(t)}
+        disabled={!enabled}
+        onclick={() => pick(t)}
+        ondblclick={() => da.keep(t)}
+      >
+        <ToolIcon name={t} />
+      </button>
+    {/each}
+    <div class="split">
+      <button
+        class="tb"
+        class:active={active(lineKind)}
+        class:kept={active(lineKind) && ps.keepTool}
+        aria-pressed={active(lineKind)}
+        aria-label={TOOL_NAMES[lineKind]}
+        data-testid="draw-tool-line"
+        title={tip(lineKind)}
+        disabled={!enabled}
+        onclick={() => pick(lineKind)}
+        ondblclick={() => da.keep(lineKind)}
+      >
+        <ToolIcon name={lineKind} />
+      </button>
+      <Popover
+        label="Linie: Trendlinie oder Strahl"
+        title="Trendlinie oder Strahl wählen"
+        testid="draw-line-menu"
+        triggerClass="caret"
+        disabled={!enabled}
+        bind:open={lineMenu}
+      >
+        {#snippet trigger()}<span class="caret-in" aria-hidden="true"></span>{/snippet}
+        <span class="sec">Linie</span>
+        {#each ['trend', 'ray'] as const as t (t)}
+          <button
+            class="item"
+            class:active={active(t)}
+            aria-pressed={active(t)}
+            data-testid="draw-tool-{t}"
+            title={tip(t)}
+            onclick={() => pickClose(t)}
+          >
+            <ToolIcon name={t} />
+            {TOOL_NAMES[t]}
+            <span class="kbd">{KEYS[t]}</span>
+          </button>
+        {/each}
+      </Popover>
+    </div>
+    {#each ['rect', 'vline'] as const as t (t)}
+      <button
+        class="tb"
+        class:active={active(t)}
+        class:kept={active(t) && ps.keepTool}
+        aria-pressed={active(t)}
+        aria-label={TOOL_NAMES[t]}
+        data-testid="draw-tool-{t}"
+        title={tip(t)}
+        disabled={!enabled}
+        onclick={() => pick(t)}
+        ondblclick={() => da.keep(t)}
+      >
+        <ToolIcon name={t} />
+      </button>
+    {/each}
+    <span class="sep" aria-hidden="true"></span>
+    <button
+      class="tb"
+      class:active={app.drawMagnet}
+      aria-pressed={app.drawMagnet}
+      aria-label="Magnet"
+      data-testid="draw-magnet"
+      title="Magnet {app.drawMagnet
+        ? 'an'
+        : 'aus'} (Alt+M): Zeit rastet auf Bar-Beginne, Preis auf O/H/L/C (Footprint: POC, Zeilenmitte) im Umkreis von 8 px; Strg/Cmd halten: kurz aus"
+      disabled={!enabled}
+      onclick={() => da.toggleMagnet()}
+    >
+      <ToolIcon name="magnet" />
+    </button>
+    <button
+      class="tb"
+      class:off={!app.drawVisible}
+      aria-pressed={!app.drawVisible}
+      aria-label={app.drawVisible ? 'Zeichnungen ausblenden' : 'Zeichnungen einblenden'}
+      data-testid="draw-visible"
+      title={app.drawVisible
+        ? `Zeichnungen ausblenden (${count} für ${ps.sym}; je Gerät gemerkt)`
+        : 'Zeichnungen sind ausgeblendet – einblenden'}
+      disabled={!enabled}
+      onclick={() => da.toggleVisible()}
+    >
+      <ToolIcon name={app.drawVisible ? 'eye' : 'eye-off'} />
+    </button>
+    <Popover
+      label="Zeichnungen: weitere Funktionen"
+      title="Zeichnungen: Werkzeug behalten, Export, Import, alle löschen"
+      testid="draw-more"
+      triggerClass="tb more"
+      disabled={!enabled}
+      bind:open={moreMenu}
+    >
+      {#snippet trigger()}⋯{/snippet}
+      <span class="sec">Zeichnungen</span>
+      {@render moreItems()}
+    </Popover>
+  </nav>
+{/if}
+
+<style>
+  .col {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    box-sizing: border-box;
+    width: 32px;
+    height: 100%;
+    padding: 4px 0;
+    overflow: hidden auto;
+    scrollbar-width: none;
+    border-right: 1px solid #1a1f27;
+  }
+  .col :global(.tb),
+  .col .tb {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border-color: transparent;
+    background: transparent;
+  }
+  .col .tb:not(:disabled):hover,
+  .col :global(.tb:not(:disabled):hover) {
+    border-color: #4a5566;
+    background: #171c24;
+  }
+  .col .tb.active {
+    background: #2d4a75;
+    border-color: #5b8ad6;
+    color: #fff;
+    box-shadow: inset 0 -2px 0 #79b8ff;
+  }
+  /* „Werkzeug behalten": kleiner Punkt oben rechts */
+  .col .tb.kept {
+    position: relative;
+  }
+  .col .tb.kept::after {
+    content: '';
+    position: absolute;
+    top: 3px;
+    right: 3px;
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background: #f2c94c;
+  }
+  .col .tb.off {
+    color: #8b949e;
+  }
+  .sep {
+    flex: none;
+    width: 18px;
+    height: 1px;
+    margin: 3px 0;
+    background: #2a313c;
+  }
+  .split {
+    position: relative;
+    flex: none;
+    width: 28px;
+    height: 28px;
+  }
+  .split :global(.caret) {
+    position: absolute;
+    right: -2px;
+    bottom: -2px;
+    width: 11px;
+    height: 11px;
+    min-width: 0;
+    padding: 0;
+    border: none;
+    background: transparent;
+  }
+  .caret-in {
+    position: absolute;
+    right: 2px;
+    bottom: 2px;
+    width: 0;
+    height: 0;
+    border-left: 5px solid transparent;
+    border-bottom: 5px solid #8b949e;
+  }
+  .split :global(.caret:hover .caret-in),
+  .split :global(.caret.open .caret-in) {
+    border-bottom-color: #e6edf3;
+  }
+  .col :global(.more) {
+    font-size: 15px;
+    line-height: 1;
+  }
+  .compact {
+    position: absolute;
+    z-index: 6;
+    top: 6px;
+    left: 6px;
+  }
+  .compact :global(.pen) {
+    display: inline-flex;
+    align-items: center;
+    height: 28px;
+    padding: 0 6px;
+    background: rgba(23, 28, 36, 0.92);
+  }
+  .pen-in {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+  .list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 28px;
+    text-align: left;
+  }
+  .kbd {
+    margin-left: auto;
+    padding-left: 10px;
+    color: #8b949e;
+    font-size: 11px;
+  }
+  .sec {
+    color: #8b949e;
+    font-size: 10px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+  .row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  .confirm {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 6px;
+    border: 1px solid #ef5350;
+    border-radius: 3px;
+  }
+  .danger {
+    background: #4a1d1d;
+    border-color: #ef5350;
+  }
+  .hint-small {
+    max-width: 300px;
+    color: #8b949e;
+    font-size: 11px;
+  }
+</style>

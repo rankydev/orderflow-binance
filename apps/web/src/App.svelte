@@ -9,10 +9,15 @@
   import { PanelState } from './lib/panel-state.svelte.ts';
   import { buildSearch, PANEL_PREFIX, parseAppUrl } from './lib/url-state.ts';
   import Panel from './lib/panel/Panel.svelte';
+  import { DrawingStore } from './lib/drawings/store.svelte.ts';
+  import { openBackend } from './lib/drawings/storage.ts';
 
   const params = new URLSearchParams(location.search);
   const app = new AppState(parseAppUrl(params), import.meta.env.DEV);
   const panels = [PanelState.fromSearch(params, PANEL_PREFIX.a)];
+  // Zeichnungen: eine Instanz für alle Panels (IndexedDB, sonst localStorage, sonst nur im Speicher;
+  // Abgleich mit anderen Tabs). Nicht in der URL.
+  const drawings = DrawingStore.forBrowser(openBackend());
   // aktives Panel: Tastatur, Fenstertitel (mit einem Panel immer das erste)
   const activeIndex = 0;
 
@@ -32,7 +37,7 @@
 
 <main>
   {#each panels as ps, i (ps.prefix)}
-    <Panel {ps} {app} active={i === activeIndex} exposeDebug={i === 0} onurl={syncUrl} />
+    <Panel {ps} {app} {drawings} active={i === activeIndex} exposeDebug={i === 0} onurl={syncUrl} />
   {/each}
 </main>
 

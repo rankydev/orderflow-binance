@@ -196,3 +196,24 @@ export function storeProfileLastMode(m: ProfileOnMode, store: KV | null = defaul
     // ohne Speicher gilt beim nächsten Laden „Tage"
   }
 }
+
+/** Schlüssel: Zeichnungen sichtbar ('1', Standard) bzw. Magnet an ('1', Standard) – je Gerät. */
+export const DRAW_VISIBLE_KEY = 'ofb.drawings.visible';
+export const DRAW_MAGNET_KEY = 'ofb.drawings.magnet';
+
+export function loadFlag(key: string, dflt: boolean, store: KV | null = defaultStorage()): boolean {
+  try {
+    const v = store?.getItem(key) ?? null;
+    return v === null ? dflt : v === '1';
+  } catch {
+    return dflt;
+  }
+}
+
+export function storeFlag(key: string, on: boolean, store: KV | null = defaultStorage()): void {
+  try {
+    store?.setItem(key, on ? '1' : '0');
+  } catch {
+    // ohne Speicher gilt der Standard beim nächsten Laden
+  }
+}

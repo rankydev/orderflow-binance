@@ -35,6 +35,7 @@
   } from '../bigtrades/model.ts';
   import { APP_TITLE } from '../../app-info.ts';
   import { popovers } from '../ui/popover-registry.svelte.ts';
+  import { DRAW_KEYS } from '../drawings/keys.ts';
   import {
     FIT_START,
     fitStep,
@@ -317,8 +318,9 @@
     ['+ / − bzw. ↑ / ↓', 'zoomen'],
     ['Pos1', 'zum Datenanfang'],
     ['Ende', 'zum aktuellen Stand'],
-    ['Esc', 'Menü schließen, Bereich messen abbrechen'],
+    ['Esc', 'Menü schließen, Zeichnen/Bereich messen abbrechen, Auswahl aufheben'],
     ['Tab / Pfeile', 'Menüs bedienen (Enter/Leertaste öffnen)'],
+    ...DRAW_KEYS,
   ];
   let copied = $state<'' | 'ok' | 'fail'>('');
   async function copy(): Promise<void> {

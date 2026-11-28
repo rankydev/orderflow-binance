@@ -4,8 +4,9 @@
   PanelState (ps), App-weites in AppState (app). Tastatur, Tooltip und Hover beziehen sich auf dieses
   Panel; die Chart-Tastatur wirkt nur im aktiven Panel (active).
 
-  Layout als CSS-Grid mit vorbereiteten, noch leeren Bereichen: linke Werkzeugspalte für
-  Zeichenwerkzeuge (Etappe 3, Spalte `tools`, heute 0 px breit) – ohne Umbau ergänzbar.
+  Layout als CSS-Grid: links die Werkzeugspalte der Zeichnungen (Etappe 3, Bereich `tools`, 32 px; unter
+  ~700 px Panelbreite 0 px, dann ein Knopf „✎ ▾" im Chart). Die Kopfzeilen spannen über beide Spalten
+  (ihre Breite und damit toolbar-fit ändern sich durch die Spalte nicht).
 -->
 <script lang="ts">
   import { onDestroy, onMount, untrack } from 'svelte';
@@ -34,8 +35,16 @@
   import type { AppState } from '../app-state.svelte.ts';
   import type { PanelActions } from './actions.ts';
   import PanelToolbar from './PanelToolbar.svelte';
-  import { chartClickBlocked } from '../ui/popover-registry.svelte.ts';
+  import { CHART_CONTROL, chartClickBlocked } from '../ui/popover-registry.svelte.ts';
   import Legend from './Legend.svelte';
+  import { bindPointer, DrawInteraction } from '../drawings/interaction.ts';
+  import DrawingTools, { type DrawActions } from '../drawings/DrawingTools.svelte';
+  import DrawingProps from '../drawings/DrawingProps.svelte';
+  import type { DrawingStore } from '../drawings/store.svelte.ts';
+  import { drawKeyAction, type DrawKeyAction } from '../drawings/keys.ts';
+  import { exportFileName, type Drawing, type DrawStyle } from '../drawings/model.ts';
+  import type { ScreenShape } from '../drawings/geometry.ts';
+  import { isDrawTool, TOOL_NAMES } from '../tools.ts';
 
   interface Props {
     ps: PanelState;
@@ -46,8 +55,10 @@
     exposeDebug?: boolean;
     /** Zustand geändert: URL (und Titel) neu schreiben */
     onurl: () => void;
+    /** Zeichnungen (eine Instanz für alle Panels; null = ohne Zeichnungen) */
+    drawings?: DrawingStore | null;
   }
-  let { ps, app, active = true, exposeDebug = true, onurl }: Props = $props();
+  let { ps, app, active = true, exposeDebug = true, onurl, drawings = null }: Props = $props();
 
   const NO_DATA_MS = 15_000;
   let root: HTMLDivElement;
@@ -61,6 +72,33 @@
   let loadSince = 0;
 
   const tzNow = $derived(zoneLabel(ps.dataTo || Date.now(), zoneOf(app.tz)));
+
+  // Zeichnungen (Etappe 3): Bedienung (Zustandsmaschine), Anzeige der Auswahl, Hinweise
+  let ia: DrawInteraction | null = null;
+  let drawSel = $state.raw<Drawing | null>(null);
+  let drawCursor = $state('');
+  let drawAwait = $state(false);
+  let propsEl: HTMLDivElement | null = $state(null);
+  let fileInput: HTMLInputElement | null = $state(null);
+  let drawNote = $state<{ text: string; undo: boolean } | null>(null);
+  let drawNoteTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Unter ~700 px klappt die Werkzeugspalte zu einem Knopf zusammen */
+  const toolsCompact = $derived(width < 700);
+  const drawCount = $derived.by(() => {
+    void drawings?.rev;
+    return drawings && ps.sym ? drawings.list(ps.sym).length : 0;
+  });
+  const storeNote = $derived(
+    !drawings
+      ? ''
+      : drawings.error
+        ? drawings.error
+        : drawings.backendKind === 'memory'
+          ? 'Ohne Browser-Speicher: Zeichnungen gelten nur bis zum Neuladen (Export sichert sie).'
+          : drawings.backendKind === 'localstorage'
+            ? 'Gespeichert im localStorage (IndexedDB nicht verfügbar).'
+            : '',
+  );
   const debugGlobals = () => exposeDebug && (import.meta.env.DEV || app.debug);
 
   // Schwebender Tooltip am Zeiger (P1-1 b, P2-5): absolut im Chart, ändert das Layout nie
@@ -93,21 +131,27 @@
       // Chart-Tastatur (P3-3): Pfeile verschieben, +/− zoomen, Pos1/Ende; nie beim Tippen in Feldern,
       // Auswahllisten oder offenen Menüs, nie mit Strg/Cmd/Alt (chart-keys.ts)
       const t = e.target as HTMLElement | null;
-      const act =
-        ps.view === 'chart' && ps.ready && !e.defaultPrevented
-          ? chartKeyAction({
-              key: e.key,
-              ctrlKey: e.ctrlKey,
-              metaKey: e.metaKey,
-              altKey: e.altKey,
-              shiftKey: e.shiftKey,
-              targetTag: t?.tagName ?? '',
-              editable: !!t?.isContentEditable,
-              inMenu: !!t?.closest?.('[data-popover]'),
-              // nur mit Fokus im Chart dieses Panels oder ohne Fokus (body)
-              chartFocus: !t || t === document.body || el.contains(t),
-            })
-          : null;
+      const inChart = ps.view === 'chart' && ps.ready && !e.defaultPrevented;
+      const keyIn = {
+        key: e.key,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        altKey: e.altKey,
+        shiftKey: e.shiftKey,
+        targetTag: t?.tagName ?? '',
+        editable: !!t?.isContentEditable,
+        inMenu: !!t?.closest?.('[data-popover]'),
+        // nur mit Fokus im Chart dieses Panels oder ohne Fokus (body); nie in der Eigenschaften-Leiste
+        chartFocus:
+          !t || t === document.body || (el.contains(t) && !t.closest?.('[data-chart-control]')),
+      };
+      const act = inChart ? chartKeyAction(keyIn) : null;
+      // Zeichnungen: Alt+Buchstabe Werkzeug, Entf löschen, Strg/Cmd+Z (+Umschalt) – gleiche Fokusregel
+      const dk = inChart && !act && drawings ? drawKeyAction({ ...keyIn, code: e.code }) : null;
+      if (dk) {
+        e.preventDefault();
+        runDrawKey(dk);
+      }
       if (act) {
         e.preventDefault();
         if (act.kind === 'pan') c.keyPan(act.dir, act.big);
@@ -115,8 +159,10 @@
         else if (act.kind === 'start') c.goStart();
         else goLive();
       }
-      // Esc beendet das Werkzeug (ein offenes Menü hat das erste Esc schon verbraucht: defaultPrevented)
-      if (e.key === 'Escape' && !e.defaultPrevented && ps.tool !== 'none') setTool('none');
+      // Esc (ein offenes Menü hat das erste Esc schon verbraucht: defaultPrevented): laufendes Zeichnen/
+      // Ziehen abbrechen → Zeichenwerkzeug beenden (zurück auf Auswahl) → „Bereich messen" beenden →
+      // Auswahl einer Zeichnung aufheben – je Druck ein Schritt
+      if (e.key === 'Escape' && !e.defaultPrevented) escapeStep();
     };
     window.addEventListener('keydown', onKey);
     const onMove = (e: PointerEvent) => {
@@ -137,6 +183,7 @@
     };
     c.onHover = (t) => ps.setHover(t);
     c.clickBlocked = chartClickBlocked;
+    if (drawings) setupDrawings(c, drawings);
     c.onSymbols = () => {
       refreshLists();
       // Big Trades für das Symbol neu verfügbar oder entfallen: Schwelle neu bestimmen; nie unter der
@@ -209,6 +256,8 @@
   });
 
   onDestroy(() => {
+    removeDrawings?.();
+    if (drawNoteTimer) clearTimeout(drawNoteTimer);
     tpoView?.destroy();
     if (timer) clearInterval(timer);
     if (retryTimer) clearTimeout(retryTimer);
@@ -249,6 +298,7 @@
   // daraus abgeleitet – bei jeder Änderung von ps.tool, gleich wer sie schreibt.
   function applyTool(): void {
     if (!ctl) return;
+    ia?.toolChanged();
     if (ps.tool === 'range') {
       if (!ctl.profile.selecting) ctl.profile.startSelect();
     } else if (ctl.profile.selecting) ctl.profile.cancelSelect();
@@ -269,6 +319,223 @@
    */
   function syncToolFromLayer(): void {
     if (ps.tool === 'range' && ctl && !ctl.profile.selecting) ps.tool = 'none';
+  }
+
+  /** Esc: ein Schritt je Druck (siehe onKey). */
+  function escapeStep(): void {
+    if (ia?.busy) ia.cancel();
+    else if (isDrawTool(ps.tool)) setTool('select');
+    else if (ps.tool === 'range') setTool('none');
+    else ia?.escape();
+  }
+
+  // ---------------------------------------------------------------- Zeichnungen
+
+  let removeDrawings: (() => void) | null = null;
+
+  /** Bedienung, Schicht und Store verbinden (einmal je Controller). */
+  function setupDrawings(c: ChartController, store: DrawingStore): void {
+    const x = new DrawInteraction({
+      source: c.drawSource,
+      sym: () => (ps.ready && ps.view === 'chart' ? ps.sym : null),
+      list: (s) => store.list(s),
+      add: (d) => store.add(d),
+      replace: (s, next, label) => store.replace(s, next, label),
+      remove: (s, ids) => {
+        store.remove(s, ids);
+      },
+      tool: () => ps.tool,
+      finished: () => {
+        ps.drawingFinished();
+      },
+      magnet: () => app.drawMagnet,
+      visible: () => app.drawVisible,
+      style: (k) => app.drawStyle(k),
+      now: () => Date.now(),
+      changed: () => {
+        c.drawings.redraw();
+        syncDraw();
+      },
+      lockChart: (on) => c.lockInteraction(on),
+    });
+    ia = x;
+    c.drawView = () => x.view();
+    c.drawings.onDrawn = placeProps;
+    const bind = bindPointer(el, x, {
+      pane: () => {
+        const z = c.chart.paneSize(0);
+        return { w: z.width, h: z.height };
+      },
+      blocked: chartClickBlocked,
+      isControl: (t) => !!(t as Element | null)?.closest?.(CHART_CONTROL),
+    });
+    c.drawClaimed = bind.claimed;
+    const off = store.onChange((s) => {
+      if (s !== ps.sym) return;
+      // ausgewählte Zeichnung anderswo gelöscht (Undo, anderer Tab): Auswahl aufheben
+      if (x.selected && !store.get(s, x.selected)) x.select(null);
+      c.drawings.redraw();
+      syncDraw();
+    });
+    if (debugGlobals())
+      (window as unknown as { __draw: unknown }).__draw = { store, ia: x, layer: c.drawings };
+    removeDrawings = () => {
+      x.cancel();
+      bind.dispose();
+      off();
+    };
+  }
+
+  function syncDraw(): void {
+    if (!ia) return;
+    drawSel = ia.selection();
+    drawCursor = ia.cursor;
+    drawAwait = ia.awaiting;
+  }
+
+  /** Eigenschaften-Leiste je Frame an die ausgewählte Zeichnung legen (transform, kein Layout). */
+  function placeProps(sel: ScreenShape | null, W: number, H: number): void {
+    const p = propsEl;
+    if (!p) return;
+    if (!sel || ia?.busy) {
+      p.style.visibility = 'hidden';
+      return;
+    }
+    let x0 = Infinity;
+    let x1 = -Infinity;
+    let y0 = Infinity;
+    let y1 = -Infinity;
+    for (const q of sel.pts) {
+      x0 = Math.min(x0, q.x);
+      x1 = Math.max(x1, q.x);
+      y0 = Math.min(y0, q.y);
+      y1 = Math.max(y1, q.y);
+    }
+    const bw = p.offsetWidth;
+    const bh = p.offsetHeight;
+    const x = Math.max(4, Math.min(W - bw - 4, (Math.max(0, x0) + Math.min(W, x1)) / 2 - bw / 2));
+    let y = y0 - bh - 14;
+    if (y < 4) y = y1 + 14;
+    y = Math.max(4, Math.min(H - bh - 4, y));
+    p.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+    p.style.visibility = 'visible';
+  }
+
+  // Symbol oder Ansicht gewechselt: Zeichnungen des Symbols laden, Bedienung zurücksetzen
+  $effect(() => {
+    const s = ps.sym;
+    const on = ps.ready && ps.view === 'chart';
+    untrack(() => {
+      if (s && on && drawings) void drawings.ensure(s);
+      ia?.reset();
+    });
+  });
+  // Sichtbarkeit: ausgeblendet hebt die Auswahl auf
+  $effect(() => {
+    const v = app.drawVisible;
+    untrack(() => {
+      if (!v) ia?.reset();
+      ctl?.drawings.redraw();
+    });
+  });
+
+  function note(text: string, undo = false): void {
+    drawNote = { text, undo };
+    if (drawNoteTimer) clearTimeout(drawNoteTimer);
+    drawNoteTimer = setTimeout(() => (drawNote = null), undo ? 8000 : 4000);
+  }
+
+  function undoDraw(): void {
+    if (!drawings || !ps.sym) return;
+    ia?.cancel();
+    const lbl = drawings.history(ps.sym).undoLabel;
+    if (drawings.undo(ps.sym)) note(`Rückgängig: ${lbl}`);
+  }
+  function redoDraw(): void {
+    if (!drawings || !ps.sym) return;
+    ia?.cancel();
+    const lbl = drawings.history(ps.sym).redoLabel;
+    if (drawings.redo(ps.sym)) note(`Wiederholt: ${lbl}`);
+  }
+
+  function runDrawKey(k: DrawKeyAction): void {
+    if (k.kind === 'undo') undoDraw();
+    else if (k.kind === 'redo') redoDraw();
+    else if (k.kind === 'delete') {
+      if (ia?.deleteSelected()) note('Zeichnung gelöscht', true);
+    } else if (k.kind === 'tool') setTool(ps.tool === k.tool ? 'select' : k.tool);
+    else {
+      app.toggleDrawMagnet();
+      note(`Magnet ${app.drawMagnet ? 'an' : 'aus'}`);
+    }
+  }
+
+  function setDrawStyle(d: Drawing, patch: Partial<DrawStyle>): void {
+    if (!drawings) return;
+    const st: DrawStyle = { ...d.style, ...patch };
+    if (patch.label !== undefined && !patch.label) delete st.label;
+    drawings.patch(d.sym, d.id, { style: st }, 'Stil');
+    app.rememberDrawStyle(d.kind, st);
+  }
+
+  const da: DrawActions = {
+    setTool(t) {
+      setTool(ps.tool === t && isDrawTool(t) ? 'select' : t);
+    },
+    keep(t) {
+      ps.keepTool = true;
+      setTool(t);
+    },
+    toggleKeep() {
+      ps.keepTool = !ps.keepTool;
+    },
+    toggleMagnet() {
+      app.toggleDrawMagnet();
+    },
+    toggleVisible() {
+      app.toggleDrawVisible();
+    },
+    async exportFile() {
+      if (!drawings) return;
+      const { text, count } = await drawings.exportAll();
+      const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = exportFileName();
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      note(`${count} ${count === 1 ? 'Zeichnung' : 'Zeichnungen'} exportiert (${a.download})`);
+    },
+    importFile() {
+      fileInput?.click();
+    },
+    clearAll() {
+      if (!drawings || !ps.sym) return;
+      ia?.reset();
+      const n = drawings.clearSymbol(ps.sym);
+      note(`${n} ${n === 1 ? 'Zeichnung' : 'Zeichnungen'} von ${ps.sym} gelöscht`, true);
+    },
+  };
+
+  async function onImportFile(e: Event): Promise<void> {
+    const input = e.currentTarget as HTMLInputElement;
+    const f = input.files?.[0];
+    input.value = '';
+    if (!f || !drawings) return;
+    // reiner Text: nur gelesen und als JSON geprüft (nichts wird ausgeführt)
+    if (f.size > 16_000_000) {
+      note('Import abgelehnt: Datei zu groß');
+      return;
+    }
+    const r = await drawings.importText(await f.text());
+    if ('error' in r) note(`Import abgelehnt: ${r.error}`);
+    else
+      note(
+        `Import: ${r.added} neu, ${r.updated} aktualisiert, ${r.unchanged} unverändert${
+          r.skipped ? `, ${r.skipped} unbrauchbar übersprungen` : ''
+        }${r.symbols.length ? ` (${r.symbols.join(', ')})` : ''}`,
+        r.symbols.includes(ps.sym),
+      );
   }
 
   // ---------------------------------------------------------------- Profil
@@ -577,6 +844,7 @@
 <div
   class="panel"
   class:expanded={app.diagOpen || app.legendPinned}
+  class:tools-compact={toolsCompact}
   bind:this={root}
   bind:clientWidth={width}
   data-testid="panel"
@@ -585,16 +853,64 @@
     <PanelToolbar {ps} {app} {act} {width} {tzNow} />
   </header>
 
+  {#if drawings && !toolsCompact}
+    <div class="tools">
+      <DrawingTools {ps} {app} {da} collapsed={false} count={drawCount} {storeNote} />
+    </div>
+  {/if}
+
   <!-- fokussierbar: Tastaturbedienung (Pfeile, +/−, Pos1/Ende, Esc) auch ohne Mausklick erreichbar -->
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <div
     class="chart"
     class:selecting={ps.tool === 'range'}
+    data-cursor={drawCursor || undefined}
     bind:this={el}
     tabindex="0"
     role="application"
     aria-label="Chart – Pfeiltasten verschieben, Plus/Minus zoomen, Pos1/Ende springen, Esc bricht ab"
   >
+    {#if drawings && toolsCompact && ps.view === 'chart'}
+      <DrawingTools {ps} {app} {da} collapsed={true} count={drawCount} {storeNote} />
+    {/if}
+    {#if drawSel && ps.view === 'chart'}
+      {@const d = drawSel}
+      <DrawingProps
+        {d}
+        bind:el={propsEl}
+        onstyle={(patch) => setDrawStyle(d, patch)}
+        onlock={() =>
+          drawings?.patch(d.sym, d.id, { locked: !d.locked }, d.locked ? 'Entsperren' : 'Sperren')}
+        ondelete={() => {
+          if (ia?.deleteSelected()) note('Zeichnung gelöscht', true);
+        }}
+      />
+    {/if}
+    {#if isDrawTool(ps.tool) && ps.view === 'chart'}
+      <div class="select-hint" role="status" data-testid="draw-hint">
+        {TOOL_NAMES[ps.tool]}: {drawAwait
+          ? 'Endpunkt anklicken'
+          : ps.tool === 'hline' || ps.tool === 'vline'
+            ? 'Stelle anklicken'
+            : 'Anfang anklicken oder ziehen'}{ps.keepTool ? ' · Werkzeug bleibt' : ''} · Esc bricht ab
+      </div>
+    {/if}
+    {#if drawNote}
+      <div class="draw-note" role="status" data-testid="draw-note">
+        {drawNote.text}
+        {#if drawNote.undo}
+          <button
+            data-testid="draw-note-undo"
+            onclick={() => {
+              undoDraw();
+              drawNote = null;
+            }}
+          >
+            Rückgängig
+          </button>
+        {/if}
+      </div>
+    {/if}
     {#if app.tipOn}
       <!-- schwebender Tooltip: absolut, ohne Einfluss auf das Layout, nie Ziel von Zeigerereignissen -->
       <div
@@ -709,6 +1025,19 @@
     {/if}
   </div>
 
+  {#if drawings}
+    <input
+      class="file-in"
+      type="file"
+      accept=".json,application/json"
+      tabindex="-1"
+      aria-hidden="true"
+      data-testid="draw-file"
+      bind:this={fileInput}
+      onchange={onImportFile}
+    />
+  {/if}
+
   <!-- Hover-Zeile: feste Höhe, eine Zeile (voller Text im Tooltip) – die Chart-Höhe hängt nie davon ab -->
   <div class="hover" class:stale={ps.hoverStale} data-testid="hover" title={ps.hover}>
     {ps.hover}
@@ -810,11 +1139,10 @@
 </div>
 
 <style>
-  /* Raster: Kopf (zwei feste Zeilen), links die (noch leere) Werkzeugspalte für Zeichenwerkzeuge
-     (Etappe 3), Chart, Hover-Zeile, Fußzeile. Die Werkzeugspalte bekommt später nur eine Breite in
-     --tools-w und ein Element mit grid-area: tools. */
+  /* Raster: Kopf (zwei feste Zeilen), links die Werkzeugspalte der Zeichnungen (--tools-w), Chart,
+     Hover-Zeile, Fußzeile. */
   .panel {
-    --tools-w: 0px;
+    --tools-w: 32px;
     display: grid;
     grid-template-columns: var(--tools-w) minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr) auto auto;
@@ -827,9 +1155,60 @@
     min-height: 0;
     min-width: 0;
   }
+  .panel.tools-compact {
+    --tools-w: 0px;
+  }
   .head {
     grid-area: head;
     min-width: 0;
+  }
+  /* Werkzeugspalte: feste Breite, Höhe = Chart + Hover-Zeile; ihr Inhalt ändert die Chart-Höhe nie */
+  .tools {
+    grid-area: tools;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .file-in {
+    display: none;
+  }
+  .chart[data-cursor='crosshair'] :global(canvas) {
+    cursor: crosshair !important;
+  }
+  .chart[data-cursor='move'] :global(canvas) {
+    cursor: move !important;
+  }
+  .chart[data-cursor='grab'] :global(canvas) {
+    cursor: grab !important;
+  }
+  .chart[data-cursor='grabbing'] :global(canvas) {
+    cursor: grabbing !important;
+  }
+  .chart[data-cursor='pointer'] :global(canvas) {
+    cursor: pointer !important;
+  }
+  .draw-note {
+    position: absolute;
+    z-index: 6;
+    bottom: 34px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    max-width: 80%;
+    padding: 3px 10px;
+    background: rgba(22, 34, 56, 0.95);
+    border: 1px solid #5b8ad6;
+    color: #e6edf3;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .draw-note button {
+    height: 22px;
+  }
+  .tools-compact .bt-legend {
+    left: 58px;
   }
   .chart {
     grid-area: chart;
