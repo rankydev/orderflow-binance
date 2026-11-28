@@ -248,6 +248,19 @@ export class ChartController {
   private firstCandles = false;
   /** Startansicht bis zur ersten Nutzereingabe: rechter Rand, fester Bar-Abstand. */
   private initialView = false;
+  /** scrollToRealTime animiert (≈ 400 ms) bis zu diesem Zeitpunkt (performance.now). */
+  private edgeScrollUntil = 0;
+
+  private markEdgeScroll(): void {
+    this.edgeScrollUntil = performance.now() + EDGE_SCROLL_MS;
+    requestAnimationFrame(() => {
+      this.edgeScrollUntil = Math.max(this.edgeScrollUntil, performance.now() + EDGE_SCROLL_MS);
+    });
+  }
+
+  private stillInitial(lr: { from: number; to: number } | null, n: number): boolean {
+    return stillInitialView(this.initialView, lr, n, performance.now(), this.edgeScrollUntil);
+  }
   private wantedFp = new Set<string>();
   private readonly listeners: (() => void)[] = [];
   /** Zähler für die Messung: Fensterwechsel (setData), Gestenenden, R-Wechsel. */
@@ -781,11 +794,12 @@ export class ChartController {
     this.rc.type = t;
     this.colorRefDirty = true;
     // Unberührte Startansicht: Bar-Abstand passend zum Typ (Bid×Ask braucht ≥ 80 px für Zahlen)
-    this.initialView = stillInitialView(this.initialView, this.logicalRange(), this.items.length);
+    this.initialView = this.stillInitial(this.logicalRange(), this.items.length);
     if (this.initialView && this.items.length > 0) {
       const ts = this.chart.timeScale();
       ts.applyOptions({ barSpacing: startBarSpacing(t, this.chart.paneSize(0).width || 1200) });
       ts.scrollToRealTime();
+      this.markEdgeScroll();
       requestAnimationFrame(() => {
         if (!this.destroyed) this.evaluate();
       });
@@ -1018,7 +1032,7 @@ export class ChartController {
     const symChanged = s !== this.sym;
     // vor dem Leeren der Serie: steht die Ansicht nicht mehr am rechten Rand, ist sie keine
     // Startansicht mehr (sonst spränge der Neuaufbau, z. B. nach einer /symbols-Auffrischung, dorthin)
-    this.initialView = stillInitialView(this.initialView, this.logicalRange(), this.items.length);
+    this.initialView = this.stillInitial(this.logicalRange(), this.items.length);
     this.sym = s;
     this.tf = tf;
     this.tfSec = tfSeconds(tf);
@@ -1148,7 +1162,7 @@ export class ChartController {
     const oldItems = this.items;
     // Startansicht nur, solange der letzte Bar sichtbar ist: eine Live-/Fenster-Auffrischung darf
     // eine Ansicht in der Historie nie an den rechten Rand verschieben
-    this.initialView = stillInitialView(this.initialView, lr, oldItems.length);
+    this.initialView = this.stillInitial(lr, oldItems.length);
     const items = this.bars.items(run[0], run[1]);
     // Live-Buckets (vorläufig) gleich mit setzen: DB-Anteil < committedTo + Live-Minuten ≥ committedTo
     this.overlayLive(items, run, true);
@@ -1189,6 +1203,7 @@ export class ChartController {
         barSpacing: startBarSpacing(this.rc.type, this.chart.paneSize(0).width || 1200),
       });
       ts.scrollToRealTime();
+      this.markEdgeScroll();
     } else {
       this.setRange(range);
     }
@@ -2244,9 +2259,18 @@ export function stillInitialView(
   initialView: boolean,
   lr: { from: number; to: number } | null,
   n: number,
+  now = 0,
+  edgeScrollUntil = 0,
 ): boolean {
-  return initialView && (lr === null || n === 0 || lr.to >= n - 1);
+  if (!initialView) return false;
+  // scrollToRealTime ist animiert: währenddessen liefert getVisibleLogicalRange alte bzw.
+  // Zwischenwerte (z. B. Symbolwechsel aus der Historie) – nicht als „verlassen" werten
+  if (now < edgeScrollUntil) return true;
+  return lr === null || n === 0 || (lr.from <= n - 1 && lr.to >= n - 1);
 }
+
+/** Dauer der scrollToRealTime-Animation (lightweight-charts ≈ 400 ms) plus Reserve. */
+export const EDGE_SCROLL_MS = 500;
 
 /** Nächstes R (logarithmisch) aus einer aufsteigenden Liste. */
 export function nearestR(rs: readonly number[], r: number): number {
