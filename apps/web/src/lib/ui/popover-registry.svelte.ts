@@ -13,3 +13,21 @@ export function blockChartClick(ms = 700): void {
 export function chartClickBlocked(): boolean {
   return performance.now() < blockUntil;
 }
+
+/**
+ * Echte Bedienelemente innerhalb der Chart-Fläche („aktuell »", ✕ der Bereichskarte, „Schwelle …
+ * laden", Eigenschaften einer Zeichnung): ein Klick darauf schließt ein offenes Menü UND wirkt.
+ */
+export const CHART_CONTROL =
+  'button, a[href], select, input, textarea, label, summary, [role="button"], [data-chart-control]';
+
+/**
+ * Trifft ein Druck die Zeichenfläche des Charts (nicht ein Bedienelement darin)? Nur dann verschluckt
+ * ein offenes Menü den Klick (er setzt sonst z. B. einen Anker beim Messen oder beginnt eine Zeichnung).
+ */
+export function isChartSurface(
+  t: { closest?: (sel: string) => unknown } | null | undefined,
+): boolean {
+  if (!t?.closest?.('.chart')) return false;
+  return !t.closest(CHART_CONTROL);
+}

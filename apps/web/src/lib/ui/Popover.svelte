@@ -9,7 +9,7 @@
 -->
 <script lang="ts">
   import { tick, untrack, type Snippet } from 'svelte';
-  import { blockChartClick, popovers } from './popover-registry.svelte.ts';
+  import { blockChartClick, isChartSurface, popovers } from './popover-registry.svelte.ts';
 
   interface Props {
     /** Inhalt des Knopfs */
@@ -169,8 +169,9 @@
     const onDown = (e: PointerEvent) => {
       const t = e.target as Element | null;
       if (t && (pane?.contains(t) || btn?.contains(t))) return;
-      // Klick außerhalb schließt; im Chart wird er verschluckt (setzt z. B. keinen Anker beim Messen)
-      if (t?.closest?.('.chart') && e.button === 0) {
+      // Klick außerhalb schließt; auf der Chart-Fläche wird er verschluckt (setzt z. B. keinen Anker
+      // beim Messen). Ein echter Knopf/Link/Auswahl im Chart (z. B. „aktuell »") wirkt dagegen.
+      if (isChartSurface(t) && e.button === 0) {
         // Touch: Ereignisse nicht anhalten (die Gestenerkennung des Charts käme sonst aus dem Tritt),
         // der Chart ignoriert den Tipp selbst; Maus: die übrigen Ereignisse dieses Klicks abfangen
         if (e.pointerType === 'mouse') {
