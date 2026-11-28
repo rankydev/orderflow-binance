@@ -130,6 +130,8 @@ export interface LiveInfo {
   price: string;
   vol: string;
   delta: string;
+  /** Zeit des letzten Live-Trades (Binance-Ereigniszeit, ms) oder null (nicht verbunden/kein Trade) */
+  lastTradeMs: number | null;
 }
 
 /** Live-Bucket nicht sichtbar: höchstens so oft (ms) einarbeiten. */
@@ -186,6 +188,8 @@ interface Anchor {
   initial?: boolean;
   /** Startansicht um eine Zeit (URL-Parameter at): Start-Bar-Abstand, Bildmitte = centerSec. */
   at?: boolean;
+  /** „Zum aktuellen Stand": Fenster am Datenende, Ansicht an den rechten Rand, Bar-Abstand bleibt. */
+  live?: boolean;
 }
 
 export class ChartController {
@@ -229,6 +233,8 @@ export class ChartController {
   private readonly gesture = new GestureTracker({
     onBegin: () => {
       this.initialView = false;
+      // eine Nutzergeste beendet ein noch offenes „zum aktuellen Stand"
+      if (this.anchor?.live) this.anchor = null;
     },
     onEnd: () => {
       this.counters.gestureEnds++;
@@ -1263,6 +1269,8 @@ export class ChartController {
       const spacing = startBarSpacing(this.rc.type, this.chart.paneSize(0).width || 1200);
       ts.applyOptions({ barSpacing: spacing });
       this.centerAt(this.anchor.centerSec, 0, spacing);
+    } else if (this.anchor?.live) {
+      ts.scrollToRealTime();
     } else if (this.initialView) {
       // Startansicht (Nutzerentscheid, statt §1.4 „~200 Bars"): lesbarer Footprint mit Zahlen, d. h.
       // Bar-Abstand über der L3-Schwelle des Typs, rechter Rand, Preisskala auf die sichtbaren Bars
@@ -1278,7 +1286,8 @@ export class ChartController {
     const hadAnchor = this.anchor !== null;
     // at-Anker bleibt bestehen, bis centerAt ihn angewendet hat (sonst zentriert ein weiterer
     // Fensterwechsel auf die Standardansicht der Bibliothek)
-    if (!this.anchor?.at) this.anchor = null;
+    // „zum aktuellen Stand": Anker bleibt, bis das Fenster das Datenende erreicht (Abschnitte laden noch)
+    if (!this.anchor?.at && !(this.anchor?.live && !this.windowHasEnd())) this.anchor = null;
     if (!this.firstCandles && items.length > 0) {
       this.firstCandles = true;
       requestAnimationFrame(() => performance.mark('of:first-candles'));
@@ -2268,7 +2277,62 @@ export class ChartController {
         delta = exactDecimal(last.b - last.s, this.sym.qtyDecimals);
       }
     }
-    return { state, label: LIVE_LABELS[state], title: title.join(' · '), price, vol, delta };
+    const lastTradeMs =
+      book?.ready && book.eventMs !== null && state !== 'disconnected' ? book.eventMs : null;
+    return {
+      state,
+      label: LIVE_LABELS[state],
+      title: title.join(' · '),
+      price,
+      vol,
+      delta,
+      lastTradeMs,
+    };
+  }
+
+  /** Ende der neuesten Live-Minute (ms, exklusiv) oder 0. */
+  liveEdge(): number {
+    return this.liveEdgeMs;
+  }
+
+  /** Ende des letzten Bars (ms, exklusiv), wenn das Fenster bis zum Datenende reicht, sonst 0. */
+  lastBarEndMs(): number {
+    const last = this.items[this.items.length - 1];
+    return last && this.windowHasEnd() ? (last.time + this.tfSec) * 1000 : 0;
+  }
+
+  /** Reicht das geladene Fenster bis zum letzten Abschnitt der Daten (Live-Rand)? */
+  private windowHasEnd(): boolean {
+    if (!this.sym || !this.win) return false;
+    return this.win[1] >= chunkIndexAt(this.dataRangeSec()[1] - 1, this.tfSec);
+  }
+
+  /** Ist der Live-Rand (letzter Bar) sichtbar? Solange die Serie lädt: ja (kein Knopf). */
+  liveEdgeVisible(): boolean {
+    if (!this.sym || this.suspended) return true;
+    return liveEdgeVisible(this.logicalRange(), this.items.length, this.windowHasEnd());
+  }
+
+  /**
+   * Zum aktuellen Stand (Knopf/Taste End): an den rechten Rand scrollen, Bar-Abstand bleibt. Liegt das
+   * Fenster in der Historie, zuerst das Fenster am Datenende aufbauen (Anker `live`). Die Startansicht
+   * (initialView) wird dabei nicht wieder eingeschaltet: spätere Auffrischungen verschieben eine danach
+   * wieder verlassene Ansicht nicht (stillInitialView, 8fc9978).
+   */
+  goLive(): void {
+    if (!this.sym || this.suspended || this.items.length === 0) return;
+    if (this.windowHasEnd()) {
+      this.chart.timeScale().scrollToRealTime();
+      this.evaluate();
+      return;
+    }
+    const lr = this.logicalRange();
+    this.anchor = {
+      centerSec: this.dataRangeSec()[1],
+      logicalWidth: lr ? lr.to - lr.from : 200,
+      live: true,
+    };
+    this.ensureWindow(true);
   }
 
   /** Bars von [fromMs, toMs) vollständig, unveränderlich und lückenlos im aktuellen Fenster? */
@@ -2323,6 +2387,19 @@ export const SYMBOLS_REFRESH_MS = 5 * 60_000;
  * Live-Neuladen) die Ansicht per scrollToRealTime an den rechten Rand. Ohne Bereich oder Bars
  * (Serie lädt noch) bleibt der Zustand.
  */
+/**
+ * Ist der Live-Rand sichtbar (Knopf „zum aktuellen Stand" ausblenden)? Gleiche Schwelle wie
+ * stillInitialView: der letzte Bar des Fensters ist sichtbar und das Fenster reicht bis zum Datenende.
+ * Ohne Bereich oder Bars (Serie lädt) gilt er als sichtbar.
+ */
+export function liveEdgeVisible(
+  lr: { from: number; to: number } | null,
+  n: number,
+  windowHasEnd: boolean,
+): boolean {
+  return lr === null || n === 0 || (windowHasEnd && lr.to >= n - 1);
+}
+
 export function stillInitialView(
   initialView: boolean,
   lr: { from: number; to: number } | null,
