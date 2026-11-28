@@ -22,6 +22,7 @@ import type {
   Time,
 } from 'lightweight-charts';
 import { exactDecimal, fmtQty, priceStepLabel } from '../format.ts';
+import { edgeLogical } from '../time-axis.ts';
 import { RequestQueue, type FetchFn, type Want } from '../request-queue.ts';
 import type { BarItem, SymbolInfo } from '../types.ts';
 import {
@@ -982,20 +983,9 @@ export class ProfileLayer implements IPanePrimitive<Time> {
    * Bars ≥ t; außerhalb des Fensters linear mit tf fortgesetzt.
    */
   xOfTime(tMs: number, items: readonly BarItem[], tfSec: number, bs: number): number | null {
-    const n = items.length;
-    if (n === 0) return null;
-    const t = tMs / 1000;
-    let lo = 0;
-    let hi = n;
-    while (lo < hi) {
-      const m = (lo + hi) >>> 1;
-      if (items[m]!.time < t) lo = m + 1;
-      else hi = m;
-    }
-    let logical: number;
-    if (lo >= n) logical = n - 1 + (t - items[n - 1]!.time) / tfSec;
-    else if (lo === 0) logical = (t - items[0]!.time) / tfSec;
-    else logical = lo;
+    // Abbildung im gemeinsamen Modul (lib/time-axis.ts, auch für Zeichnungen); Verhalten unverändert
+    const logical = edgeLogical(items, tMs / 1000, tfSec);
+    if (logical === null) return null;
     const x = this.host.chart.timeScale().logicalToCoordinate(logical as never);
     return x === null ? null : x - bs / 2;
   }
