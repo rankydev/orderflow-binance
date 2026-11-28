@@ -18,7 +18,7 @@ export interface KeyInput {
   targetTag: string;
   /** Ziel ist bearbeitbar (contenteditable) */
   editable: boolean;
-  /** Ziel liegt in einem offenen Menü (<details class="menu">) */
+  /** Ziel liegt in einem offenen Aufklappfeld (Popover mit data-popover) */
   inMenu: boolean;
   /**
    * Fokus im Chart oder auf body (nichts fokussiert). Sonst (z. B. ein Knopf der Werkzeugleiste ist

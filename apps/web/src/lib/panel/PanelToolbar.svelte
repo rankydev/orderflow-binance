@@ -1,0 +1,1092 @@
+<!--
+  Werkzeugleiste eines Panels (Etappe 2, UX-Review „Vorschlag neue Menüstruktur", P1-3, P2-2):
+  Zeile 1: Symbol · Live-Preis · Zeitrahmen · Ansicht [Chart | TPO] · rechts Zeitzone ▾, „?", „⋯".
+  Zeile 2 (Chart): DARSTELLUNG [Kerzen | Delta | Bid×Ask | Volumen | Δ+Vol] · Zeile ▾ · ⚙ Footprint-Marken ·
+  EBENEN [Imbalance ▾] [Profil ▾] [Big Trades ▾] [Stats ▾] · WERKZEUG ⟷ Bereich messen.
+  Zeile 2 (TPO): DARSTELLUNG [Buchstaben | Blöcke] [Split] · EBENEN [Volumen] · TPO ▾.
+  Beide Zeilen haben eine feste Höhe (kein Umbruch): die Chart-Höhe hängt nie vom Inhalt ab. Unter
+  ~1100 px Panelbreite klappt EBENEN in „Ebenen ▾", unter ~700 px auch DARSTELLUNG.
+  Platz für später (nicht angezeigt): Knopf „Split" (Etappe 6) im Slot `split-slot` rechts in Zeile 1.
+-->
+<script lang="ts">
+  import Popover from '../ui/Popover.svelte';
+  import Segmented from '../ui/Segmented.svelte';
+  import SplitButton from '../ui/SplitButton.svelte';
+  import Toggle from '../ui/Toggle.svelte';
+  import type { SegOption } from '../ui/types.ts';
+  import Legend from './Legend.svelte';
+  import type { PanelActions } from './actions.ts';
+  import type { PanelState } from '../panel-state.svelte.ts';
+  import type { AppState } from '../app-state.svelte.ts';
+  import type { ChartStyle } from '../footprint-options.ts';
+  import { rowLabel } from '../controller.ts';
+  import { exactDecimal } from '../format.ts';
+  import { STAT_ROWS, type StatRow } from '../stats-grid.ts';
+  import type { ProfileMode, ProfileScaleMode, ProfileView } from '../profile/model.ts';
+  import { TPO_BLOCK_MINUTES } from '../tpo/model.ts';
+  import { browserZoneName } from '../time-format.ts';
+  import type { ColorMode, ColorScope } from '../types.ts';
+  import {
+    fmtUsdtCompact,
+    groupThousands,
+    stepAfter,
+    stepsWith,
+    thresholdSteps,
+  } from '../bigtrades/model.ts';
+  import { APP_TITLE } from '../../app-info.ts';
+
+  interface Props {
+    ps: PanelState;
+    app: AppState;
+    act: PanelActions;
+    /** Breite des Panels (CSS-px) für das Einklappen */
+    width: number;
+    /** Kurzname der Anzeigezone, z. B. UTC+1 */
+    tzNow: string;
+  }
+  let { ps, app, act, width, tzNow }: Props = $props();
+
+  /** Unter dieser Panelbreite klappt EBENEN in ein Menü, unter COLLAPSE_STYLE auch DARSTELLUNG. */
+  const COLLAPSE_LAYERS = 1100;
+  const COLLAPSE_STYLE = 700;
+  // Sicherheitsnetz: läuft Zeile 2 trotzdem über (lange Beschriftungen, z. B. anderes Symbol), klappt
+  // EBENEN schon ab dieser gemessenen Breite ein – nie abgeschnittene Knöpfe
+  let overflowBelow = $state(0);
+  // nur bei geänderter Beschriftung neu messen (ps.ro wechselt 4×/s)
+  const rLabelNow = $derived(ps.ro?.rLabel ?? '');
+  let row2: HTMLDivElement;
+  const layersCollapsed = $derived(width < Math.max(COLLAPSE_LAYERS, overflowBelow));
+  $effect(() => {
+    void width;
+    void ps.view;
+    void ps.prof.range;
+    void ps.sym;
+    void rLabelNow;
+    void ps.rOptions;
+    if (layersCollapsed || !row2) return;
+    if (row2.scrollWidth > row2.clientWidth + 1) overflowBelow = width + 1;
+  });
+  const styleCollapsed = $derived(width < COLLAPSE_STYLE);
+
+  const fpo = $derived(ps.fpo);
+  const prof = $derived(ps.prof);
+  const candles = $derived(ps.style === 'candles');
+  const qd = $derived(ps.symInfo?.qtyDecimals ?? 3);
+  const label = (r: number) => (ps.symInfo ? rowLabel(r, ps.symInfo) : `${r} Ticks`);
+
+  // ---------------------------------------------------------------- Auswahlgruppen
+  const VIEW_OPTS: SegOption<'chart' | 'tpo'>[] = [
+    {
+      value: 'chart',
+      label: 'Chart',
+      title: 'Chart: Kerzen/Footprint mit Volumenprofil, Stats und Big Trades',
+      testid: 'view-chart',
+    },
+    {
+      value: 'tpo',
+      label: 'TPO',
+      title: 'TPO (Market Profile): eigene Ansicht, ein Profil je Tag',
+      testid: 'view-tpo',
+    },
+  ];
+  const tfOpts = $derived(
+    ps.timeframes.map((t) => ({ value: t, label: t, title: `Zeitrahmen ${t} (Bar-Dauer)` })),
+  );
+  const STYLE_OPTS: SegOption<ChartStyle>[] = [
+    {
+      value: 'candles',
+      label: 'Kerzen',
+      title:
+        'Nur OHLC-Kerzen in jeder Zoomstufe (Footprint aus, keine Kachel-Anfragen); Profil und Stats bleiben',
+      testid: 'style-candles',
+    },
+    {
+      value: 'delta',
+      label: 'Delta',
+      title: 'Footprint: Delta (Ask − Bid) je Preiszeile',
+      testid: 'style-delta',
+    },
+    {
+      value: 'bidask',
+      label: 'Bid×Ask',
+      title: 'Footprint: Bid links, Ask rechts je Preiszeile',
+      testid: 'style-bidask',
+    },
+    {
+      value: 'volume',
+      label: 'Volumen',
+      title: 'Footprint: Volumen (Bid + Ask) je Preiszeile',
+      testid: 'style-volume',
+    },
+    {
+      value: 'deltavol',
+      label: 'Δ+Vol',
+      title: 'Footprint: Delta links, Volumen rechts je Preiszeile',
+      testid: 'style-deltavol',
+    },
+  ];
+  const styleLabel = $derived(STYLE_OPTS.find((o) => o.value === ps.style)?.label ?? '');
+  const COLOR_OPTS: SegOption<ColorMode>[] = [
+    { value: 'gradient', label: 'Verlauf', title: 'Zellen nach Wert abgestuft gefärbt' },
+    { value: 'fixed', label: 'fest', title: 'Zellen in fester Farbe je Vorzeichen' },
+    { value: 'off', label: 'aus', title: 'Zellen ohne Färbung' },
+  ];
+  const SCOPE_OPTS: SegOption<ColorScope>[] = [
+    {
+      value: 'visible',
+      label: 'sichtbarer Bereich',
+      title: 'Bezug der Färbung: größter Wert im sichtbaren Bereich',
+    },
+    { value: 'bar', label: 'je Bar', title: 'Bezug der Färbung: größter Wert je Bar' },
+  ];
+  const SESSION_OPTS: SegOption<Exclude<ProfileMode, 'off'>>[] = [
+    { value: 'daily', label: 'Tage', title: 'Ein Volumenprofil je Sitzung (Tag)' },
+    {
+      value: 'range',
+      label: 'nur Bereich',
+      title: 'Nur das Bereichsprofil („Bereich messen")',
+    },
+    { value: 'both', label: 'Tage + Bereich', title: 'Tagesprofile und Bereichsprofil' },
+  ];
+  const PVIEW_OPTS: SegOption<ProfileView>[] = [
+    { value: 'total', label: 'Gesamt', title: 'Volumen je Preiszeile (Bid + Ask)' },
+    {
+      value: 'buysell',
+      label: 'Bid/Ask',
+      title: 'Bid (rot) links, Ask (grün) rechts je Preiszeile',
+    },
+    {
+      value: 'delta',
+      label: 'Delta',
+      title: 'Delta (Ask − Bid) je Preiszeile, grün/rot nach Vorzeichen',
+    },
+  ];
+  const SCALE_OPTS: SegOption<ProfileScaleMode>[] = [
+    { value: 'profile', label: 'je Profil', title: 'Längster Balken = größte Zeile des Tages' },
+    {
+      value: 'common',
+      label: 'gemeinsam',
+      title: 'Tagesprofile: gemeinsame Skala über die sichtbaren Tage',
+    },
+  ];
+  const TPO_LOD_OPTS: SegOption<'letters' | 'blocks'>[] = [
+    {
+      value: 'letters',
+      label: 'Buchstaben',
+      title: 'Buchstaben je Block, sobald Zeile und Spalte groß genug sind (sonst Blöcke)',
+      testid: 'tpo-letters',
+    },
+    {
+      value: 'blocks',
+      label: 'Blöcke',
+      title: 'Immer farbige Blöcke statt Buchstaben',
+      testid: 'tpo-blocks',
+    },
+  ];
+  const zoneOpts = $derived<SegOption<'local' | 'utc'>[]>([
+    {
+      value: 'local',
+      label: `Ortszeit (${tzNow})`,
+      title: `Zeiten in Ortszeit (${browserZoneName()})`,
+      testid: 'tz-local',
+    },
+    { value: 'utc', label: 'UTC', title: 'Zeiten in UTC', testid: 'tz-utc' },
+  ]);
+
+  // ---------------------------------------------------------------- Listen
+  const RATIOS = [150, 200, 250, 300, 400, 500];
+  const MINDIFF_BASE = [0, 0.1, 0.5, 1, 5, 10];
+  // H-8: Werte aus der URL, die nicht in der Liste stehen, als eigene Option zeigen
+  const withValue = (list: number[], v: number) =>
+    list.includes(v) ? list : [...list, v].sort((a, b) => a - b);
+  const ratioOptions = $derived(withValue(RATIOS, fpo.imb.ratio));
+  const minDiffOptions = $derived(
+    withValue(
+      MINDIFF_BASE.map((m) => Math.round(m * 10 ** qd)),
+      fpo.imb.minDiff,
+    ),
+  );
+  const stackOptions = $derived(withValue([2, 3, 4, 5, 6], fpo.imb.stack));
+  const VA_OPTS = [60, 68, 70, 80, 90];
+  // −11…+12: −12 und +12 ergäben dieselben Tagesgrenzen (12:00 UTC)
+  const OFFSETS = Array.from({ length: 24 }, (_, i) => i - 11);
+  function offsetLabel(o: number): string {
+    const utc = `${String((o + 24) % 24).padStart(2, '0')}:00 UTC`;
+    if (app.tz === 'utc') return utc;
+    const d = new Date();
+    const ms = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), (o + 24) % 24);
+    const local = new Date(ms).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
+    return `${utc} (${local} Ortszeit)`;
+  }
+  const btSteps = $derived(
+    ps.btFloor === null
+      ? []
+      : stepsWith(thresholdSteps(ps.btFloor, ps.btMaxMin), ps.btMin ?? ps.btFloor),
+  );
+  const btUnavailable = $derived(ps.symInfo !== null && !ps.symInfo.bigTrades);
+
+  // Stats-Zeilen: Grundzeilen sichtbar, der Rest unter „Erweitert" (eingeklappt); verständliche Namen,
+  // der API-Spaltenname nur im Tooltip (P2-2)
+  const BASIC_ROWS: readonly StatRow[] = ['vol', 'buy', 'sell', 'delta', 'deltaPct', 'cvd'];
+  const ROW_NAMES: Partial<Record<StatRow, string>> = {
+    vol: 'Volumen (Bid + Ask)',
+    buy: 'Ask – Käufe',
+    sell: 'Bid – Verkäufe',
+    delta: 'Delta (Ask − Bid)',
+    deltaPct: 'Delta in %',
+    cvd: 'CVD seit Sitzungsbeginn',
+    aggN: 'Anzahl Agg-Trades',
+    aggDelta: 'Agg-Trades Käufer − Verkäufer',
+    volSec: 'Volumen je Sekunde',
+    hiRatio: 'Ratio am Hoch',
+    loRatio: 'Ratio am Tief',
+    trades: 'Anzahl Trades',
+    maxDelta: 'Höchstes Delta im Bar',
+    minDelta: 'Tiefstes Delta im Bar',
+    cotHigh: 'Delta seit dem Tief (COT High)',
+    cotLow: 'Delta seit dem Hoch (COT Low)',
+  };
+  const basicRows = STAT_ROWS.filter((r) => BASIC_ROWS.includes(r.id));
+  const advRows = STAT_ROWS.filter((r) => !BASIC_ROWS.includes(r.id));
+  const advOn = $derived(advRows.filter((r) => fpo.statsRows.includes(r.id)).length);
+  const statRowTitle = (r: (typeof STAT_ROWS)[number]) =>
+    `${r.title}${r.column ? ` · API-Spalte ${r.column}` : ''}`;
+
+  const KEYS: [string, string][] = [
+    ['← / →', 'Chart verschieben (mit Umschalt: weiter)'],
+    ['+ / − bzw. ↑ / ↓', 'zoomen'],
+    ['Pos1', 'zum Datenanfang'],
+    ['Ende', 'zum aktuellen Stand'],
+    ['Esc', 'Menü schließen, Bereich messen abbrechen'],
+    ['Tab / Pfeile', 'Menüs bedienen (Enter/Leertaste öffnen)'],
+  ];
+  let copied = $state<'' | 'ok' | 'fail'>('');
+  async function copy(): Promise<void> {
+    copied = (await act.copyLink()) ? 'ok' : 'fail';
+    setTimeout(() => (copied = ''), 2000);
+  }
+</script>
+
+<div class="tb-row row1" data-testid="toolbar-row1">
+  {#if ps.symbols.length > 1}
+    <select
+      class="sym-select"
+      aria-label="Symbol"
+      data-testid="sym-select"
+      title="Symbol (Binance USDT-M Futures)"
+      value={ps.sym}
+      onchange={(e) => act.chooseSym(e.currentTarget.value)}
+    >
+      {#each ps.symbols as s (s)}<option value={s}>{s}</option>{/each}
+    </select>
+  {:else}
+    <span class="sym" title="Symbol (Binance USDT-M Futures)">{ps.sym}</span>
+  {/if}
+  <!-- P3-8: Symbol mit Live-Preis; Platz fest reserviert (auch in der TPO-Ansicht), damit nichts springt -->
+  <span
+    class="hdr-price live-{ps.live?.state ?? 'none'}"
+    class:hidden={ps.view !== 'chart'}
+    data-testid="hdr-price"
+    title={ps.live?.title ?? 'Live-Preis (noch nicht verbunden)'}
+  >
+    {ps.live?.price || '–'} <span class="dot">●</span>
+  </span>
+  {#if ps.view === 'chart'}
+    {#if styleCollapsed}
+      <!-- schmal: Zeitrahmen als Auswahlliste, damit Zeile 1 nie abgeschnitten wird -->
+      <select
+        class="tf-select"
+        aria-label="Zeitrahmen"
+        data-testid="tf-select"
+        title="Zeitrahmen (Bar-Dauer)"
+        value={ps.tf}
+        onchange={(e) => act.chooseTf(e.currentTarget.value)}
+      >
+        {#each ps.timeframes as t (t)}<option value={t}>{t}</option>{/each}
+      </select>
+    {:else}
+      <div class="tf-wrap">
+        <Segmented
+          options={tfOpts}
+          value={ps.tf}
+          label="Zeitrahmen"
+          testid="tf-group"
+          onchange={(v) => act.chooseTf(v)}
+        />
+      </div>
+    {/if}
+  {/if}
+  <Segmented
+    options={VIEW_OPTS}
+    value={ps.view}
+    label="Ansicht"
+    testid="view-group"
+    onchange={(v) => act.setView(v)}
+  />
+  <span class="spacer"></span>
+  <!-- Platz für „Split" (Etappe 6): <span class="split-slot"></span> – bewusst noch nicht angezeigt -->
+  <Popover
+    label="Zeitzone"
+    title={app.tz === 'local'
+      ? `Zeiten in Ortszeit (${browserZoneName()}, ${tzNow}). Der Sitzungsbeginn (Profil ▾) ist in UTC festgelegt und wird in der Anzeigezone gezeigt.`
+      : `Zeiten in UTC (Ortszeit: ${browserZoneName()})`}
+    testid="tz-toggle"
+    align="end"
+  >
+    {#snippet trigger()}🕐 {app.tz === 'local' ? tzNow : 'UTC'} ▾{/snippet}
+    <span class="sec">Zeitanzeige</span>
+    <Segmented
+      options={zoneOpts}
+      value={app.tz}
+      label="Zeitanzeige"
+      onchange={(v) => act.setZone(v)}
+    />
+    <span class="hint-small">
+      Nur die Anzeige; Daten, Tagesgrenzen und URL bleiben in UTC. Der Sitzungsbeginn ist in UTC
+      festgelegt (Profil ▾).
+    </span>
+  </Popover>
+  <Popover
+    label="Legende"
+    title="Legende der aktuellen Ansicht"
+    testid="legend-toggle"
+    triggerClass="icon"
+    pressed={app.legendPinned}
+    align="end"
+  >
+    {#snippet trigger()}?{/snippet}
+    <span class="sec">Legende · {ps.view === 'tpo' ? 'TPO' : 'Chart'}</span>
+    <div class="legend-pop" data-testid="legend-pop"><Legend {ps} /></div>
+    <Toggle
+      on={app.legendPinned}
+      label="In der Fußzeile anheften"
+      title="Legende dauerhaft unter dem Chart zeigen (je Gerät gemerkt)"
+      testid="legend-pin"
+      onclick={() => act.toggleLegendPin()}
+    />
+  </Popover>
+  <Popover
+    label="Weitere Funktionen"
+    title="Weitere Funktionen"
+    testid="more-menu"
+    triggerClass="icon"
+    align="end"
+  >
+    {#snippet trigger()}⋯{/snippet}
+    <span class="sec">{APP_TITLE}</span>
+    <Toggle
+      on={app.tipOn}
+      label="Tooltip am Zeiger"
+      title="Werte unter dem Zeiger zusätzlich als schwebenden Tooltip am Zeiger zeigen (je Gerät gemerkt)"
+      testid="tip-toggle"
+      onclick={() => act.toggleTip()}
+    />
+    <Toggle
+      on={app.diagOpen}
+      label="Diagnose"
+      title="Technische Details (Zeilengröße, Detailstufe, Anfragen) in der Fußzeile"
+      testid="diag-toggle"
+      onclick={() => act.toggleDiag()}
+    />
+    <button
+      data-testid="copy-link"
+      title="Link mit allen Einstellungen in die Zwischenablage kopieren"
+      onclick={copy}
+    >
+      {copied === 'ok'
+        ? '✓ Link kopiert'
+        : copied === 'fail'
+          ? 'Kopieren nicht möglich'
+          : 'Link kopieren'}
+    </button>
+    <span class="sec">Tastenkürzel (Fokus im Chart)</span>
+    <dl class="keys" data-testid="keys">
+      {#each KEYS as [k, d] (k)}<dt>{k}</dt>
+        <dd>{d}</dd>{/each}
+    </dl>
+  </Popover>
+</div>
+
+<div class="tb-row row2" data-testid="toolbar-row2" bind:this={row2}>
+  {#if ps.view === 'chart'}
+    <span class="glabel">Darstellung</span>
+    {#if styleCollapsed}
+      <Popover
+        label="Darstellung"
+        title="Darstellung: Kerzen oder Footprint-Typ, Zeilengröße, Footprint-Marken"
+        testid="style-menu"
+      >
+        {#snippet trigger()}{styleLabel} ▾{/snippet}
+        <span class="sec">Darstellung</span>
+        {@render styleSeg()}
+        {@render rowSelect()}
+        <span class="sec">Footprint-Marken</span>
+        {@render marks()}
+      </Popover>
+    {:else}
+      {@render styleSeg()}
+      {@render rowSelect()}
+      <Popover
+        label="Footprint-Marken"
+        title={candles
+          ? 'Footprint-Marken (bei Kerzen ohne Wirkung)'
+          : 'Footprint-Marken: Balken, POC, Δ-POC, Bar-VA, Färbung'}
+        testid="marks-menu"
+        triggerClass="icon"
+        disabled={candles}
+      >
+        {#snippet trigger()}⚙{/snippet}
+        <span class="sec">Footprint-Marken</span>
+        {@render marks()}
+      </Popover>
+    {/if}
+    <span class="glabel">Ebenen</span>
+    {#if layersCollapsed}
+      <Popover
+        label="Ebenen"
+        title="Ebenen: Imbalance, Profil, Big Trades, Stats"
+        testid="layers-menu"
+      >
+        {#snippet trigger()}Ebenen ({[fpo.imbalance, ps.profileOn, ps.btOn, fpo.stats].filter(
+            Boolean,
+          ).length}) ▾{/snippet}
+        <span class="sec">Ebenen</span>
+        {@render layers(true)}
+      </Popover>
+    {:else}
+      {@render layers(false)}
+    {/if}
+    <span class="glabel">Werkzeug</span>
+    <button
+      class="tool"
+      class:active={ps.tool === 'range'}
+      aria-pressed={ps.tool === 'range'}
+      data-testid="tool-range"
+      disabled={!ps.ready}
+      title={`Bereich messen: zwei Klicks in den Chart, Anfang und Ende (Bar-genau); Esc bricht ab. ${
+        prof.mode === 'off'
+          ? 'Das Profil zeigt danach nur den Bereich.'
+          : prof.mode === 'daily'
+            ? 'Das Profil zeigt danach Tage + Bereich.'
+            : ''
+      }`}
+      onclick={() => act.toggleRange()}
+    >
+      ⟷ Bereich messen
+    </button>
+    {#if prof.range}
+      <button
+        class="icon"
+        data-testid="range-clear"
+        title="Bereichsprofil entfernen"
+        aria-label="Bereichsprofil entfernen"
+        onclick={() => act.clearRange()}
+      >
+        ✕
+      </button>
+    {/if}
+  {:else}
+    <span class="glabel">Darstellung</span>
+    <Segmented
+      options={TPO_LOD_OPTS}
+      value={ps.tpo.blocks ? 'blocks' : 'letters'}
+      label="TPO-Darstellung"
+      onchange={(v) => act.setTpo({ blocks: v === 'blocks' })}
+    />
+    <Toggle
+      on={ps.tpo.split}
+      label="Split"
+      title="Split: jeder Buchstabe in seiner eigenen Spalte (Spalte = Block)"
+      testid="tpo-split"
+      onclick={() => act.setTpo({ split: !ps.tpo.split })}
+    />
+    <span class="glabel">Ebenen</span>
+    <Toggle
+      on={ps.tpo.volume}
+      label="Volumen"
+      title="Volumenprofil rechts neben jedem TPO-Profil"
+      testid="tpo-volume"
+      onclick={() => act.setTpo({ volume: !ps.tpo.volume })}
+    />
+    <Popover
+      label="TPO-Einstellungen"
+      title="TPO: Blockgröße, Initial Balance, Zeilengröße"
+      testid="tpo-menu"
+    >
+      {#snippet trigger()}TPO ▾{/snippet}
+      <span class="sec">TPO</span>
+      <label class="fld">
+        Block
+        <select
+          aria-label="TPO-Blockgröße"
+          title="Dauer eines TPO-Blocks (ein Buchstabe)"
+          value={String(ps.tpo.blockMin)}
+          onchange={(e) => act.setTpo({ blockMin: Number(e.currentTarget.value) })}
+        >
+          {#each TPO_BLOCK_MINUTES as m (m)}<option value={String(m)}>
+              {m < 60 ? `${m} min` : `${m / 60} h`}
+            </option>{/each}
+        </select>
+      </label>
+      <label class="fld">
+        Initial Balance
+        <select
+          aria-label="Initial Balance (Minuten)"
+          title="Dauer der Initial Balance ab Sitzungsbeginn"
+          value={String(ps.tpo.ibMin)}
+          onchange={(e) => act.setTpo({ ibMin: Number(e.currentTarget.value) })}
+        >
+          {#each [30, 60, 90, 120] as m (m)}<option value={String(m)}>{m} min</option>{/each}
+        </select>
+      </label>
+      <label class="fld">
+        Zeilengröße
+        <select
+          aria-label="TPO-Zeilengröße"
+          title="Preiszeile der TPO-Profile"
+          value={ps.tpo.R === null ? 'auto' : String(ps.tpo.R)}
+          onchange={(e) =>
+            act.setTpo({
+              R: e.currentTarget.value === 'auto' ? null : Number(e.currentTarget.value),
+            })}
+        >
+          <option value="auto">Auto{ps.tro && ps.tro.rAuto ? ` (${ps.tro.rLabel})` : ''}</option>
+          {#each ps.profLadder as r (r)}<option value={String(r)}>{label(r)}</option>{/each}
+        </select>
+      </label>
+      <span class="hint-small">
+        Sitzungsbeginn und Value-Area-Anteil wie beim Volumenprofil (Profil ▾ in der Chart-Ansicht).
+        Blöcke ohne Bars fehlen (Löcher); ein nur teilweise gefüllter Block (z. B. Loch 2026-10-27
+        00:02–00:30) ist aus den Quell-Bars nicht erkennbar und zählt mit den vorhandenen Trades.
+      </span>
+    </Popover>
+  {/if}
+</div>
+
+{#snippet styleSeg()}
+  <!-- Eine Auswahl (P1-4): genau eine Darstellung aktiv; Kerzen = Footprint aus, Typ bleibt gemerkt -->
+  <Segmented
+    options={STYLE_OPTS}
+    value={ps.style}
+    label="Darstellung"
+    testid="style-group"
+    onchange={(v) => act.chooseStyle(v)}
+  />
+{/snippet}
+
+{#snippet rowSelect()}
+  <label
+    class="inl"
+    title={candles
+      ? 'Zeilengröße des Footprints (bei Kerzen ohne Wirkung)'
+      : 'Zeilengröße des Footprints'}
+  >
+    <span class="inl-l">Zeile</span>
+    <select
+      aria-label="Zeilengröße"
+      data-testid="row-select"
+      disabled={candles}
+      value={ps.rMode}
+      onchange={(e) => act.chooseR(e.currentTarget.value)}
+    >
+      <option value="auto">auto{ps.ro && ps.ro.rAuto ? ` (${ps.ro.rLabel})` : ''}</option>
+      {#each ps.rOptions as r (r)}<option value={String(r)}>{label(r)}</option>{/each}
+    </select>
+  </label>
+{/snippet}
+
+{#snippet marks()}
+  <div class="col" class:dim={candles}>
+    <Toggle
+      on={fpo.mode === 'profile'}
+      label="Balken statt Box"
+      title="Profil im Footprint: Balken je Zeile (Länge ∝ Wert / Maximum im Bar) statt gefärbter Box"
+      testid="mark-bars"
+      disabled={candles}
+      onclick={() => act.setFp({ mode: fpo.mode === 'profile' ? 'box' : 'profile' })}
+    />
+    <Toggle
+      on={fpo.poc}
+      label="POC je Bar"
+      title="POC je Bar (gelber Rahmen)"
+      testid="mark-poc"
+      disabled={candles}
+      onclick={() => act.setFp({ poc: !fpo.poc })}
+    />
+    <Toggle
+      on={fpo.deltaPoc}
+      label="Δ-POC"
+      title="Delta-POC je Bar: Zeile mit größtem |Delta|, Rahmen türkis (+) bzw. orange (−)"
+      testid="mark-dpoc"
+      disabled={candles}
+      onclick={() => act.setFp({ deltaPoc: !fpo.deltaPoc })}
+    />
+    <Toggle
+      on={fpo.barVa}
+      label="Bar-VA"
+      title="Value Area je Bar (VA-% wie beim Profil) als schmaler Balken links der Spalte (ab 12 px Bar-Abstand)"
+      testid="mark-bva"
+      disabled={candles}
+      onclick={() => act.setFp({ barVa: !fpo.barVa })}
+    />
+    <span class="sub">Färbung</span>
+    <Segmented
+      options={COLOR_OPTS}
+      value={ps.colorMode}
+      label="Färbung"
+      disabled={candles}
+      onchange={(v) => act.setColorMode(v)}
+    />
+    <span class="sub">Bezug</span>
+    <Segmented
+      options={SCOPE_OPTS}
+      value={ps.colorScope}
+      label="Bezug der Färbung"
+      disabled={candles}
+      onchange={(v) => act.setColorScope(v)}
+    />
+  </div>
+{/snippet}
+
+{#snippet layers(inline: boolean)}
+  <SplitButton
+    label="Imbalance"
+    on={fpo.imbalance}
+    {inline}
+    testid="layer-imb"
+    title="Imbalances (Markierung am Zellrand) und Stacked Imbalances (Zone, nach rechts projiziert)"
+    settingsTitle="Imbalance: Faktor, Mindestdifferenz, Stacked, Optionen"
+    ontoggle={() => act.setFp({ imbalance: !fpo.imbalance })}
+  >
+    <span class="sec">Imbalance</span>
+    <label class="fld">
+      Faktor
+      <select
+        aria-label="Imbalance-Faktor"
+        title="Imbalance ab diesem Verhältnis Ask : Bid (diagonal)"
+        value={String(fpo.imb.ratio)}
+        onchange={(e) => act.setImb({ ratio: Number(e.currentTarget.value) })}
+      >
+        {#each ratioOptions as r (r)}<option value={String(r)}>{r} %</option>{/each}
+      </select>
+    </label>
+    <label class="fld">
+      Mindestdifferenz
+      <select
+        aria-label="Imbalance-Mindestdifferenz"
+        title="Mindestdifferenz Ask − Bid für eine Imbalance"
+        value={String(fpo.imb.minDiff)}
+        onchange={(e) => act.setImb({ minDiff: Number(e.currentTarget.value) })}
+      >
+        {#each minDiffOptions as m (m)}<option value={String(m)}>
+            {exactDecimal(m, qd)}
+            {ps.base}
+          </option>{/each}
+      </select>
+    </label>
+    <label class="fld">
+      Stacked ab
+      <select
+        aria-label="Stacked-Länge"
+        title="Stacked Imbalance ab so vielen aufeinanderfolgenden Zeilen"
+        value={String(fpo.imb.stack)}
+        onchange={(e) => act.setImb({ stack: Number(e.currentTarget.value) })}
+      >
+        {#each stackOptions as n (n)}<option value={String(n)}>{n} Zeilen</option>{/each}
+      </select>
+    </label>
+    <label
+      class="chk"
+      title="Auch eine Gegenseite ohne Volumen (0) zählt als Imbalance, wenn die Mindestdifferenz erreicht ist"
+    >
+      <input
+        type="checkbox"
+        checked={fpo.imb.includeZero}
+        onchange={(e) => act.setImb({ includeZero: e.currentTarget.checked })}
+      /> Gegenseite 0 zählt
+    </label>
+    <label
+      class="chk"
+      title="Ask und Bid derselben Preiszeile vergleichen statt diagonal (Ask gegen Bid eine Zeile tiefer)"
+    >
+      <input
+        type="checkbox"
+        checked={fpo.imb.horizontal}
+        onchange={(e) => act.setImb({ horizontal: e.currentTarget.checked })}
+      /> horizontal statt diagonal
+    </label>
+  </SplitButton>
+  <SplitButton
+    label="Profil"
+    on={ps.profileOn}
+    {inline}
+    testid="layer-profile"
+    title={ps.profileOn
+      ? 'Volumenprofil ausschalten'
+      : 'Volumenprofil einschalten (zuletzt gewählte Sitzungen)'}
+    settingsTitle="Volumenprofil: Sitzungen, Anzeige, Value Area, Skala, Zeilenhöhe, Sitzungsbeginn"
+    ontoggle={() => act.toggleProfile()}
+  >
+    <span class="sec">Volumenprofil</span>
+    <span class="sub">Sitzungen</span>
+    <Segmented
+      options={SESSION_OPTS}
+      value={prof.mode === 'off' ? null : prof.mode}
+      label="Profil: Sitzungen"
+      testid="profile-mode"
+      onchange={(v) => act.setProf({ mode: v })}
+    />
+    <span class="sub">Anzeige</span>
+    <Segmented
+      options={PVIEW_OPTS}
+      value={prof.view}
+      label="Profil: Anzeige"
+      testid="profile-view"
+      onchange={(v) => act.setProf({ view: v })}
+    />
+    <!-- Value Area: Schalter und Anteil in einer Zeile (P2-3) -->
+    <div class="row">
+      <Toggle
+        on={prof.showVa}
+        label="Value Area"
+        title="Value Area anzeigen (Fläche + VAH/VAL)"
+        testid="profile-va"
+        onclick={() => act.setProf({ showVa: !prof.showVa })}
+      />
+      <select
+        aria-label="Value-Area-Anteil"
+        title="Anteil des Volumens in der Value Area (gilt auch für TPO und Bar-VA)"
+        value={String(prof.va)}
+        onchange={(e) => act.setProf({ va: Number(e.currentTarget.value) })}
+      >
+        {#each VA_OPTS.includes(prof.va) ? VA_OPTS : [...VA_OPTS, prof.va].sort((a, b) => a - b) as v (v)}<option
+            value={String(v)}
+          >
+            {v} %
+          </option>{/each}
+      </select>
+    </div>
+    <Toggle
+      on={prof.extend}
+      label="POC/VAH/VAL verlängern (naked)"
+      title="POC/VAH/VAL nach rechts verlängern, bis der Preis sie erreicht (naked)"
+      testid="profile-extend"
+      onclick={() => act.setProf({ extend: !prof.extend })}
+    />
+    <span class="sub">Skala</span>
+    <Segmented
+      options={SCALE_OPTS}
+      value={prof.scale}
+      label="Profil: Skala"
+      onchange={(v) => act.setProf({ scale: v })}
+    />
+    <label class="fld">
+      Zeilenhöhe
+      <select
+        aria-label="Profil-Zeilengröße"
+        title="Preiszeile des Volumenprofils"
+        value={prof.R === null ? 'auto' : String(prof.R)}
+        onchange={(e) =>
+          act.setProf({
+            R: e.currentTarget.value === 'auto' ? null : Number(e.currentTarget.value),
+          })}
+      >
+        <option value="auto">
+          auto{ps.pro && ps.pro.rAuto && ps.pro.rLabel ? ` (${ps.pro.rLabel})` : ''}
+        </option>
+        {#each ps.profLadder as r (r)}<option value={String(r)}>{label(r)}</option>{/each}
+      </select>
+    </label>
+    <label class="fld">
+      Sitzungsbeginn
+      <select
+        aria-label="Tagesbeginn (UTC-Offset in Stunden)"
+        title="Sitzungsbeginn (gilt für Profil, TPO, Bar-VA und Stats-CVD)"
+        value={String(prof.offsetH)}
+        onchange={(e) => act.setProf({ offsetH: Number(e.currentTarget.value) })}
+      >
+        {#each OFFSETS as o (o)}<option value={String(o)}>{offsetLabel(o)}</option>{/each}
+      </select>
+    </label>
+    <span class="hint-small">
+      Sitzungsbeginn und VA % gelten auch für TPO, Bar-VA und Stats-CVD
+    </span>
+    {#if prof.range}
+      <button title="Bereichsprofil entfernen" onclick={() => act.clearRange()}>
+        ✕ Bereich entfernen
+      </button>
+    {/if}
+  </SplitButton>
+  <SplitButton
+    label="Big Trades"
+    on={ps.btOn}
+    {inline}
+    testid="bt-toggle"
+    disabled={!ps.btOn && btUnavailable}
+    title={btUnavailable
+      ? `Big Trades für ${ps.sym} nicht verfügbar (keine Untergrenze)`
+      : 'Big Trades: einzelne große Orders (Notional ≥ Schwelle) als Kreise an Bar-Zeit und VWAP; Größe wächst mit dem Notional, Rand ab 2,5× / 10× der Schwelle'}
+    settingsTitle="Big Trades: Schwelle"
+    ontoggle={() => act.toggleBt()}
+    align="end"
+  >
+    <span class="sec">Big Trades</span>
+    {#if ps.btFloor !== null && ps.btMin !== null}
+      <span class="sub">Schwelle (Notional der Order)</span>
+      <div class="row">
+        <button
+          title="Schwelle eine Stufe niedriger"
+          aria-label="Schwelle niedriger"
+          data-testid="bt-down"
+          disabled={ps.btMin <= ps.btFloor}
+          onclick={() => act.setBtMin(stepAfter(btSteps, ps.btMin!, -1))}
+        >
+          −
+        </button>
+        <select
+          aria-label="Big-Trades-Schwelle"
+          data-testid="bt-min"
+          title={`Schwelle in USDT (Notional der Order); nie unter der gespeicherten Untergrenze ${groupThousands(String(ps.btFloor))} USDT`}
+          value={String(ps.btMin)}
+          onchange={(e) => act.setBtMin(Number(e.currentTarget.value))}
+        >
+          {#each btSteps as v (v)}<option value={String(v)}>≥ {fmtUsdtCompact(v)}</option>{/each}
+        </select>
+        <button
+          title="Schwelle eine Stufe höher"
+          aria-label="Schwelle höher"
+          data-testid="bt-up"
+          disabled={ps.btMin >= btSteps[btSteps.length - 1]!}
+          onclick={() => act.setBtMin(stepAfter(btSteps, ps.btMin!, 1))}
+        >
+          +
+        </button>
+      </div>
+      <span class="hint-small" data-testid="bt-floor">
+        Untergrenze {groupThousands(String(ps.btFloor))} USDT (darunter speichert der Server keine Big
+        Trades); die Schwelle wird je Symbol gemerkt.
+      </span>
+    {:else if btUnavailable}
+      <span class="hint-small">Big Trades für {ps.sym} nicht verfügbar.</span>
+    {:else}
+      <span class="hint-small">Schwelle wird geladen …</span>
+    {/if}
+  </SplitButton>
+  <SplitButton
+    label="Stats"
+    on={fpo.stats}
+    {inline}
+    testid="layer-stats"
+    title="Stats-Grid unter dem Chart (an den Bars ausgerichtet); Höhe am Trenner ziehen (je Gerät gemerkt)"
+    settingsTitle="Stats: Zeilen"
+    ontoggle={() => act.setFp({ stats: !fpo.stats })}
+    align="end"
+  >
+    <span class="sec">Stats-Zeilen</span>
+    <div class="stat-rows">
+      {#each basicRows as r (r.id)}
+        <label class="chk" title={statRowTitle(r)}>
+          <input
+            type="checkbox"
+            checked={fpo.statsRows.includes(r.id)}
+            onchange={() => act.toggleStatRow(r.id)}
+          />
+          {ROW_NAMES[r.id] ?? r.label}
+        </label>
+      {/each}
+    </div>
+    <details class="adv" data-testid="stats-advanced">
+      <summary title="Weitere Zeilen, teils aus Zusatzspalten der API">
+        Erweitert{advOn > 0 ? ` (${advOn} an)` : ''}
+      </summary>
+      <div class="stat-rows">
+        {#each advRows as r (r.id)}
+          <label class="chk" title={statRowTitle(r)}>
+            <input
+              type="checkbox"
+              checked={fpo.statsRows.includes(r.id)}
+              onchange={() => act.toggleStatRow(r.id)}
+            />
+            {ROW_NAMES[r.id] ?? r.label}
+          </label>
+        {/each}
+      </div>
+    </details>
+    <span class="hint-small">Mindestens eine Zeile bleibt an.</span>
+  </SplitButton>
+{/snippet}
+
+<style>
+  /* feste Zeilenhöhe, kein Umbruch: die Chart-Höhe hängt nie vom Inhalt der Leiste ab */
+  .tb-row {
+    box-sizing: border-box;
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 6px;
+    height: 36px;
+    min-width: 0;
+    padding: 0 8px;
+    overflow: hidden;
+  }
+  .row1 {
+    border-bottom: 1px solid #1a1f27;
+  }
+  .row2 {
+    border-bottom: 1px solid #222934;
+  }
+  .spacer {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+  .tf-select {
+    flex: none;
+  }
+  .tf-wrap {
+    min-width: 0;
+    flex: 0 1 auto;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .glabel {
+    flex: none;
+    margin-left: 2px;
+    margin-right: -2px;
+    color: #8b949e;
+    font-size: 10px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+  .glabel:first-child {
+    margin-left: 0;
+  }
+  .sym {
+    font-weight: 600;
+  }
+  .sym-select {
+    flex: none;
+    max-width: 9.5em;
+    font-weight: 600;
+  }
+  .hdr-price {
+    flex: none;
+    display: inline-block;
+    box-sizing: border-box;
+    width: 12ch;
+    overflow: hidden;
+    white-space: nowrap;
+    text-align: right;
+    font:
+      600 13px/1.4 ui-monospace,
+      Menlo,
+      monospace;
+  }
+  .hdr-price.hidden {
+    visibility: hidden;
+  }
+  .hdr-price .dot {
+    font-size: 10px;
+    color: #6e7681;
+  }
+  .hdr-price.live-live .dot {
+    color: #3fb950;
+  }
+  .hdr-price.live-delayed .dot {
+    color: #d29922;
+  }
+  .hdr-price.live-disconnected .dot {
+    color: #f85149;
+  }
+  .tb-row :global(.icon) {
+    min-width: 26px;
+    padding: 0 6px;
+  }
+  .inl {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: 4px;
+  }
+  .inl-l {
+    color: #8b949e;
+    font-size: 12px;
+  }
+  .tool.active {
+    cursor: crosshair;
+  }
+  /* Inhalte der Aufklappfelder */
+  .sec {
+    color: #8b949e;
+    font-size: 10px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+  .sub {
+    margin-bottom: -4px;
+    color: #8b949e;
+    font-size: 11px;
+  }
+  .fld {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .chk {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    cursor: pointer;
+  }
+  .row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  .col {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    align-items: flex-start;
+  }
+  .col.dim {
+    opacity: 0.6;
+  }
+  .stat-rows {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px 14px;
+  }
+  .adv summary {
+    cursor: pointer;
+    color: #b3bac4;
+  }
+  .adv .stat-rows {
+    margin-top: 6px;
+  }
+  .hint-small {
+    max-width: 360px;
+    color: #8b949e;
+    font-size: 11px;
+  }
+  .legend-pop {
+    max-width: 460px;
+    color: #b3bac4;
+    font-size: 12px;
+  }
+  .keys {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 2px 12px;
+    margin: 0;
+    font-size: 12px;
+  }
+  .keys dt {
+    color: #e6edf3;
+    font-family: ui-monospace, Menlo, monospace;
+  }
+  .keys dd {
+    margin: 0;
+    color: #8b949e;
+  }
+</style>

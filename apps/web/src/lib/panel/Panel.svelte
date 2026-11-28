@@ -1,0 +1,1103 @@
+<!--
+  Ein Chart-Panel (Etappe 2): Werkzeugleiste, Chart bzw. TPO, Overlays (Ladehinweis, „aktuell »",
+  Big-Trades-Legende, Bereichskarte, schwebender Tooltip), Hover-Zeile und Fußzeile. Zustand in
+  PanelState (ps), App-weites in AppState (app). Tastatur, Tooltip und Hover beziehen sich auf dieses
+  Panel; die Chart-Tastatur wirkt nur im aktiven Panel (active).
+
+  Layout als CSS-Grid mit vorbereiteten, noch leeren Bereichen: linke Werkzeugspalte für
+  Zeichenwerkzeuge (Etappe 3, Spalte `tools`, heute 0 px breit) – ohne Umbau ergänzbar.
+-->
+<script lang="ts">
+  import { onDestroy, onMount } from 'svelte';
+  import { CHARTS_ATTRIBUTION, CHARTS_URL } from '../../app-info.ts';
+  import { ChartController } from '../controller.ts';
+  import { chartKeyAction } from '../chart-keys.ts';
+  import type { ChartStyle, FootprintOptions } from '../footprint-options.ts';
+  import { dataStand, fmtDataStand, placeTip, type DataStand } from '../ui-state.ts';
+  import { ApiClient } from '../api.ts';
+  import { zoneLabel, zoneOf, type ZoneSetting } from '../time-format.ts';
+  import { TpoView } from '../tpo/view.ts';
+  import type { TpoOptions } from '../tpo/model.ts';
+  import type { ProfileParams } from '../profile/model.ts';
+  import {
+    btLegendDetails,
+    countNoun,
+    fmtUsdtCompact,
+    loadStoredMin,
+    MAX_MIN_USDT,
+    resolveThreshold,
+    storeMin,
+  } from '../bigtrades/model.ts';
+  import type { StatRow } from '../stats-grid.ts';
+  import type { ColorMode, ColorScope } from '../types.ts';
+  import type { PanelState, Tool } from '../panel-state.svelte.ts';
+  import type { AppState } from '../app-state.svelte.ts';
+  import type { PanelActions } from './actions.ts';
+  import PanelToolbar from './PanelToolbar.svelte';
+  import Legend from './Legend.svelte';
+
+  interface Props {
+    ps: PanelState;
+    app: AppState;
+    /** Chart-Tastatur nur im aktiven Panel */
+    active?: boolean;
+    /** window.__of / window.__tpo (Entwicklung, ?debug) auf dieses Panel setzen */
+    exposeDebug?: boolean;
+    /** Zustand geändert: URL (und Titel) neu schreiben */
+    onurl: () => void;
+  }
+  let { ps, app, active = true, exposeDebug = true, onurl }: Props = $props();
+
+  const NO_DATA_MS = 15_000;
+  let root: HTMLDivElement;
+  let el: HTMLDivElement;
+  let width = $state(1400);
+  let ctl: ChartController | null = null;
+  let tpoView: TpoView | null = null;
+  let timer: ReturnType<typeof setInterval> | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let removeListeners: (() => void) | null = null;
+  let loadSince = 0;
+
+  const tzNow = $derived(zoneLabel(ps.dataTo || Date.now(), zoneOf(app.tz)));
+  const debugGlobals = () => exposeDebug && (import.meta.env.DEV || app.debug);
+
+  // Schwebender Tooltip am Zeiger (P1-1 b, P2-5): absolut im Chart, ändert das Layout nie
+  // (pointer-events none, nur transform), höchstens einmal je Frame platziert.
+  let tipEl: HTMLDivElement | null = $state(null);
+  let tipPtr: { x: number; y: number } | null = $state(null);
+  let tipDrag = $state(false);
+  const tipShow = $derived(
+    app.tipOn && !!ps.hover && !ps.hoverStale && tipPtr !== null && !tipDrag,
+  );
+
+  onMount(() => {
+    const c = new ChartController(el);
+    ctl = c;
+    if (debugGlobals()) (window as unknown as { __of: ChartController }).__of = c;
+    c.setType(ps.fpo.type);
+    applyProfile();
+    applyFootprint();
+    c.onProfile = () => {
+      readProfile();
+      syncToolFromLayer();
+      onurl();
+    };
+    c.profile.onChange = () => {
+      ps.summary = c.profile.summary();
+      syncToolFromLayer();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (!active) return;
+      // Chart-Tastatur (P3-3): Pfeile verschieben, +/− zoomen, Pos1/Ende; nie beim Tippen in Feldern,
+      // Auswahllisten oder offenen Menüs, nie mit Strg/Cmd/Alt (chart-keys.ts)
+      const t = e.target as HTMLElement | null;
+      const act =
+        ps.view === 'chart' && ps.ready && !e.defaultPrevented
+          ? chartKeyAction({
+              key: e.key,
+              ctrlKey: e.ctrlKey,
+              metaKey: e.metaKey,
+              altKey: e.altKey,
+              shiftKey: e.shiftKey,
+              targetTag: t?.tagName ?? '',
+              editable: !!t?.isContentEditable,
+              inMenu: !!t?.closest?.('[data-popover]'),
+              // nur mit Fokus im Chart dieses Panels oder ohne Fokus (body)
+              chartFocus: !t || t === document.body || el.contains(t),
+            })
+          : null;
+      if (act) {
+        e.preventDefault();
+        if (act.kind === 'pan') c.keyPan(act.dir, act.big);
+        else if (act.kind === 'zoom') c.keyZoom(act.dir);
+        else if (act.kind === 'start') c.goStart();
+        else goLive();
+      }
+      // Esc beendet das Werkzeug (ein offenes Menü hat das erste Esc schon verbraucht: defaultPrevented)
+      if (e.key === 'Escape' && !e.defaultPrevented && ps.tool !== 'none') setTool('none');
+    };
+    window.addEventListener('keydown', onKey);
+    const onMove = (e: PointerEvent) => {
+      tipPtr = { x: e.clientX, y: e.clientY };
+      tipDrag = e.buttons !== 0; // beim Ziehen (Pannen, Trenner) kein Tooltip
+    };
+    const onLeave = () => {
+      tipPtr = null;
+      if (tipEl) tipEl.style.transform = 'translate(0px, 0px)';
+    };
+    el.addEventListener('pointermove', onMove, { passive: true });
+    el.addEventListener('pointerleave', onLeave, { passive: true });
+    removeListeners = () => {
+      window.removeEventListener('keydown', onKey);
+      el.removeEventListener('pointermove', onMove);
+      el.removeEventListener('pointerleave', onLeave);
+      if (tipReq) cancelAnimationFrame(tipReq);
+    };
+    c.onHover = (t) => ps.setHover(t);
+    c.onSymbols = () => {
+      refreshLists();
+      // Big Trades für das Symbol neu verfügbar oder entfallen: Schwelle neu bestimmen; nie unter der
+      // (evtl. geänderten) Untergrenze
+      if ((ps.btFloor === null) !== (ps.btMin === null)) resolveBt(ps.sym, false);
+      else if (ps.btFloor !== null && ps.btMin !== null && ps.btMin < ps.btFloor)
+        setBtMin(ps.btFloor);
+    };
+    c.bigTrades.onChange = () => {
+      ps.bro = c.bigTrades.readout();
+    };
+    // Start; ist die API (noch) nicht erreichbar, sichtbar melden und alle 10 s erneut versuchen
+    const start = (): void => {
+      if (ctl !== c) return;
+      c.init(
+        ps.sym,
+        ps.tf,
+        ps.rMode === 'auto' ? 'auto' : Number(ps.rMode),
+        ps.init.at ?? undefined, // Prüfung/Klemmung in parseAt
+      )
+        .then(() => {
+          ps.error = '';
+          ps.sym = c.readout().sym;
+          ps.tf = c.readout().tf;
+          refreshLists();
+          // URL-Schwelle gilt für das Symbol der URL; sonst die gespeicherte des Symbols
+          resolveBt(ps.sym, !ps.init.symParam || ps.init.symParam === ps.sym);
+          ps.ready = true;
+          if (ps.view === 'tpo') showTpo();
+          // Bereich aus der URL erst mit bekanntem Datenbereich setzen
+          if (ps.prof.range && !c.profile.range) {
+            if (!c.profile.setRange(ps.prof.range, ps.prof.rangeNote)) readProfile();
+          }
+          onurl();
+        })
+        .catch((e: unknown) => {
+          ps.error = `${e instanceof Error ? e.message : String(e)} – neuer Versuch in 10 s`;
+          retryTimer = setTimeout(start, 10_000);
+        });
+    };
+    start();
+    // Anzeige höchstens 4×/s aktualisieren (keine Kopplung an Frames)
+    timer = setInterval(() => {
+      const ro = c.readout();
+      ps.ro = ro;
+      ps.live = c.liveInfo();
+      if (tpoView) ps.tro = tpoView.readout();
+      ps.pro = c.profile.readout();
+      ps.bro = c.bigTrades.readout();
+      ps.atLiveEdge = c.liveEdgeVisible();
+      syncToolFromLayer();
+      ps.stand = dataStand({
+        dataToMs: c.dataTo(),
+        nowMs: Date.now(),
+        lastTradeMs: ps.view === 'chart' ? (ps.live?.lastTradeMs ?? null) : null,
+        evidenceEndMs: c.dataEvidenceMs(),
+      });
+      const waiting = ps.view === 'chart' && !ro.blocked && !ro.error && ro.windowBars === 0;
+      if (!waiting) loadSince = 0;
+      else if (loadSince === 0) loadSince = Date.now();
+      ps.noData = waiting && Date.now() - loadSince > NO_DATA_MS;
+      // Auswahl, URL und Controller konsistent halten: angezeigt wird das wirksame R
+      const eff = ro.rAuto ? 'auto' : String(ro.R);
+      if (ps.ready && eff !== ps.rMode && (ro.rAuto || ps.rOptions.includes(ro.R))) {
+        ps.rMode = eff;
+        onurl();
+      }
+    }, 250);
+  });
+
+  onDestroy(() => {
+    tpoView?.destroy();
+    if (timer) clearInterval(timer);
+    if (retryTimer) clearTimeout(retryTimer);
+    removeListeners?.();
+    ctl?.destroy();
+    ctl = null;
+  });
+
+  // Zonenwechsel (App-weit): Achsen, Bereichskarte und TPO neu beschriften
+  let lastTz: ZoneSetting | null = null;
+  $effect(() => {
+    const z = app.tz;
+    const first = lastTz === null;
+    if (z === lastTz) return;
+    lastTz = z;
+    if (first) return;
+    ctl?.applyTimeZone();
+    if (ctl) ps.summary = ctl.profile.summary();
+    tpoView?.schedule();
+    ps.hover = '';
+  });
+
+  /** Symbol-/Zeitrahmen-/R-Listen und Datenstand aus dem Controller (nach Start und Aktualisierung). */
+  function refreshLists(): void {
+    if (!ctl) return;
+    ps.symbols = ctl.symbols.map((s) => s.name);
+    ps.symInfo = ctl.symbols.find((s) => s.name === ps.sym) ?? null;
+    ps.timeframes = ctl.timeframes();
+    ps.rOptions = ctl.availableR(ps.tf);
+    ps.dataTo = ctl.dataTo();
+    ps.profLadder = ctl.profile.ladder();
+    ps.btMaxMin = ctl.bigTradesMaxMin ?? MAX_MIN_USDT;
+  }
+
+  // ---------------------------------------------------------------- Werkzeug (Bereich messen)
+
+  /** Werkzeug setzen und die Bereichsauswahl der Profilschicht danach ausrichten (eine Quelle: ps.tool). */
+  function setTool(t: Tool): void {
+    const now = ps.setTool(t);
+    if (!ctl) return;
+    if (now === 'range') {
+      if (!ctl.profile.selecting) ctl.profile.startSelect();
+    } else if (ctl.profile.selecting) ctl.profile.cancelSelect();
+    ps.pro = ctl.profile.readout();
+  }
+  /** Die Profilschicht hat die Auswahl selbst beendet (zweiter Klick, Zeitrahmenwechsel): Werkzeug aus. */
+  function syncToolFromLayer(): void {
+    if (ps.tool === 'range' && ctl && !ctl.profile.selecting) ps.tool = 'none';
+  }
+
+  // ---------------------------------------------------------------- Profil
+
+  /** UI-Zustand → Profilschicht. */
+  function applyProfile(): void {
+    if (!ctl) return;
+    const p = ctl.profile;
+    const prof = ps.prof;
+    p.mode = prof.mode;
+    p.view = prof.view;
+    p.va = prof.va;
+    p.offsetH = prof.offsetH;
+    p.manualR = prof.R;
+    p.extend = prof.extend;
+    p.showVa = prof.showVa;
+    p.scaleMode = prof.scale;
+    if (!prof.range && p.range) p.clearRange();
+    p.changed();
+    ps.pro = p.readout();
+    ps.summary = p.summary();
+  }
+  /** Profilschicht → UI-Zustand (nach Bereichsauswahl im Chart). */
+  function readProfile(): void {
+    if (!ctl) return;
+    const p = ctl.profile;
+    // neuer Bereich gewählt: Karte wieder zeigen (an die Aktion gekoppelt, nicht an den Text)
+    if (p.range && (p.range[0] !== ps.prof.range?.[0] || p.range[1] !== ps.prof.range?.[1]))
+      ps.summaryHidden = false;
+    ps.patchProf({ mode: p.mode, range: p.range });
+    ps.pro = p.readout();
+    ps.summary = p.summary();
+  }
+  function setProf(patch: Partial<ProfileParams>): void {
+    ps.patchProf(patch);
+    applyProfile();
+    applyFootprint(); // VA % und Tagesgrenze gelten auch für Bar-VA und Stats-CVD
+    if (tpoView) showTpo(); // Tagesgrenze und VA % gelten auch für TPO
+    onurl();
+  }
+  function clearRange(): void {
+    ctl?.profile.clearRange();
+    readProfile();
+    onurl();
+  }
+  function dismissProfileError(): void {
+    ctl?.profile.dismissError();
+    if (ctl) ps.pro = ctl.profile.readout();
+  }
+
+  // ---------------------------------------------------------------- TPO
+
+  /** TPO-Ansicht anlegen (beim ersten Umschalten) und mit den Einstellungen versorgen. */
+  function showTpo(): void {
+    if (!ctl || !ps.ready) return;
+    if (!tpoView) {
+      const c = ctl;
+      tpoView = new TpoView(el, {
+        api: new ApiClient(),
+        sym: () => c.symbols.find((s) => s.name === ps.sym) ?? null,
+        offsetH: () => ps.prof.offsetH,
+      });
+      tpoView.onHover = (t) => ps.setHover(t);
+      tpoView.onChange = () => {
+        if (tpoView) ps.tro = tpoView.readout();
+      };
+      if (debugGlobals()) (window as unknown as { __tpo: TpoView }).__tpo = tpoView;
+      if (ps.init.at !== null) tpoView.centerOn(ps.init.at * 1000);
+    }
+    tpoView.setOptions({ ...$state.snapshot(ps.tpo), vaPct: ps.prof.va } as TpoOptions);
+    ctl.suspend(); // H-2: der verdeckte Chart lädt nichts, solange TPO sichtbar ist
+  }
+
+  // ---------------------------------------------------------------- Footprint
+
+  function applyFootprint(): void {
+    if (!ctl) return;
+    ctl.setFootprintOptions($state.snapshot(ps.fpo) as FootprintOptions, ps.prof.va);
+    ctl.refreshStats();
+  }
+  function setFp(patch: Partial<FootprintOptions>): void {
+    ps.patchFp(patch);
+    applyFootprint();
+    onurl();
+  }
+
+  // ---------------------------------------------------------------- Big Trades
+
+  /** Schwelle für ein Symbol bestimmen: URL (nur beim Start), sonst gespeichert, sonst Untergrenze. */
+  function resolveBt(name: string, preferUrl: boolean): void {
+    const info = ctl?.symbols.find((s) => s.name === name);
+    const floor = info?.bigTrades?.minUsdt ?? null;
+    if (floor === null) ps.btMin = null;
+    else {
+      const raw = preferUrl && ps.init.bt.min !== null ? ps.init.bt.min : loadStoredMin(name);
+      ps.btMin = resolveThreshold(raw, floor, ctl?.bigTradesMaxMin ?? MAX_MIN_USDT);
+    }
+    applyBt();
+  }
+  function applyBt(): void {
+    if (!ctl) return;
+    ctl.bigTrades.enabled = ps.btOn;
+    ctl.bigTrades.minUsdt = ps.btMin;
+    ctl.bigTrades.changed();
+    ps.bro = ctl.bigTrades.readout();
+  }
+  function setBtMin(v: number): void {
+    if (ps.btFloor === null) return;
+    ps.btMin = resolveThreshold(v, ps.btFloor, ctl?.bigTradesMaxMin ?? MAX_MIN_USDT);
+    storeMin(ps.sym, ps.btMin);
+    applyBt();
+    onurl();
+  }
+
+  // ---------------------------------------------------------------- Serie und Ansicht
+
+  /** Nach Symbol-/Zeitrahmen-/Ansichtswechsel: Hover leeren, Live-Knopf und Ladezustand sofort neu. */
+  function seriesChanged(): void {
+    ps.clearHover();
+    loadSince = 0;
+    ps.noData = false;
+    if (ctl) {
+      ps.ro = ctl.readout();
+      ps.atLiveEdge = ctl.liveEdgeVisible();
+    }
+  }
+  function goLive(): void {
+    if (ps.view !== 'chart' || !ps.ready) return;
+    ctl?.goLive();
+    if (ctl) ps.atLiveEdge = ctl.liveEdgeVisible();
+  }
+
+  const act: PanelActions = {
+    chooseSym(v: string) {
+      if (!ps.ready) return;
+      setTool('none');
+      ps.sym = v;
+      ctl?.setSymbol(v);
+      if (ctl) ps.tf = ctl.readout().tf;
+      readProfile(); // Bereich gehört zum alten Symbol
+      tpoView?.reset();
+      ps.patchProf({ R: null });
+      if (ctl) ctl.profile.manualR = null;
+      refreshLists();
+      resolveBt(v, false);
+      seriesChanged();
+      onurl();
+    },
+    chooseTf(v: string) {
+      if (!ps.ready) return; // H3: vor init() keine Umschaltung
+      ps.tf = v;
+      ctl?.setTimeframe(v); // manuelles R bleibt, falls für v verfügbar (sonst nächstes, mit Hinweis)
+      ps.rOptions = ctl?.availableR(v) ?? [];
+      syncToolFromLayer();
+      seriesChanged();
+      onurl();
+    },
+    setView(v: 'chart' | 'tpo') {
+      if (ps.view === v) return;
+      setTool('none');
+      ps.setView(v);
+      if (v === 'tpo') showTpo();
+      else {
+        tpoView?.destroy();
+        tpoView = null;
+        ps.tro = null;
+        ctl?.resume(); // vorgemerkten Symbolwechsel anwenden, Bedarf neu
+        refreshLists();
+      }
+      seriesChanged();
+      onurl();
+    },
+    chooseStyle(v: ChartStyle) {
+      if (ps.chooseStyle(v)) {
+        applyFootprint();
+        onurl();
+      }
+    },
+    chooseR(v: string) {
+      if (!ps.ready) return;
+      ps.rMode = v;
+      ctl?.setRowMode(v === 'auto' ? 'auto' : Number(v));
+      onurl();
+    },
+    setFp,
+    setImb(patch) {
+      ps.patchImb(patch);
+      applyFootprint();
+      onurl();
+    },
+    toggleStatRow(r: StatRow) {
+      if (ps.toggleStatRow(r)) {
+        applyFootprint();
+        onurl();
+      }
+    },
+    setColorMode(m: ColorMode) {
+      ps.colorMode = m;
+      ctl?.setColorMode(m);
+    },
+    setColorScope(s: ColorScope) {
+      ps.colorScope = s;
+      ctl?.setColorScope(s);
+    },
+    setProf,
+    toggleProfile() {
+      ps.toggleProfile();
+      setProf({});
+    },
+    toggleRange() {
+      if (!ctl || !ps.ready) return;
+      setTool(ps.tool === 'range' ? 'none' : 'range');
+    },
+    clearRange,
+    toggleBt() {
+      ps.btOn = !ps.btOn;
+      applyBt();
+      onurl();
+    },
+    setBtMin,
+    setTpo(patch: Partial<TpoOptions>) {
+      ps.patchTpo(patch);
+      showTpo();
+      onurl();
+    },
+    setZone(z: ZoneSetting) {
+      if (app.setZone(z)) onurl();
+    },
+    toggleTip() {
+      app.toggleTip();
+    },
+    toggleDiag() {
+      app.diagOpen = !app.diagOpen;
+    },
+    toggleLegendPin() {
+      app.toggleLegendPin();
+    },
+    async copyLink() {
+      try {
+        await navigator.clipboard.writeText(location.href);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  };
+
+  // ---------------------------------------------------------------- schwebender Tooltip
+
+  // Lage je Frame gebündelt (rAF): Zeigerbewegungen und Textwechsel planen höchstens eine Berechnung je
+  // Frame. Die Größe wird nur bei einem Textwechsel neu gemessen (im Effekt nach dem DOM-Update).
+  let tipReq = 0;
+  let tipW = 0;
+  let tipH = 0;
+  function scheduleTip(): void {
+    if (tipReq) return;
+    tipReq = requestAnimationFrame(() => {
+      tipReq = 0;
+      const t = tipEl;
+      const p = tipPtr;
+      if (!t || !p || !tipShow) return;
+      const r = el.getBoundingClientRect();
+      // Bereichskarte nicht überdecken: ausweichen
+      const card = el.querySelector<HTMLElement>('[data-testid="range-summary"]');
+      const c = card?.getBoundingClientRect();
+      const avoid = c ? { x: c.left - r.left, y: c.top - r.top, w: c.width, h: c.height } : null;
+      const { x, y } = placeTip(
+        p.x - r.left,
+        p.y - r.top,
+        tipW,
+        tipH,
+        el.clientWidth,
+        el.clientHeight,
+        avoid,
+      );
+      t.style.transform = `translate(${x}px, ${y}px)`;
+    });
+  }
+  $effect(() => {
+    void ps.hover;
+    const t = tipEl;
+    if (!t || !app.tipOn) return;
+    tipW = t.offsetWidth;
+    tipH = t.offsetHeight;
+    scheduleTip();
+  });
+  $effect(() => {
+    void tipPtr;
+    if (tipShow) scheduleTip();
+  });
+
+  /** Tooltip des Datenstands: was gezeigt wird und das (tagesgenaue) Datenende des Servers. */
+  const standTitle = (d: DataStand, to: number) =>
+    `${d.kind === 'trade' ? 'Zeit des letzten Live-Trades' : d.kind === 'minute' ? 'Letzte belegte volle Minute (geladene Bars bzw. Live-Strom)' : 'Kein minutengenauer Beleg (Live getrennt, Ansicht in der Historie) – nur der Tag'} · Server-Datenende tagesgenau: ${new Date(to).toISOString().slice(0, 10)} (UTC, exklusiv)`;
+
+  const compactTitle = $derived.by(() => {
+    const ro = ps.ro;
+    const pro = ps.pro;
+    if (!ro) return '';
+    return [ro.hint, ro.notice, ro.error, pro?.note, pro?.error].filter(Boolean).join(' · ');
+  });
+</script>
+
+<div
+  class="panel"
+  class:expanded={app.diagOpen || app.legendPinned}
+  bind:this={root}
+  bind:clientWidth={width}
+  data-testid="panel"
+>
+  <header class="head">
+    <PanelToolbar {ps} {app} {act} {width} {tzNow} />
+  </header>
+
+  <!-- fokussierbar: Tastaturbedienung (Pfeile, +/−, Pos1/Ende, Esc) auch ohne Mausklick erreichbar -->
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+  <div
+    class="chart"
+    class:selecting={ps.tool === 'range'}
+    bind:this={el}
+    tabindex="0"
+    role="application"
+    aria-label="Chart – Pfeiltasten verschieben, Plus/Minus zoomen, Pos1/Ende springen, Esc bricht ab"
+  >
+    {#if app.tipOn}
+      <!-- schwebender Tooltip: absolut, ohne Einfluss auf das Layout, nie Ziel von Zeigerereignissen -->
+      <div
+        class="ftip"
+        class:show={tipShow}
+        bind:this={tipEl}
+        data-testid="float-tip"
+        aria-hidden="true"
+      >
+        {ps.hover}
+      </div>
+    {/if}
+    {#if !ps.error && ps.view === 'chart' && !ps.ro?.error && !ps.ro?.blocked && (!ps.ready || !ps.ro || ps.ro.windowBars === 0)}
+      <!-- Ladehinweis statt leerer Fläche; nach 15 s ohne Bars „noch keine Daten" (lädt weiter) -->
+      <div class="loading" role="status" data-testid="loading">
+        {ps.noData
+          ? `noch keine Daten für ${ps.sym} ${ps.tf} (lädt weiter …)`
+          : `lädt ${ps.sym} ${ps.tf} …`}
+      </div>
+    {/if}
+    {#if ps.view === 'chart' && ps.ready && !ps.atLiveEdge}
+      <button
+        class="go-live"
+        data-testid="go-live"
+        title="Zum aktuellen Stand (rechter Rand) – Taste Ende; Pfeile verschieben, +/− zoomen, Pos1 = Datenanfang"
+        aria-label="Zum aktuellen Stand"
+        onclick={goLive}
+      >
+        aktuell »
+      </button>
+    {/if}
+    {#if (ps.ro && ps.ro.blocked) || ps.error}
+      <div class="banner" role="alert">{ps.error || ps.ro?.blocked}</div>
+    {/if}
+    {#if ps.view === 'chart' && ps.live && (ps.live.state === 'catchup' || ps.live.state === 'frozen')}
+      <div class="live-warn" role="status" data-testid="live-warn" title={ps.live.title}>
+        {ps.live.state === 'catchup'
+          ? 'Recorder holt nach – Live-Daten in der Lücke fehlen noch'
+          : 'Laufender Tag eingefroren – keine Live-Daten'}
+      </div>
+    {/if}
+    {#if ps.tool === 'range'}
+      <!-- Werkzeug „Bereich messen": Hinweis im Chart, Fadenkreuz-Cursor (P3-5) -->
+      <div class="select-hint" role="status" data-testid="select-hint">
+        Bereich messen: {ps.pro?.selectAnchored ? 'Ende' : 'Anfang'} anklicken · Esc bricht ab
+      </div>
+    {/if}
+    {#if ps.summary && !ps.summaryHidden}
+      <div class="summary" data-testid="range-summary">
+        <div class="summary-head">
+          <b>Bereich</b>
+          {ps.summary.range}
+          <button
+            class="dismiss"
+            title="Karte schließen (das Bereichsprofil bleibt; entfernen mit ✕ neben „Bereich messen“)"
+            aria-label="Zusammenfassung schließen"
+            onclick={() => (ps.summaryHidden = true)}
+          >
+            ✕
+          </button>
+        </div>
+        {#if ps.summary.loading}<span class="hint">wird geladen …</span>
+        {:else}
+          <span>Gesamt {ps.summary.total}</span>
+          <span class="buy">Ask (Käufer) {ps.summary.buy}</span>
+          <span class="sell">Bid (Verkäufer) {ps.summary.sell}</span>
+          <span>Delta {ps.summary.delta}</span>
+          <span class="poc">POC {ps.summary.poc}</span>
+          <span>VA {ps.summary.va}</span>
+          <span title="Notional / Volumen (Anzeige; exakt ist das Notional)">
+            VWAP {ps.summary.vwap}
+          </span>
+        {/if}
+      </div>
+    {/if}
+    {#if ps.view === 'chart' && ps.btOn && ps.bro}
+      {@const bro = ps.bro}
+      <!-- Legende Big Trades: Schwelle, Marker, Ausdünnung, Abdeckung (keine Daten ≠ keine Big Trades) -->
+      <div class="bt-legend" data-testid="bt-legend">
+        {#if !bro.available}
+          <span class="hint">Big Trades für {ps.sym} nicht verfügbar</span>
+        {:else if bro.minUsdt !== null}
+          <span class="bt-info" title={btLegendDetails(bro)}>
+            <b>Big Trades</b> ≥ {fmtUsdtCompact(bro.minUsdt)} · {countNoun(
+              bro.drawn,
+              'Kreis',
+              'Kreise',
+            )}{bro.drawn < bro.markers
+              ? ` von ${countNoun(bro.markers, 'Order', 'Orders')}`
+              : ''}{bro.omitted > 0 ? ' · nur die größten je Bar' : ''} ⓘ
+          </span>
+          {#if bro.loading > 0}<span class="muted">· lädt …</span>{/if}
+          {#if bro.coverageNote}<span class="cov" data-testid="bt-coverage">
+              · {bro.coverageNote}
+            </span>{/if}
+          {#if bro.suggestMinUsdt !== null}
+            <span class="muted">· dafür</span>
+            <button
+              class="bt-suggest"
+              data-testid="bt-suggest"
+              title="Vorschlag des Servers für diesen Ausschnitt; ändert die Schwelle erst mit diesem Klick"
+              onclick={() => setBtMin(bro.suggestMinUsdt!)}
+            >
+              Schwelle {fmtUsdtCompact(bro.suggestMinUsdt)} laden
+            </button>
+          {:else if bro.tooManyNoSuggest}
+            <span class="muted">· kürzeren Bereich oder höhere Schwelle wählen</span>
+          {/if}
+          {#if bro.error}<span class="err">· {bro.error}</span>{/if}
+        {/if}
+      </div>
+    {/if}
+  </div>
+
+  <!-- Hover-Zeile: feste Höhe, eine Zeile (voller Text im Tooltip) – die Chart-Höhe hängt nie davon ab -->
+  <div class="hover" class:stale={ps.hoverStale} data-testid="hover" title={ps.hover}>
+    {ps.hover}
+  </div>
+
+  <footer class="readout" data-testid="readout">
+    {#if ps.error}<span class="err">{ps.error}</span>{/if}
+    {#if ps.live && ps.view === 'chart'}<span
+        class="live live-{ps.live.state}"
+        data-testid="live-state"
+        data-state={ps.live.state}
+        title={ps.live.title}
+      >
+        <span class="dot">●</span>
+        {ps.live.label}{ps.live.price ? ` · ${ps.live.price}` : ''}{ps.live.vol
+          ? ` · V ${ps.live.vol} · Δ ${ps.live.delta}`
+          : ''}
+      </span>{/if}
+    {#if ps.stand && ps.dataTo}<span
+        class="datato"
+        data-testid="data-stand"
+        data-kind={ps.stand.kind}
+        title={standTitle(ps.stand, ps.dataTo)}
+      >
+        {fmtDataStand(ps.stand, zoneOf(app.tz))}
+      </span>{/if}
+    {#if ps.view === 'tpo' && ps.tro}
+      {@const tro = ps.tro}
+      <span class="compact" data-k="tpo" title={[tro.note, tro.error].filter(Boolean).join(' · ')}>
+        TPO · Bars {tro.tf} · Zeile {tro.rLabel}{tro.rAuto ? ' (auto)' : ''} · {tro.lod ===
+        'letters'
+          ? 'Buchstaben'
+          : 'Blöcke'} · {tro.daysVisible}
+        {tro.daysVisible === 1 ? 'Tag' : 'Tage'} sichtbar · Requests {tro.requests}
+        {#if tro.note}<span class="hint">· {tro.note}</span>{/if}
+        {#if tro.error}<span class="err">· {tro.error}</span>{/if}
+      </span>
+    {:else if ps.ro && !app.diagOpen}
+      {@const ro = ps.ro}
+      {@const pro = ps.pro}
+      <span class="compact" title={compactTitle}>
+        {ro.tf} · Zeile {ro.rLabel}{ro.rAuto ? ' (auto)' : ''} · L{ro.lod}
+        {#if ro.hint}<span class="hint">· {ro.hint}</span>{/if}
+        {#if ro.notice}<span class="hint">· {ro.notice}</span>{/if}
+        {#if ro.error}<span class="err">· {ro.error}</span>{/if}
+        {#if pro && pro.mode !== 'off'}
+          · Profil {pro.rLabel}{pro.rAuto ? ' (auto)' : ''}
+          {#if pro.note}<span class="hint">· {pro.note}</span>{/if}
+          {#if pro.error}<span class="err">· {pro.error}</span>
+            <button class="dismiss" title="Meldung schließen" onclick={dismissProfileError}>
+              ✕
+            </button>{/if}
+        {:else if pro?.note}<span class="hint">· {pro.note}</span>{/if}
+      </span>
+    {/if}
+    {#if ps.ro && app.diagOpen}
+      {@const ro = ps.ro}
+      {@const pro = ps.pro}
+      <span>tf <b data-k="tf">{ro.tf}</b></span>
+      <span>
+        Zeile <b data-k="R">{ro.rLabel}</b> ({ro.R} Ticks, {ro.rAuto
+          ? `auto${ro.rowClass ? ' ' + ro.rowClass : ''}`
+          : 'manuell'})
+      </span>
+      <span>LOD <b data-k="lod">L{ro.lod}</b> ({ro.mode})</span>
+      <span>
+        Bars mit Zahlen <b data-k="textBars">{ro.textBars}</b> · Zeilen/Bar {ro.rowsMedian} (max
+        {ro.rowsMax})
+      </span>
+      <span>Zellen sichtbar <b data-k="vc">{ro.visibleCells}</b> / gezeichnet {ro.cellsDrawn}</span>
+      <span>Frame <b data-k="frame">{ro.lastFrameMs.toFixed(2)} ms</b></span>
+      <span>bs {ro.barSpacing.toFixed(1)} px · rh {ro.rowHeight.toFixed(1)} px</span>
+      <span>
+        Fenster {ro.windowBars} Bars · Kacheln {ro.fpTiles} ({ro.fpCells} Zellen) · Requests {ro.requests}
+      </span>
+      {#if ro.hint}<span class="hint">{ro.hint}</span>{/if}
+      <!-- W-2: erwartete/vorübergehende Gründe ohne Footprint als normale Zeile, nicht als Banner -->
+      {#if ro.notice}<span class="hint" data-k="notice">{ro.notice}</span>{/if}
+      {#if ro.error}<span class="err">{ro.error}</span>{/if}
+      {#if pro}
+        <span>
+          Profil <b data-k="pmode">{pro.mode}/{pro.view}</b> · Zeile <b data-k="pR">{pro.rLabel}</b>
+          ({pro.R} Ticks, {pro.rAuto ? 'auto' : 'manuell'}) · Tage
+          <b data-k="pdays">{pro.daysDrawn}</b>
+          gezeichnet · Requests {pro.requests}
+        </span>
+        {#if pro.note}<span class="hint" data-k="pnote">{pro.note}</span>{/if}
+        {#if pro.error}<span class="err" data-k="perror">{pro.error}</span>
+          <button class="dismiss" title="Meldung schließen" onclick={dismissProfileError}>
+            ✕
+          </button>{/if}
+      {/if}
+    {/if}
+    <a class="attr" href={CHARTS_URL} rel="noreferrer">{CHARTS_ATTRIBUTION}</a>
+    {#if app.legendPinned}
+      <span class="legend" data-testid="legend"><Legend {ps} /></span>
+    {/if}
+  </footer>
+</div>
+
+<style>
+  /* Raster: Kopf (zwei feste Zeilen), links die (noch leere) Werkzeugspalte für Zeichenwerkzeuge
+     (Etappe 3), Chart, Hover-Zeile, Fußzeile. Die Werkzeugspalte bekommt später nur eine Breite in
+     --tools-w und ein Element mit grid-area: tools. */
+  .panel {
+    --tools-w: 0px;
+    display: grid;
+    grid-template-columns: var(--tools-w) minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr) auto auto;
+    grid-template-areas:
+      'head head'
+      'tools chart'
+      'tools hover'
+      'foot foot';
+    height: 100%;
+    min-height: 0;
+    min-width: 0;
+  }
+  .head {
+    grid-area: head;
+    min-width: 0;
+  }
+  .chart {
+    grid-area: chart;
+    min-height: 0;
+    min-width: 0;
+    position: relative;
+    /* nichts im Chart (z. B. ein versteckter Tooltip) erzeugt Überlauf/Scrollbalken */
+    overflow: hidden;
+  }
+  .chart:focus-visible {
+    outline-offset: -2px;
+  }
+  .chart :global(.tpo-canvas) {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 4;
+    touch-action: none;
+  }
+  .chart.selecting :global(canvas) {
+    cursor: crosshair !important;
+  }
+  .hover {
+    grid-area: hover;
+    box-sizing: content-box;
+    height: 18px;
+    padding: 1px 10px;
+    border-top: 1px solid #222934;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    color: #e6edf3;
+    font:
+      12px/18px ui-monospace,
+      Menlo,
+      monospace;
+  }
+  .hover.stale {
+    color: #8b949e;
+  }
+  /* Fußzeile: im Normalfall eine feste Zeile (lange Hinweise per Ellipse, voller Text im Tooltip); nur
+     mit offener Diagnose oder angehefteter Legende – beides bewusst eingeschaltet – mehrzeilig */
+  .readout {
+    grid-area: foot;
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 14px;
+    box-sizing: border-box;
+    height: 26px;
+    min-width: 0;
+    padding: 0 10px;
+    overflow: hidden;
+    white-space: nowrap;
+    border-top: 1px solid #222934;
+    font:
+      12px/1.5 ui-monospace,
+      Menlo,
+      monospace;
+  }
+  .panel.expanded .readout {
+    flex-wrap: wrap;
+    height: auto;
+    min-height: 26px;
+    padding: 3px 10px;
+    white-space: normal;
+  }
+  .readout > * {
+    flex: none;
+  }
+  .readout .compact {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .panel.expanded .readout .compact {
+    overflow: visible;
+  }
+  .readout button {
+    height: 20px;
+  }
+  .legend {
+    flex: 1 1 100% !important;
+    color: #8b949e;
+    white-space: normal;
+  }
+  .attr {
+    margin-left: auto;
+    color: #8b949e;
+  }
+  .datato {
+    color: #8b949e;
+  }
+  .live {
+    color: #8b949e;
+  }
+  .live .dot {
+    color: #6e7681;
+  }
+  .live-live .dot {
+    color: #3fb950;
+  }
+  .live-quiet .dot {
+    color: #8b949e;
+  }
+  .live-delayed .dot {
+    color: #d29922;
+  }
+  .live-disconnected .dot {
+    color: #f85149;
+  }
+  .live-catchup,
+  .live-frozen {
+    color: #e3b341;
+  }
+  .live-catchup .dot,
+  .live-frozen .dot {
+    color: #e3b341;
+  }
+  .bt-legend {
+    position: absolute;
+    z-index: 3;
+    top: 6px;
+    left: 8px;
+    max-width: calc(100% - 90px);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 6px;
+    align-items: center;
+    padding: 2px 6px;
+    background: rgba(15, 18, 23, 0.82);
+    border: 1px solid #222934;
+    font:
+      12px/1.5 ui-monospace,
+      Menlo,
+      monospace;
+    pointer-events: none;
+  }
+  .bt-legend button {
+    pointer-events: auto;
+    height: 20px;
+    padding: 0 6px;
+  }
+  .bt-legend .bt-info {
+    pointer-events: auto;
+    cursor: help;
+  }
+  .bt-legend .cov {
+    color: #b3bac4;
+  }
+  .muted {
+    color: #8b949e;
+  }
+  .banner {
+    position: absolute;
+    z-index: 5;
+    top: 8px;
+    left: 50%;
+    transform: translateX(-50%);
+    max-width: 80%;
+    padding: 6px 12px;
+    background: #3b1d1d;
+    border: 1px solid #ef5350;
+    color: #ffd7d5;
+    font-weight: 600;
+  }
+  .live-warn {
+    position: absolute;
+    z-index: 4;
+    bottom: 34px;
+    left: 8px;
+    padding: 3px 8px;
+    background: rgba(59, 45, 10, 0.92);
+    border: 1px solid #e3b341;
+    color: #f8e3a1;
+    font:
+      12px/1.5 ui-monospace,
+      Menlo,
+      monospace;
+  }
+  .dismiss {
+    height: auto;
+    padding: 0 4px;
+  }
+  .ftip {
+    position: absolute;
+    z-index: 6;
+    top: 0;
+    left: 0;
+    max-width: min(380px, 70%);
+    padding: 4px 8px;
+    background: rgba(18, 22, 29, 0.94);
+    border: 1px solid #3a4452;
+    border-radius: 3px;
+    color: #e6edf3;
+    font:
+      12px/1.45 ui-monospace,
+      Menlo,
+      monospace;
+    white-space: normal;
+    pointer-events: none;
+    visibility: hidden;
+    will-change: transform;
+  }
+  .ftip.show {
+    visibility: visible;
+  }
+  .loading {
+    position: absolute;
+    z-index: 3;
+    top: 45%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    padding: 6px 14px;
+    color: #8b949e;
+    background: rgba(15, 18, 23, 0.85);
+    border: 1px solid #222934;
+    pointer-events: none;
+  }
+  .go-live {
+    position: absolute;
+    z-index: 4;
+    right: 76px;
+    bottom: 34px;
+    height: auto;
+    padding: 2px 10px;
+    background: #2a3a55;
+    border-color: #3d5a88;
+  }
+  .select-hint {
+    position: absolute;
+    z-index: 5;
+    top: 34px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 3px 10px;
+    background: rgba(22, 34, 56, 0.92);
+    border: 1px solid #5b8ad6;
+    color: #e6edf3;
+    pointer-events: none;
+  }
+  .summary {
+    pointer-events: none; /* Crosshair, Pannen und Auswahlklicks gehen durch die Karte */
+    position: absolute;
+    z-index: 5;
+    top: 34px;
+    right: 80px;
+    max-width: min(440px, 60%);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 12px;
+    padding: 4px 8px;
+    background: rgba(15, 18, 23, 0.92);
+    border: 1px solid #2f3a4a;
+    border-radius: 3px;
+    font:
+      12px/1.5 ui-monospace,
+      Menlo,
+      monospace;
+  }
+  .summary-head {
+    flex-basis: 100%;
+    display: flex;
+    gap: 8px;
+    align-items: baseline;
+  }
+  .summary-head .dismiss {
+    pointer-events: auto;
+    margin-left: auto;
+  }
+  .buy {
+    color: #26a69a;
+  }
+  .sell {
+    color: #ef5350;
+  }
+  .poc {
+    color: #f2c94c;
+  }
+  .hint {
+    color: #f2c94c;
+  }
+  .err {
+    color: #ef5350;
+  }
+</style>
