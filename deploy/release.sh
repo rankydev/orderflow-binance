@@ -9,6 +9,15 @@
 #        Release, dessen API das alte Schema verträgt; nicht zusammen mit --migrate)
 #   deploy/release.sh [root@host] --rollback                  auf das vorige Release zurück
 #
+# Überträgt NUR das Release-Verzeichnis (Image, Web, RELEASE). compose.prod.yml, sql/ und bin/ auf
+# dem Server aktualisiert ausschließlich deploy/install-server.sh; release.sh benutzt die dortige
+# Fassung und bricht vorher ab, wenn compose.prod.yml vom Arbeitsbaum abweicht (Vorprüfung unten;
+# OF_ALLOW_COMPOSE_DIFF=1 übergeht das bewusst). Container: `up -d api` erstellt die API neu, wenn
+# sich Image (OF_RELEASE) oder ihre Compose-Konfiguration geändert haben, sonst bleibt sie laufen;
+# ein LAUFENDER Recorder wird genauso auf das Release umgestellt (`up -d recorder`), ein angehaltener
+# bleibt stehen (dann deploy/recorder.sh start). Die Vorprüfung warnt (mit Bestätigung, OF_YES=1),
+# wenn das den Recorder während einer fälligen Finalisierung neu erstellen würde.
+#
 # Ablauf: Upload nach /opt/orderflow-binance/releases/<id>/ → sha256sum -c → docker load →
 # Migrationsstand prüfen (ausstehende Migrationen nur mit --migrate) → Passwort der API-Rolle aus
 # api.env setzen → .env (OF_RELEASE) umstellen → API neu starten und auf „healthy" warten
@@ -51,6 +60,126 @@ if [ "$ROLLBACK" = 0 ]; then
   SRC="${OF_RELEASE_DIR:-$HOME/.cache/orderflow-binance}/releases/$ID"
   [ -f "$SRC/SHA256SUMS" ] || die "kein Release unter $SRC"
   (cd "$SRC" && shasum -a 256 -c --quiet SHA256SUMS) || die "lokale Prüfsummen falsch"
+fi
+
+# Vorprüfung vor jedem schreibenden Schritt (auf dem Server nur lesend):
+#  1. compose.prod.yml, sql/*.sql und bin/* überträgt NUR install-server.sh; release.sh benutzt die
+#     Fassung auf dem Server. Weicht compose.prod.yml von deploy/compose.prod.yml dieses
+#     Arbeitsbaums ab → Abbruch („erst install-server.sh"); OF_ALLOW_COMPOSE_DIFF=1 übergeht das
+#     bewusst (z. B. OF_LIVE=0 von Hand auf dem Server). Beim Rollback und für sql/bin nur Warnung.
+#  2. Läuft der Recorder und wird das Release ihn neu erstellen (anderes Image oder geänderte
+#     Compose-Konfiguration des Dienstes), während eine Finalisierung fällig ist (ein Tag der
+#     letzten 7 nicht final und 06:00 UTC des Folgetags vorbei) → Warnung + Bestätigung (OF_YES=1
+#     überspringt sie). Ein Neustart mitten in der Finalisierung bricht diese ab.
+PRE_FILES=compose.prod.yml
+for f in "$DEPLOY_DIR"/sql/*.sql; do PRE_FILES="$PRE_FILES sql/${f##*/}"; done
+for f in restore-db.sh orderflow-monitor hot-chunks.sh recorder-ctl.sh; do PRE_FILES="$PRE_FILES bin/$f"; done
+# shellcheck disable=SC2086
+PRE=$(remote "$ID" "$ROLLBACK" $PRE_FILES <<'EOF'
+set -uo pipefail
+ID=$1 ROLLBACK=$2
+shift 2
+R=/opt/orderflow-binance
+for f in "$@"; do
+  if [ -f "$R/$f" ]; then printf 'sha|%s|%s\n' "$f" "$(sha256sum < "$R/$f" | cut -d' ' -f1)"; else printf 'sha|%s|missing\n' "$f"; fi
+done
+[ -f "$R/compose.prod.yml" ] && [ -f "$R/.env" ] || exit 0
+C="docker compose -p orderflow-binance -f $R/compose.prod.yml --env-file $R/.env"
+if [ "$ROLLBACK" = 1 ]; then # Ziel wie im Rollback unten bestimmen
+  PREV=$(sed -n 's/^OF_RELEASE=//p' "$R/.env")
+  ID=$(ls -1 "$R/releases" 2>/dev/null | grep -E '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]+$' | sort | awk -v cur="$PREV" '$0 < cur' | tail -1)
+  printf 'target|id|%s\n' "${ID:-none}"
+fi
+running=$(docker inspect -f '{{.State.Running}}' orderflow-recorder 2>/dev/null || echo false)
+printf 'rec|running|%s\n' "$running"
+[ "$running" = true ] && [ -n "$ID" ] || exit 0
+printf 'rec|image|%s\n' "$(docker inspect -f '{{.Config.Image}}' orderflow-recorder)"
+printf 'rec|imageid|%s\n' "$(docker inspect -f '{{.Image}}' orderflow-recorder)"
+printf 'rec|hash|%s\n' "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' orderflow-recorder)"
+if tid=$(docker image inspect -f '{{.Id}}' "orderflow-api:$ID" 2>/dev/null); then
+  printf 'target|imageid|%s\n' "$tid"
+  if docker run --rm --network none --entrypoint test "orderflow-api:$ID" -f apps/recorder/src/main.ts </dev/null; then
+    printf 'target|recorder|yes\n'
+  else
+    printf 'target|recorder|no\n'
+  fi
+fi
+printf 'target|hash|%s\n' "$(OF_RELEASE=$ID $C --profile recorder config --hash recorder 2>/dev/null </dev/null | awk '$1 == "recorder" {print $2}')"
+fin=$(docker exec orderflow-db psql -X -At -v ON_ERROR_STOP=1 -U of_admin -d orderflow -c "
+  SELECT count(*) || '|' || coalesce(string_agg(s.name || ' ' || d.day, ', ' ORDER BY d.day, s.name), '')
+    FROM data_day d JOIN symbol s USING (sym_id)
+   WHERE d.state NOT IN ('final_ok', 'final_bad')
+     AND d.day >= (now() AT TIME ZONE 'UTC')::date - 7
+     AND d.day + 1 + interval '6 hours' <= now() AT TIME ZONE 'UTC'" </dev/null 2>/dev/null) || fin=unknown
+printf 'fin|%s\n' "${fin:-unknown}"
+EOF
+) || die "Vorprüfung auf dem Server fehlgeschlagen"
+pre() { printf '%s\n' "$PRE" | awk -v k="$1|" 'index($0, k) == 1 { print substr($0, length(k) + 1); exit }'; }
+short() { printf '%.12s' "$1"; }
+
+loc=$(shasum -a 256 < "$DEPLOY_DIR/compose.prod.yml" | cut -d' ' -f1)
+srv=$(pre 'sha|compose.prod.yml')
+if [ "$srv" != "$loc" ]; then
+  if [ -z "$srv" ] || [ "$srv" = missing ]; then
+    msg="auf dem Server fehlt $SRV_ROOT/compose.prod.yml – erst deploy/install-server.sh"
+  else
+    msg="$SRV_ROOT/compose.prod.yml auf dem Server ($(short "$srv")…) weicht von deploy/compose.prod.yml im Arbeitsbaum ($(short "$loc")…) ab. release.sh überträgt sie NICHT – erst deploy/install-server.sh (überträgt compose.prod.yml, sql/, bin/), dann dieses Release"
+  fi
+  if [ "$ROLLBACK" = 1 ]; then
+    warn "$msg (Rollback: fortgesetzt, es gilt die Fassung auf dem Server)"
+  elif [ "${OF_ALLOW_COMPOSE_DIFF:-0}" = 1 ]; then
+    warn "$msg (OF_ALLOW_COMPOSE_DIFF=1: fortgesetzt, es gilt die Fassung auf dem Server)"
+  else
+    die "$msg. Bewusst mit der Server-Fassung: OF_ALLOW_COMPOSE_DIFF=1"
+  fi
+fi
+other=
+for f in $PRE_FILES; do
+  [ "$f" = compose.prod.yml ] && continue
+  [ "$(pre "sha|$f")" = "$(shasum -a 256 < "$DEPLOY_DIR/$f" | cut -d' ' -f1)" ] || other="$other $f"
+done
+[ -z "$other" ] || warn "auf dem Server anders als im Arbeitsbaum:$other – release.sh überträgt sie nicht (deploy/install-server.sh) und benutzt selbst $SRV_ROOT/sql/harden-db.sql"
+GIT=
+if [ "$ROLLBACK" = 0 ]; then
+  GIT=$(kv "$SRC/RELEASE" git)
+  if [ -n "$GIT" ] && git -C "$REPO_DIR" cat-file -e "$GIT:deploy/compose.prod.yml" 2>/dev/null; then
+    [ "$(git -C "$REPO_DIR" show "$GIT:deploy/compose.prod.yml" | shasum -a 256 | cut -d' ' -f1)" = "$loc" ] \
+      || warn "deploy/compose.prod.yml im Arbeitsbaum ≠ Stand des Release-Commits $(short "$GIT") (install-server.sh überträgt den Arbeitsbaum)"
+  fi
+fi
+
+if [ "$(pre 'rec|running')" = true ]; then
+  TID=$ID
+  [ "$ROLLBACK" = 0 ] || TID=$(pre 'target|id')
+  has=$(pre 'target|recorder') # nur bekannt, wenn das Ziel-Image schon geladen ist
+  if [ -z "$has" ] && [ -n "$GIT" ] && git -C "$REPO_DIR" cat-file -e "$GIT^{commit}" 2>/dev/null; then
+    if git -C "$REPO_DIR" cat-file -e "$GIT:apps/recorder/src/main.ts" 2>/dev/null; then has=yes; else has=no; fi
+  fi
+  if [ "$has" = no ]; then
+    action="ANHALTEN (Ziel-Image ohne Recorder)"
+  elif [ "$(pre 'rec|image')" = "orderflow-api:$TID" ] && [ "$(pre 'target|imageid')" = "$(pre 'rec|imageid')" ] \
+    && [ -n "$(pre 'target|hash')" ] && [ "$(pre 'target|hash')" = "$(pre 'rec|hash')" ]; then
+    action=
+  else
+    if [ "$(pre 'rec|image')" = "orderflow-api:$TID" ]; then why="gleiches Image-Tag, aber anderes Image bzw. geänderte Compose-Konfiguration"; else why="$(pre 'rec|image') → orderflow-api:$TID"; fi
+    action="NEU ERSTELLEN ($why; Spool-Wiedergabe + REST, Warten auf „healthy\" ≤ 10 min)"
+  fi
+  fin=$(pre fin)
+  if [ -z "$action" ]; then
+    log "Recorder läuft; Image und Compose-Konfiguration unverändert – das Release lässt ihn laufen"
+  elif [ "${fin%%|*}" = 0 ]; then
+    log "Recorder läuft; das Release wird ihn $action – keine Finalisierung fällig"
+  else
+    if [ "${fin%%|*}" = unknown ] || [ -z "$fin" ]; then
+      warn "Das Release wird den laufenden Recorder $action. Ob gerade eine Finalisierung fällig ist, ließ sich nicht prüfen (DB-Abfrage fehlgeschlagen)."
+    else
+      warn "Das Release wird den laufenden Recorder $action – und die Finalisierung ist fällig bzw. läuft (nicht final: ${fin#*|}). Ein Neustart bricht sie ab (sie beginnt beim nächsten Durchgang von vorn). Besser erst nach dem Abschluss ausrollen oder den Recorder vorher bewusst anhalten (deploy/recorder.sh stop; das Release lässt einen angehaltenen Recorder stehen, danach deploy/recorder.sh start)."
+    fi
+    confirm "Trotzdem ausrollen?"
+  fi
+fi
+
+if [ "$ROLLBACK" = 0 ]; then
   log "Upload $ID"
   remote "$SRV_ROOT/releases/$ID" <<'EOF'
 set -euo pipefail

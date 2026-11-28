@@ -5,6 +5,8 @@
 //   node --env-file=../../.env scripts/acceptance-live.ts api      [--sym BTCUSDT] [--minutes 30]
 //   node --env-file=../../.env scripts/acceptance-live.ts finalise --sym BTCUSDT --day 2026-11-25 [--watch-min 15]
 //   node --env-file=../../.env scripts/acceptance-live.ts soak     [--hours 25] [--pid <recorder-pid>] [--out soak.csv]
+//   node scripts/acceptance-live.ts restart (--pid <pid> | --container orderflow-recorder) --spool-dir <dir>
+//        [--min-hour 18] [--max-min 30] [--rss-limit-mb 1200]
 //
 // 3 (api): die API liefert den laufenden Tag mit final=false (Cache-Control ohne Langzeit-Cache),
 //    ein steigendes ETag, keine 503-Schleife (höchstens 3 aufeinanderfolgende 503), und in der DB
@@ -16,13 +18,25 @@
 // 5 (soak): ≥ 24 h je Minute /health und RSS/CPU des Prozesses als CSV; am Ende: Tagesgrenze
 //    überschritten (lastCommittedMinute über Mitternacht UTC), mindestens eine WS-Rotation
 //    (wsRotations steigt, 23-h-Rotation), RSS-Spitze < 1,2 GB, RSS-Anstieg der letzten 12 h
-//    gegenüber den ersten 12 h < 25 %, keine Minute mit healthy=false länger als 5 min am Stück.
+//    gegenüber den ersten 12 h < 25 %, keine Minute mit healthy=false länger als 5 min am Stück –
+//    gezählt erst ab dem ersten gesunden Zustand (die Start-Nachholphase vorher zählt nicht; ein
+//    Lauf, der nie gesund wird, fällt durch).
+// 8 (restart): Neustart spät am Tag mit voller Tages-Spool bleibt unter dem Heap-Limit (Vorfall
+//    2026-11-27: die Spool-Wiedergabe eines ganzen Tages sprengte --max-old-space-size). Ablauf: den
+//    Recorder nach --min-hour UTC (Standard 18) mit derselben Heap-Grenze wie in Produktion
+//    neu starten (NODE_OPTIONS=--max-old-space-size=896; im Container ohnehin gesetzt) und sofort
+//    dieses Skript mit der NEUEN PID bzw. dem Container starten. Prüft: Uhrzeit ≥ --min-hour,
+//    Tages-Spool jedes Symbols mit ≥ --min-hour Stundendateien (Vorbedingung, sonst ist die Prüfung
+//    wertlos), Prozess bleibt bis „healthy" am Leben (kein V8-„heap out of memory", im Container
+//    kein Neustart/OOM-Kill), healthy binnen --max-min, RSS-Spitze < --rss-limit-mb.
 import { DAY_MS, getSymbol, parseConfig, parseDay } from '@orderflow/core';
 import { connect } from '@orderflow/db';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
+import { longestUnhealthyRun } from './soak.ts';
 
 const { positionals, values: v } = parseArgs({
   allowPositionals: true,
@@ -34,6 +48,11 @@ const { positionals, values: v } = parseArgs({
     hours: { type: 'string', default: '25' },
     pid: { type: 'string' },
     out: { type: 'string', default: 'soak.csv' },
+    container: { type: 'string' },
+    'spool-dir': { type: 'string' },
+    'min-hour': { type: 'string', default: '18' },
+    'max-min': { type: 'string', default: '30' },
+    'rss-limit-mb': { type: 'string', default: '1200' },
     api: { type: 'string', default: process.env.OF_API_URL ?? 'http://127.0.0.1:8780' },
     health: {
       type: 'string',
@@ -234,16 +253,120 @@ async function checkSoak(): Promise<void> {
     growth < 0.25,
     `RSS-Anstieg zweite gegenüber erster Hälfte ${(growth * 100).toFixed(1)} % < 25 %`,
   );
-  let run = 0;
-  let worst = 0;
-  for (const r of rows) worst = Math.max(worst, (run = r.healthy ? 0 : run + 1));
-  check(worst <= 5, `höchstens 5 min am Stück ungesund (${worst})`);
+  const { firstHealthy, worst } = longestUnhealthyRun(rows.map((r) => r.healthy));
+  check(firstHealthy >= 0, `wird gesund (nach ${firstHealthy} min Startphase)`);
+  check(
+    firstHealthy >= 0 && worst <= 5,
+    `höchstens 5 min am Stück ungesund ab dem ersten gesunden Zustand (${worst})`,
+  );
+}
+
+type Probe = { alive: boolean; rssMb: number; note: string };
+
+function probeProcess(): Probe {
+  if (v.container) {
+    try {
+      const [running, restarts, oom] = execFileSync('docker', [
+        'inspect',
+        '-f',
+        '{{.State.Running}} {{.RestartCount}} {{.State.OOMKilled}}',
+        v.container,
+      ])
+        .toString()
+        .trim()
+        .split(' ');
+      const mem = execFileSync('docker', [
+        'stats',
+        '--no-stream',
+        '--format',
+        '{{.MemUsage}}',
+        v.container,
+      ])
+        .toString()
+        .trim();
+      const m = /^([\d.]+)\s*([KMG]i?B)/.exec(mem);
+      const f = m ? ({ K: 1 / 1024, M: 1, G: 1024 } as Record<string, number>)[m[2]![0]!]! : NaN;
+      return {
+        alive: running === 'true' && oom === 'false',
+        rssMb: m ? Number(m[1]) * f : NaN,
+        note: `restarts=${restarts} oom=${oom}`,
+      };
+    } catch (e) {
+      return { alive: false, rssMb: NaN, note: String(e) };
+    }
+  }
+  try {
+    const [r] = execFileSync('ps', ['-o', 'rss=', '-p', v.pid!]).toString().trim().split(/\s+/);
+    return { alive: true, rssMb: Number(r) / 1024, note: '' };
+  } catch {
+    return { alive: false, rssMb: NaN, note: 'Prozess beendet' };
+  }
+}
+
+async function checkRestart(): Promise<void> {
+  if (!v.pid === !v.container) throw new Error('genau eines von --pid oder --container angeben');
+  if (!v['spool-dir']) throw new Error('--spool-dir fehlt (Spool-Verzeichnis, z. B. data/live)');
+  const minHour = Number(v['min-hour']);
+  const now = new Date();
+  check(
+    now.getUTCHours() >= minHour,
+    `Neustart spät am Tag (${now.toISOString()} ≥ ${minHour}:00 UTC)`,
+  );
+  const day = now.toISOString().slice(0, 10);
+  const syms = existsSync(v['spool-dir']) ? readdirSync(v['spool-dir']) : [];
+  for (const sym of syms.filter((x) => /^[A-Z0-9]+$/.test(x))) {
+    const d = join(v['spool-dir'], sym, day);
+    const hours = existsSync(d) ? readdirSync(d).filter((f) => f.endsWith('.csv.zst')).length : 0;
+    check(hours >= minHour, `Tages-Spool ${sym} ${day}: ${hours} Stundendateien ≥ ${minHour}`);
+  }
+  check(syms.length > 0, `Spool-Verzeichnis ${v['spool-dir']} enthält Symbole`);
+  const start = Date.now();
+  const end = start + Number(v['max-min']) * 60_000;
+  let peak = 0;
+  let healthyAt: number | null = null;
+  let alive = true;
+  let first: Probe | null = null;
+  let last: Probe | null = null;
+  while (Date.now() < end) {
+    const p = probeProcess();
+    first ??= p;
+    last = p;
+    if (Number.isFinite(p.rssMb)) peak = Math.max(peak, p.rssMb);
+    if (!p.alive) {
+      alive = false;
+      break;
+    }
+    try {
+      const h = (await (await fetch(v.health!)).json()) as { healthy?: boolean };
+      if (h.healthy === true) {
+        healthyAt = Date.now();
+        break;
+      }
+    } catch {
+      /* Health-Server erst nach der Spool-Wiedergabe und dem REST-Nachholen */
+    }
+    await sleep(2_000);
+  }
+  check(
+    alive && (!v.container || first?.note === last?.note),
+    `Prozess bis zum Ende am Leben (${last?.note || 'ok'}; bei Abbruch Log auf „heap out of memory" prüfen)`,
+  );
+  check(
+    healthyAt !== null,
+    `healthy nach ${healthyAt ? ((healthyAt - start) / 60_000).toFixed(1) : '–'} min ≤ ${v['max-min']} min`,
+  );
+  check(
+    peak > 0 && peak < Number(v['rss-limit-mb']),
+    `RSS-Spitze ${peak.toFixed(0)} MB < ${v['rss-limit-mb']} MB`,
+  );
 }
 
 const cmd = positionals[0];
-const fn = { api: checkApi, finalise: checkFinalise, soak: checkSoak }[cmd ?? ''];
+const fn = { api: checkApi, finalise: checkFinalise, soak: checkSoak, restart: checkRestart }[
+  cmd ?? ''
+];
 if (!fn) {
-  console.error('Aufruf: acceptance-live.ts api|finalise|soak [Optionen]');
+  console.error('Aufruf: acceptance-live.ts api|finalise|soak|restart [Optionen]');
   process.exit(2);
 }
 await fn();

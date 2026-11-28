@@ -34,7 +34,7 @@ Erste Ausbaustufe: nur DB (übertragene Historie BTCUSDT 2026-06-10…2026-11-23
 
 ```
 /opt/orderflow-binance/            root, 0755
-  compose.prod.yml                 diese Datei aus deploy/
+  compose.prod.yml                 diese Datei aus deploy/ (überträgt nur install-server.sh; release.sh prüft die Gleichheit)
   .env                             nur OF_RELEASE=<id> (kein Secret)
   bin/  restore-db.sh, orderflow-monitor
   sql/  roles.sql, post-restore.sql, verify-db.sql, harden-db.sql
