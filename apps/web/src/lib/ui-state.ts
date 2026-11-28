@@ -61,10 +61,22 @@ export function storeTooltipOn(on: boolean, store: KV | null = defaultStorage())
 export const TIP_GAP_PX = 14;
 export const TIP_EDGE_PX = 4;
 
+/** Rechteck in CSS-px relativ zum Chart. */
+export interface TipRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+const overlaps = (a: TipRect, b: TipRect) =>
+  a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+
 /**
  * Lage des schwebenden Tooltips (linke obere Ecke, CSS-px relativ zum Chart) zum Zeiger (px, py):
- * rechts unterhalb, an den Rändern auf die andere Seite gespiegelt und immer ganz im Chart (cw × ch)
- * gehalten. tw/th = Größe des Tooltips.
+ * bevorzugt rechts unterhalb, an den Rändern gespiegelt, immer ganz im Chart (cw × ch). Liegt eine
+ * Karte im Chart (avoid, z. B. die Bereichszusammenfassung), weicht er ihr aus: die erste der vier
+ * Lagen (rechts/links × unten/oben), die die Karte nicht schneidet; gibt es keine, die bevorzugte.
  */
 export function placeTip(
   px: number,
@@ -73,13 +85,24 @@ export function placeTip(
   th: number,
   cw: number,
   ch: number,
+  avoid: TipRect | null = null,
 ): { x: number; y: number } {
-  const fit = (p: number, size: number, room: number): number => {
-    let v = p + TIP_GAP_PX;
-    if (v + size > room - TIP_EDGE_PX) v = p - TIP_GAP_PX - size;
-    return Math.max(TIP_EDGE_PX, Math.min(v, room - TIP_EDGE_PX - size));
-  };
-  return { x: Math.round(fit(px, tw, cw)), y: Math.round(fit(py, th, ch)) };
+  const clamp = (v: number, size: number, room: number) =>
+    Math.round(Math.max(TIP_EDGE_PX, Math.min(v, room - TIP_EDGE_PX - size)));
+  const after = (p: number, size: number, room: number) =>
+    p + TIP_GAP_PX + size > room - TIP_EDGE_PX ? p - TIP_GAP_PX - size : p + TIP_GAP_PX;
+  const before = (p: number, size: number) =>
+    p - TIP_GAP_PX - size < TIP_EDGE_PX ? p + TIP_GAP_PX : p - TIP_GAP_PX - size;
+  const xs = [after(px, tw, cw), before(px, tw)];
+  const ys = [after(py, th, ch), before(py, th)];
+  const cands = [
+    [xs[0]!, ys[0]!],
+    [xs[1]!, ys[0]!],
+    [xs[0]!, ys[1]!],
+    [xs[1]!, ys[1]!],
+  ].map(([x, y]) => ({ x: clamp(x!, tw, cw), y: clamp(y!, th, ch) }));
+  if (!avoid) return cands[0]!;
+  return cands.find((c) => !overlaps({ ...c, w: tw, h: th }, avoid)) ?? cands[0]!;
 }
 
 export function loadLegendOpen(store: KV | null = defaultStorage()): boolean {

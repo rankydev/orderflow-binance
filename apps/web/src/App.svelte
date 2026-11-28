@@ -193,6 +193,8 @@
               targetTag: t?.tagName ?? '',
               editable: !!t?.isContentEditable,
               inMenu: !!t?.closest?.('details.menu[open]'),
+              // nur mit Fokus im Chart oder ohne Fokus (body); ein fokussierter Knopf behält seine Tasten
+              chartFocus: !t || t === document.body || el.contains(t),
             })
           : null;
       if (act && ctl) {
@@ -225,6 +227,7 @@
       window.removeEventListener('pointerdown', onDown);
       el.removeEventListener('pointermove', onMove);
       el.removeEventListener('pointerleave', onLeave);
+      if (tipReq) cancelAnimationFrame(tipReq);
     };
     ctl.onHover = onHoverText;
     ctl.onSymbols = () => {
@@ -377,24 +380,49 @@
       hoverStale = false;
     } else hoverStale = true;
   }
-  // Lage des schwebenden Tooltips: nach dem DOM-Update von Text bzw. Zeiger (Effekte laufen danach),
-  // also immer mit der Größe des aktuellen Texts – kein Frame mit alter Größe an neuer Stelle.
-  // Höchstens einmal je Hover-Frame bzw. pointermove (Chrome bündelt diese je Frame).
+  // Lage des schwebenden Tooltips, je Frame gebündelt (rAF): Zeigerbewegungen und Textwechsel planen
+  // höchstens eine Berechnung je Frame. Die Größe wird nur bei einem Textwechsel neu gemessen (im
+  // Effekt nach dem DOM-Update); im Frame nur Chart-Rechteck, ggf. die Bereichskarte, dann transform.
+  let tipReq = 0;
+  let tipW = 0;
+  let tipH = 0;
+  function scheduleTip(): void {
+    if (tipReq) return;
+    tipReq = requestAnimationFrame(() => {
+      tipReq = 0;
+      const t = tipEl;
+      const p = tipPtr;
+      if (!t || !p || !tipShow) return;
+      const r = el.getBoundingClientRect();
+      // Bereichskarte nicht überdecken: ausweichen
+      const card = el.querySelector<HTMLElement>('[data-testid="range-summary"]');
+      const c = card?.getBoundingClientRect();
+      const avoid = c ? { x: c.left - r.left, y: c.top - r.top, w: c.width, h: c.height } : null;
+      const { x, y } = placeTip(
+        p.x - r.left,
+        p.y - r.top,
+        tipW,
+        tipH,
+        el.clientWidth,
+        el.clientHeight,
+        avoid,
+      );
+      t.style.transform = `translate(${x}px, ${y}px)`;
+    });
+  }
+  // Textwechsel: Größe einmal messen (DOM ist hier schon aktualisiert), dann im nächsten Frame setzen
   $effect(() => {
-    const p = tipPtr;
-    const t = tipEl;
     void hover;
-    if (!tipShow || !t || !p) return;
-    const r = el.getBoundingClientRect();
-    const { x, y } = placeTip(
-      p.x - r.left,
-      p.y - r.top,
-      t.offsetWidth,
-      t.offsetHeight,
-      el.clientWidth,
-      el.clientHeight,
-    );
-    t.style.transform = `translate(${x}px, ${y}px)`;
+    const t = tipEl;
+    if (!t || !tipOn) return;
+    tipW = t.offsetWidth;
+    tipH = t.offsetHeight;
+    scheduleTip();
+  });
+  // Zeigerbewegung bzw. Ein-/Ausblenden: nur neu platzieren
+  $effect(() => {
+    void tipPtr;
+    if (tipShow) scheduleTip();
   });
   function toggleTip(): void {
     tipOn = !tipOn;

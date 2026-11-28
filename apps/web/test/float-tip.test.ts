@@ -32,6 +32,25 @@ describe('schwebender Tooltip: Lage', () => {
   });
 });
 
+describe('schwebender Tooltip: weicht der Bereichskarte aus', () => {
+  const card = { x: 600, y: 20, w: 380, h: 90 }; // oben rechts
+  it('rechts unten frei: bevorzugte Lage', () => {
+    expect(placeTip(100, 300, 200, 40, 1000, 600, card)).toEqual({ x: 114, y: 314 });
+  });
+  it('rechts unten über der Karte: links bzw. darunter/darüber ausweichen, nie überlappend', () => {
+    // Zeiger links neben der Karte: rechts unterhalb läge über ihr → links unterhalb
+    const p = placeTip(590, 50, 200, 40, 1000, 600, card);
+    const hit =
+      p.x < card.x + card.w && card.x < p.x + 200 && p.y < card.y + card.h && card.y < p.y + 40;
+    expect(hit).toBe(false);
+    expect(p).toEqual({ x: 376, y: 64 });
+  });
+  it('keine freie Lage: bevorzugte (im Chart)', () => {
+    const big = { x: 0, y: 0, w: 1000, h: 600 };
+    expect(placeTip(100, 100, 200, 40, 1000, 600, big)).toEqual({ x: 114, y: 114 });
+  });
+});
+
 describe('schwebender Tooltip: abschaltbar, je Gerät gemerkt', () => {
   it('Standard an; aus/an gespeichert; ohne Speicher an', () => {
     const m = new Map<string, string>();

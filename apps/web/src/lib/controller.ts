@@ -9,7 +9,7 @@
 //  - Zeilengröße und Modus (Footprint/Kerzen) ändern sich nur am Gestenende (Debounce 150 ms).
 //  - Kacheln: sichtbar + Padding + Prefetch, höchstens 4 parallel, Abbruch beim Verlassen des Bedarfs,
 //    LRU nach Zellen; 4xx endgültig, Fehler mit Backoff (keine Nachladeschleifen).
-import { panStepBars, zoomedBarSpacing } from './chart-keys.ts';
+import { panStepBars, panTarget, zoomedBarSpacing } from './chart-keys.ts';
 import {
   CandlestickSeries,
   ColorType,
@@ -2441,7 +2441,11 @@ export class ChartController {
     this.gesture.wheel();
     const step = panStepBars(lr.to - lr.from, big);
     const ts = this.chart.timeScale();
-    ts.scrollToPosition(ts.scrollPosition() + dir * step, false);
+    const pos = ts.scrollPosition();
+    // nach rechts mit Anschlag am Live-Rand (gleiche Definition wie liveEdgeVisible: letzter Bar des
+    // Fensters, das das Datenende enthält)
+    const next = panTarget(pos, dir, step, ts.options().rightOffset, this.windowHasEnd());
+    if (next !== pos) ts.scrollToPosition(next, false);
   }
 
   /**

@@ -52,6 +52,7 @@ import {
   overlaps,
   type BigTradesHost,
   TOOMANY_STOP,
+  BIGTRADES_REJECT_TTL_MS,
 } from '../src/lib/bigtrades/layer.ts';
 import type { BarItem, SymbolInfo } from '../src/lib/types.ts';
 
@@ -667,35 +668,55 @@ describe('BigTradesLayer: Laden', () => {
     expect(calls.filter((u) => u.searchParams.get('min') === '1000000')).toHaveLength(3);
   });
 
-  it('TOOMANY_STOP: nach 2 Ablehnungen im Bild keine weiteren Anfragen; Rest gilt als nicht angefragt', async () => {
+  it('TOOMANY_STOP: nach 2 Ablehnungen im Bild keine weiteren Anfragen; frei bei Pan und nach Ablauf', async () => {
+    let now = 1_000_000;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
     const tooMany = () =>
       json({ error: 'zu viele', reason: 'matched_rows_exceeded', suggestMinUsdt: 1_000_000 }, 422);
+    // alles bis Abschnitt C+3 zu viele, ab C+4 ruhig
+    const quietFrom = (C + 4) * SPAN_MS;
+    let vis: [number, number] = [C0 / 1000, (C0 + 4 * SPAN_MS - 60_000) / 1000]; // C … C+3
     const { layer, calls } = setup(
-      (u) => (u.searchParams.get('min') === '500000' ? tooMany() : body(u, ORDERS)),
-      {
-        // sichtbar: 4 Abschnitte
-        visibleTimeRange: () => [C0 / 1000, (C0 + 4 * SPAN_MS - 60_000) / 1000],
-      },
+      (u) => (Number(u.searchParams.get('from')) >= quietFrom ? body(u, []) : tooMany()),
+      { visibleTimeRange: () => vis },
     );
-    for (let i = 0; i < 6; i++) {
-      layer.frame();
-      await flush();
-    }
+    const run = async (n = 6) => {
+      for (let i = 0; i < n; i++) {
+        layer.frame();
+        await flush();
+      }
+    };
+    await run();
+    const chunk = (u: URL) => Number(u.searchParams.get('from')) / SPAN_MS - C;
+    // Reihenfolge nach Priorität (Mitte zuerst, je 2 parallel): C+1 und C+2, dann Stopp
     expect(TOOMANY_STOP).toBe(2);
-    const ro = layer.readout();
-    // 4 sichtbare + 2 Randabschnitte; angefragt höchstens 2 sichtbare plus laufende (nie abgebrochen)
-    expect(calls.length).toBeLessThan(6);
-    expect(ro.skipped).toBeGreaterThan(0);
-    expect(ro.loading).toBe(0);
-    expect(ro.suggestMinUsdt).toBe(1_000_000);
-    // neue Schwelle: alles wird wieder angefragt
-    layer.minUsdt = 1_000_000;
-    layer.changed();
-    for (let i = 0; i < 4; i++) {
-      layer.frame();
-      await flush();
-    }
+    expect(calls.map(chunk)).toEqual([1, 2]);
+    let ro = layer.readout();
+    expect(ro).toMatchObject({ skipped: 2, loading: 0, suggestMinUsdt: 1_000_000 });
+    // Pan nach rechts auf ruhige Abschnitte (C+4 … C+7): nur eine gezählte Ablehnung im Bild → frei
+    vis = [(C0 + 4 * SPAN_MS) / 1000, (C0 + 8 * SPAN_MS - 60_000) / 1000];
+    calls.length = 0;
+    await run();
+    // C+3 ist jetzt Randabschnitt (vorher übersprungen, nie abgelehnt) und wird mit angefragt
+    expect(calls.map(chunk).sort((x, y) => x - y)).toEqual([3, 4, 5, 6, 7, 8]);
     expect(layer.readout().skipped).toBe(0);
+    // zurück: wieder gestoppt (die Ablehnungen gelten 5 min)
+    vis = [C0 / 1000, (C0 + 4 * SPAN_MS - 60_000) / 1000];
+    calls.length = 0;
+    await run();
+    expect(calls).toHaveLength(0);
+    // C+3 wurde beim Pan als Randabschnitt abgelehnt (echte Ablehnung); übersprungen bleibt nur C
+    expect(layer.readout().skipped).toBe(1);
+    // nach Ablauf (BIGTRADES_REJECT_TTL_MS): Ablehnungen verfallen, es wird neu angefragt
+    now += BIGTRADES_REJECT_TTL_MS;
+    calls.length = 0;
+    await run();
+    // C+1, C+2 erneut (Queue hat die Ablehnung vergessen), danach wieder Stopp; C+4 ist nur die
+    // Erneuerung einer nicht finalen Antwort (älter als 60 s)
+    expect(calls.map(chunk).filter((c) => c < 4)).toEqual([1, 2]);
+    ro = layer.readout();
+    expect(ro.skipped).toBe(2);
+    vi.restoreAllMocks();
   });
 
   it('422 ohne Vorschlag: Hinweis statt Knopf', async () => {

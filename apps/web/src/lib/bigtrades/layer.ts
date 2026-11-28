@@ -538,6 +538,8 @@ export class BigTradesLayer implements IPanePrimitive<Time> {
     for (const [k, r] of this.rejected)
       if (now - r.at >= BIGTRADES_REJECT_TTL_MS) {
         this.rejected.delete(k);
+        // auch die Queue vergisst die Ablehnung, sonst würde der Abschnitt nie erneut angefragt
+        this.queue.forgetFailure(k);
         this.version++;
       }
     while (this.rejected.size > MAX_AUX) this.rejected.delete(this.rejected.keys().next().value!);
