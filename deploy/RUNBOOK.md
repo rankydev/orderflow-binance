@@ -303,6 +303,17 @@ Marke. Den Produktionsmarker der Datenbank verlangt er in jedem Modus, auch mit
 zählt nie als bewusst angehalten; ist der Recorder-Container ganz entfernt, obwohl schon Spool-Daten
 existieren, meldet der Monitor Alarm (außer mit einer Haltemarke jünger als 24 h).
 
+**Neustart mit Lücke in der Spool** (z. B. gekürzter Frame nach einem Absturz): der Recorder füllt
+die fehlenden aggIds beim Einspielen gezielt per REST (höchstens 5 Seiten à 1 000 IDs). Die
+nachgeholten Zeilen landen **nicht** in der Spool – jeder weitere Neustart füllt dieselbe Lücke
+erneut (solange der Tag nicht final ist). Das Füllen wird übersprungen, wenn das REST-Budget nicht
+binnen 5 s frei ist (z. B. nach 429/418 des vorigen Symbols; sonst hinge der Start die ganze
+Sperrzeit ohne WS und Health) oder es insgesamt länger als 30 s dauern würde; dann endet das
+Einspielen an der Lücke (Puffer verworfen, Log `spool replay stopped at gap`), und die normale
+Nachholschleife holt ab der erwarteten ID per REST nach. Liegt die Lücke außerhalb des
+48-h-Fensters von Binance, greift die gewöhnliche Lückenbehandlung (Tag eingefroren, bis die
+Finalisierung ihn aus der Tagesdatei ersetzt).
+
 **Rücknahme je Schritt:**
 
 - 12–13: `deploy/recorder.sh stop` (Container und Daten bleiben; Neustart mit `start`).

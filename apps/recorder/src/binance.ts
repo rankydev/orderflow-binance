@@ -90,8 +90,16 @@ export class WeightBudget {
   }
 }
 
+/** IP-Gewicht einer aggTrades-Anfrage (fromId bzw. startTime/endTime, limit ≤ 1000). */
+export const AGG_TRADES_WEIGHT = 20;
+
 export interface RestSource {
   aggTrades(symbol: string, fromId: number, limit: number): Promise<RawAgg[]>;
+  /**
+   * Wartezeit (ms), bis eine Anfrage mit Gewicht `w` ins Budget passt (0 = sofort; nach 429/418 bis
+   * zum Ende der Sperre). Optional: ohne sie gilt das Budget als sofort verfügbar.
+   */
+  budgetWaitMs?(w: number): number;
   /** Erste Trades ab einem Zeitpunkt (startTime..endTime, höchstens 1 h); für den Tagesanfang. */
   aggTradesByTime?(
     symbol: string,
@@ -152,6 +160,10 @@ export class BinanceRest implements RestSource {
     this.fetchFn = fetchFn;
   }
 
+  budgetWaitMs(w: number): number {
+    return this.budget.waitFor(w);
+  }
+
   private async get(path: string, w: number): Promise<unknown> {
     await this.budget.take(w);
     const r = await this.fetchFn(this.base + path, { signal: AbortSignal.timeout(30_000) });
@@ -179,7 +191,7 @@ export class BinanceRest implements RestSource {
   async aggTrades(symbol: string, fromId: number, limit: number): Promise<RawAgg[]> {
     return (await this.get(
       `/fapi/v1/aggTrades?symbol=${symbol}&fromId=${fromId}&limit=${limit}`,
-      20,
+      AGG_TRADES_WEIGHT,
     )) as RawAgg[];
   }
 
@@ -191,7 +203,7 @@ export class BinanceRest implements RestSource {
   ): Promise<RawAgg[]> {
     return (await this.get(
       `/fapi/v1/aggTrades?symbol=${symbol}&startTime=${startTime}&endTime=${endTime}&limit=${limit}`,
-      20,
+      AGG_TRADES_WEIGHT,
     )) as RawAgg[];
   }
 

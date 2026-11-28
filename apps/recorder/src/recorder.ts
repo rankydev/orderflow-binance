@@ -15,7 +15,7 @@ import {
   type MinuteDelta,
   type SymbolSpec,
 } from '@orderflow/core';
-import { isTooOld, toItem, type RestSource } from './binance.ts';
+import { AGG_TRADES_WEIGHT, isTooOld, toItem, type RestSource } from './binance.ts';
 import { SymbolFeed, type FeedItem } from './feed.ts';
 import type { LiveWriter, MinuteWriteResult, StoredFinal } from './livewriter.ts';
 import { pruneSpool, readSpoolDayChunks, SpoolWriter } from './spool.ts';
@@ -61,10 +61,20 @@ export interface RecorderOptions {
   spoolKeepDays?: number;
   /** Schreibversuche einer Minute bei dauerhaftem Fehler, bevor der Tag eingefroren wird. */
   maxPermanentFailures?: number;
+  /**
+   * Spool-Lücke beim Start: REST nur, wenn das Gewichtsbudget binnen so vieler ms frei ist (nach
+   * 429/418 ist es bis zum Ende der Sperre belegt – Minuten bis Tage); sonst Füllen überspringen.
+   */
+  replayGapMaxWaitMs?: number;
+  /** Spool-Lücke beim Start: Gesamtzeit des gezielten Füllens je Lücke (danach überspringen). */
+  replayGapMaxTotalMs?: number;
 }
 
 /** Spool-Lücke beim Start: höchstens so viele REST-Seiten (à 1 000 IDs) gezielt nachholen. */
 export const REPLAY_GAP_PAGES = 5;
+/** Spool-Lücke beim Start: Budget muss binnen 5 s frei sein, Füllen insgesamt ≤ 30 s je Lücke. */
+export const REPLAY_GAP_MAX_WAIT_MS = 5_000;
+export const REPLAY_GAP_MAX_TOTAL_MS = 30_000;
 
 /** Maximale Länge einer als `gap` vermerkten Lücke (REST-Fenster 48 h + Reserve). */
 export const MAX_GAP_MS = 3 * DAY_MS;
@@ -157,6 +167,8 @@ export class Recorder {
       minFreeBytes: 5 * 1024 ** 3,
       spoolKeepDays: 7,
       maxPermanentFailures: 5,
+      replayGapMaxWaitMs: REPLAY_GAP_MAX_WAIT_MS,
+      replayGapMaxTotalMs: REPLAY_GAP_MAX_TOTAL_MS,
       ...o,
     };
   }
@@ -274,13 +286,27 @@ export class Recorder {
    * nachgeholten Zeilen gehen sofort durch den Feed (der Puffer wächst nicht), jede aggId genau
    * einmal; sie werden nicht erneut gespoolt (die Spool-Datei wird gerade gelesen) und sind als REST
    * markiert. true = Lücke geschlossen; false bei Fehler (auch −4166, außerhalb des Fensters),
-   * leerer Antwort oder zu großer Lücke.
+   * leerer Antwort oder zu großer Lücke – und ohne zu warten, wenn das Budget nicht binnen
+   * replayGapMaxWaitMs frei ist (z. B. nach 429/418 des vorigen Symbols: sonst hinge start() die
+   * ganze Sperrzeit, ohne WS und Health-Server) oder das Füllen länger als replayGapMaxTotalMs
+   * dauern würde (eine laufende Anfrage endet spätestens nach ihrem eigenen Zeitlimit von 30 s).
    */
   private async fillReplayGap(s: SymbolState): Promise<boolean> {
+    const t0 = Date.now();
     for (let i = 0; i < REPLAY_GAP_PAGES && s.feed.gapOpen(); i++) {
       const from = s.feed.expected;
       const to = s.feed.bufferedFrom();
       if (from === null || to === null) return false;
+      const waitMs = this.o.rest.budgetWaitMs?.(AGG_TRADES_WEIGHT) ?? 0;
+      const elapsedMs = Date.now() - t0;
+      if (waitMs > this.o.replayGapMaxWaitMs || elapsedMs + waitMs > this.o.replayGapMaxTotalMs) {
+        this.o.log('spool replay gap: REST budget not available, skipping', {
+          symbol: s.spec.name,
+          waitMs,
+          elapsedMs,
+        });
+        return false;
+      }
       let rows;
       try {
         rows = await this.o.rest.aggTrades(s.spec.name, from, Math.min(1000, to - from));
