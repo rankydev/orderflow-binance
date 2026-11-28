@@ -1097,14 +1097,15 @@ export class BigTradesLayer implements IPanePrimitive<Time> {
       r.pxFirst[i] === r.pxLast[i]
         ? `Preis ${px(r.pxFirst[i]!)}`
         : `Spanne ${px(r.pxFirst[i]!)} → ${px(r.pxLast[i]!)}`;
+    // wichtigste Werte zuerst (Seite, Notional, Menge, VWAP), Zeit zuletzt
     return [
-      `Big Trade ${time}`,
-      side,
+      `Big Trade ${side}`,
       fmtNotionalUsdt(r.notional[i]!, m.notionalDecimals),
       `${exactDecimal(r.qty[i]!, m.qtyDecimals)} ${base}`,
       `VWAP ${fmtVwap(r.notional[i]!, r.qty[i]!, m.priceDecimals)}`,
       span,
       `≈ ${r.aggN[i]} Fills`,
+      time,
     ].join(' · ');
   }
 

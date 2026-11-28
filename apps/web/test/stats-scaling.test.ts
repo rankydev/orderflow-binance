@@ -2,10 +2,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   clampStatsHeight,
+  draggedStatsHeight,
   formatStat,
   formatStatCompact,
   statsDefaultHeight,
   statsLayout,
+  statsMaxHeight,
   statsPaneHeight,
   statsTextMinBs,
   STATS_FONT_MAX_PX,
@@ -118,14 +120,19 @@ describe('Stats-Pane-Höhe: gezogene Höhe bleibt', () => {
   });
 });
 
-describe('Stats-Pane-Höhe: gemerkte Höhe passt zum Bildschirm', () => {
-  it('höchstens 60 % der Chart-Höhe, mindestens alle Zeilen (16 px) und 30 px', () => {
-    expect(clampStatsHeight(700, 4, 600)).toBe(360);
-    expect(clampStatsHeight(288, 4, 700)).toBe(288);
-    expect(clampStatsHeight(60, 6, 700)).toBe(104);
-    expect(clampStatsHeight(10, 1, 700)).toBe(30);
-    expect(clampStatsHeight(500, 4, 0)).toBe(500); // Chart noch ohne Höhe: keine Obergrenze
-    expect(clampStatsHeight(500, 20, 400)).toBe(328); // Zeilen gehen vor
+describe('Stats-Pane-Höhe: Grenzen beim Anwenden', () => {
+  it('höchstens Zeilen × 40 + 8 (kein Leerraum), mindestens alle Zeilen mit 16 px', () => {
+    expect(statsMaxHeight(4)).toBe(168);
+    expect(clampStatsHeight(288, 4, 900)).toBe(168);
+    expect(clampStatsHeight(60, 6, 900)).toBe(104);
+    expect(clampStatsHeight(120, 4, 900)).toBe(120);
+  });
+  it('Hauptpane behält max(200 px, 40 %); reicht der Rest nicht, werden Zeilen abgeschnitten', () => {
+    expect(clampStatsHeight(168, 4, 300)).toBe(100); // 300 − 200
+    expect(clampStatsHeight(700, 16, 600)).toBe(360); // 600 − 240, 16 Zeilen brauchten 264 … 648
+    expect(clampStatsHeight(700, 16, 400)).toBe(200); // need 264 > Platz 200 → Chart hat Vorrang
+    expect(clampStatsHeight(168, 4, 210)).toBe(30); // Mindesthöhe der Bibliothek
+    expect(clampStatsHeight(500, 4, 0)).toBe(168); // Chart noch ohne Höhe
   });
   it('gespeicherte Werte außerhalb 30…4000 werden verworfen', () => {
     const s = mem();
@@ -135,5 +142,18 @@ describe('Stats-Pane-Höhe: gemerkte Höhe passt zum Bildschirm', () => {
     expect(loadStatsHeight(s)).toBeNull();
     s.m.set(STATS_HEIGHT_KEY, '4000');
     expect(loadStatsHeight(s)).toBe(4000);
+  });
+});
+
+describe('Stats-Trenner: „gezogen"-Erkennung', () => {
+  it('unter 2 px Änderung oder ohne Ausgangshöhe: kein Ziehen', () => {
+    expect(draggedStatsHeight(null, 200, 4)).toBeNull();
+    expect(draggedStatsHeight(88, 89, 4)).toBeNull();
+    expect(draggedStatsHeight(88, 86.5, 4)).toBeNull();
+  });
+  it('gezogen: Höhe merken, höchstens Zeilen × 40 + 8', () => {
+    expect(draggedStatsHeight(88, 120.4, 4)).toBe(120);
+    expect(draggedStatsHeight(88, 288, 4)).toBe(168);
+    expect(draggedStatsHeight(288, 100, 4)).toBe(100);
   });
 });

@@ -6,7 +6,7 @@
 // LRU, Wiederholung/Backoff über eine eigene RequestQueue mit 2 parallelen Anfragen, die zurücksteht,
 // solange Kacheln/Bars laden (W-4), Fehler sichtbar, 422 → einmal mit suggestR, finale Tage gegen die
 // geladenen Bars geprüft.
-import { displayZone, fmtShown, sessionLabel, zoneLabel } from '../time-format.ts';
+import { displayZone, fmtShown, zoneLabel } from '../time-format.ts';
 import {
   checkDailyProfiles,
   checkRangeProfile,
@@ -946,10 +946,11 @@ export class ProfileLayer implements IPanePrimitive<Time> {
     const base = s.name.replace(/USDT$/, '');
     const q = (lots: number) => exactDecimal(lots, s.qtyDecimals);
     const px = (u: number) => exactDecimal(u, s.priceDecimals);
-    // Sitzung nur mit Datum (der Beginn in der Anzeigezone steht am Ende)
+    // Sitzung über ihren Beginn in der Anzeigezone (ein Datum, keine UTC/Ortszeit-Mischung)
+    const zone = displayZone();
     const which = h.range
       ? 'Bereichsprofil'
-      : `Tagesprofil ${new Date(p.from).toISOString().slice(0, 10)}`;
+      : `Tagesprofil ab ${fmtShown(p.from)} ${zoneLabel(p.from, zone)}`;
     const marks = [r === p.poc ? 'POC' : '', r === p.vah ? 'VAH' : '', r === p.val ? 'VAL' : '']
       .filter(Boolean)
       .join('/');
@@ -960,7 +961,7 @@ export class ProfileLayer implements IPanePrimitive<Time> {
     return (
       `${which} · ${px(r * p.width)}–${px((r + 1) * p.width)}${marks ? ` ${marks}` : ''}` +
       ` · Bid ${q(sl)} · Ask ${q(b)} · Δ ${q(b - sl)} · Σ ${q(b + sl)} ${base}` +
-      ` · ${scaleTxt}${h.range ? '' : ` · ${sessionLabel(p.from, displayZone())}`}`
+      ` · ${scaleTxt}`
     );
   }
 

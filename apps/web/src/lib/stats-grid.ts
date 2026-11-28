@@ -208,19 +208,41 @@ export function statsPaneHeight(o: {
   return o.current < need ? need : null;
 }
 
-/** Höchstens dieser Anteil der Chart-Höhe für die Stats-Pane (gemerkte Höhe von einem größeren Bildschirm). */
-export const STATS_MAX_SHARE = 0.6;
+/** Mindesthöhe der Hauptpane: der Chart hat immer Vorrang vor den Stats. */
+export const MAIN_MIN_PX = 200;
+export const MAIN_MIN_SHARE = 0.4;
 /** Mindesthöhe einer Pane in lightweight-charts (MIN_PANE_HEIGHT). */
 export const STATS_MIN_PANE_PX = 30;
 
+/** Größte sinnvolle Höhe für n Zeilen (alle Zeilen 40 px, kein Leerraum darunter). */
+export function statsMaxHeight(rows: number): number {
+  return Math.max(1, rows) * STATS_ROW_MAX_PX + STATS_PAD_PX;
+}
+
 /**
- * Anzuwendende Höhe für die gewünschte: mindestens so hoch, dass alle Zeilen mit Mindesthöhe passen,
- * sonst höchstens 60 % der Chart-Höhe (totalPx = Summe der Pane-Höhen; 0 = unbekannt, keine Obergrenze).
+ * Anzuwendende Höhe für die gewünschte (Regel, in dieser Reihenfolge):
+ *  1. höchstens Zeilen × 40 + 8 (größer bringt nur Leerraum),
+ *  2. mindestens so hoch, dass alle Zeilen mit 16 px passen,
+ *  3. die Hauptpane behält mindestens max(200 px, 40 %) der Chart-Höhe – reicht der Rest nicht für alle
+ *     Zeilen, werden die unteren Zeilen abgeschnitten (Vorrang hat der Chart),
+ *  4. nie unter 30 px (Mindesthöhe der Bibliothek).
+ * totalPx = Summe der Pane-Höhen; 0 = noch unbekannt (keine Grenze aus 3).
  */
 export function clampStatsHeight(want: number, rows: number, totalPx: number): number {
   const need = Math.max(1, rows) * STATS_ROW_MIN_PX + STATS_PAD_PX;
-  const max = totalPx > 0 ? Math.floor(totalPx * STATS_MAX_SHARE) : Infinity;
-  return Math.max(STATS_MIN_PANE_PX, need, Math.min(want, max));
+  const room =
+    totalPx > 0 ? totalPx - Math.max(MAIN_MIN_PX, Math.ceil(totalPx * MAIN_MIN_SHARE)) : Infinity;
+  const h = Math.min(Math.max(Math.min(want, statsMaxHeight(rows)), need), room);
+  return Math.max(STATS_MIN_PANE_PX, h);
+}
+
+/**
+ * Trenner gezogen? Höhe vor (from) und nach (h) einem Zeigerdruck: unter 2 px Änderung kein Ziehen
+ * (null), sonst die zu merkende Höhe, höchstens Zeilen × 40 + 8.
+ */
+export function draggedStatsHeight(from: number | null, h: number, rows: number): number | null {
+  if (from === null || Math.abs(h - from) < 2) return null;
+  return Math.min(Math.round(h), statsMaxHeight(rows));
 }
 
 /**

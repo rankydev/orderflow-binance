@@ -58,37 +58,47 @@ export interface DataStandInput {
   /** dataTo aus /symbols (ms, exklusiv; tagesgenau, kann in der Zukunft liegen) */
   dataToMs: number;
   nowMs: number;
-  /** Zeit des letzten Live-Trades (Binance-Ereigniszeit) oder null */
+  /** Zeit des letzten Live-Trades (Binance-Ereigniszeit) oder null (nicht verbunden) */
   lastTradeMs: number | null;
-  /** Ende der neuesten Live-Minute (ms, exklusiv) oder 0 */
-  liveEdgeMs: number;
-  /** Ende des letzten geladenen Bars am Datenende (ms, exklusiv) oder 0 */
-  lastBarEndMs: number;
+  /**
+   * Belegtes Datenende der Serie (ms, exklusiv; größter je gesehener Wert: letzter endgültiger Bar am
+   * Datenrand, Live-Rand − 1 min) oder 0 = kein Beleg (Controller.dataEvidenceMs)
+   */
+  evidenceEndMs: number;
 }
 
 export interface DataStand {
-  /** 'trade': Zeit des letzten Trades (Sekunden); 'minute': Beginn der letzten vollen Minute */
-  kind: 'trade' | 'minute';
+  /**
+   * 'trade': Zeit des letzten Live-Trades (Sekunden); 'minute': Beginn der letzten belegten vollen
+   * Minute; 'day': kein minutengenauer Beleg – nur der Tag (dataTo ist tagesgenau)
+   */
+  kind: 'trade' | 'minute' | 'day';
   ms: number;
 }
 
 /**
- * Datenstand der Statuszeile – nie in der Zukunft. Mit Live-Daten der letzte Trade; sonst die letzte
- * volle Minute vor dem frühesten bekannten Ende aus Live-Rand bzw. letztem Bar, dataTo und jetzt
- * (dataTo allein ist tagesgenau, z. B. 29.11. 00:00 UTC schon am 28.11. abends).
+ * Datenstand der Statuszeile – nie in der Zukunft und nie frischer als belegt. Mit Live-Daten der letzte
+ * Trade; sonst die letzte volle Minute vor dem belegten Ende (gekappt auf dataTo und jetzt); ohne jeden
+ * Beleg nur der Tag („Daten bis 2026-11-28 (tagesgenau)"), nicht „jetzt − 1 min".
  */
 export function dataStand(x: DataStandInput): DataStand | null {
   if (!(x.dataToMs > 0)) return null;
   if (x.lastTradeMs !== null && x.lastTradeMs > 0)
     return { kind: 'trade', ms: Math.min(x.lastTradeMs, x.nowMs) };
-  let end = Math.min(Math.max(x.dataToMs, x.liveEdgeMs), x.nowMs);
-  if (x.liveEdgeMs > 0) end = Math.min(end, x.liveEdgeMs);
-  else if (x.lastBarEndMs > 0) end = Math.min(end, x.lastBarEndMs);
-  return { kind: 'minute', ms: Math.floor(end / 60_000) * 60_000 - 60_000 };
+  const cap = Math.min(x.nowMs, Math.max(x.dataToMs, x.evidenceEndMs));
+  if (x.evidenceEndMs > 0) {
+    const end = Math.min(x.evidenceEndMs, cap);
+    return { kind: 'minute', ms: Math.floor(end / 60_000) * 60_000 - 60_000 };
+  }
+  return { kind: 'day', ms: Math.min(x.dataToMs - 1, x.nowMs) };
 }
 
-/** Text des Datenstands: „letzter Trade 20:22:13 UTC+1" bzw. „Daten bis 2026-11-28 20:21 UTC+1". */
+/**
+ * Text des Datenstands: „letzter Trade 20:22:13 UTC+1", „Daten bis 2026-11-28 20:21 UTC+1" bzw.
+ * „Daten bis 2026-11-28 (tagesgenau)".
+ */
 export function fmtDataStand(d: DataStand, zone: Zone): string {
+  if (d.kind === 'day') return `Daten bis ${formatDateTime(d.ms, zone).slice(0, 10)} (tagesgenau)`;
   const z = zoneLabel(d.ms, zone);
   if (d.kind === 'minute') return `Daten bis ${formatDateTime(d.ms, zone)} ${z}`;
   const s = String(Math.floor(d.ms / 1000) % 60).padStart(2, '0');

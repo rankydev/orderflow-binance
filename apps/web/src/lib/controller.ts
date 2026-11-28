@@ -81,6 +81,7 @@ import {
   highLowRatio,
   ratioNotes,
   clampStatsHeight,
+  draggedStatsHeight,
   StatsContext,
   statsPaneHeight,
   StatsSeriesView,
@@ -234,6 +235,8 @@ export class ChartController {
   private readonly gesture = new GestureTracker({
     onBegin: () => {
       this.initialView = false;
+      // eine Nutzergeste gewinnt gegen einen noch ausstehenden Rand-Scroll
+      this.edge.cancel();
       // eine Nutzergeste beendet ein noch offenes „zum aktuellen Stand"
       if (this.anchor?.live) this.anchor = null;
     },
@@ -255,8 +258,8 @@ export class ChartController {
   private firstCandles = false;
   /** Startansicht bis zur ersten Nutzereingabe: rechter Rand, fester Bar-Abstand. */
   private initialView = false;
-  /** Rand-Scroll ausstehend bis zu diesem Zeitpunkt (performance.now), siehe scrollToEdge. */
-  private edgeScrollUntil = 0;
+  /** Rand-Scroll ausstehend (performance.now), siehe scrollToEdge. */
+  private readonly edge = new EdgeScrollMark();
 
   /**
    * Einziger Weg an den rechten Rand (Startansicht, Typwechsel, „zum aktuellen Stand"): nicht animiert
@@ -268,18 +271,16 @@ export class ChartController {
   private scrollToEdge(): void {
     const ts = this.chart.timeScale();
     ts.scrollToPosition(ts.options().rightOffset, false);
-    this.edgeScrollUntil = performance.now() + EDGE_SCROLL_MS;
-    requestAnimationFrame(() => {
-      this.edgeScrollUntil = Math.max(this.edgeScrollUntil, performance.now() + EDGE_SCROLL_MS);
-    });
+    const gen = this.edge.mark(performance.now());
+    requestAnimationFrame(() => this.edge.frame(gen, performance.now()));
   }
 
   private edgeScrollPending(): boolean {
-    return performance.now() < this.edgeScrollUntil;
+    return this.edge.pending(performance.now());
   }
 
   private stillInitial(lr: { from: number; to: number } | null, n: number): boolean {
-    return stillInitialView(this.initialView, lr, n, performance.now(), this.edgeScrollUntil);
+    return stillInitialView(this.initialView, lr, n, performance.now(), this.edge.untilMs);
   }
   private wantedFp = new Set<string>();
   private readonly listeners: (() => void)[] = [];
@@ -549,7 +550,9 @@ export class ChartController {
     const time = `${fmtShown(p.t * 1000)} ${zoneLabel(p.t * 1000, displayZone())}`;
     // über einem gezeichneten Profil: dessen Zeile (exakte Werte)
     const prof = this.profile.hoverText(p.x, unit);
-    if (prof) return `${prof} · ${time}`;
+    // Profil: Datum steht im Sitzungsetikett, hier nur die Uhrzeit des Bars
+    if (prof)
+      return `${prof} · Bar ${fmtShown(p.t * 1000).slice(11)} ${zoneLabel(p.t * 1000, displayZone())}`;
     // N8: wo Kerzen gezeichnet werden, Kerzenwerte zeigen (keine Footprint-Werte aus dem Cache)
     const candles = this.mode === 'candle' || this.rc.stats.lod === 1;
     const hit = candles ? null : this.lookupBar(p.t);
@@ -557,10 +560,11 @@ export class ChartController {
       const it = this.items[indexAtOrBefore(this.items, p.t)];
       if (!it || it.time !== p.t) return `${time}`;
       const px2 = (u: number) => exactDecimal(u, this.sym.priceDecimals);
-      const ohlc = `${time} · O ${px2(it.o)} · H ${px2(it.h)} · L ${px2(it.l)} · C ${px2(it.c)}`;
-      if (!it.live) return ohlc;
+      // wichtigste Werte zuerst, die Zeit (steht auch an der Achse) zuletzt
+      const ohlc = `O ${px2(it.o)} · H ${px2(it.h)} · L ${px2(it.l)} · C ${px2(it.c)}`;
+      if (!it.live) return `${ohlc} · ${time}`;
       const q2 = (lots: number) => exactDecimal(lots, this.sym.qtyDecimals);
-      return `${ohlc} · V ${q2(it.v)} · Δ ${q2(it.b - it.s)} · vorläufig (live)`;
+      return `${ohlc} · V ${q2(it.v)} · Δ ${q2(it.b - it.s)} · vorläufig (live) · ${time}`;
     }
     const liveIt = this.items[indexAtOrBefore(this.items, p.t)];
     const liveNote = liveIt?.time === p.t && liveIt.live ? ' · Kerze vorläufig (live)' : '';
@@ -581,11 +585,11 @@ export class ChartController {
     const q = (lots: number) => exactDecimal(lots, qd);
     const iv = `${px(row * width)}–${px((row + 1) * width)}`;
     if (lo >= tile.levelOffset[bi + 1]! || tile.row[lo] !== row)
-      return `${time} · Zeile ${iv}: keine Trades${liveNote}`;
+      return `Zeile ${iv}: keine Trades${liveNote} · ${time}`;
     const b = tile.buy[lo]!;
     const sl = tile.sell[lo]!;
     // kompakt, wichtigste Werte zuerst (exakt in Basiswährung; Lots nur in der Diagnose)
-    return `${time} · Zeile ${iv} · Bid ${q(sl)} · Ask ${q(b)} · Δ ${q(b - sl)} ${base}${liveNote}`;
+    return `Zeile ${iv} · Bid ${q(sl)} · Ask ${q(b)} · Δ ${q(b - sl)} ${base}${liveNote} · ${time}`;
   }
 
   /** Kachel und Bar-Index zur Zeit t (aktuelle Zeilengröße, sonst die vorige), mit Zeilenbreite. */
@@ -971,9 +975,12 @@ export class ChartController {
     requestAnimationFrame(() => {
       if (this.destroyed || !this.statsSeries) return;
       const h = this.chart.panes()[1]?.getHeight() ?? from;
-      if (Math.abs(h - from) < 2) return;
-      this.statsWantPx = h;
-      storeStatsHeight(h);
+      const keep = draggedStatsHeight(from, h, this.statsCtx.rows.length);
+      if (keep === null) return;
+      storeStatsHeight(keep);
+      // über Zeilen × 40 + 8 hinaus gezogen: zurück auf die größte sinnvolle Höhe (kein Leerraum)
+      if (keep !== h) this.applyStatsHeight(keep);
+      else this.statsWantPx = keep;
     });
   }
 
@@ -1178,6 +1185,7 @@ export class ChartController {
     this.statsSeries?.setData([]);
     this.statsCtx.reset();
     this.liveEdgeMs = 0;
+    this.seenEndMs = 0;
     this.cancelReload();
     this.reloadedFor = '';
     this.ensureWindow();
@@ -2324,21 +2332,27 @@ export class ChartController {
     };
   }
 
-  /** Ende der neuesten Live-Minute (ms, exklusiv) oder 0. */
-  liveEdge(): number {
-    return this.liveEdgeMs;
+  /**
+   * Belegtes Datenende (ms, exklusiv) der aktuellen Serie, größter je gesehener Wert (0 = kein Beleg):
+   * Ende des letzten endgültigen (nicht live) Bars am Datenrand – über 1m nur dessen erste Minute –
+   * bzw. das Ende der vorletzten Live-Minute (die neueste kann noch laufen).
+   */
+  dataEvidenceMs(): number {
+    let e = this.liveEdgeMs > 0 ? this.liveEdgeMs - MINUTE_MS : 0;
+    if (this.windowHasEnd()) {
+      for (let i = this.items.length - 1; i >= 0; i--) {
+        const it = this.items[i]!;
+        if (it.live) continue;
+        e = Math.max(e, (it.time + Math.min(this.tfSec, 60)) * 1000);
+        break;
+      }
+    }
+    this.seenEndMs = Math.max(this.seenEndMs, e);
+    return this.seenEndMs;
   }
 
-  /**
-   * Sicher belegtes Ende am Datenrand (ms, exklusiv): Ende des letzten Bars bei 1m, sonst dessen erste
-   * Minute – wenn das Fenster bis zum Datenende reicht, sonst 0.
-   */
-  lastBarEndMs(): number {
-    const last = this.items[this.items.length - 1];
-    if (!last || !this.windowHasEnd()) return 0;
-    // über 1m ist nur die erste Minute des letzten Bars sicher belegt (nie zu frisch angeben)
-    return (last.time + Math.min(this.tfSec, 60)) * 1000;
-  }
+  /** Größter je gesehener Beleg des Datenendes der Serie (dataEvidenceMs), beim Serienwechsel 0. */
+  private seenEndMs = 0;
 
   /** Reicht das geladene Fenster bis zum letzten Abschnitt der Daten (Live-Rand)? */
   private windowHasEnd(): boolean {
@@ -2354,7 +2368,7 @@ export class ChartController {
       this.items.length,
       this.windowHasEnd(),
       performance.now(),
-      this.edgeScrollUntil,
+      this.edge.untilMs,
     );
   }
 
@@ -2471,6 +2485,32 @@ export function liveEdgeVisible(
   if (lr === null || n === 0) return true;
   if (!windowHasEnd) return false;
   return now < edgeScrollUntil || lastBarVisible(lr, n);
+}
+
+/**
+ * Marke „Rand-Scroll ausstehend": gesetzt bei jedem scrollToEdge, im nächsten Frame verlängert – aber
+ * nur, wenn keine neuere Marke oder Nutzergeste dazwischenkam (Generation). Eine Geste löscht sie.
+ */
+export class EdgeScrollMark {
+  private until = 0;
+  private gen = 0;
+  get untilMs(): number {
+    return this.until;
+  }
+  mark(now: number): number {
+    this.until = now + EDGE_SCROLL_MS;
+    return ++this.gen;
+  }
+  frame(gen: number, now: number): void {
+    if (gen === this.gen) this.until = Math.max(this.until, now + EDGE_SCROLL_MS);
+  }
+  cancel(): void {
+    this.until = 0;
+    this.gen++;
+  }
+  pending(now: number): boolean {
+    return now < this.until;
+  }
 }
 
 /**

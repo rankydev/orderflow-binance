@@ -120,6 +120,13 @@
   // Datenstand der Statuszeile (nie in der Zukunft) und Sichtbarkeit des Live-Rands, 4×/s
   let stand = $state.raw<DataStand | null>(null);
   let atLiveEdge = $state(true);
+  // Verlassen des Charts: letzter Hover-Text bleibt (abgeblendet), damit sein Tooltip erreichbar ist;
+  // ersetzt beim nächsten Hover, geleert bei Symbol-/Zeitrahmen-/Ansichts-/Zonenwechsel
+  let hoverStale = $state(false);
+  // Ladehinweis: seit wann ohne Bars (ms) bzw. nach NO_DATA_MS „keine Daten"
+  let loadSince = 0;
+  let noData = $state(false);
+  const NO_DATA_MS = 15_000;
   // Legende: standardmäßig eingeklappt, Zustand je Gerät gemerkt
   let legendOpen = $state(loadLegendOpen());
   const base = $derived(sym.replace(/USDT$/, ''));
@@ -181,7 +188,7 @@
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('pointerdown', onDown);
     };
-    ctl.onHover = (t) => (hover = t);
+    ctl.onHover = onHoverText;
     ctl.onSymbols = () => {
       refreshLists();
       // Untergrenze kann sich mit /symbols ändern: Schwelle nie darunter (Wert sonst unverändert)
@@ -236,9 +243,12 @@
         dataToMs: ctl.dataTo(),
         nowMs: Date.now(),
         lastTradeMs: view === 'chart' ? (live?.lastTradeMs ?? null) : null,
-        liveEdgeMs: ctl.liveEdge(),
-        lastBarEndMs: ctl.lastBarEndMs(),
+        evidenceEndMs: ctl.dataEvidenceMs(),
       });
+      const waiting = view === 'chart' && !ro.blocked && !ro.error && ro.windowBars === 0;
+      if (!waiting) loadSince = 0;
+      else if (loadSince === 0) loadSince = Date.now();
+      noData = waiting && Date.now() - loadSince > NO_DATA_MS;
       // Auswahl, URL und Controller konsistent halten: angezeigt wird das wirksame R
       const eff = ro.rAuto ? 'auto' : String(ro.R);
       if (ready && eff !== rMode && (ro.rAuto || rOptions.includes(ro.R))) {
@@ -308,7 +318,7 @@
         sym: () => ctl?.symbols.find((s) => s.name === sym) ?? null,
         offsetH: () => prof.offsetH,
       });
-      tpoView.onHover = (t) => (hover = t);
+      tpoView.onHover = onHoverText;
       tpoView.onChange = () => {
         if (tpoView) tro = tpoView.readout();
       };
@@ -318,6 +328,24 @@
     }
     tpoView.setOptions({ ...$state.snapshot(tpo), vaPct: prof.va } as TpoOptions);
     ctl.suspend(); // H-2: der verdeckte Chart lädt nichts, solange TPO sichtbar ist
+  }
+  /** Hover-Text von Chart/TPO: '' (Zeiger verlassen) lässt den letzten Text abgeblendet stehen. */
+  function onHoverText(t: string): void {
+    if (t) {
+      hover = t;
+      hoverStale = false;
+    } else hoverStale = true;
+  }
+  /** Nach Symbol-/Zeitrahmen-/Ansichtswechsel: Hover leeren, Live-Knopf und Ladezustand sofort neu. */
+  function seriesChanged(): void {
+    hover = '';
+    hoverStale = false;
+    loadSince = 0;
+    noData = false;
+    if (ctl) {
+      ro = ctl.readout();
+      atLiveEdge = ctl.liveEdgeVisible();
+    }
   }
   function setView(v: 'chart' | 'tpo'): void {
     view = v;
@@ -329,6 +357,7 @@
       ctl?.resume(); // vorgemerkten Symbolwechsel anwenden, Bedarf neu
       refreshLists();
     }
+    seriesChanged();
     syncUrl();
   }
   function setTpo(patch: Partial<TpoOptions>): void {
@@ -422,7 +451,7 @@
 
   /** Tooltip des Datenstands: was gezeigt wird und das (tagesgenaue) Datenende des Servers. */
   const standTitle = (d: DataStand, to: number) =>
-    `${d.kind === 'trade' ? 'Zeit des letzten Live-Trades' : 'Letzte volle Minute mit Daten'} · Server-Datenende tagesgenau: ${new Date(to).toISOString().slice(0, 10)} (UTC, exklusiv)`;
+    `${d.kind === 'trade' ? 'Zeit des letzten Live-Trades' : d.kind === 'minute' ? 'Letzte belegte volle Minute (geladene Bars bzw. Live-Strom)' : 'Kein minutengenauer Beleg (Live getrennt, Ansicht in der Historie) – nur der Tag'} · Server-Datenende tagesgenau: ${new Date(to).toISOString().slice(0, 10)} (UTC, exklusiv)`;
 
   function goLive(): void {
     if (view !== 'chart' || !ready) return;
@@ -449,6 +478,7 @@
     tf = v;
     ctl?.setTimeframe(v); // manuelles R bleibt, falls für v verfügbar (sonst nächstes, mit Hinweis)
     rOptions = ctl?.availableR(v) ?? [];
+    seriesChanged();
     syncUrl();
   }
   function chooseSym(v: string): void {
@@ -462,6 +492,7 @@
     if (ctl) ctl.profile.manualR = null;
     refreshLists();
     resolveBt(v, false);
+    seriesChanged();
     syncUrl();
   }
   /** Auswahl „Kerzen | Delta | …": immer genau eine aktiv; Kerzen merkt den Typ (URL type, fp=0). */
@@ -966,9 +997,12 @@
   </header>
 
   <div class="chart" bind:this={el}>
-    {#if !error && view === 'chart' && !ro?.error && (!ready || !ro || ro.windowBars === 0)}
-      <!-- Ladehinweis statt leerer Fläche (erstes Laden, Symbol-/Zeitrahmenwechsel) -->
-      <div class="loading" role="status" data-testid="loading">lädt {sym} {tf} …</div>
+    {#if !error && view === 'chart' && !ro?.error && !ro?.blocked && (!ready || !ro || ro.windowBars === 0)}
+      <!-- Ladehinweis statt leerer Fläche (erstes Laden, Symbol-/Zeitrahmenwechsel); nach 15 s ohne
+           Bars „keine Daten" statt dauerhaft „lädt" -->
+      <div class="loading" role="status" data-testid="loading">
+        {noData ? `keine Daten für ${sym} ${tf} in diesem Abschnitt` : `lädt ${sym} ${tf} …`}
+      </div>
     {/if}
     {#if view === 'chart' && ready && !atLiveEdge}
       <!-- nur, wenn der Live-Rand nicht sichtbar ist; Bar-Abstand bleibt -->
@@ -1042,7 +1076,7 @@
     {/if}
   </div>
 
-  <div class="hover" data-testid="hover" title={hover}>{hover}</div>
+  <div class="hover" class:stale={hoverStale} data-testid="hover" title={hover}>{hover}</div>
 
   {#if summary}
     <div class="summary" data-testid="range-summary">
@@ -1380,6 +1414,9 @@
       12px/18px ui-monospace,
       Menlo,
       monospace;
+  }
+  .hover.stale {
+    color: #8b949e;
   }
   .loading {
     position: absolute;

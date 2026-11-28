@@ -9,6 +9,7 @@ import {
   storeLegendOpen,
 } from '../src/lib/ui-state.ts';
 import {
+  EdgeScrollMark,
   EDGE_SCROLL_MS,
   lastBarVisible,
   liveEdgeVisible,
@@ -37,47 +38,53 @@ describe('Legende: eingeklappt, Zustand gemerkt', () => {
   });
 });
 
-describe('Datenstand: nie in der Zukunft', () => {
+describe('Datenstand: nie in der Zukunft, nie frischer als belegt', () => {
   // 28.11.2026 20:18:30 UTC; /symbols meldet dataTo tagesgenau = 29.11. 00:00 UTC
   const now = Date.UTC(2026, 10, 28, 20, 18, 30);
   const dataTo = Date.UTC(2026, 10, 29);
-  const x = { dataToMs: dataTo, nowMs: now, lastTradeMs: null, liveEdgeMs: 0, lastBarEndMs: 0 };
-  it('Fehlerfall des Reviews: ohne weitere Angaben die letzte volle Minute vor jetzt, nicht 00:59', () => {
+  const x = { dataToMs: dataTo, nowMs: now, lastTradeMs: null, evidenceEndMs: 0 };
+  it('Fehlerfall des Reviews (00:59 des Folgetags): ohne Beleg nur der Tag, nicht „jetzt − 1 min"', () => {
     const d = dataStand(x)!;
-    expect(d).toEqual({ kind: 'minute', ms: Date.UTC(2026, 10, 28, 20, 17) });
-    expect(fmtDataStand(d, 'UTC')).toBe('Daten bis 2026-11-28 20:17 UTC');
+    expect(d.kind).toBe('day');
+    expect(d.ms).toBeLessThanOrEqual(now);
+    expect(fmtDataStand(d, 'UTC')).toBe('Daten bis 2026-11-28 (tagesgenau)');
+  });
+  it('ohne Live, Fenster in der Historie: zuvor gesehener Beleg bleibt, sonst tagesgenau', () => {
+    // Controller.dataEvidenceMs merkt den größten Beleg je Serie; hier z. B. Live-Rand − 1 min von früher
+    const seen = Date.UTC(2026, 10, 28, 19, 40);
+    expect(dataStand({ ...x, evidenceEndMs: seen })).toEqual({
+      kind: 'minute',
+      ms: Date.UTC(2026, 10, 28, 19, 39),
+    });
+    expect(dataStand(x)!.kind).toBe('day');
   });
   it('Live: Zeit des letzten Trades (Sekunden)', () => {
     const t = Date.UTC(2026, 10, 28, 20, 18, 13, 400);
-    const d = dataStand({ ...x, lastTradeMs: t })!;
+    const d = dataStand({ ...x, lastTradeMs: t, evidenceEndMs: Date.UTC(2026, 10, 28, 20, 18) })!;
     expect(d).toEqual({ kind: 'trade', ms: t });
     expect(fmtDataStand(d, 'UTC')).toBe('letzter Trade 20:18:13 UTC');
   });
-  it('Live-Rand bzw. letzter Bar begrenzen (Recorder hinterher)', () => {
-    expect(dataStand({ ...x, liveEdgeMs: Date.UTC(2026, 10, 28, 20, 10) })!.ms).toBe(
-      Date.UTC(2026, 10, 28, 20, 9),
-    );
-    expect(dataStand({ ...x, lastBarEndMs: Date.UTC(2026, 10, 28, 19, 0) })!.ms).toBe(
-      Date.UTC(2026, 10, 28, 18, 59),
-    );
-    // laufende Minute (Ende in der Zukunft) zählt nicht als volle Minute
-    expect(dataStand({ ...x, liveEdgeMs: Date.UTC(2026, 10, 28, 20, 19) })!.ms).toBe(
-      Date.UTC(2026, 10, 28, 20, 17),
-    );
+  it('Live getrennt: belegtes Ende (Live-Rand − 1 min bzw. letzter endgültiger Bar)', () => {
+    const d = dataStand({ ...x, evidenceEndMs: Date.UTC(2026, 10, 28, 20, 9) })!;
+    expect(d).toEqual({ kind: 'minute', ms: Date.UTC(2026, 10, 28, 20, 8) });
+    expect(fmtDataStand(d, 'UTC')).toBe('Daten bis 2026-11-28 20:08 UTC');
   });
-  it('alter Datenstand (dataTo in der Vergangenheit): letzte Minute davor; kein dataTo: nichts', () => {
-    expect(dataStand({ ...x, dataToMs: Date.UTC(2026, 10, 20) })!.ms).toBe(
-      Date.UTC(2026, 10, 19, 23, 59),
-    );
+  it('alter Datenstand (dataTo in der Vergangenheit) kappt den Beleg; kein dataTo: nichts', () => {
+    expect(
+      dataStand({
+        ...x,
+        dataToMs: Date.UTC(2026, 10, 20),
+        evidenceEndMs: Date.UTC(2026, 10, 19, 23, 0),
+      })!.ms,
+    ).toBe(Date.UTC(2026, 10, 19, 22, 59));
     expect(dataStand({ ...x, dataToMs: 0 })).toBeNull();
   });
   it('nie nach jetzt, in keiner Kombination', () => {
     for (const lt of [null, now - 5000, now + 9000])
-      for (const le of [0, now - 120_000, now + 60_000])
-        for (const lb of [0, now - 600_000, now + 3_600_000]) {
-          const d = dataStand({ ...x, lastTradeMs: lt, liveEdgeMs: le, lastBarEndMs: lb })!;
-          expect(d.ms).toBeLessThanOrEqual(now);
-        }
+      for (const ev of [0, now - 600_000, now + 3_600_000]) {
+        const d = dataStand({ ...x, lastTradeMs: lt, evidenceEndMs: ev })!;
+        expect(d.ms).toBeLessThanOrEqual(now);
+      }
   });
 });
 
@@ -112,5 +119,34 @@ describe('Knopf „zum aktuellen Stand": sichtbar nur abseits des Live-Rands', (
     expect(liveEdgeVisible({ from: 771, to: 799 }, n, true, until + 1, until)).toBe(false);
     // Fenster ohne Datenende: auch während eines Rand-Scrolls nicht am Live-Rand
     expect(liveEdgeVisible({ from: 771, to: 799 }, n, false, t0 + 10, until)).toBe(false);
+  });
+});
+
+describe('Rand-Scroll-Marke: eine Nutzergeste gewinnt', () => {
+  it('gesetzt, im nächsten Frame verlängert, danach abgelaufen', () => {
+    const m = new EdgeScrollMark();
+    const g = m.mark(1000);
+    expect(m.pending(1000 + EDGE_SCROLL_MS - 1)).toBe(true);
+    m.frame(g, 1016);
+    expect(m.untilMs).toBe(1016 + EDGE_SCROLL_MS);
+    expect(m.pending(1016 + EDGE_SCROLL_MS)).toBe(false);
+  });
+  it('Geste innerhalb der Marke: sofort beendet, die Frame-Verlängerung setzt sie nicht wieder', () => {
+    const m = new EdgeScrollMark();
+    const g = m.mark(1000);
+    m.cancel(); // onBegin der Geste
+    expect(m.pending(1001)).toBe(false);
+    m.frame(g, 1016);
+    expect(m.pending(1017)).toBe(false);
+    expect(stillInitialView(true, { from: 771, to: 799 }, 2400, 1017, m.untilMs)).toBe(false);
+  });
+  it('neuere Marke: die Verlängerung der älteren ändert nichts', () => {
+    const m = new EdgeScrollMark();
+    const g1 = m.mark(1000);
+    const g2 = m.mark(1100);
+    m.frame(g1, 5000);
+    expect(m.untilMs).toBe(1100 + EDGE_SCROLL_MS);
+    m.frame(g2, 1116);
+    expect(m.untilMs).toBe(1116 + EDGE_SCROLL_MS);
   });
 });
