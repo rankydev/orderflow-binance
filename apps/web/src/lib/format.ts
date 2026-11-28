@@ -150,8 +150,9 @@ export function groupDecimal(s: string, signed = false): string {
   const int = dot < 0 ? body : body.slice(0, dot);
   const frac = dot < 0 ? '' : body.slice(dot);
   const g = int.replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
-  const pos = signed && !neg && /[1-9]/.test(body);
-  return `${neg ? '-' : pos ? '+' : ''}${g}${frac}`;
+  // eine gerundete Null trägt nie ein Vorzeichen („0.0", nicht „-0.0"/„+0.0")
+  const nz = /[1-9]/.test(body);
+  return `${neg && nz ? '-' : signed && !neg && nz ? '+' : ''}${g}${frac}`;
 }
 
 /** Menge (Lots, ganzzahlig) exakt in Basiswährung, gruppiert; signed: Vorzeichen immer. */

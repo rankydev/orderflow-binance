@@ -127,21 +127,35 @@ export function tickMarkLabel(sec: number, type: TickMarkType, zone: Zone): stri
 }
 
 /**
- * Bezeichnung eines Sitzungstags (Tagesprofil/TPO, Beginn UTC + offsetH) – ganz in der Anzeigezone
- * (UX-Review P2-8: kein UTC-Datum neben einer Ortszeit): Datum und Uhrzeit des Beginns, z. B. Ortszeit
- * UTC+1 „2026-11-24 ab 01:00", UTC „2026-11-24 ab 00:00", westlich von UTC „2026-11-23 ab 20:30". Das
- * UTC-Datum (Name des Tags bei der API) steht nur im Tooltip/Hover (sessionUtcNote).
+ * Name einer Sitzung (Tagesprofil/TPO, Beginn UTC + offsetH): ihr Sitzungsdatum wie bei der API (UTC-Tag
+ * d mit Beginn d · 24 h + offsetH) – stabil und eindeutig, unabhängig von Anzeigezone und Sommerzeit.
  */
-export function sessionLabel(dayStartMs: number, zone: Zone): string {
-  const p = parts(dayStartMs, zone);
-  return `${p.y}-${p2(p.mo)}-${p2(p.d)} ab ${p2(p.h)}:${p2(p.mi)}`;
+export function sessionName(dayStartMs: number, offsetH = 0): string {
+  return new Date(dayStartMs - offsetH * 3_600_000).toISOString().slice(0, 10);
 }
 
-/** Zusatz für Tooltips: „Sitzung 2026-11-24 00:00 UTC" (nur außerhalb von UTC, sonst ''). */
+/** Beginn in der Anzeigezone: „ab 19:00 (27.11.) UTC−5" – das Datum nur, wenn es vom Namen abweicht. */
+function sessionStart(dayStartMs: number, zone: Zone, name: string): string {
+  const p = parts(dayStartMs, zone);
+  const other = `${p.y}-${p2(p.mo)}-${p2(p.d)}` !== name ? ` (${p2(p.d)}.${p2(p.mo)}.)` : '';
+  return `ab ${p2(p.h)}:${p2(p.mi)}${other} ${zoneLabel(dayStartMs, zone)}`;
+}
+
+/**
+ * Bezeichnung einer Sitzung: Sitzungsdatum (eindeutig, sessionName) und Beginn in der Anzeigezone, z. B.
+ * „Sitzung 2026-11-28 · ab 01:00 UTC+1", westlich von UTC „Sitzung 2026-11-28 · ab 19:00 (27.11.)
+ * UTC−5", in UTC „Sitzung 2026-11-28 · ab 00:00 UTC". Auch über Sommerzeitwechsel nie doppelt.
+ */
+export function sessionLabel(dayStartMs: number, zone: Zone, offsetH = 0): string {
+  const name = sessionName(dayStartMs, offsetH);
+  return `Sitzung ${name} · ${sessionStart(dayStartMs, zone, name)}`;
+}
+
+/** Zusatz für Hover/Tooltip: „Beginn 2026-11-28 00:00 UTC" (nur außerhalb von UTC, sonst ''). */
 export function sessionUtcNote(dayStartMs: number, zone: Zone): string {
   if (zoneOffsetMinutes(dayStartMs, zone) === 0) return '';
   const iso = new Date(dayStartMs).toISOString();
-  return `Sitzung ${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC`;
+  return `Beginn ${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC`;
 }
 
 // ------------------------------------------------------------- aktuelle Anzeigezone (eine je Seite)
@@ -171,12 +185,14 @@ export function fmtShownZ(ms: number): string {
 }
 
 /**
- * Kurzformen einer Sitzungsbezeichnung, längste zuerst: volle Bezeichnung, nur das Datum (Anzeigezone),
- * nichts. (Kopf der TPO-Spalten: die erste, die in die Spaltenbreite passt.)
+ * Kurzformen einer Sitzungsbezeichnung, längste zuerst: volle Bezeichnung, ohne „Sitzung", nur das
+ * Sitzungsdatum, nichts (Kopf der TPO-Spalten: die erste, die in die Spaltenbreite passt). Alle Formen
+ * außer der leeren sind eindeutig (sie beginnen mit dem Sitzungsdatum).
  */
-export function sessionLabelForms(dayStartMs: number, zone: Zone): string[] {
-  const full = sessionLabel(dayStartMs, zone);
-  return [full, full.slice(0, 10), ''];
+export function sessionLabelForms(dayStartMs: number, zone: Zone, offsetH = 0): string[] {
+  const name = sessionName(dayStartMs, offsetH);
+  const start = sessionStart(dayStartMs, zone, name);
+  return [`Sitzung ${name} · ${start}`, `${name} · ${start}`, name, ''];
 }
 
 /** Erste Form, deren Breite (gleiche Reihenfolge) in avail passt; '' wenn keine. */

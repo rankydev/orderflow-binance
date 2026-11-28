@@ -41,9 +41,9 @@ describe('Europe/Zurich: Sommerzeitende 2026-10-25', () => {
     expect(zoneLabel(u('2026-10-25T01:30'), ZRH)).toBe('UTC+1');
   });
   it('UTC-Tagesgrenze fällt auf 02:00 bzw. 01:00 Ortszeit; Bezeichnung ganz in der Anzeigezone', () => {
-    expect(sessionLabel(u('2026-10-25T00:00'), ZRH)).toBe('2026-10-25 ab 02:00');
-    expect(sessionLabel(u('2026-10-26T00:00'), ZRH)).toBe('2026-10-26 ab 01:00');
-    expect(sessionUtcNote(u('2026-10-26T00:00'), ZRH)).toBe('Sitzung 2026-10-26 00:00 UTC');
+    expect(sessionLabel(u('2026-10-25T00:00'), ZRH)).toBe('Sitzung 2026-10-25 · ab 02:00 UTC+2');
+    expect(sessionLabel(u('2026-10-26T00:00'), ZRH)).toBe('Sitzung 2026-10-26 · ab 01:00 UTC+1');
+    expect(sessionUtcNote(u('2026-10-26T00:00'), ZRH)).toBe('Beginn 2026-10-26 00:00 UTC');
     expect(sessionUtcNote(u('2026-10-26T00:00'), 'UTC')).toBe('');
   });
 });
@@ -59,9 +59,11 @@ describe('Halbstunden-Zonen', () => {
     expect(formatDateTime(u('2026-11-25T02:00'), 'America/St_Johns')).toBe('2026-11-24 22:30');
   });
   it('Sitzungstag westlich von UTC: Beginn mit Ortsdatum, UTC-Tag nur im Zusatz', () => {
-    expect(sessionLabel(u('2026-11-25T00:00'), 'America/St_Johns')).toBe('2026-11-24 ab 20:30');
+    expect(sessionLabel(u('2026-11-25T00:00'), 'America/St_Johns')).toBe(
+      'Sitzung 2026-11-25 · ab 20:30 (24.11.) UTC−3:30',
+    );
     expect(sessionUtcNote(u('2026-11-25T00:00'), 'America/St_Johns')).toBe(
-      'Sitzung 2026-11-25 00:00 UTC',
+      'Beginn 2026-11-25 00:00 UTC',
     );
   });
 });
@@ -70,8 +72,11 @@ describe('UTC-Anzeige', () => {
   it('unverändert wie bisher', () => {
     expect(formatDateTime(u('2026-11-25T13:07'), 'UTC')).toBe('2026-11-25 13:07');
     expect(zoneLabel(u('2026-11-25T13:07'), 'UTC')).toBe('UTC');
-    expect(sessionLabel(u('2026-11-25T00:00'), 'UTC')).toBe('2026-11-25 ab 00:00');
-    expect(sessionLabel(u('2026-11-24T22:00'), 'UTC')).toBe('2026-11-24 ab 22:00');
+    expect(sessionLabel(u('2026-11-25T00:00'), 'UTC')).toBe('Sitzung 2026-11-25 · ab 00:00 UTC');
+    // offsetH −2: Sitzung 2026-11-25 beginnt 2026-11-24 22:00 UTC
+    expect(sessionLabel(u('2026-11-24T22:00'), 'UTC', -2)).toBe(
+      'Sitzung 2026-11-25 · ab 22:00 (24.11.) UTC',
+    );
   });
 });
 
@@ -142,17 +147,67 @@ describe('Folgeprüfung 86844d8', () => {
   });
   it('Spaltenkopf: volle Form, sonst Datum, sonst nichts', () => {
     const forms = sessionLabelForms(u('2026-11-24T00:00'), 'America/St_Johns');
-    expect(forms).toEqual(['2026-11-23 ab 20:30', '2026-11-23', '']);
-    expect(sessionLabelForms(u('2026-11-24T00:00'), 'UTC')).toEqual([
-      '2026-11-24 ab 00:00',
+    expect(forms).toEqual([
+      'Sitzung 2026-11-24 · ab 20:30 (23.11.) UTC−3:30',
+      '2026-11-24 · ab 20:30 (23.11.) UTC−3:30',
       '2026-11-24',
       '',
     ]);
-    const w = [180, 60, 0];
-    expect(fitLabel(forms, w, 200)).toBe(forms[0]);
-    expect(fitLabel(forms, w, 180)).toBe(forms[0]);
-    expect(fitLabel(forms, w, 179)).toBe('2026-11-23');
+    expect(sessionLabelForms(u('2026-11-24T00:00'), 'UTC')).toEqual([
+      'Sitzung 2026-11-24 · ab 00:00 UTC',
+      '2026-11-24 · ab 00:00 UTC',
+      '2026-11-24',
+      '',
+    ]);
+    const w = [260, 200, 60, 0];
+    expect(fitLabel(forms, w, 300)).toBe(forms[0]);
+    expect(fitLabel(forms, w, 260)).toBe(forms[0]);
+    expect(fitLabel(forms, w, 259)).toBe(forms[1]);
+    expect(fitLabel(forms, w, 199)).toBe('2026-11-24');
     expect(fitLabel(forms, w, 59)).toBe('');
     expect(fitLabel(forms, w, -10)).toBe('');
+  });
+});
+
+describe('Sitzungsetiketten eindeutig (Review Etappe 1)', () => {
+  const D = 86_400_000;
+  const H = 3_600_000;
+  // je Zone und Tagesgrenze: aufeinanderfolgende Sitzungen über beide Sommerzeitwechsel
+  const zones = ['Europe/Berlin', 'America/New_York', 'UTC', 'Asia/Kolkata', 'America/St_Johns'];
+  const spans: [string, string][] = [
+    ['2026-03-26', '2026-04-02'], // Frühjahr (EU 29.03., US 08.03. – New York separat unten)
+    ['2026-03-05', '2026-03-12'], // Frühjahr US
+    ['2026-10-22', '2026-10-29'], // Herbst EU 25.10.
+    ['2026-10-29', '2026-11-05'], // Herbst US 01.11.
+  ];
+  for (const zone of zones)
+    for (const offsetH of [-2, 0, 1, 12])
+      it(`${zone}, Tagesbeginn UTC${offsetH >= 0 ? '+' : ''}${offsetH}: keine doppelten Etiketten`, () => {
+        for (const [a, b] of spans) {
+          const labels: string[] = [];
+          const heads: string[] = [];
+          for (let t = u(`${a}T00:00`); t <= u(`${b}T00:00`); t += D) {
+            const start = t + offsetH * H;
+            labels.push(sessionLabel(start, zone, offsetH));
+            heads.push(...sessionLabelForms(start, zone, offsetH).filter(Boolean));
+            // der Name ist das Sitzungsdatum (UTC-Tag), wie bei der API
+            expect(sessionLabel(start, zone, offsetH)).toContain(
+              new Date(t).toISOString().slice(0, 10),
+            );
+          }
+          expect(new Set(labels).size).toBe(labels.length);
+          expect(new Set(heads).size).toBe(heads.length);
+        }
+      });
+  it('Fall des Reviews: Beginn 22:00 UTC = 00:00 MESZ – Sitzungen 10-25 und 10-26 verschieden', () => {
+    const a = sessionLabel(u('2026-10-24T22:00'), 'Europe/Berlin', -2);
+    const b = sessionLabel(u('2026-10-25T22:00'), 'Europe/Berlin', -2);
+    expect(a).toBe('Sitzung 2026-10-25 · ab 00:00 UTC+2');
+    expect(b).toBe('Sitzung 2026-10-26 · ab 23:00 (25.10.) UTC+1');
+  });
+  it('westlich von UTC: die heutige Sitzung heißt nach ihrem Datum', () => {
+    expect(sessionLabel(u('2026-11-28T00:00'), 'America/New_York')).toBe(
+      'Sitzung 2026-11-28 · ab 19:00 (27.11.) UTC−5',
+    );
   });
 });

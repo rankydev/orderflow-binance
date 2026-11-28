@@ -8,7 +8,7 @@ import {
   TIP_GAP_PX,
   TOOLTIP_ON_KEY,
 } from '../src/lib/ui-state.ts';
-import { statsHoverText } from '../src/lib/stats-grid.ts';
+import { signedStat, statsHiddenNote, statsHoverText } from '../src/lib/stats-grid.ts';
 
 describe('schwebender Tooltip: Lage', () => {
   it('rechts unterhalb des Zeigers', () => {
@@ -74,5 +74,42 @@ describe('Hover über dem Stats-Grid', () => {
     expect(statsHoverText([...rows], 65, 20, v, {}, 3, 'BTC')).toMatch(/^Stats CVD Tag: – /);
     expect(statsHoverText([...rows], 85, 20, v, {}, 3, 'BTC')).toBe('');
     expect(statsHoverText([...rows], 5, 0, v, {}, 3, 'BTC')).toBe('');
+  });
+});
+
+describe('Stats: Zahlenformat im Hover und im Grid (Review Etappe 1)', () => {
+  it('Hover mit Tausendergruppen wie überall', () => {
+    const big = (id: string) =>
+      (({ vol: 1_234_567_890, delta: -2_345_678, aggN: 12_345 }) as Record<string, number>)[id] ??
+      null;
+    expect(statsHoverText(['vol'], 1, 20, big, {}, 3, 'BTC')).toMatch(
+      /^Stats Volumen: 1 234 567\.890 BTC/,
+    );
+    expect(statsHoverText(['delta'], 1, 20, big, {}, 3, 'BTC')).toMatch(
+      /^Stats Delta: -2 345\.678 BTC/,
+    );
+    expect(statsHoverText(['aggN'], 1, 20, big, {}, 3, 'BTC')).toMatch(
+      /^Stats Agg-Trades: 12 345 /,
+    );
+    // gerundete Null ohne Vorzeichen
+    expect(statsHoverText(['deltaPct'], 1, 20, () => 0.01, {}, 3, 'BTC')).toMatch(
+      /^Stats Delta %: 0\.0 % /,
+    );
+    expect(statsHoverText(['deltaPct'], 1, 20, () => -0.01, {}, 3, 'BTC')).toMatch(
+      /^Stats Delta %: 0\.0 % /,
+    );
+  });
+  it('Grid: Vorzeichen nie an einer gerundeten Null', () => {
+    expect(signedStat('0%', true)).toBe('0%');
+    expect(signedStat('-0%', true)).toBe('0%');
+    expect(signedStat('-0.0%', true)).toBe('0.0%');
+    expect(signedStat('0.4%', true)).toBe('+0.4%');
+    expect(signedStat('-12%', true)).toBe('-12%');
+    expect(signedStat('12', false)).toBe('12');
+    expect(signedStat('–', true)).toBe('–');
+  });
+  it('Kürzungshinweis: Singular/Plural', () => {
+    expect(statsHiddenNote(1)).toBe('1 Zeile nicht ganz sichtbar (Fenster zu klein)');
+    expect(statsHiddenNote(6)).toBe('6 Zeilen nicht ganz sichtbar (Fenster zu klein)');
   });
 });

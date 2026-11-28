@@ -12,7 +12,7 @@ import {
   fitLabel,
   sessionLabel,
   sessionLabelForms,
-  zoneLabel,
+  sessionUtcNote,
 } from '../time-format.ts';
 import {
   checkDailyProfiles,
@@ -827,7 +827,8 @@ export class TpoView {
     ]
       .filter(Boolean)
       .join('/');
-    return `TPO ${dayLabel(day.dayStart)} · Zeile [${px(row * day.width)}, ${px((row + 1) * day.width)})${marks ? ` ${marks}` : ''} · ${day.counts[i]} TPO · ${letters}`;
+    const utc = sessionUtcNote(day.dayStart, displayZone());
+    return `TPO ${dayLabel(day.dayStart, this.host.offsetH())}${utc ? ` (${utc})` : ''} · Zeile [${px(row * day.width)}, ${px((row + 1) * day.width)})${marks ? ` ${marks}` : ''} · ${day.counts[i]} TPO · ${letters}`;
   }
 
   /**
@@ -836,10 +837,10 @@ export class TpoView {
    */
   private headerLabel(ctx: CanvasRenderingContext2D, dayStart: number): string {
     const zone = displayZone();
-    const key = `${dayStart}|${zone ?? ''}`;
+    const key = `${dayStart}|${zone ?? ''}|${this.host.offsetH()}`;
     let e = this.headCache.get(key);
     if (!e) {
-      const forms = sessionLabelForms(dayStart, zone);
+      const forms = sessionLabelForms(dayStart, zone, this.host.offsetH());
       e = { forms, widths: forms.map((f) => (f ? ctx.measureText(f).width : 0)) };
       if (this.headCache.size > 512) this.headCache.clear();
       this.headCache.set(key, e);
@@ -1114,9 +1115,9 @@ function safeTfSec(tf: string): number {
   }
 }
 
-/** Sitzungstag im Hover: Beginn in der Anzeigezone mit Zonenangabe (wie das Tagesprofil im Chart). */
-function dayLabel(ms: number): string {
-  return `ab ${sessionLabel(ms, displayZone()).replace(' ab ', ' ')} ${zoneLabel(ms, displayZone())}`;
+/** Sitzung im Hover: Sitzungsdatum und Beginn in der Anzeigezone (wie das Tagesprofil im Chart). */
+function dayLabel(ms: number, offsetH: number): string {
+  return sessionLabel(ms, displayZone(), offsetH);
 }
 
 function niceStep(raw: number): number {

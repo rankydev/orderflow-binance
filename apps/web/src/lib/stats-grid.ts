@@ -15,6 +15,7 @@ import {
   type PaneRendererCustomData,
   type Time,
 } from 'lightweight-charts';
+import { groupDecimal } from './format.ts';
 import type { BarItem } from './types.ts';
 
 type Target = Parameters<ICustomSeriesPaneRenderer['draw']>[0];
@@ -281,6 +282,11 @@ export function statsHiddenRows(paneHeightPx: number, rows: number, rowPx: numbe
   return Math.max(0, rows - Math.max(0, Math.floor((paneHeightPx + 0.5) / rowPx)));
 }
 
+/** Hinweis zu abgeschnittenen Zeilen (Zählung: nicht ganz sichtbar, also auch die angeschnittene). */
+export function statsHiddenNote(hidden: number): string {
+  return `${hidden} ${hidden === 1 ? 'Zeile' : 'Zeilen'} nicht ganz sichtbar (Fenster zu klein)`;
+}
+
 /**
  * Trenner gezogen? Höhe vor (from) und nach (h) einem Zeigerdruck: unter 2 px Änderung kein Ziehen
  * (null), sonst die zu merkende Höhe, höchstens Zeilen × 40 + 8.
@@ -450,18 +456,19 @@ export function statsHoverText(
   if (notes[def.id] && (v === null || !Number.isFinite(v))) txt = notes[def.id]!;
   else if (v === null || !Number.isFinite(v)) txt = '–';
   else {
-    const sign = def.signed && v > 0 ? '+' : '';
+    // wie überall: Tausendergruppen, Vorzeichen bei Zeilen mit Vorzeichen-Bedeutung (nie bei 0)
+    const sg = def.signed;
     const q = (lots: number) => (lots / 10 ** qtyDecimals).toFixed(qtyDecimals);
     txt =
       def.unit === 'pct'
-        ? `${sign}${v.toFixed(1)} %`
+        ? `${groupDecimal(v.toFixed(1), sg)} %`
         : def.unit === 'ratio'
-          ? v.toFixed(2)
+          ? groupDecimal(v.toFixed(2))
           : def.unit === 'count'
-            ? `${sign}${Math.round(v)}`
+            ? groupDecimal(String(Math.round(v)), sg)
             : def.unit === 'qtyPerSec'
-              ? `${q(v)} ${base}/s`
-              : `${sign}${q(v)} ${base}`;
+              ? `${groupDecimal(q(v))} ${base}/s`
+              : `${groupDecimal(q(v), sg)} ${base}`;
   }
   return `Stats ${def.label}: ${txt} · ${def.title}`;
 }
@@ -480,6 +487,18 @@ export function formatStat(v: number, unit: Unit, qtyDecimals: number): string {
   if (a >= 1e3) return `${sign}${(a / 1e3).toFixed(2)}K`;
   if (unit === 'count') return `${sign}${Math.round(a)}`;
   return `${sign}${a >= 100 ? a.toFixed(0) : a >= 10 ? a.toFixed(1) : a.toFixed(2)}`;
+}
+
+/**
+ * Formatierte Zahl mit Vorzeichenregel: Zeilen mit Vorzeichen-Bedeutung zeigen „+" bei positiven
+ * Werten; eine auf Null gerundete Anzeige trägt nie ein Vorzeichen (auch kein „-").
+ */
+export function signedStat(str: string, signed: boolean): string {
+  if (str === '–') return str;
+  const neg = str.startsWith('-');
+  const body = neg ? str.slice(1) : str;
+  if (!/[1-9]/.test(body)) return body;
+  return neg ? str : signed ? `+${body}` : body;
 }
 
 /**
@@ -702,11 +721,11 @@ class StatsRenderer implements ICustomSeriesPaneRenderer {
           for (let i = from; i < to; i++) {
             const v = col[i - off]!;
             // volle Form, bei Platzmangel kompakte Zahl statt gar keiner
-            // Vorzeichen immer bei Zeilen mit Vorzeichen-Bedeutung (Delta, CVD, …): „+" wie „-"
-            const sg = def.signed && v > 0 ? '+' : '';
-            let str = sg + formatStat(v, def.unit, sc.qtyDecimals);
+            // Vorzeichen immer bei Zeilen mit Vorzeichen-Bedeutung (Delta, CVD, …): „+" wie „-",
+            // aber nie an einer gerundeten Null („0%", nicht „+0%"/„-0%")
+            let str = signedStat(formatStat(v, def.unit, sc.qtyDecimals), def.signed);
             if (str.length * charW > room)
-              str = sg + formatStatCompact(v, def.unit, sc.qtyDecimals);
+              str = signedStat(formatStatCompact(v, def.unit, sc.qtyDecimals), def.signed);
             if (str.length * charW > room) continue;
             const cx = Math.round(d.bars[i]!.x * hpr);
             // nicht halb unter der Etikettenspalte
@@ -745,14 +764,15 @@ class StatsRenderer implements ICustomSeriesPaneRenderer {
       ctx.fillStyle = '#1f2630';
       ctx.fillRect(0, y + rh - 1, scope.bitmapSize.width, 1);
     });
-    // Fenster zu klein: untere Zeilen abgeschnitten – dezent rechts in der letzten sichtbaren Zeile
+    // Fenster zu klein: untere Zeilen ganz oder teilweise abgeschnitten – dezent links in der letzten
+    // ganz sichtbaren Zeile (über den ältesten Werten, nie über den neuesten am rechten Rand)
     const hidden = statsHiddenRows(scope.bitmapSize.height / vpr, rows.length, rh / vpr);
     sc.stats.hiddenRows = hidden;
     if (hidden > 0 && hidden < rows.length) {
-      const text = `+${hidden} ${hidden === 1 ? 'Zeile' : 'Zeilen'} ausgeblendet (Fenster zu klein)`;
+      const text = statsHiddenNote(hidden);
       const w = ctx.measureText(text).width;
       const y = (rows.length - hidden - 1) * rh;
-      const x = scope.bitmapSize.width - w - 6 * hpr;
+      const x = lw + Math.round(8 * hpr);
       ctx.fillStyle = 'rgba(15, 18, 23, 0.92)';
       ctx.fillRect(x - 3 * hpr, y + 1, w + 6 * hpr, rh - 2);
       ctx.fillStyle = '#8b949e';

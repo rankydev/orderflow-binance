@@ -14,6 +14,7 @@ describe('Zahlenformate', () => {
     expect(fmtQty(15_211, 3, true)).toBe('+15.211');
     expect(fmtQty(-15_211, 3, true)).toBe('-15.211');
     expect(fmtQty(0, 3, true)).toBe('0.000');
+    expect(groupDecimal('-0.0', true)).toBe('0.0');
     expect(fmtQty(1_709_914_422, 3)).toBe('1 709 914.422');
   });
   it('Preisschritte ohne überflüssige Nullen (BTC und ETH gleich)', () => {
