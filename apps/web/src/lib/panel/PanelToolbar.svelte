@@ -56,16 +56,25 @@
   const rLabelNow = $derived(ps.ro?.rLabel ?? '');
   let row2: HTMLDivElement;
   const layersCollapsed = $derived(width < Math.max(COLLAPSE_LAYERS, overflowBelow));
+  // Inhalt geändert (Symbol, Bereich, Zeilen-Beschriftung): Sicherheitsnetz zurücksetzen und neu messen
+  const contentKey = $derived(
+    `${ps.sym}|${ps.prof.range?.join('-') ?? ''}|${rLabelNow}|${ps.view}`,
+  );
+  let measuredKey = '';
   $effect(() => {
     void width;
-    void ps.view;
-    void ps.prof.range;
-    void ps.sym;
-    void rLabelNow;
-    void ps.rOptions;
+    const key = contentKey;
+    if (key !== measuredKey) {
+      measuredKey = key;
+      if (overflowBelow !== 0) {
+        overflowBelow = 0; // nächster Lauf misst die ausgeklappte Zeile
+        return;
+      }
+    }
     if (layersCollapsed || !row2) return;
     if (row2.scrollWidth > row2.clientWidth + 1) overflowBelow = width + 1;
   });
+
   const styleCollapsed = $derived(width < COLLAPSE_STYLE);
 
   const fpo = $derived(ps.fpo);

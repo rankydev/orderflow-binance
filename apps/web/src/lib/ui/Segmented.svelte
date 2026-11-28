@@ -32,13 +32,18 @@
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
     const list = options.filter((o) => !o.disabled);
     if (list.length === 0 || disabled) return;
-    const i = list.findIndex((o) => o.value === stop);
+    // nichts gewählt (z. B. Profil aus): der erste Pfeil wählt das erste bzw. letzte Segment
+    const i = list.findIndex((o) => o.value === value);
     const j =
       e.key === 'Home'
         ? 0
         : e.key === 'End'
           ? list.length - 1
-          : (i + (e.key === 'ArrowRight' ? 1 : -1) + list.length) % list.length;
+          : i < 0
+            ? e.key === 'ArrowRight'
+              ? 0
+              : list.length - 1
+            : (i + (e.key === 'ArrowRight' ? 1 : -1) + list.length) % list.length;
     e.preventDefault();
     const o = list[j]!;
     pick(o);
