@@ -25,6 +25,8 @@ import {
   parseBigTradesParams,
   radiusPx,
   markerScale,
+  btLegendDetails,
+  countNoun,
   SKIPPED_REASON,
   scaledRadius,
   R_MAX,
@@ -366,9 +368,9 @@ describe('Texte exakt', () => {
     expect(fmtUsdtCompact(500, true)).toBe('500 USDT');
   });
   it('Notional auf ganze USDT half-up, gruppiert; Kurzlabel', () => {
-    expect(fmtNotionalUsdt(123_456_789_049_999, 5)).toBe('1 234 567 890 USDT');
-    expect(fmtNotionalUsdt(50_000_050_000, 5)).toBe('500 001 USDT'); // .5 → auf
-    expect(fmtNotionalUsdt(50_000_049_999, 5)).toBe('500 000 USDT');
+    expect(fmtNotionalUsdt(123_456_789_049_999, 5)).toBe('1\u202f234\u202f567\u202f890 USDT');
+    expect(fmtNotionalUsdt(50_000_050_000, 5)).toBe('500\u202f001 USDT'); // .5 → auf
+    expect(fmtNotionalUsdt(50_000_049_999, 5)).toBe('500\u202f000 USDT');
     expect(fmtNotionalShort(240_000_000_000, 5)).toBe('2,4 M');
     expect(fmtNotionalShort(85_000_000_000, 5)).toBe('850 k');
     expect(fmtNotionalShort(99_996_000_000, 5)).toBe('1 M'); // nicht „1000 k"
@@ -1351,5 +1353,41 @@ describe('Big Trades: nicht angefragte Abschnitte (TOOMANY_STOP) im Hover', () =
     expect(barCoverageText(b([]), T, H, 5)).toBe(
       'Big Trades: im ganzen Bar nicht geladen (zu viele Orders)',
     );
+  });
+});
+
+describe('Big Trades: Legende ehrlich und in richtiger Einzahl/Mehrzahl (Review Etappe 1)', () => {
+  const base = {
+    markers: 1,
+    drawn: 1,
+    minUsdt: 500_000,
+    cellW: 2,
+    cellH: 6,
+    omitted: 0,
+    k: null,
+    skipped: 0,
+  };
+  it('Größe wie gezeichnet beschrieben; dichter Modus genannt', () => {
+    const few = btLegendDetails(base);
+    expect(few).toContain('1 Order ≥ 500 k USDT');
+    expect(few).toContain('Größe wächst mit dem Notional (begrenzt).');
+    expect(few).not.toContain('∝');
+    const dense = btLegendDetails({
+      ...base,
+      markers: 2364,
+      drawn: 1021,
+      omitted: 1,
+      k: 11,
+      skipped: 1,
+    });
+    expect(dense).toContain('bei vielen Kreisen (hier 1\u202f021) verkleinert und durchscheinend');
+    expect(dense).toContain('1 kleinere fehlt');
+    expect(dense).toContain('1 Abschnitt nicht angefragt');
+    expect(btLegendDetails({ ...base, skipped: 3 })).toContain('3 Abschnitte nicht angefragt');
+  });
+  it('countNoun', () => {
+    expect(countNoun(1, 'Kreis', 'Kreise')).toBe('1 Kreis');
+    expect(countNoun(0, 'Kreis', 'Kreise')).toBe('0 Kreise');
+    expect(countNoun(1021, 'Kreis', 'Kreise')).toBe('1\u202f021 Kreise');
   });
 });

@@ -140,8 +140,8 @@ export function exactDecimal(v: number, d: number): string {
 }
 
 /**
- * Dezimaltext (z. B. aus exactDecimal) mit Tausendergruppen im ganzzahligen Teil (Leerzeichen wie
- * groupThousands), optional mit Vorzeichen „+" bei positiven Werten (Delta): „1 709 914.422", „+15.211".
+ * Dezimaltext (z. B. aus exactDecimal) mit Tausendergruppen im ganzzahligen Teil (schmales geschütztes
+ * Leerzeichen U+202F wie groupThousands), optional mit Vorzeichen „+" bei positiven Werten (Delta): „1 709 914.422", „+15.211".
  */
 export function groupDecimal(s: string, signed = false): string {
   const neg = s.startsWith('-');
@@ -149,7 +149,7 @@ export function groupDecimal(s: string, signed = false): string {
   const dot = body.indexOf('.');
   const int = dot < 0 ? body : body.slice(0, dot);
   const frac = dot < 0 ? '' : body.slice(dot);
-  const g = int.replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+  const g = int.replace(/\B(?=(\d{3})+(?!\d))/g, '\u202f');
   // eine gerundete Null trägt nie ein Vorzeichen („0.0", nicht „-0.0"/„+0.0")
   const nz = /[1-9]/.test(body);
   return `${neg && nz ? '-' : signed && !neg && nz ? '+' : ''}${g}${frac}`;

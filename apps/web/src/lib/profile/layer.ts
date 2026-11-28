@@ -833,10 +833,14 @@ export class ProfileLayer implements IPanePrimitive<Time> {
       notes.push(
         `Profil-R ${R} zu fein → ${floors.filter((f) => f > R).join('/')} (Zeilengrenze/suggestR)`,
       );
-    if (this.daysMissing > 0) notes.push(`${this.daysMissing} Tage ohne Daten`);
-    if (this.daysEmpty > 0) notes.push(`${this.daysEmpty} Tage ohne Trades`);
+    if (this.daysMissing > 0)
+      notes.push(`${this.daysMissing} ${this.daysMissing === 1 ? 'Tag' : 'Tage'} ohne Daten`);
+    if (this.daysEmpty > 0)
+      notes.push(`${this.daysEmpty} ${this.daysEmpty === 1 ? 'Tag' : 'Tage'} ohne Trades`);
     if (this.daysSkipped > 0)
-      notes.push(`${this.daysSkipped} Tagesprofile ausgelassen (Tag < ${MIN_DAY_PX} px breit)`);
+      notes.push(
+        `${this.daysSkipped} ${this.daysSkipped === 1 ? 'Tagesprofil' : 'Tagesprofile'} ausgelassen (Tag < ${MIN_DAY_PX} px breit)`,
+      );
     if (this.rangeNote) notes.push(this.rangeNote);
     if (this.selecting)
       notes.push(

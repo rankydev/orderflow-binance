@@ -52,6 +52,8 @@
   import type { BigTradesReadout } from './lib/bigtrades/layer.ts';
   import {
     bigTradesParamsQuery,
+    btLegendDetails,
+    countNoun,
     fmtUsdtCompact,
     groupThousands,
     loadStoredMin,
@@ -515,26 +517,6 @@
   const standTitle = (d: DataStand, to: number) =>
     `${d.kind === 'trade' ? 'Zeit des letzten Live-Trades' : d.kind === 'minute' ? 'Letzte belegte volle Minute (geladene Bars bzw. Live-Strom)' : 'Kein minutengenauer Beleg (Live getrennt, Ansicht in der Historie) – nur der Tag'} · Server-Datenende tagesgenau: ${new Date(to).toISOString().slice(0, 10)} (UTC, exklusiv)`;
 
-  /** Tooltip der Big-Trades-Legende: was gezeichnet ist und warum weniger als alle Orders. */
-  function btDetails(b: BigTradesReadout): string {
-    const parts = [
-      `${groupThousands(String(b.markers))} Orders ≥ ${fmtUsdtCompact(b.minUsdt ?? 0)} im sichtbaren Bereich, als Kreise an Bar-Zeit und VWAP (Fläche ∝ Notional; Rand: ≥ 2,5× bzw. ≥ 10× der Schwelle).`,
-    ];
-    if (b.drawn < b.markers)
-      parts.push(
-        `Gezeichnet ${groupThousands(String(b.drawn))}: wo sich Kreise überlagern, je ${b.cellW}×${b.cellH}-px-Feld und Seite nur die größte Order.`,
-      );
-    if (b.omitted > 0)
-      parts.push(
-        `Der Server liefert je Bar und Seite nur die ${b.k ?? '?'} größten Orders; ${groupThousands(String(b.omitted))} kleinere fehlen.`,
-      );
-    if (b.drawn > 300) parts.push('Viele Kreise: kleiner und durchscheinend gezeichnet.');
-    if (b.skipped > 0)
-      parts.push(
-        `${b.skipped} Abschnitte nicht angefragt (zu viele Orders bei dieser Schwelle in den Nachbarabschnitten).`,
-      );
-    return parts.join(' ');
-  }
   function goLive(): void {
     if (view !== 'chart' || !ready) return;
     ctl?.goLive();
@@ -1038,7 +1020,7 @@
           disabled={!btOn && symInfo !== null && !symInfo.bigTrades}
           title={symInfo && !symInfo.bigTrades
             ? `Big Trades für ${sym} nicht verfügbar (keine Untergrenze)`
-            : 'Big Trades: einzelne große Orders (Notional ≥ Schwelle) als Kreise an Bar-Zeit und VWAP; Fläche ∝ Notional, Stufen 1× / 2,5× / 10× der Schwelle'}
+            : 'Big Trades: einzelne große Orders (Notional ≥ Schwelle) als Kreise an Bar-Zeit und VWAP; Größe wächst mit dem Notional, Rand ab 2,5× / 10× der Schwelle'}
           onclick={toggleBt}
         >
           Big Trades
@@ -1240,10 +1222,13 @@
           <span class="hint">Big Trades für {sym} nicht verfügbar</span>
         {:else if bro.minUsdt !== null}
           <!-- Klartext, eine Zeile; Einzelheiten (Ausdünnung, Server-Auslassung) im Tooltip (P2-6) -->
-          <span class="bt-info" title={btDetails(bro)}>
-            <b>Big Trades</b> ≥ {fmtUsdtCompact(bro.minUsdt)} · {groupThousands(String(bro.drawn))}
-            {bro.drawn === 1 ? 'Kreis' : 'Kreise'}{bro.drawn < bro.markers
-              ? ` von ${groupThousands(String(bro.markers))} Orders`
+          <span class="bt-info" title={btLegendDetails(bro)}>
+            <b>Big Trades</b> ≥ {fmtUsdtCompact(bro.minUsdt)} · {countNoun(
+              bro.drawn,
+              'Kreis',
+              'Kreise',
+            )}{bro.drawn < bro.markers
+              ? ` von ${countNoun(bro.markers, 'Order', 'Orders')}`
               : ''}{bro.omitted > 0 ? ' · nur die größten je Bar' : ''} ⓘ
           </span>
           {#if bro.loading > 0}<span class="muted">· lädt …</span>{/if}
@@ -1324,7 +1309,8 @@
         TPO · Bars {tro.tf} · Zeile {tro.rLabel}{tro.rAuto ? ' (auto)' : ''} · {tro.lod ===
         'letters'
           ? 'Buchstaben'
-          : 'Blöcke'} · {tro.daysVisible} Tage sichtbar · Requests {tro.requests}
+          : 'Blöcke'} · {tro.daysVisible}
+        {tro.daysVisible === 1 ? 'Tag' : 'Tage'} sichtbar · Requests {tro.requests}
         {#if tro.note}<span class="hint">· {tro.note}</span>{/if}
         {#if tro.error}<span class="err">· {tro.error}</span>{/if}
       </span>

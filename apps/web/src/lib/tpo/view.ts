@@ -792,7 +792,9 @@ export class TpoView {
       inFlight: this.queue.stats.inFlight + this.vpQueue.stats.inFlight,
       error: this.error || this.queue.lastError || this.vpError || this.vpQueue.lastError,
       note: [
-        missing > 0 ? `${missing} Blöcke ohne Daten in den sichtbaren Tagen (Löcher)` : '',
+        missing > 0
+          ? `${missing} ${missing === 1 ? 'Block' : 'Blöcke'} ohne Daten in den sichtbaren Tagen (Löcher)`
+          : '',
         this.vpNote,
         this.rFloor > 0 && s
           ? `Zeilengröße auf ${exactDecimal(this.rFloor * s.tickRefUnits, s.priceDecimals)} angehoben (≤ 20 000 Zeilen je Tag)`
@@ -1100,7 +1102,8 @@ export class TpoView {
             .join(' · '),
         );
     }
-    if (day.missingBlocks > 0) lines.push(`${day.missingBlocks} Blöcke ohne Daten`);
+    if (day.missingBlocks > 0)
+      lines.push(`${day.missingBlocks} ${day.missingBlocks === 1 ? 'Block' : 'Blöcke'} ohne Daten`);
     lines
       .slice(0, 7)
       .forEach((l, i) => ctx.fillText(l, x0 + PAD, y0 + i * 12, this.colW - 2 * PAD));

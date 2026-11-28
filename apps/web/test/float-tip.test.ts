@@ -83,13 +83,13 @@ describe('Stats: Zahlenformat im Hover und im Grid (Review Etappe 1)', () => {
       (({ vol: 1_234_567_890, delta: -2_345_678, aggN: 12_345 }) as Record<string, number>)[id] ??
       null;
     expect(statsHoverText(['vol'], 1, 20, big, {}, 3, 'BTC')).toMatch(
-      /^Stats Volumen: 1 234 567\.890 BTC/,
+      /^Stats Volumen: 1\u202f234\u202f567\.890 BTC/,
     );
     expect(statsHoverText(['delta'], 1, 20, big, {}, 3, 'BTC')).toMatch(
-      /^Stats Delta: -2 345\.678 BTC/,
+      /^Stats Delta: -2\u202f345\.678 BTC/,
     );
     expect(statsHoverText(['aggN'], 1, 20, big, {}, 3, 'BTC')).toMatch(
-      /^Stats Agg-Trades: 12 345 /,
+      /^Stats Agg-Trades: 12\u202f345 /,
     );
     // gerundete Null ohne Vorzeichen
     expect(statsHoverText(['deltaPct'], 1, 20, () => 0.01, {}, 3, 'BTC')).toMatch(

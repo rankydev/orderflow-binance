@@ -806,3 +806,42 @@ export function wantedChunks(
   }
   return out;
 }
+
+/** „1 Order", „2 Orders" – Zahl gruppiert, Einzahl/Mehrzahl. */
+export function countNoun(n: number, one: string, many: string): string {
+  return `${groupThousands(String(n))} ${n === 1 ? one : many}`;
+}
+
+/**
+ * Tooltip der Big-Trades-Legende: was gezeichnet ist und warum weniger als alle Orders. Die Größe wird
+ * so beschrieben, wie sie gezeichnet wird: begrenzt (3…18 px) und im dichten Modus (MARKER_DENSE_FROM)
+ * verkleinert – nicht als „Fläche ∝ Notional".
+ */
+export function btLegendDetails(b: {
+  markers: number;
+  drawn: number;
+  minUsdt: number | null;
+  cellW: number;
+  cellH: number;
+  omitted: number;
+  k: number | null;
+  skipped: number;
+}): string {
+  const dense = b.drawn > MARKER_DENSE_FROM;
+  const parts = [
+    `${countNoun(b.markers, 'Order', 'Orders')} ≥ ${fmtUsdtCompact(b.minUsdt ?? 0)} im sichtbaren Bereich, als Kreise an Bar-Zeit und VWAP. Größe wächst mit dem Notional (begrenzt)${dense ? `; bei vielen Kreisen (hier ${groupThousands(String(b.drawn))}) verkleinert und durchscheinend` : ''}. Rand: ≥ 2,5× bzw. ≥ 10× der Schwelle.`,
+  ];
+  if (b.drawn < b.markers)
+    parts.push(
+      `Gezeichnet ${groupThousands(String(b.drawn))}: wo sich Kreise überlagern, je ${b.cellW}×${b.cellH}-px-Feld und Seite nur die größte Order.`,
+    );
+  if (b.omitted > 0)
+    parts.push(
+      `Der Server liefert je Bar und Seite nur die ${b.k ?? '?'} größten Orders; ${groupThousands(String(b.omitted))} ${b.omitted === 1 ? 'kleinere fehlt' : 'kleinere fehlen'}.`,
+    );
+  if (b.skipped > 0)
+    parts.push(
+      `${countNoun(b.skipped, 'Abschnitt', 'Abschnitte')} nicht angefragt (zu viele Orders bei dieser Schwelle in den Nachbarabschnitten).`,
+    );
+  return parts.join(' ');
+}
