@@ -684,8 +684,9 @@ export function decimateAdaptive(
 const nf = new Intl.NumberFormat('de-DE', { maximumFractionDigits: 2 });
 
 /**
- * Kurzform einer Schwelle in USDT: „500 k $", „1 Mio. $", „2,5 Mio. $", „1 Mrd. $". exact: verlöre die
- * Kurzform Stellen (z. B. 1 234 567), stattdessen der volle Wert („1 234 567 $").
+ * Kurzform einer Schwelle in USDT: „500 k USDT", „1 Mio. USDT", „2,5 Mio. USDT", „1 Mrd. USDT". exact:
+ * verlöre die Kurzform Stellen (z. B. 1 234 567), stattdessen der volle Wert („1 234 567 USDT").
+ * Einheitlich „USDT" wie im übrigen UI (UX-Review P2-7), nicht „$".
  */
 export function fmtUsdtCompact(usdt: number, exact = false): string {
   const [u, name] =
@@ -697,8 +698,8 @@ export function fmtUsdtCompact(usdt: number, exact = false): string {
           ? [1e3, 'k ']
           : [1, ''];
   if (exact && Math.round((usdt / u) * 100) * (u / 100) !== usdt)
-    return `${groupThousands(String(usdt))} $`;
-  return `${nf.format(usdt / u)} ${name}$`.replace('  ', ' ');
+    return `${groupThousands(String(usdt))} USDT`;
+  return `${nf.format(usdt / u)} ${name}USDT`.replace('  ', ' ');
 }
 
 /** Ganzzahl mit schmalen Leerzeichen als Tausendertrennung: 1234567 → „1 234 567". */

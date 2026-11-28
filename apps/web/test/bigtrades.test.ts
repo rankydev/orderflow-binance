@@ -340,22 +340,22 @@ describe('Abdeckung → Bänder und Legende', () => {
     const bands = coverageBands([span(T, T + 2 * D, 'partial', 2 * MIN, 'floor_above')], MIN);
     const s = coverageSummary(bands, T + D - 1, T + 3 * D);
     expect(s).toMatchObject({ visibleDays: 3, partialDays: 2, partialFloorN: 2 * MIN });
-    expect(coverageNote(s, 5)).toBe('an 2 von 3 Tagen Big Trades erst ab 1 Mio. $ gespeichert');
+    expect(coverageNote(s, 5)).toBe('an 2 von 3 Tagen Big Trades erst ab 1 Mio. USDT gespeichert');
   });
 });
 
 describe('Texte exakt', () => {
   it('Schwellen kompakt (deutsch)', () => {
-    expect(fmtUsdtCompact(500_000)).toBe('500 k $');
-    expect(fmtUsdtCompact(250_000)).toBe('250 k $');
-    expect(fmtUsdtCompact(1_000_000)).toBe('1 Mio. $');
-    expect(fmtUsdtCompact(2_500_000)).toBe('2,5 Mio. $');
-    expect(fmtUsdtCompact(1_000_000_000)).toBe('1 Mrd. $');
+    expect(fmtUsdtCompact(500_000)).toBe('500 k USDT');
+    expect(fmtUsdtCompact(250_000)).toBe('250 k USDT');
+    expect(fmtUsdtCompact(1_000_000)).toBe('1 Mio. USDT');
+    expect(fmtUsdtCompact(2_500_000)).toBe('2,5 Mio. USDT');
+    expect(fmtUsdtCompact(1_000_000_000)).toBe('1 Mrd. USDT');
     // exakt: keine abgerundete Untergrenze
-    expect(fmtUsdtCompact(1_234_567)).toBe('1,23 Mio. $');
-    expect(fmtUsdtCompact(1_234_567, true)).toBe('1\u202f234\u202f567 $');
-    expect(fmtUsdtCompact(2_500_000, true)).toBe('2,5 Mio. $');
-    expect(fmtUsdtCompact(500, true)).toBe('500 $');
+    expect(fmtUsdtCompact(1_234_567)).toBe('1,23 Mio. USDT');
+    expect(fmtUsdtCompact(1_234_567, true)).toBe('1\u202f234\u202f567 USDT');
+    expect(fmtUsdtCompact(2_500_000, true)).toBe('2,5 Mio. USDT');
+    expect(fmtUsdtCompact(500, true)).toBe('500 USDT');
   });
   it('Notional auf ganze USDT half-up, gruppiert; Kurzlabel', () => {
     expect(fmtNotionalUsdt(123_456_789_049_999, 5)).toBe('1 234 567 890 USDT');
@@ -1040,7 +1040,7 @@ describe('BigTradesLayer: Review 2', () => {
     const eth = calls.filter((u) => u.includes('ETHUSDT'));
     expect(eth).toHaveLength(3);
     const ro = layer.readout();
-    expect(ro.error).toContain('Untergrenze laut Server 300 k $');
+    expect(ro.error).toContain('Untergrenze laut Server 300 k USDT');
     expect(ro.markers).toBe(0);
     expect(ro.coverage).toMatchObject({ failedDays: 1 });
   });
