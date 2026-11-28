@@ -9,6 +9,7 @@
 //  - Zeilengröße und Modus (Footprint/Kerzen) ändern sich nur am Gestenende (Debounce 150 ms).
 //  - Kacheln: sichtbar + Padding + Prefetch, höchstens 4 parallel, Abbruch beim Verlassen des Bedarfs,
 //    LRU nach Zellen; 4xx endgültig, Fehler mit Backoff (keine Nachladeschleifen).
+import { panStepBars, zoomedBarSpacing } from './chart-keys.ts';
 import {
   CandlestickSeries,
   ColorType,
@@ -2398,6 +2399,52 @@ export class ChartController {
       logicalWidth: lr ? lr.to - lr.from : 200,
       live: true,
     };
+    this.ensureWindow(true);
+  }
+
+  /**
+   * Tastatur (P3-3): um 10 % (big: 50 %) des sichtbaren Bereichs verschieben; dir −1 = früher. Gilt
+   * wie eine Mausgeste (beendet Startansicht und ausstehenden Rand-Scroll, danach Bewertung).
+   */
+  keyPan(dir: -1 | 1, big: boolean): void {
+    const lr = this.logicalRange();
+    if (!this.sym || this.suspended || !lr || this.items.length === 0) return;
+    this.gesture.wheel();
+    const step = panStepBars(lr.to - lr.from, big);
+    const ts = this.chart.timeScale();
+    ts.scrollToPosition(ts.scrollPosition() + dir * step, false);
+  }
+
+  /**
+   * Tastatur: Zoomschritt (dir 1 = hinein). Ist der Live-Rand sichtbar, bleibt er am rechten Rand (wie
+   * die Bibliothek beim Mausrad), sonst bleibt die Bildmitte.
+   */
+  keyZoom(dir: -1 | 1): void {
+    const lr = this.logicalRange();
+    if (!this.sym || this.suspended || !lr || this.items.length === 0) return;
+    const atEdge = this.liveEdgeVisible();
+    this.gesture.wheel();
+    const ts = this.chart.timeScale();
+    const bs = zoomedBarSpacing(this.pendingSpacing ?? ts.options().barSpacing, dir);
+    if (atEdge) {
+      ts.applyOptions({ barSpacing: bs });
+      this.scrollToEdge();
+    } else this.setRange(lr, bs);
+  }
+
+  /** Tastatur Pos1: an den Anfang der Daten (Fenster dort aufbauen, Bar-Abstand bleibt). */
+  goStart(): void {
+    const lr = this.logicalRange();
+    if (!this.sym || this.suspended || !lr || this.items.length === 0) return;
+    this.gesture.wheel();
+    const w = lr.to - lr.from;
+    const df = this.dataRangeSec()[0];
+    if (this.win && this.items[0]!.time <= df + this.tfSec) {
+      // Anfang ist im Fenster: nur verschieben
+      this.setRange({ from: -1, to: w - 1 });
+      return;
+    }
+    this.anchor = { centerSec: df + (w / 2) * this.tfSec, logicalWidth: w };
     this.ensureWindow(true);
   }
 

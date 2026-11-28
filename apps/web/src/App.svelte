@@ -2,6 +2,7 @@
   import { onDestroy, onMount } from 'svelte';
   import { APP_TITLE, CHARTS_ATTRIBUTION, CHARTS_URL } from './app-info.ts';
   import { ChartController, rowLabel, type LiveInfo, type Readout } from './lib/controller.ts';
+  import { chartKeyAction } from './lib/chart-keys.ts';
   import { exactDecimal } from './lib/format.ts';
   import type { ColorMode, ColorScope, FootprintType, SymbolInfo } from './lib/types.ts';
   import type { ProfileReadout, RangeSummary } from './lib/profile/layer.ts';
@@ -163,20 +164,28 @@
     window.addEventListener('pointerdown', onDown);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') closeMenus();
-      // Ende: zum aktuellen Stand (nicht beim Tippen in Feldern/Auswahllisten)
-      const tag = (e.target as Element | null)?.tagName ?? '';
-      if (
-        e.key === 'End' &&
-        !e.ctrlKey &&
-        !e.metaKey &&
-        !e.altKey &&
-        view === 'chart' &&
-        ready &&
-        !(e.target as HTMLElement | null)?.isContentEditable &&
-        !/^(INPUT|SELECT|TEXTAREA)$/.test(tag)
-      ) {
+      // Chart-Tastatur (P3-3): Pfeile verschieben, +/− zoomen, Pos1/Ende; nie beim Tippen in Feldern,
+      // Auswahllisten oder offenen Menüs, nie mit Strg/Cmd/Alt (chart-keys.ts)
+      const t = e.target as HTMLElement | null;
+      const act =
+        view === 'chart' && ready && !e.defaultPrevented
+          ? chartKeyAction({
+              key: e.key,
+              ctrlKey: e.ctrlKey,
+              metaKey: e.metaKey,
+              altKey: e.altKey,
+              shiftKey: e.shiftKey,
+              targetTag: t?.tagName ?? '',
+              editable: !!t?.isContentEditable,
+              inMenu: !!t?.closest?.('details.menu[open]'),
+            })
+          : null;
+      if (act && ctl) {
         e.preventDefault();
-        goLive();
+        if (act.kind === 'pan') ctl.keyPan(act.dir, act.big);
+        else if (act.kind === 'zoom') ctl.keyZoom(act.dir);
+        else if (act.kind === 'start') ctl.goStart();
+        else goLive();
       }
       if (e.key === 'Escape' && ctl?.profile.selecting) {
         ctl.profile.cancelSelect();
@@ -1053,7 +1062,15 @@
     {/if}
   </header>
 
-  <div class="chart" bind:this={el}>
+  <!-- fokussierbar: Tastaturbedienung (Pfeile, +/−, Pos1/Ende, Esc) auch ohne Mausklick erreichbar -->
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+  <div
+    class="chart"
+    bind:this={el}
+    tabindex="0"
+    role="application"
+    aria-label="Chart – Pfeiltasten verschieben, Plus/Minus zoomen, Pos1/Ende springen, Esc bricht ab"
+  >
     {#if !error && view === 'chart' && !ro?.error && !ro?.blocked && (!ready || !ro || ro.windowBars === 0)}
       <!-- Ladehinweis statt leerer Fläche (erstes Laden, Symbol-/Zeitrahmenwechsel); nach 15 s ohne
            Bars „noch keine Daten" – ohne Fehler wird weiter geladen, das sagt der Text auch -->
@@ -1066,7 +1083,7 @@
       <button
         class="go-live"
         data-testid="go-live"
-        title="Zum aktuellen Stand (rechter Rand) – Taste Ende"
+        title="Zum aktuellen Stand (rechter Rand) – Taste Ende; Pfeile verschieben, +/− zoomen, Pos1 = Datenanfang"
         aria-label="Zum aktuellen Stand"
         onclick={goLive}
       >
