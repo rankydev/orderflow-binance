@@ -80,13 +80,13 @@ import {
   cvdAligned,
   highLowRatio,
   ratioNotes,
-  STATS_BOTTOM_PX,
-  STATS_ROW_PX,
   StatsContext,
+  statsPaneHeight,
   StatsSeriesView,
   type StatRow,
   type StatsItem,
 } from './stats-grid.ts';
+import { loadStatsHeight, storeStatsHeight } from './ui-state.ts';
 import { isTransient, RequestQueue, type Want } from './request-queue.ts';
 import { BAR_CHUNK_BARS, chunkIndexAt, chunkSpanSec, wantedTiles, windowChunks } from './tiles.ts';
 import type { BarItem, ColorMode, ColorScope, FootprintType, Lod, SymbolInfo } from './types.ts';
@@ -457,12 +457,18 @@ export class ChartController {
     };
     // Gesten (N1/K3/W7): Regeln in gesture.ts
     const g = this.gesture;
-    on(container, 'pointerdown', () => g.pointerDown());
+    on(container, 'pointerdown', () => {
+      g.pointerDown();
+      this.statsPointer(true);
+    });
     // auch außerhalb des Charts weiterziehen (z. B. Preisachse bis in die Werkzeugleiste)
     on(window, 'pointermove', (e) => {
       if (g.active || g.held) g.pointerMove(e.buttons);
     });
-    on(window, 'pointerup', () => g.pointerUp());
+    on(window, 'pointerup', () => {
+      g.pointerUp();
+      this.statsPointer(false);
+    });
     on(window, 'pointercancel', () => g.pointerUp());
     on(window, 'blur', () => g.pointerUp());
     on(container, 'contextmenu', () => g.pointerUp());
@@ -473,7 +479,10 @@ export class ChartController {
     };
     document.addEventListener('visibilitychange', onVis);
     this.listeners.push(() => document.removeEventListener('visibilitychange', onVis));
-    const ro = new ResizeObserver(() => g.resize());
+    const ro = new ResizeObserver(() => {
+      g.resize();
+      if (this.statsSeries) this.keepStatsHeight();
+    });
     ro.observe(container);
     this.listeners.push(() => ro.disconnect());
   }
@@ -852,7 +861,8 @@ export class ChartController {
       this.barsStats = true;
       if (this.sym) this.setSeries(this.sym.name, this.tf, this.currentAnchor());
     }
-    if (on && !this.statsSeries) {
+    const created = on && !this.statsSeries;
+    if (created) {
       // Preisachse der Pane bleibt (eine unsichtbare rechte Achse in nur einer Pane bringt
       // lightweight-charts 5.3 zum Absturz), zeigt aber nichts: leere Beschriftung, keine Striche
       this.statsSeries = this.chart.addCustomSeries(
@@ -868,9 +878,66 @@ export class ChartController {
       this.statsSeries = null;
       if (this.chart.panes().length > 1) this.chart.removePane(1);
     }
+    // Höhe nur beim Einschalten bzw. bei geänderter Zeilenzahl setzen; die vom Nutzer gezogene Höhe
+    // (je Gerät gemerkt) bleibt bei allen anderen Optionen und nach dem Neuladen erhalten
     const pane = this.chart.panes()[1];
-    if (pane) pane.setHeight(rows.length * STATS_ROW_PX + STATS_BOTTOM_PX);
+    if (pane && on) {
+      const h = statsPaneHeight({
+        created,
+        rows: rows.length,
+        prevRows: this.statsRowCount,
+        stored: loadStatsHeight(),
+        current: pane.getHeight(),
+      });
+      if (h !== null) this.applyStatsHeight(h);
+    }
+    this.statsRowCount = on ? rows.length : 0;
     this.statsSeries?.applyOptions({});
+  }
+
+  private statsRowCount = 0;
+  /** Höhe der Stats-Pane beim Zeigerdruck (Erkennung „Trenner gezogen"), sonst null */
+  private statsDragFrom: number | null = null;
+
+  /**
+   * Stats-Pane auf h CSS-px setzen. Die Bibliothek rechnet die Höhe in Streckfaktoren der aktuellen
+   * Pane-Höhen um; direkt nach dem Anlegen (Pane noch ohne Höhe) stimmt das nicht – einmal im nächsten
+   * Frame nachziehen.
+   */
+  private applyStatsHeight(h: number): void {
+    this.statsWantPx = h;
+    this.chart.panes()[1]?.setHeight(h);
+    this.keepStatsHeight();
+  }
+
+  /** Gewünschte Höhe der Stats-Pane (CSS-px): gesetzt oder vom Nutzer gezogen; 0 = keine */
+  private statsWantPx = 0;
+
+  /**
+   * Stats-Pane im nächsten Frame wieder auf die gewünschte Höhe (die Bibliothek verteilt Höhen als
+   * Streckfaktoren: nach dem Anlegen oder einer Größenänderung des Charts wiche sie sonst ab).
+   */
+  private keepStatsHeight(): void {
+    requestAnimationFrame(() => {
+      const p = this.destroyed || !this.statsSeries ? undefined : this.chart.panes()[1];
+      const h = this.statsWantPx;
+      if (p && h > 0 && Math.abs(p.getHeight() - h) > 1) p.setHeight(h);
+    });
+  }
+
+  /** Zeiger gedrückt/losgelassen: hat sich die Stats-Pane dabei verändert, war es der Trenner – merken. */
+  private statsPointer(down: boolean): void {
+    const p = this.statsSeries ? this.chart.panes()[1] : undefined;
+    if (down) {
+      this.statsDragFrom = p ? p.getHeight() : null;
+      return;
+    }
+    const from = this.statsDragFrom;
+    this.statsDragFrom = null;
+    if (p && from !== null && Math.abs(p.getHeight() - from) >= 2) {
+      this.statsWantPx = p.getHeight();
+      storeStatsHeight(this.statsWantPx);
+    }
   }
 
   /** Stats-Spalten des Fensters neu (Fensterwechsel, Tagesgrenze/offsetH geändert). */

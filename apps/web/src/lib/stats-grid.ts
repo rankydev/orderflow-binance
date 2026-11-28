@@ -140,13 +140,81 @@ export function ratioNotes(footprintOff: boolean): Partial<Record<StatRow, strin
 /** Standard: Volume, Delta, Delta %, CVD (ruhig; weitere Zeilen per Schalter). */
 export const STATS_DEFAULT_ROWS: readonly StatRow[] = ['vol', 'delta', 'deltaPct', 'cvd'];
 
-/** Detailstufe (§6.2): Text ab bs ≥ 30 px, darunter nur Schattierung, unter 4 px ausgeblendet. */
-export const STATS_TEXT_MIN_BS = 30;
+/** Detailstufe (§6.2): Text, sobald eine kompakte Zahl in die Spalte passt, darunter nur Schattierung, unter 4 px ausgeblendet. */
 export const STATS_SHADE_MIN_BS = 4;
-export const STATS_ROW_PX = 16;
-export const STATS_LABEL_PX = 112;
-/** Freiraum unter der letzten Zeile: dort sitzt das Logo der Bibliothek (Attribution, H-5). */
-export const STATS_BOTTOM_PX = 30;
+/** Zeilenhöhe (CSS-px): aus der Pane-Höhe abgeleitet, begrenzt auf [MIN, MAX]; Standard beim Einschalten. */
+export const STATS_ROW_MIN_PX = 16;
+export const STATS_ROW_MAX_PX = 40;
+export const STATS_ROW_DEFAULT_PX = 20;
+/** Schrift (CSS-px) relativ zur Zeile, begrenzt auf [MIN, MAX]. */
+export const STATS_FONT_MIN_PX = 11;
+export const STATS_FONT_MAX_PX = 18;
+export const STATS_FONT_PER_ROW = 0.62;
+/** Rand unter der letzten Zeile (Pane-Höhe = Zeilen × Zeilenhöhe + Rand). */
+export const STATS_PAD_PX = 8;
+/** Abstand der Etikettenspalte zu den Werten (CSS-px). */
+export const STATS_LABEL_GAP_PX = 8;
+/** Mindestzahl Zeichen, die in eine Spalte passen müssen, damit Text gezeichnet wird (kompakt, z. B. „12K"). */
+export const STATS_TEXT_MIN_CHARS = 3;
+
+/** Standardhöhe der Stats-Pane (CSS-px) für n Zeilen. */
+export function statsDefaultHeight(rows: number): number {
+  return Math.max(1, rows) * STATS_ROW_DEFAULT_PX + STATS_PAD_PX;
+}
+
+/** Die Schrift wächst nur so weit, dass so viele Zeichen (Monospace ≈ 0,6 × Schriftgröße) in die Spalte passen. */
+export const STATS_FONT_FIT_CHARS = 5.5;
+
+/**
+ * Zeilenhöhe und Schrift (CSS-px) aus der Höhe der Pane: rh = clamp(16, ⌊(H − Rand) / Zeilen⌋, 40),
+ * Schrift = clamp(11, round(rh × 0.62), 18). Wächst die Pane, wachsen Zeilen, Balken und Schrift mit;
+ * oberhalb von 40 px je Zeile bleibt unten freier Raum. Mit Bar-Abstand bs zusätzlich höchstens so groß,
+ * dass eine kompakte Zahl (STATS_FONT_FIT_CHARS Zeichen) in die Spalte passt – eine größere Schrift
+ * soll keine Werte verdrängen (nie unter 11 px).
+ */
+export function statsLayout(
+  paneHeightPx: number,
+  rows: number,
+  barSpacing = Infinity,
+): { rowPx: number; fontPx: number } {
+  const n = Math.max(1, rows);
+  const raw = Math.floor((paneHeightPx - STATS_PAD_PX) / n);
+  const rowPx = Math.min(STATS_ROW_MAX_PX, Math.max(STATS_ROW_MIN_PX, raw));
+  const byWidth = Math.floor((barSpacing * 0.94) / (STATS_FONT_FIT_CHARS * 0.6));
+  const fontPx = Math.min(
+    STATS_FONT_MAX_PX,
+    Math.max(STATS_FONT_MIN_PX, Math.min(Math.round(rowPx * STATS_FONT_PER_ROW), byWidth)),
+  );
+  return { rowPx, fontPx };
+}
+
+/**
+ * Höhe, auf die die Stats-Pane gesetzt wird, oder null (Höhe nicht anfassen). Beim Einschalten die vom
+ * Nutzer gezogene (gemerkte) Höhe, sonst die Standardhöhe. Danach nur, wenn sich die Zeilenzahl ändert:
+ * ohne gezogene Höhe die neue Standardhöhe; mit gezogener Höhe bleibt sie, außer die Zeilen passen mit
+ * der Mindesthöhe nicht hinein (dann gerade so hoch). Andere Optionen ändern die Höhe nie.
+ */
+export function statsPaneHeight(o: {
+  created: boolean;
+  rows: number;
+  prevRows: number;
+  stored: number | null;
+  current: number;
+}): number | null {
+  if (o.created) return o.stored ?? statsDefaultHeight(o.rows);
+  if (o.rows === o.prevRows) return null;
+  if (o.stored === null) return statsDefaultHeight(o.rows);
+  const need = Math.max(1, o.rows) * STATS_ROW_MIN_PX + STATS_PAD_PX;
+  return o.current < need ? need : null;
+}
+
+/**
+ * Mindest-Bar-Abstand (CSS-px) für Text: STATS_TEXT_MIN_CHARS Zeichen der Schriftbreite plus Rand passen
+ * in die Spalte (Spalte = 94 % des Bar-Abstands). Gekoppelt an die Schrift: größere Schrift → später Text.
+ */
+export function statsTextMinBs(charWidthPx: number): number {
+  return (STATS_TEXT_MIN_CHARS * charWidthPx + 2) / 0.94;
+}
 
 export interface StatsInput {
   offsetH: number;
@@ -277,6 +345,25 @@ export function formatStat(v: number, unit: Unit, qtyDecimals: number): string {
   return `${sign}${a >= 100 ? a.toFixed(0) : a >= 10 ? a.toFixed(1) : a.toFixed(2)}`;
 }
 
+/**
+ * Kompakte Form (höchstens etwa 4–5 Zeichen) für schmale Spalten: Prozent ganzzahlig, Ratio mit einer
+ * Stelle, Mengen ohne Nachkommastellen ab 10, K/M mit einer Stelle unter 10 (z. B. „1.2K", „45K", „-3%").
+ */
+export function formatStatCompact(v: number, unit: Unit, qtyDecimals: number): string {
+  if (!Number.isFinite(v)) return '–';
+  if (unit === 'pct') return `${Math.round(v)}%`;
+  if (unit === 'ratio') return v.toFixed(1);
+  const q = unit === 'count' ? v : v / 10 ** qtyDecimals;
+  const a = Math.abs(q);
+  const sign = q < 0 ? '-' : '';
+  const short = (x: number, suffix: string) =>
+    `${sign}${x >= 9.95 ? Math.round(x) : x.toFixed(1)}${suffix}`;
+  if (a >= 999_500) return short(a / 1e6, 'M');
+  if (a >= 999.5) return short(a / 1e3, 'K');
+  if (a >= 9.95 || unit === 'count') return `${sign}${Math.round(a)}`;
+  return `${sign}${a.toFixed(1)}`;
+}
+
 /** Schattierung (§6.2): z = (x − μ)/σ über die sichtbaren Bars, Intensität min(1, |z|/3). */
 export function shadeIntensity(v: number, mean: number, sd: number): number {
   if (!Number.isFinite(v) || !(sd > 0)) return 0;
@@ -358,6 +445,9 @@ export class StatsContext {
   stats = {
     lod: 'hidden' as 'text' | 'shade' | 'hidden',
     cells: 0,
+    /** Zeilenhöhe und Schrift (CSS-px) des letzten Frames */
+    rowPx: 0,
+    fontPx: 0,
     lastMs: 0,
     frames: 0,
     maxMs: 0,
@@ -367,6 +457,10 @@ export class StatsContext {
 class StatsRenderer implements ICustomSeriesPaneRenderer {
   data: PaneRendererCustomData<Time, StatsItem> | null = null;
   readonly sc: StatsContext;
+  /** Schriftmaße (Bitmap-px) zum Schlüssel Schrift/Pixelverhältnis/Zeilen */
+  private metricsKey = '';
+  private charW = 0;
+  private labelW = 0;
   constructor(sc: StatsContext) {
     this.sc = sc;
   }
@@ -393,12 +487,36 @@ class StatsRenderer implements ICustomSeriesPaneRenderer {
     const to = Math.min(d.bars.length, d.visibleRange.to);
     const bs = d.barSpacing;
     const rows = sc.rows.map((id) => STAT_ROWS.find((r) => r.id === id)!).filter(Boolean);
-    const rh = Math.round(STATS_ROW_PX * vpr);
-    const lod = bs >= STATS_TEXT_MIN_BS ? 'text' : bs >= STATS_SHADE_MIN_BS ? 'shade' : 'hidden';
-    sc.stats.lod = lod;
-    const fontPx = Math.round(10 * vpr);
-    ctx.font = `${fontPx}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
+    // Zeilenhöhe und Schrift aus der Pane-Höhe (wächst mit dem gezogenen Trenner)
+    const { rowPx, fontPx } = statsLayout(scope.bitmapSize.height / vpr, rows.length, bs);
+    sc.stats.rowPx = rowPx;
+    sc.stats.fontPx = fontPx;
+    const rh = Math.round(rowPx * vpr);
+    ctx.font = `${Math.round(fontPx * vpr)}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
     ctx.textBaseline = 'middle';
+    // Schriftmaße und Etikettenbreite nur bei geänderter Schrift/Zeilen messen, nicht je Frame
+    const key = `${fontPx}|${hpr}|${vpr}|${sc.rows.join(',')}`;
+    if (key !== this.metricsKey) {
+      this.metricsKey = key;
+      this.charW = ctx.measureText('0').width;
+      this.labelW = Math.max(0, ...rows.map((r) => ctx.measureText(r.label).width));
+    }
+    const charW = this.charW;
+    // H-5: unten links sitzt das Logo der Bibliothek (Attribution) – Etiketten dort eingerückt
+    // (Logo gemessen: ca. 12…28 px über dem unteren Rand, bis x ≈ 44 px)
+    const logoTop = scope.bitmapSize.height - Math.round(28 * vpr);
+    const inLogo = (ri: number) => (ri + 1) * rh > logoTop + vpr;
+    const labelX = (ri: number) => Math.round((inLogo(ri) ? 48 : 4) * hpr);
+    const lastRow = rows.length - 1;
+    // Etikettenspalte: deckend, so breit wie das breiteste (ggf. eingerückte) Etikett plus Abstand
+    const lw = Math.round(
+      Math.max(labelX(0), lastRow >= 0 ? labelX(lastRow) : 0) +
+        this.labelW +
+        STATS_LABEL_GAP_PX * hpr,
+    );
+    const lod =
+      bs >= statsTextMinBs(charW / hpr) ? 'text' : bs >= STATS_SHADE_MIN_BS ? 'shade' : 'hidden';
+    sc.stats.lod = lod;
     if (lod !== 'hidden' && to > from) {
       // High/Low Ratio je Frame aus den Kacheln (nur sichtbare Bars, billig)
       const needHl = rows.some((r) => r.id === 'hiRatio' || r.id === 'loRatio');
@@ -439,28 +557,33 @@ class StatsRenderer implements ICustomSeriesPaneRenderer {
         });
         if (lod === 'text') {
           ctx.fillStyle = '#d7dde6';
-          const charW = ctx.measureText('0').width;
+          const room = colW - 2 * hpr;
           for (let i = from; i < to; i++) {
-            const str = formatStat(col[i - off]!, def.unit, sc.qtyDecimals);
-            if (str.length * charW > colW - 2 * hpr) continue;
-            ctx.fillText(str, Math.round(d.bars[i]!.x * hpr), y + rh / 2);
+            const v = col[i - off]!;
+            // volle Form, bei Platzmangel kompakte Zahl statt gar keiner
+            let str = formatStat(v, def.unit, sc.qtyDecimals);
+            if (str.length * charW > room) str = formatStatCompact(v, def.unit, sc.qtyDecimals);
+            if (str.length * charW > room) continue;
+            const cx = Math.round(d.bars[i]!.x * hpr);
+            // nicht halb unter der Etikettenspalte
+            if (cx - (str.length * charW) / 2 < lw) continue;
+            ctx.fillText(str, cx, y + rh / 2);
             sc.stats.cells++;
           }
         }
       });
     }
-    // Etiketten links (über den Zellen, mit Hintergrund)
-    const lw = Math.round(STATS_LABEL_PX * hpr);
-    ctx.fillStyle = 'rgba(15, 18, 23, 0.92)';
+    // Etiketten links in eigener, deckender Spalte (keine Werte scheinen durch)
+    ctx.fillStyle = '#0f1217';
     ctx.fillRect(0, 0, lw, rows.length * rh);
+    ctx.fillStyle = '#2a313c';
+    ctx.fillRect(lw - Math.round(4 * hpr), 0, Math.max(1, Math.round(hpr)), rows.length * rh);
     ctx.textAlign = 'left';
     rows.forEach((def, ri) => {
       const y = ri * rh;
       const missing = !!def.column && !sc.cols[def.id];
-      ctx.fillStyle = missing ? '#6b7380' : '#9aa4b2';
-      // H-5: unten links sitzt das Logo der Bibliothek (Attribution) – Etiketten dort eingerückt
-      const logoZone = y + rh > scope.bitmapSize.height - Math.round(30 * vpr);
-      ctx.fillText(def.label, Math.round((logoZone ? 40 : 4) * hpr), y + rh / 2);
+      ctx.fillStyle = missing ? '#8b949e' : '#9aa4b2';
+      ctx.fillText(def.label, labelX(ri), y + rh / 2);
       const note =
         sc.notes[def.id] ??
         ((def.id === 'hiRatio' || def.id === 'loRatio') && sc.rowSize ? `Zeile ${sc.rowSize}` : '');
