@@ -80,6 +80,7 @@ import {
   cvdAligned,
   highLowRatio,
   ratioNotes,
+  clampStatsHeight,
   StatsContext,
   statsPaneHeight,
   StatsSeriesView,
@@ -475,8 +476,14 @@ export class ChartController {
       g.pointerUp();
       this.statsPointer(false);
     });
-    on(window, 'pointercancel', () => g.pointerUp());
-    on(window, 'blur', () => g.pointerUp());
+    on(window, 'pointercancel', () => {
+      g.pointerUp();
+      this.statsDragFrom = null;
+    });
+    on(window, 'blur', () => {
+      g.pointerUp();
+      this.statsDragFrom = null;
+    });
     on(container, 'contextmenu', () => g.pointerUp());
     on(container, 'lostpointercapture', () => g.pointerUp());
     on(container, 'wheel', () => g.wheel());
@@ -912,8 +919,14 @@ export class ChartController {
    */
   private applyStatsHeight(h: number): void {
     this.statsWantPx = h;
-    this.chart.panes()[1]?.setHeight(h);
+    this.chart.panes()[1]?.setHeight(this.statsHeightFor(h));
     this.keepStatsHeight();
+  }
+
+  /** Gewünschte Höhe → anzuwendende (alle Zeilen passen, höchstens 60 % der Chart-Höhe). */
+  private statsHeightFor(h: number): number {
+    const total = this.chart.panes().reduce((a, p) => a + p.getHeight(), 0);
+    return clampStatsHeight(h, this.statsCtx.rows.length, total);
   }
 
   /** Gewünschte Höhe der Stats-Pane (CSS-px): gesetzt oder vom Nutzer gezogen; 0 = keine */
@@ -926,8 +939,9 @@ export class ChartController {
   private keepStatsHeight(): void {
     requestAnimationFrame(() => {
       const p = this.destroyed || !this.statsSeries ? undefined : this.chart.panes()[1];
-      const h = this.statsWantPx;
-      if (p && h > 0 && Math.abs(p.getHeight() - h) > 1) p.setHeight(h);
+      if (!p || this.statsWantPx <= 0) return;
+      const h = this.statsHeightFor(this.statsWantPx);
+      if (Math.abs(p.getHeight() - h) > 1) p.setHeight(h);
     });
   }
 
@@ -940,10 +954,15 @@ export class ChartController {
     }
     const from = this.statsDragFrom;
     this.statsDragFrom = null;
-    if (p && from !== null && Math.abs(p.getHeight() - from) >= 2) {
-      this.statsWantPx = p.getHeight();
-      storeStatsHeight(this.statsWantPx);
-    }
+    if (!p || from === null) return;
+    // Pane-Höhen setzt die Bibliothek erst in ihrem Layout-Frame: danach lesen
+    requestAnimationFrame(() => {
+      if (this.destroyed || !this.statsSeries) return;
+      const h = this.chart.panes()[1]?.getHeight() ?? from;
+      if (Math.abs(h - from) < 2) return;
+      this.statsWantPx = h;
+      storeStatsHeight(h);
+    });
   }
 
   /** Stats-Spalten des Fensters neu (Fensterwechsel, Tagesgrenze/offsetH geändert). */
@@ -1156,6 +1175,8 @@ export class ChartController {
   private currentAnchor(): Anchor | null {
     // W8: ohne Daten (Fenster noch leer) den noch ausstehenden Anker behalten statt zum Datenende zu springen
     if (this.items.length === 0) return this.anchor ? { ...this.anchor, initial: false } : null;
+    // ein noch ausstehendes „zum aktuellen Stand" bleibt (Neuaufbau, erstes Einschalten der Stats)
+    if (this.anchor?.live) return { ...this.anchor };
     const lr = this.logicalRange();
     if (!lr) return null;
     const mid = (lr.from + lr.to) / 2;
@@ -1270,7 +1291,7 @@ export class ChartController {
       ts.applyOptions({ barSpacing: spacing });
       this.centerAt(this.anchor.centerSec, 0, spacing);
     } else if (this.anchor?.live) {
-      ts.scrollToRealTime();
+      ts.scrollToPosition(ts.options().rightOffset, false); // nicht animiert (Bewertung danach)
     } else if (this.initialView) {
       // Startansicht (Nutzerentscheid, statt §1.4 „~200 Bars"): lesbarer Footprint mit Zahlen, d. h.
       // Bar-Abstand über der L3-Schwelle des Typs, rechter Rand, Preisskala auf die sichtbaren Bars
@@ -2295,10 +2316,15 @@ export class ChartController {
     return this.liveEdgeMs;
   }
 
-  /** Ende des letzten Bars (ms, exklusiv), wenn das Fenster bis zum Datenende reicht, sonst 0. */
+  /**
+   * Sicher belegtes Ende am Datenrand (ms, exklusiv): Ende des letzten Bars bei 1m, sonst dessen erste
+   * Minute – wenn das Fenster bis zum Datenende reicht, sonst 0.
+   */
   lastBarEndMs(): number {
     const last = this.items[this.items.length - 1];
-    return last && this.windowHasEnd() ? (last.time + this.tfSec) * 1000 : 0;
+    if (!last || !this.windowHasEnd()) return 0;
+    // über 1m ist nur die erste Minute des letzten Bars sicher belegt (nie zu frisch angeben)
+    return (last.time + Math.min(this.tfSec, 60)) * 1000;
   }
 
   /** Reicht das geladene Fenster bis zum letzten Abschnitt der Daten (Live-Rand)? */
@@ -2322,7 +2348,9 @@ export class ChartController {
   goLive(): void {
     if (!this.sym || this.suspended || this.items.length === 0) return;
     if (this.windowHasEnd()) {
-      this.chart.timeScale().scrollToRealTime();
+      // nicht animiert (scrollToRealTime animiert 400 ms): danach sofort wie ein Gestenende bewerten
+      const ts = this.chart.timeScale();
+      ts.scrollToPosition(ts.options().rightOffset, false);
       this.evaluate();
       return;
     }

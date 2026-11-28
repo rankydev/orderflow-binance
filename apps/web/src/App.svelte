@@ -163,6 +163,9 @@
         !e.ctrlKey &&
         !e.metaKey &&
         !e.altKey &&
+        view === 'chart' &&
+        ready &&
+        !(e.target as HTMLElement | null)?.isContentEditable &&
         !/^(INPUT|SELECT|TEXTAREA)$/.test(tag)
       ) {
         e.preventDefault();
@@ -963,7 +966,7 @@
   </header>
 
   <div class="chart" bind:this={el}>
-    {#if !error && view === 'chart' && (!ready || !ro || ro.windowBars === 0)}
+    {#if !error && view === 'chart' && !ro?.error && (!ready || !ro || ro.windowBars === 0)}
       <!-- Ladehinweis statt leerer Fläche (erstes Laden, Symbol-/Zeitrahmenwechsel) -->
       <div class="loading" role="status" data-testid="loading">lädt {sym} {tf} …</div>
     {/if}

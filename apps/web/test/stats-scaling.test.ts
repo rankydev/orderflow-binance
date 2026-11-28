@@ -1,6 +1,7 @@
 // UX-Paket 1 (UX-Review 2026-11-28, P1-2): Stats-Grid skaliert mit der Pane, gezogene Höhe bleibt.
 import { describe, expect, it } from 'vitest';
 import {
+  clampStatsHeight,
   formatStat,
   formatStatCompact,
   statsDefaultHeight,
@@ -99,7 +100,7 @@ describe('Stats-Pane-Höhe: gezogene Höhe bleibt', () => {
     storeStatsHeight(287.6, s);
     expect(s.m.get(STATS_HEIGHT_KEY)).toBe('288');
     expect(loadStatsHeight(s)).toBe(288);
-    s.m.set(STATS_HEIGHT_KEY, '10');
+    s.m.set(STATS_HEIGHT_KEY, '20');
     expect(loadStatsHeight(s)).toBeNull();
     s.m.set(STATS_HEIGHT_KEY, 'abc');
     expect(loadStatsHeight(s)).toBeNull();
@@ -114,5 +115,25 @@ describe('Stats-Pane-Höhe: gezogene Höhe bleibt', () => {
     expect(loadStatsHeight(bad)).toBeNull();
     expect(() => storeStatsHeight(100, bad)).not.toThrow();
     expect(loadStatsHeight(null)).toBeNull();
+  });
+});
+
+describe('Stats-Pane-Höhe: gemerkte Höhe passt zum Bildschirm', () => {
+  it('höchstens 60 % der Chart-Höhe, mindestens alle Zeilen (16 px) und 30 px', () => {
+    expect(clampStatsHeight(700, 4, 600)).toBe(360);
+    expect(clampStatsHeight(288, 4, 700)).toBe(288);
+    expect(clampStatsHeight(60, 6, 700)).toBe(104);
+    expect(clampStatsHeight(10, 1, 700)).toBe(30);
+    expect(clampStatsHeight(500, 4, 0)).toBe(500); // Chart noch ohne Höhe: keine Obergrenze
+    expect(clampStatsHeight(500, 20, 400)).toBe(328); // Zeilen gehen vor
+  });
+  it('gespeicherte Werte außerhalb 30…4000 werden verworfen', () => {
+    const s = mem();
+    s.m.set(STATS_HEIGHT_KEY, '29');
+    expect(loadStatsHeight(s)).toBeNull();
+    s.m.set(STATS_HEIGHT_KEY, '4001');
+    expect(loadStatsHeight(s)).toBeNull();
+    s.m.set(STATS_HEIGHT_KEY, '4000');
+    expect(loadStatsHeight(s)).toBe(4000);
   });
 });

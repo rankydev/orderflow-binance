@@ -208,6 +208,21 @@ export function statsPaneHeight(o: {
   return o.current < need ? need : null;
 }
 
+/** Höchstens dieser Anteil der Chart-Höhe für die Stats-Pane (gemerkte Höhe von einem größeren Bildschirm). */
+export const STATS_MAX_SHARE = 0.6;
+/** Mindesthöhe einer Pane in lightweight-charts (MIN_PANE_HEIGHT). */
+export const STATS_MIN_PANE_PX = 30;
+
+/**
+ * Anzuwendende Höhe für die gewünschte: mindestens so hoch, dass alle Zeilen mit Mindesthöhe passen,
+ * sonst höchstens 60 % der Chart-Höhe (totalPx = Summe der Pane-Höhen; 0 = unbekannt, keine Obergrenze).
+ */
+export function clampStatsHeight(want: number, rows: number, totalPx: number): number {
+  const need = Math.max(1, rows) * STATS_ROW_MIN_PX + STATS_PAD_PX;
+  const max = totalPx > 0 ? Math.floor(totalPx * STATS_MAX_SHARE) : Infinity;
+  return Math.max(STATS_MIN_PANE_PX, need, Math.min(want, max));
+}
+
 /**
  * Mindest-Bar-Abstand (CSS-px) für Text: STATS_TEXT_MIN_CHARS Zeichen der Schriftbreite plus Rand passen
  * in die Spalte (Spalte = 94 % des Bar-Abstands). Gekoppelt an die Schrift: größere Schrift → später Text.

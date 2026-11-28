@@ -1,5 +1,6 @@
 // Kleine UI-Zustände ohne Chartdaten: gemerkte Einstellungen je Gerät (localStorage) und die
-// Datenstand-Anzeige der Statuszeile. Reine Funktionen, getestet in test/ui-state.test.ts.
+// Datenstand-Anzeige der Statuszeile. Reine Funktionen, getestet in test/stats-scaling.test.ts und
+// test/live-edge-stand.test.ts.
 import { formatDateTime, zoneLabel, type Zone } from './time-format.ts';
 
 type KV = Pick<Storage, 'getItem' | 'setItem'>;
@@ -17,13 +18,13 @@ export const STATS_HEIGHT_KEY = 'ofb.stats.height';
 /** Schlüssel: Legende aufgeklappt ('1') oder eingeklappt. */
 export const LEGEND_OPEN_KEY = 'ofb.legend.open';
 
-/** Gemerkte Stats-Höhe (ganze CSS-px, 24…4000) oder null (nichts/ungültig/kein Speicher). */
+/** Gemerkte Stats-Höhe (ganze CSS-px, 30…4000) oder null (nichts/ungültig/kein Speicher). */
 export function loadStatsHeight(store: KV | null = defaultStorage()): number | null {
   try {
     const v = store?.getItem(STATS_HEIGHT_KEY) ?? null;
     if (v === null || !/^\d{1,4}$/.test(v)) return null;
     const n = Number(v);
-    return n >= 24 ? n : null;
+    return n >= 30 && n <= 4000 ? n : null;
   } catch {
     return null;
   }
