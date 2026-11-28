@@ -292,13 +292,13 @@ export class Recorder {
    * dauern würde (eine laufende Anfrage endet spätestens nach ihrem eigenen Zeitlimit von 30 s).
    */
   private async fillReplayGap(s: SymbolState): Promise<boolean> {
-    const t0 = Date.now();
+    const t0 = this.o.now();
     for (let i = 0; i < REPLAY_GAP_PAGES && s.feed.gapOpen(); i++) {
       const from = s.feed.expected;
       const to = s.feed.bufferedFrom();
       if (from === null || to === null) return false;
       const waitMs = this.o.rest.budgetWaitMs?.(AGG_TRADES_WEIGHT) ?? 0;
-      const elapsedMs = Date.now() - t0;
+      const elapsedMs = this.o.now() - t0;
       if (waitMs > this.o.replayGapMaxWaitMs || elapsedMs + waitMs > this.o.replayGapMaxTotalMs) {
         this.o.log('spool replay gap: REST budget not available, skipping', {
           symbol: s.spec.name,

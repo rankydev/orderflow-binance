@@ -57,7 +57,7 @@ function make(
   symbols: string[],
   dir: string,
   rest: RestSource,
-  extra: { replayGapMaxTotalMs?: number } = {},
+  extra: { replayGapMaxTotalMs?: number; now?: () => number } = {},
 ) {
   const logs: { msg: string; f: Record<string, unknown> }[] = [];
   const sink: LiveSink = {
@@ -87,13 +87,23 @@ function make(
   return { rec, logs };
 }
 
-/** RestSource über einer Liste je Symbol (fromId inklusive), zählt Aufrufe. */
-function listRest(data: Record<string, RawAgg[]>, delayMs = 0) {
+/** Eingespritzte Uhr (Recorder und Budget): Zeit läuft nur, wenn ein Test sie vorstellt. */
+function fakeClock() {
+  const c = {
+    t: D0 + 4 * 3_600_000,
+    now: () => c.t,
+    sleep: async (ms: number) => void (c.t += ms),
+  };
+  return c;
+}
+
+/** RestSource über einer Liste je Symbol (fromId inklusive), zählt Aufrufe; jede Anfrage stellt die Uhr um `costMs` vor. */
+function listRest(data: Record<string, RawAgg[]>, clock?: { t: number }, costMs = 0) {
   const calls: { sym: string; from: number; limit: number }[] = [];
   const rest: RestSource = {
     aggTrades: async (sym, from, limit) => {
       calls.push({ sym, from, limit });
-      if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
+      if (clock) clock.t += costMs;
       const src = data[sym]!;
       const i = src.findIndex((r) => r.a >= from);
       return i < 0 ? [] : src.slice(i, i + limit);
@@ -104,7 +114,11 @@ function listRest(data: Record<string, RawAgg[]>, delayMs = 0) {
 }
 
 /** BinanceRest mit gefälschtem fetch: erste Antwort 429 (Retry-After), danach die Liste. */
-function binance429(data: Record<string, RawAgg[]>, retryAfterS: number) {
+function binance429(
+  data: Record<string, RawAgg[]>,
+  retryAfterS: number,
+  clock?: ReturnType<typeof fakeClock>,
+) {
   const urls: string[] = [];
   const fetchFn = (async (u: string | URL | Request) => {
     const url = new URL(String(u));
@@ -119,7 +133,7 @@ function binance429(data: Record<string, RawAgg[]>, retryAfterS: number) {
   }) as typeof fetch;
   const rest = new BinanceRest(
     'https://rest.test.invalid',
-    new WeightBudget(600),
+    clock ? new WeightBudget(600, clock.now, clock.sleep) : new WeightBudget(600),
     getSymbol,
     fetchFn,
   );
@@ -206,15 +220,52 @@ describe('fillReplayGap (Spool-Lücke beim Start)', () => {
     await rec.stop();
   }, 10_000);
 
-  it('Gesamtzeit des Füllens begrenzt (replayGapMaxTotalMs)', async () => {
+  it('Gesamtzeit des Füllens begrenzt (replayGapMaxTotalMs, eingespritzte Uhr)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'of-gapfill-'));
     const raw = rows('BTCUSDT');
     spoolWithGap(dir, 'BTCUSDT', raw, 5_000, 3_000); // 3 Seiten nötig
-    const { rest, calls } = listRest({ BTCUSDT: raw }, 60);
-    const { rec, logs } = make(['BTCUSDT'], dir, rest, { replayGapMaxTotalMs: 100 });
+    const clock = fakeClock();
+    const { rest, calls } = listRest({ BTCUSDT: raw }, clock, 12_000); // je Anfrage 12 s
+    const { rec, logs } = make(['BTCUSDT'], dir, rest, { now: clock.now });
     await rec.start();
-    expect(calls.length).toBe(2); // nach ≈ 120 ms nicht mehr weiter
-    expect(stoppedAt(logs, 'BTCUSDT')).toBeDefined();
+    expect(calls.length).toBe(3); // 0 s, 12 s, 24 s begonnen; nach 36 s > 30 s nicht weiter …
+    const s2 = rec.sym.get('BTCUSDT')!;
+    expect(s2.feed.expected).toBe(BASE.BTCUSDT! + N); // … die dritte Seite schloss die Lücke
+    expect(stoppedAt(logs, 'BTCUSDT')).toBeUndefined();
+    await rec.stop();
+
+    // 4 Seiten nötig: die vierte begänne nach 36 s → übersprungen, Einspielen endet an der Lücke
+    const dir2 = mkdtempSync(join(tmpdir(), 'of-gapfill-'));
+    spoolWithGap(dir2, 'BTCUSDT', raw, 5_000, 4_000);
+    const clock2 = fakeClock();
+    const b = listRest({ BTCUSDT: raw }, clock2, 12_000);
+    const r2 = make(['BTCUSDT'], dir2, b.rest, { now: clock2.now });
+    await r2.rec.start();
+    expect(b.calls.length).toBe(3);
+    expect(stoppedAt(r2.logs, 'BTCUSDT')).toBeDefined();
+    const skip = r2.logs.find((l) =>
+      l.msg.startsWith('spool replay gap: REST budget not available'),
+    );
+    expect(skip?.f.elapsedMs).toBe(36_000);
+    await r2.rec.stop();
+  });
+
+  it('kurze Sperre (≤ 5 s) beim zweiten Symbol: warten und füllen', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'of-gapfill-'));
+    const btc = rows('BTCUSDT');
+    const eth = rows('ETHUSDT');
+    spoolWithGap(dir, 'BTCUSDT', btc, 5_000, 3);
+    spoolWithGap(dir, 'ETHUSDT', eth, 7_000, 3);
+    const clock = fakeClock();
+    const { rest, urls } = binance429({ BTCUSDT: btc, ETHUSDT: eth }, 3, clock); // Retry-After 3 s
+    const { rec, logs } = make(['BTCUSDT', 'ETHUSDT'], dir, rest, { now: clock.now });
+    const t0 = clock.t;
+    await rec.start();
+    expect(urls.length).toBe(2); // BTC 429, ETH nach 3 s Wartezeit gefüllt
+    expect(clock.t - t0).toBe(3_000);
+    expect(rec.sym.get('BTCUSDT')!.feed.expected).toBe(BASE.BTCUSDT! + 5_000);
+    expect(rec.sym.get('ETHUSDT')!.feed.expected).toBe(BASE.ETHUSDT! + N);
+    expect(stoppedAt(logs, 'ETHUSDT')).toBeUndefined();
     await rec.stop();
   });
 });
