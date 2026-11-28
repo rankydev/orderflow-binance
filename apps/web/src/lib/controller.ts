@@ -781,6 +781,7 @@ export class ChartController {
     this.rc.type = t;
     this.colorRefDirty = true;
     // Unberührte Startansicht: Bar-Abstand passend zum Typ (Bid×Ask braucht ≥ 80 px für Zahlen)
+    this.initialView = stillInitialView(this.initialView, this.logicalRange(), this.items.length);
     if (this.initialView && this.items.length > 0) {
       const ts = this.chart.timeScale();
       ts.applyOptions({ barSpacing: startBarSpacing(t, this.chart.paneSize(0).width || 1200) });
@@ -1015,6 +1016,9 @@ export class ChartController {
     const s = this.symbols.find((x) => x.name === symName);
     if (!s) throw new Error(`unbekanntes Symbol ${symName}`);
     const symChanged = s !== this.sym;
+    // vor dem Leeren der Serie: steht die Ansicht nicht mehr am rechten Rand, ist sie keine
+    // Startansicht mehr (sonst spränge der Neuaufbau, z. B. nach einer /symbols-Auffrischung, dorthin)
+    this.initialView = stillInitialView(this.initialView, this.logicalRange(), this.items.length);
     this.sym = s;
     this.tf = tf;
     this.tfSec = tfSeconds(tf);
@@ -1142,6 +1146,9 @@ export class ChartController {
     const ts = this.chart.timeScale();
     const lr = this.logicalRange();
     const oldItems = this.items;
+    // Startansicht nur, solange der letzte Bar sichtbar ist: eine Live-/Fenster-Auffrischung darf
+    // eine Ansicht in der Historie nie an den rechten Rand verschieben
+    this.initialView = stillInitialView(this.initialView, lr, oldItems.length);
     const items = this.bars.items(run[0], run[1]);
     // Live-Buckets (vorläufig) gleich mit setzen: DB-Anteil < committedTo + Live-Minuten ≥ committedTo
     this.overlayLive(items, run, true);
@@ -2224,6 +2231,22 @@ export function offeredTimeframes(s: Pick<SymbolInfo, 'tiles'>): string[] {
 
 /** Abstand der /symbols-Aktualisierung (neue Symbole, dataTo; Konfigurationswechsel). */
 export const SYMBOLS_REFRESH_MS = 5 * 60_000;
+
+/**
+ * Gilt die Startansicht (rechter Rand, folgt neuen Bars) noch? Nur solange der letzte Bar sichtbar
+ * ist. `initialView` wird sonst nur von Nutzergesten (Zeiger, Rad) zurückgesetzt; wurde der
+ * Ausschnitt ohne Geste verschoben (programmatisch, oder eine Geste vor dem ersten Fensteraufbau),
+ * schob jeder spätere Neuaufbau (/symbols mit geänderter Kachelkonfiguration → applyNewSymbols,
+ * Live-Neuladen) die Ansicht per scrollToRealTime an den rechten Rand. Ohne Bereich oder Bars
+ * (Serie lädt noch) bleibt der Zustand.
+ */
+export function stillInitialView(
+  initialView: boolean,
+  lr: { from: number; to: number } | null,
+  n: number,
+): boolean {
+  return initialView && (lr === null || n === 0 || lr.to >= n - 1);
+}
 
 /** Nächstes R (logarithmisch) aus einer aufsteigenden Liste. */
 export function nearestR(rs: readonly number[], r: number): number {
