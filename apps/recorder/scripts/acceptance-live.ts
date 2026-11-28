@@ -28,7 +28,8 @@
 //    dieses Skript mit der NEUEN PID bzw. dem Container starten. Prüft: Uhrzeit ≥ --min-hour,
 //    Tages-Spool jedes Symbols mit ≥ --min-hour Stundendateien (Vorbedingung, sonst ist die Prüfung
 //    wertlos), Prozess bleibt bis „healthy" am Leben (kein V8-„heap out of memory", im Container
-//    kein Neustart/OOM-Kill), healthy binnen --max-min, RSS-Spitze < --rss-limit-mb.
+//    kein Neustart/OOM-Kill), healthy binnen --max-min, Speicherspitze < --rss-limit-mb (--pid: RSS;
+//    --container: MemUsage aus docker stats = cgroup-Belegung inkl. Page-Cache, kein RSS).
 import { DAY_MS, getSymbol, parseConfig, parseDay } from '@orderflow/core';
 import { connect } from '@orderflow/db';
 import { execFileSync } from 'node:child_process';
@@ -357,7 +358,7 @@ async function checkRestart(): Promise<void> {
   );
   check(
     peak > 0 && peak < Number(v['rss-limit-mb']),
-    `RSS-Spitze ${peak.toFixed(0)} MB < ${v['rss-limit-mb']} MB`,
+    `${v.container ? 'Speicherspitze (docker stats, cgroup, kein RSS)' : 'RSS-Spitze'} ${peak.toFixed(0)} MB < ${v['rss-limit-mb']} MB`,
   );
 }
 

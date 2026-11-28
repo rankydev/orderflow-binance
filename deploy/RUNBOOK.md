@@ -123,7 +123,7 @@ zusammen mit `--migrate`).
 | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `install-server.sh`      | `compose.prod.yml`, `sql/*.sql`, `bin/{restore-db.sh,orderflow-monitor,hot-chunks.sh,recorder-ctl.sh}`, systemd-Units (aus dem **Arbeitsbaum**) | nur `up -d --wait db` (die DB wird neu erstellt, wenn sich ihr Abschnitt geändert hat – sonst nichts). API und Recorder laufen mit ihrer alten Konfiguration weiter, bis sie neu erstellt werden                                                                                                                                                                                                                                                   |
 | `release.sh <id>`        | **nur** `releases/<id>/` (Image, Web, RELEASE) – **nicht** `compose.prod.yml`, `sql/`, `bin/`                                                   | `up -d --wait api`: neu erstellt, wenn sich das Image (`OF_RELEASE`) oder die Konfiguration des Dienstes in der **Server**-`compose.prod.yml` (samt env-Dateien) geändert hat, sonst bleibt sie unberührt. **Läuft** der Recorder, ebenso `--profile recorder up -d recorder` (neues Image ⇒ immer neu erstellt, bis zu 10 min Warten auf „healthy"); ein angehaltener Recorder bleibt stehen. Ziel-Image ohne Recorder ⇒ Recorder wird angehalten |
-| `release.sh <id>` erneut | wie oben (gleiche ID)                                                                                                                           | API und laufender Recorder werden **nur** neu erstellt, wenn sich seitdem die Server-`compose.prod.yml` (z. B. durch `install-server.sh`) oder eine env-Datei geändert hat – dann aber beide, ohne Rückfrage                                                                                                                                                                                                                                       |
+| `release.sh <id>` erneut | wie oben (gleiche ID)                                                                                                                           | API und laufender Recorder werden **nur** neu erstellt, wenn sich seitdem die Server-`compose.prod.yml` (z. B. durch `install-server.sh`) oder eine env-Datei geändert hat – dann beide (Rückfrage nur, wenn dabei die Finalisierung fällig ist, siehe unten)                                                                                                                                                                                      |
 | `release.sh --rollback`  | nichts                                                                                                                                          | wie `release.sh` mit der vorigen ID (API und laufender Recorder auf das vorige Image); `compose.prod.yml` bleibt die aktuelle Server-Fassung                                                                                                                                                                                                                                                                                                       |
 | `recorder.sh stop`       | nichts                                                                                                                                          | `stop recorder` (Container bleibt) + Haltemarke                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `recorder.sh start`      | nichts                                                                                                                                          | `--profile recorder up -d recorder`: neu erstellt, wenn Image (`OF_RELEASE` in `.env`) oder Konfiguration abweichen, sonst wird der vorhandene Container nur gestartet; wartet bis „healthy"                                                                                                                                                                                                                                                       |
@@ -147,10 +147,14 @@ Folgen:
   (nächster Durchgang beginnt von vorn). Fällig ist sie ab 06:00 UTC des Folgetags, bis der Tag
   final ist (`deploy/recorder.sh health` → `lastFinalisedDay`; nach einem Neustart erst nach der
   nächsten Finalisierung gesetzt, maßgeblich ist `data_day.state`). `release.sh` prüft das vorab
-  (nur lesend: Recorder-Image/Konfigurations-Hash gegen das Ziel, `data_day` der letzten 7 Tage) und
+  (nur lesend: Recorder-Image/Konfigurations-Hash gegen das Ziel; je vom Recorder aufgezeichnetem
+  Symbol – `OF_RECORDER_SYMBOLS` des Containers, sonst alle – jeder Tag nach dem letzten finalen bis
+  gestern, höchstens 14 Tage, auch ohne `data_day`-Zeile, wenn der Recorder ganz aus war) und
   verlangt eine Bestätigung (`OF_YES=1` überspringt sie), wenn es den laufenden Recorder in diesem
-  Fenster neu erstellen würde. Die Prüfung läuft vor dem Upload; zwischen ihr und dem Umstellen
-  liegen einige Minuten.
+  Fenster neu erstellen würde oder die Prüfung scheitert. Weil zwischen Prüfung und Umstellen Upload
+  und `docker load` liegen, gilt ein Tag schon ab 05:30 UTC des Folgetags als fällig (30 min Marge);
+  dauert der Upload länger, um 05:xx nicht starten. Mit `OF_RECORDER_FINALISE=0` im Container
+  entfällt die Rückfrage.
 
 ## Schritt 5 – nginx und TLS (≈ 2 min)
 
@@ -258,7 +262,8 @@ unter dem Heap-Limit** – nach 18:00 UTC den Recorder mit `NODE_OPTIONS=--max-o
 `node apps/recorder/scripts/acceptance-live.ts restart --pid <neue PID> --spool-dir <OF_SPOOL_DIR>`
 ausführen (für einen lokalen Container `--container <name>` statt `--pid`, Health per `--health`);
 verlangt ≥ 18 Stundendateien je Symbol, kein Abbruch/OOM-Kill bis „healthy" (≤ 30 min) und
-RSS-Spitze < 1 200 MB. Auf dem VPS (Health nur im Compose-Netz) entspricht dem ein
+Speicherspitze < 1 200 MB (mit `--pid` RSS des Prozesses; mit `--container` die Speicherbelegung der
+cgroup laut `docker stats` – kein RSS, enthält auch Page-Cache, ist also eher höher). Auf dem VPS (Health nur im Compose-Netz) entspricht dem ein
 `deploy/recorder.sh stop` + `start` nach 18:00 UTC und danach
 `docker inspect -f '{{.RestartCount}} {{.State.OOMKilled}}' orderflow-recorder` = `0 false`.
 

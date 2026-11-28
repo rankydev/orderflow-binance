@@ -68,9 +68,11 @@ fi
 #     Arbeitsbaums ab → Abbruch („erst install-server.sh"); OF_ALLOW_COMPOSE_DIFF=1 übergeht das
 #     bewusst (z. B. OF_LIVE=0 von Hand auf dem Server). Beim Rollback und für sql/bin nur Warnung.
 #  2. Läuft der Recorder und wird das Release ihn neu erstellen (anderes Image oder geänderte
-#     Compose-Konfiguration des Dienstes), während eine Finalisierung fällig ist (ein Tag der
-#     letzten 7 nicht final und 06:00 UTC des Folgetags vorbei) → Warnung + Bestätigung (OF_YES=1
-#     überspringt sie). Ein Neustart mitten in der Finalisierung bricht diese ab.
+#     Compose-Konfiguration des Dienstes), während eine Finalisierung fällig ist oder es bis zum
+#     Umstellen wird (je aufgezeichnetem Symbol ein Tag nach dem letzten finalen nicht final, auch
+#     ohne data_day-Zeile, und 05:30 UTC des Folgetags vorbei – 30 min Marge vor 06:00) bzw. das nicht
+#     prüfbar ist → Warnung + Bestätigung (OF_YES=1 überspringt sie). Ein Neustart mitten in der
+#     Finalisierung bricht diese ab.
 PRE_FILES=compose.prod.yml
 for f in "$DEPLOY_DIR"/sql/*.sql; do PRE_FILES="$PRE_FILES sql/${f##*/}"; done
 for f in restore-db.sh orderflow-monitor hot-chunks.sh recorder-ctl.sh; do PRE_FILES="$PRE_FILES bin/$f"; done
@@ -105,12 +107,35 @@ if tid=$(docker image inspect -f '{{.Id}}' "orderflow-api:$ID" 2>/dev/null); the
   fi
 fi
 printf 'target|hash|%s\n' "$(OF_RELEASE=$ID $C --profile recorder config --hash recorder 2>/dev/null </dev/null | awk '$1 == "recorder" {print $2}')"
-fin=$(docker exec orderflow-db psql -X -At -v ON_ERROR_STOP=1 -U of_admin -d orderflow -c "
-  SELECT count(*) || '|' || coalesce(string_agg(s.name || ' ' || d.day, ', ' ORDER BY d.day, s.name), '')
-    FROM data_day d JOIN symbol s USING (sym_id)
-   WHERE d.state NOT IN ('final_ok', 'final_bad')
-     AND d.day >= (now() AT TIME ZONE 'UTC')::date - 7
-     AND d.day + 1 + interval '6 hours' <= now() AT TIME ZONE 'UTC'" </dev/null 2>/dev/null) || fin=unknown
+# Finalisierung fällig? Wie finaliseDue im Recorder: je aufgezeichnetem Symbol (Umgebung des laufenden
+# Containers; nicht lesbar → alle Symbole) jeder Tag nach dem letzten finalen bis gestern (ohne finalen
+# Tag: gestern), auch ohne data_day-Zeile (Recorder war aus), höchstens 14 Tage zurück. Fällig ab
+# 06:00 UTC des Folgetags – mit 30 min Marge (05:30), weil zwischen Prüfung und Umstellen Upload und
+# docker load liegen. OF_RECORDER_FINALISE=0 im Container → keine Finalisierung im Prozess.
+env=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' orderflow-recorder 2>/dev/null) || env=
+syms=$(printf '%s\n' "$env" | sed -n 's/^OF_RECORDER_SYMBOLS=//p' | head -1)
+[ -n "$env" ] && [ -z "$syms" ] && syms=BTCUSDT,ETHUSDT # Standard des Recorders (main.ts)
+printf '%s' "$syms" | grep -qE '^[A-Z0-9]+(,[A-Z0-9]+)*$' || syms= # unlesbar → alle Symbole
+if [ -n "$env" ] && [ "$(printf '%s\n' "$env" | sed -n 's/^OF_RECORDER_FINALISE=//p' | head -1)" = 0 ]; then
+  fin='0|'
+else
+  fin=$(docker exec orderflow-db psql -X -At -v ON_ERROR_STOP=1 -U of_admin -d orderflow -c "
+  WITH t AS (SELECT (now() AT TIME ZONE 'UTC')::date AS today),
+  f AS (SELECT s.sym_id, s.name,
+               (SELECT max(day) FROM data_day d
+                 WHERE d.sym_id = s.sym_id AND d.state IN ('final_ok', 'final_bad')) AS last_final
+          FROM symbol s
+         WHERE '$syms' = '' OR s.name = ANY (string_to_array('$syms', ','))),
+  due AS (SELECT f.name, g::date AS day, coalesce(d.state, 'ohne Zeile') AS st
+            FROM f CROSS JOIN t
+            CROSS JOIN LATERAL generate_series(greatest(coalesce(f.last_final + 1, t.today - 1), t.today - 14),
+                                               t.today - 1, interval '1 day') g
+            LEFT JOIN data_day d ON d.sym_id = f.sym_id AND d.day = g::date
+           WHERE coalesce(d.state, '') NOT IN ('final_ok', 'final_bad')
+             AND g::date + 1 + interval '5 hours 30 minutes' <= now() AT TIME ZONE 'UTC')
+  SELECT count(*) || '|' || coalesce(string_agg(name || ' ' || day || ' (' || st || ')', ', ' ORDER BY day, name), '')
+    FROM due" </dev/null 2>/dev/null) || fin=unknown
+fi
 printf 'fin|%s\n' "${fin:-unknown}"
 EOF
 ) || die "Vorprüfung auf dem Server fehlgeschlagen"
