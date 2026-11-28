@@ -7,7 +7,13 @@
 //    60 s neu. Volumenprofil über /profiles/daily (gleiche Zeilengröße wie die TPOs).
 //  - Zeichnen nur in requestAnimationFrame, nur sichtbare Tage und Zeilen; Mausbewegung ohne Taste
 //    berechnet nur die Hover-Zeile (einmal je Frame), Zeilengröße/Bedarf erst am Gestenende.
-import { displayZone, fitLabel, sessionLabel, sessionLabelForms } from '../time-format.ts';
+import {
+  displayZone,
+  fitLabel,
+  sessionLabel,
+  sessionLabelForms,
+  zoneLabel,
+} from '../time-format.ts';
 import {
   checkDailyProfiles,
   decodeTile,
@@ -15,7 +21,7 @@ import {
   type DailyProfilesResponse,
 } from '@orderflow/core/browser';
 import type { ApiClient } from '../api.ts';
-import { exactDecimal } from '../format.ts';
+import { exactDecimal, priceStepLabel } from '../format.ts';
 import {
   batchWindow,
   dailyKey,
@@ -776,7 +782,7 @@ export class TpoView {
     if (vis) for (let d = vis[0]; d <= vis[1]; d++) missing += this.days.get(d)?.missingBlocks ?? 0;
     return {
       R: this.R,
-      rLabel: s ? `${exactDecimal(this.R * s.tickRefUnits, s.priceDecimals)} USDT` : '',
+      rLabel: s ? priceStepLabel(this.R * s.tickRefUnits, s.priceDecimals) : '',
       rAuto: this.opts.R === null,
       tf: this.sourceTf(),
       daysVisible: this.visibleCount,
@@ -1108,9 +1114,9 @@ function safeTfSec(tf: string): number {
   }
 }
 
-/** Sitzungstag: UTC-Datum als Name, Beginn in der Anzeigezone (time-format.ts sessionLabel). */
+/** Sitzungstag im Hover: Beginn in der Anzeigezone mit Zonenangabe (wie das Tagesprofil im Chart). */
 function dayLabel(ms: number): string {
-  return sessionLabel(ms, displayZone());
+  return `ab ${sessionLabel(ms, displayZone()).replace(' ab ', ' ')} ${zoneLabel(ms, displayZone())}`;
 }
 
 function niceStep(raw: number): number {

@@ -469,7 +469,8 @@ export function statsHoverText(
 /** K-/M-Formatierung (§6.2): Menge in Lots → Basiswährung, kurz. */
 export function formatStat(v: number, unit: Unit, qtyDecimals: number): string {
   if (!Number.isFinite(v)) return '–';
-  if (unit === 'pct') return `${v.toFixed(1)}%`;
+  // Prozent: ab |x| ≥ 10 ganzzahlig, darunter eine Stelle (einheitlich mit der kompakten Form)
+  if (unit === 'pct') return Math.abs(v) >= 9.95 ? `${Math.round(v)}%` : `${v.toFixed(1)}%`;
   if (unit === 'ratio') return v.toFixed(2);
   const q = unit === 'count' ? v : v / 10 ** qtyDecimals;
   const a = Math.abs(q);
@@ -699,8 +700,11 @@ class StatsRenderer implements ICustomSeriesPaneRenderer {
           for (let i = from; i < to; i++) {
             const v = col[i - off]!;
             // volle Form, bei Platzmangel kompakte Zahl statt gar keiner
-            let str = formatStat(v, def.unit, sc.qtyDecimals);
-            if (str.length * charW > room) str = formatStatCompact(v, def.unit, sc.qtyDecimals);
+            // Vorzeichen immer bei Zeilen mit Vorzeichen-Bedeutung (Delta, CVD, …): „+" wie „-"
+            const sg = def.signed && v > 0 ? '+' : '';
+            let str = sg + formatStat(v, def.unit, sc.qtyDecimals);
+            if (str.length * charW > room)
+              str = sg + formatStatCompact(v, def.unit, sc.qtyDecimals);
             if (str.length * charW > room) continue;
             const cx = Math.round(d.bars[i]!.x * hpr);
             // nicht halb unter der Etikettenspalte

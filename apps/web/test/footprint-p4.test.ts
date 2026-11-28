@@ -188,7 +188,9 @@ describe('Stats-Grid (§6.2)', () => {
     expect(formatStat(45_600, 'qty', 3)).toBe('45.6');
     expect(formatStat(1234, 'count', 3)).toBe('1.23K');
     expect(formatStat(987, 'count', 3)).toBe('987');
-    expect(formatStat(12.345, 'pct', 3)).toBe('12.3%');
+    expect(formatStat(12.345, 'pct', 3)).toBe('12%'); // ab 10 % ganzzahlig
+    expect(formatStat(9.94, 'pct', 3)).toBe('9.9%');
+    expect(formatStat(-58.4, 'pct', 3)).toBe('-58%');
     expect(formatStat(2.5, 'ratio', 3)).toBe('2.50');
     expect(formatStat(Number.NaN, 'qty', 3)).toBe('–');
   });

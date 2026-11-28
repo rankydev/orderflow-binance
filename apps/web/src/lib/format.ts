@@ -138,3 +138,28 @@ export function exactDecimal(v: number, d: number): string {
   const t = d === 0 ? a : `${a.slice(0, -d)}.${a.slice(-d)}`;
   return neg ? `-${t}` : t;
 }
+
+/**
+ * Dezimaltext (z. B. aus exactDecimal) mit Tausendergruppen im ganzzahligen Teil (Leerzeichen wie
+ * groupThousands), optional mit Vorzeichen „+" bei positiven Werten (Delta): „1 709 914.422", „+15.211".
+ */
+export function groupDecimal(s: string, signed = false): string {
+  const neg = s.startsWith('-');
+  const body = neg ? s.slice(1) : s;
+  const dot = body.indexOf('.');
+  const int = dot < 0 ? body : body.slice(0, dot);
+  const frac = dot < 0 ? '' : body.slice(dot);
+  const g = int.replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+  const pos = signed && !neg && /[1-9]/.test(body);
+  return `${neg ? '-' : pos ? '+' : ''}${g}${frac}`;
+}
+
+/** Menge (Lots, ganzzahlig) exakt in Basiswährung, gruppiert; signed: Vorzeichen immer. */
+export function fmtQty(lots: number, qtyDecimals: number, signed = false): string {
+  return groupDecimal(exactDecimal(lots, qtyDecimals), signed);
+}
+
+/** Preisschritt (z. B. Zeilengröße) ohne überflüssige Nullen: „5 USDT", „0.5 USDT", „10 USDT". */
+export function priceStepLabel(units: number, priceDecimals: number, quote = 'USDT'): string {
+  return `${Number((units / 10 ** priceDecimals).toPrecision(6))} ${quote}`.trim();
+}

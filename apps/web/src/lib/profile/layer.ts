@@ -21,7 +21,7 @@ import type {
   PaneAttachedParameter,
   Time,
 } from 'lightweight-charts';
-import { exactDecimal } from '../format.ts';
+import { exactDecimal, fmtQty, priceStepLabel } from '../format.ts';
 import { RequestQueue, type FetchFn, type Want } from '../request-queue.ts';
 import type { BarItem, SymbolInfo } from '../types.ts';
 import {
@@ -846,7 +846,7 @@ export class ProfileLayer implements IPanePrimitive<Time> {
       scale: this.scaleMode,
       R,
       rAuto: this.manualR === null,
-      rLabel: s && R ? `${exactDecimal(R * s.tickRefUnits, s.priceDecimals)} USDT` : '',
+      rLabel: s && R ? priceStepLabel(R * s.tickRefUnits, s.priceDecimals) : '',
       daysDrawn: this.daysDrawn,
       daysSkipped: this.daysSkipped,
       note: notes.join('; '),
@@ -910,7 +910,7 @@ export class ProfileLayer implements IPanePrimitive<Time> {
       total: q(p.buyQ + p.sellQ),
       buy: q(p.buyQ),
       sell: q(p.sellQ),
-      delta: q(p.buyQ - p.sellQ),
+      delta: q(p.buyQ - p.sellQ, true),
       poc: p.poc === null ? '–' : row(p.poc),
       va:
         p.val === null || p.vah === null
@@ -944,7 +944,7 @@ export class ProfileLayer implements IPanePrimitive<Time> {
     const b = p.buy[i]!;
     const sl = p.sell[i]!;
     const base = s.name.replace(/USDT$/, '');
-    const q = (lots: number) => exactDecimal(lots, s.qtyDecimals);
+    const q = (lots: number, signed = false) => fmtQty(lots, s.qtyDecimals, signed);
     const px = (u: number) => exactDecimal(u, s.priceDecimals);
     // Sitzung über ihren Beginn in der Anzeigezone (ein Datum, keine UTC/Ortszeit-Mischung)
     const zone = displayZone();
@@ -960,7 +960,7 @@ export class ProfileLayer implements IPanePrimitive<Time> {
     // kompakt, wichtigste Werte zuerst; Details (Skala, Sitzungsbeginn) am Ende
     return (
       `${which} · ${px(r * p.width)}–${px((r + 1) * p.width)}${marks ? ` ${marks}` : ''}` +
-      ` · Bid ${q(sl)} · Ask ${q(b)} · Δ ${q(b - sl)} · Σ ${q(b + sl)} ${base}` +
+      ` · Bid ${q(sl)} · Ask ${q(b)} · Δ ${q(b - sl, true)} · Σ ${q(b + sl)} ${base}` +
       ` · ${scaleTxt}`
     );
   }
@@ -1264,9 +1264,10 @@ export function clampBatch(
   return [lo, Math.max(lo + DAY_MS, hi)];
 }
 
-function qtyFormatter(s: SymbolInfo): (lots: number) => string {
+/** Menge in Basiswährung, gruppiert (Lots nur in der Diagnose, UX-Review P2-7). */
+function qtyFormatter(s: SymbolInfo): (lots: number, signed?: boolean) => string {
   const base = s.name.replace(/USDT$/, '');
-  return (l) => `${l} Lots = ${exactDecimal(l, s.qtyDecimals)} ${base}`;
+  return (l, signed = false) => `${fmtQty(l, s.qtyDecimals, signed)} ${base}`;
 }
 
 function timesOf(items: readonly BarItem[]): Float64Array {

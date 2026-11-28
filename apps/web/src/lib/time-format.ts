@@ -127,19 +127,21 @@ export function tickMarkLabel(sec: number, type: TickMarkType, zone: Zone): stri
 }
 
 /**
- * Bezeichnung eines Sitzungstags (Tagesprofil/TPO, Beginn UTC + offsetH): das UTC-Datum des Beginns
- * bleibt der Name des Tags (wie die API), damit kein Tag auf ein anderes Kalenderdatum rutscht; der
- * Beginn steht in der Anzeigezone dabei. UTC: „2026-11-24 ab 00:00"; Ortszeit: „2026-11-24 UTC · ab
- * 01:00", bei anderem Ortsdatum „2026-11-24 UTC · ab 23.11. 19:00".
+ * Bezeichnung eines Sitzungstags (Tagesprofil/TPO, Beginn UTC + offsetH) – ganz in der Anzeigezone
+ * (UX-Review P2-8: kein UTC-Datum neben einer Ortszeit): Datum und Uhrzeit des Beginns, z. B. Ortszeit
+ * UTC+1 „2026-11-24 ab 01:00", UTC „2026-11-24 ab 00:00", westlich von UTC „2026-11-23 ab 20:30". Das
+ * UTC-Datum (Name des Tags bei der API) steht nur im Tooltip/Hover (sessionUtcNote).
  */
 export function sessionLabel(dayStartMs: number, zone: Zone): string {
-  const iso = new Date(dayStartMs).toISOString();
-  const date = iso.slice(0, 10);
-  if (zoneOffsetMinutes(dayStartMs, zone) === 0) return `${date} ab ${iso.slice(11, 16)}`;
   const p = parts(dayStartMs, zone);
-  const sameDay = `${p.y}-${p2(p.mo)}-${p2(p.d)}` === date;
-  const at = `${sameDay ? '' : `${p2(p.d)}.${p2(p.mo)}. `}${p2(p.h)}:${p2(p.mi)}`;
-  return `${date} UTC · ab ${at}`;
+  return `${p.y}-${p2(p.mo)}-${p2(p.d)} ab ${p2(p.h)}:${p2(p.mi)}`;
+}
+
+/** Zusatz für Tooltips: „Sitzung 2026-11-24 00:00 UTC" (nur außerhalb von UTC, sonst ''). */
+export function sessionUtcNote(dayStartMs: number, zone: Zone): string {
+  if (zoneOffsetMinutes(dayStartMs, zone) === 0) return '';
+  const iso = new Date(dayStartMs).toISOString();
+  return `Sitzung ${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC`;
 }
 
 // ------------------------------------------------------------- aktuelle Anzeigezone (eine je Seite)
@@ -169,13 +171,12 @@ export function fmtShownZ(ms: number): string {
 }
 
 /**
- * Kurzformen einer Sitzungsbezeichnung, längste zuerst: volle Bezeichnung, nur das UTC-Datum, nichts.
- * (Kopf der TPO-Spalten: die erste, die in die Spaltenbreite passt.)
+ * Kurzformen einer Sitzungsbezeichnung, längste zuerst: volle Bezeichnung, nur das Datum (Anzeigezone),
+ * nichts. (Kopf der TPO-Spalten: die erste, die in die Spaltenbreite passt.)
  */
 export function sessionLabelForms(dayStartMs: number, zone: Zone): string[] {
   const full = sessionLabel(dayStartMs, zone);
-  const date = new Date(dayStartMs).toISOString().slice(0, 10);
-  return full === date ? [full, ''] : [full, date, ''];
+  return [full, full.slice(0, 10), ''];
 }
 
 /** Erste Form, deren Breite (gleiche Reihenfolge) in avail passt; '' wenn keine. */

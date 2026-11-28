@@ -31,7 +31,7 @@ import {
   SymbolsHttpError,
   timeoutSignal,
 } from './api.ts';
-import { exactDecimal } from './format.ts';
+import { exactDecimal, fmtQty, priceStepLabel } from './format.ts';
 import { displayZone, fmtShown, tickMarkLabel, zoneLabel } from './time-format.ts';
 import { GestureTracker } from './gesture.ts';
 import { MismatchRecovery, REFETCH_TIMEOUT_MS, RETRY_MS, tileConfigChanged } from './mismatch.ts';
@@ -588,8 +588,8 @@ export class ChartController {
       // wichtigste Werte zuerst, die Zeit (steht auch an der Achse) zuletzt
       const ohlc = `O ${px2(it.o)} · H ${px2(it.h)} · L ${px2(it.l)} · C ${px2(it.c)}`;
       if (!it.live) return `${ohlc} · ${time}`;
-      const q2 = (lots: number) => exactDecimal(lots, this.sym.qtyDecimals);
-      return `${ohlc} · V ${q2(it.v)} · Δ ${q2(it.b - it.s)} · vorläufig (live) · ${time}`;
+      const q2 = (lots: number, signed = false) => fmtQty(lots, this.sym.qtyDecimals, signed);
+      return `${ohlc} · V ${q2(it.v)} · Δ ${q2(it.b - it.s, true)} · vorläufig (live) · ${time}`;
     }
     const liveIt = this.items[indexAtOrBefore(this.items, p.t)];
     const liveNote = liveIt?.time === p.t && liveIt.live ? ' · Kerze vorläufig (live)' : '';
@@ -607,14 +607,14 @@ export class ChartController {
     const qd = this.sym.qtyDecimals;
     const base = this.sym.name.replace(/USDT$/, '');
     const px = (u: number) => exactDecimal(u, pd);
-    const q = (lots: number) => exactDecimal(lots, qd);
+    const q = (lots: number, signed = false) => fmtQty(lots, qd, signed);
     const iv = `${px(row * width)}–${px((row + 1) * width)}`;
     if (lo >= tile.levelOffset[bi + 1]! || tile.row[lo] !== row)
       return `Zeile ${iv}: keine Trades${liveNote} · ${time}`;
     const b = tile.buy[lo]!;
     const sl = tile.sell[lo]!;
     // kompakt, wichtigste Werte zuerst (exakt in Basiswährung; Lots nur in der Diagnose)
-    return `Zeile ${iv} · Bid ${q(sl)} · Ask ${q(b)} · Δ ${q(b - sl)} ${base}${liveNote} · ${time}`;
+    return `Zeile ${iv} · Bid ${q(sl)} · Ask ${q(b)} · Δ ${q(b - sl, true)} ${base}${liveNote} · ${time}`;
   }
 
   /** Kachel und Bar-Index zur Zeit t (aktuelle Zeilengröße, sonst die vorige), mit Zeilenbreite. */
@@ -2342,8 +2342,8 @@ export class ChartController {
     if (book?.ready && book.price !== null && state !== 'disconnected') {
       price = exactDecimal(book.price, this.sym.priceDecimals);
       if (last?.live) {
-        vol = exactDecimal(last.v, this.sym.qtyDecimals);
-        delta = exactDecimal(last.b - last.s, this.sym.qtyDecimals);
+        vol = fmtQty(last.v, this.sym.qtyDecimals);
+        delta = fmtQty(last.b - last.s, this.sym.qtyDecimals, true);
       }
     }
     const lastTradeMs =
@@ -2604,9 +2604,11 @@ export function rowLabel(
   R: number,
   sym: Pick<SymbolInfo, 'tickRefUnits' | 'priceDecimals' | 'name'>,
 ): string {
-  const v = (R * sym.tickRefUnits) / 10 ** sym.priceDecimals;
-  const quote = sym.name.includes('USDT') ? 'USDT' : '';
-  return `${Number(v.toPrecision(6))} ${quote}`.trim();
+  return priceStepLabel(
+    R * sym.tickRefUnits,
+    sym.priceDecimals,
+    sym.name.includes('USDT') ? 'USDT' : '',
+  );
 }
 
 function median(a: readonly number[]): number {

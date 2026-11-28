@@ -8,6 +8,7 @@ import {
   sessionLabelForms,
   parseZoneSetting,
   sessionLabel,
+  sessionUtcNote,
   tickMarkLabel,
   zoneLabel,
   zoneOf,
@@ -39,9 +40,11 @@ describe('Europe/Zurich: Sommerzeitende 2026-10-25', () => {
     expect(zoneLabel(u('2026-10-25T00:30'), ZRH)).toBe('UTC+2');
     expect(zoneLabel(u('2026-10-25T01:30'), ZRH)).toBe('UTC+1');
   });
-  it('UTC-Tagesgrenze fällt auf 02:00 bzw. 01:00 Ortszeit, Tag bleibt der UTC-Tag', () => {
-    expect(sessionLabel(u('2026-10-25T00:00'), ZRH)).toBe('2026-10-25 UTC · ab 02:00');
-    expect(sessionLabel(u('2026-10-26T00:00'), ZRH)).toBe('2026-10-26 UTC · ab 01:00');
+  it('UTC-Tagesgrenze fällt auf 02:00 bzw. 01:00 Ortszeit; Bezeichnung ganz in der Anzeigezone', () => {
+    expect(sessionLabel(u('2026-10-25T00:00'), ZRH)).toBe('2026-10-25 ab 02:00');
+    expect(sessionLabel(u('2026-10-26T00:00'), ZRH)).toBe('2026-10-26 ab 01:00');
+    expect(sessionUtcNote(u('2026-10-26T00:00'), ZRH)).toBe('Sitzung 2026-10-26 00:00 UTC');
+    expect(sessionUtcNote(u('2026-10-26T00:00'), 'UTC')).toBe('');
   });
 });
 
@@ -55,9 +58,10 @@ describe('Halbstunden-Zonen', () => {
     expect(zoneLabel(u('2026-07-01T12:00'), 'America/St_Johns')).toBe('UTC−2:30');
     expect(formatDateTime(u('2026-11-25T02:00'), 'America/St_Johns')).toBe('2026-11-24 22:30');
   });
-  it('Sitzungstag westlich von UTC: UTC-Datum bleibt, Beginn mit Ortsdatum', () => {
-    expect(sessionLabel(u('2026-11-25T00:00'), 'America/St_Johns')).toBe(
-      '2026-11-25 UTC · ab 24.11. 20:30',
+  it('Sitzungstag westlich von UTC: Beginn mit Ortsdatum, UTC-Tag nur im Zusatz', () => {
+    expect(sessionLabel(u('2026-11-25T00:00'), 'America/St_Johns')).toBe('2026-11-24 ab 20:30');
+    expect(sessionUtcNote(u('2026-11-25T00:00'), 'America/St_Johns')).toBe(
+      'Sitzung 2026-11-25 00:00 UTC',
     );
   });
 });
@@ -138,7 +142,7 @@ describe('Folgeprüfung 86844d8', () => {
   });
   it('Spaltenkopf: volle Form, sonst Datum, sonst nichts', () => {
     const forms = sessionLabelForms(u('2026-11-24T00:00'), 'America/St_Johns');
-    expect(forms).toEqual(['2026-11-24 UTC · ab 23.11. 20:30', '2026-11-24', '']);
+    expect(forms).toEqual(['2026-11-23 ab 20:30', '2026-11-23', '']);
     expect(sessionLabelForms(u('2026-11-24T00:00'), 'UTC')).toEqual([
       '2026-11-24 ab 00:00',
       '2026-11-24',
@@ -147,7 +151,7 @@ describe('Folgeprüfung 86844d8', () => {
     const w = [180, 60, 0];
     expect(fitLabel(forms, w, 200)).toBe(forms[0]);
     expect(fitLabel(forms, w, 180)).toBe(forms[0]);
-    expect(fitLabel(forms, w, 179)).toBe('2026-11-24');
+    expect(fitLabel(forms, w, 179)).toBe('2026-11-23');
     expect(fitLabel(forms, w, 59)).toBe('');
     expect(fitLabel(forms, w, -10)).toBe('');
   });

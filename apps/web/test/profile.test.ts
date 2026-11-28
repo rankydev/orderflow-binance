@@ -492,7 +492,7 @@ describe('ProfileLayer', () => {
     ).toBe(true);
     const s = layer.summary()!;
     expect(s.loading).toBe(false);
-    expect(s.delta).toBe('1 Lots = 0.001 BTC');
+    expect(s.delta).toBe('+0.001 BTC'); // Lots nur in der Diagnose, Vorzeichen immer
     expect(s.poc).toBe('2.00–2.20');
     layer.clearRange();
     expect(layer.mode).toBe('daily');
