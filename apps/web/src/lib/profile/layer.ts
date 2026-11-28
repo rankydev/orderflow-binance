@@ -943,19 +943,24 @@ export class ProfileLayer implements IPanePrimitive<Time> {
     const r = p.rowLo + i;
     const b = p.buy[i]!;
     const sl = p.sell[i]!;
-    const q = qtyFormatter(s);
+    const base = s.name.replace(/USDT$/, '');
+    const q = (lots: number) => exactDecimal(lots, s.qtyDecimals);
     const px = (u: number) => exactDecimal(u, s.priceDecimals);
-    const which = h.range ? 'Bereichsprofil' : `Tagesprofil ${sessionLabel(p.from, displayZone())}`;
+    // Sitzung nur mit Datum (der Beginn in der Anzeigezone steht am Ende)
+    const which = h.range
+      ? 'Bereichsprofil'
+      : `Tagesprofil ${new Date(p.from).toISOString().slice(0, 10)}`;
     const marks = [r === p.poc ? 'POC' : '', r === p.vah ? 'VAH' : '', r === p.val ? 'VAL' : '']
       .filter(Boolean)
       .join('/');
-    const scaleTxt = `längster Balken = ${h.view === 'delta' ? '|Delta| ' : ''}${q(h.scale)}${
-      !h.range && this.scaleMode === 'common' ? ' (gemeinsame Skala)' : ''
+    const scaleTxt = `Skala ${h.view === 'delta' ? '|Δ| ' : ''}${q(h.scale)}${
+      !h.range && this.scaleMode === 'common' ? ' gemeinsam' : ''
     }`;
+    // kompakt, wichtigste Werte zuerst; Details (Skala, Sitzungsbeginn) am Ende
     return (
-      `${which} · Zeile [${px(r * p.width)}, ${px((r + 1) * p.width)})${marks ? ` ${marks}` : ''}` +
-      ` · Bid (Verkäufer) ${q(sl)} · Ask (Käufer) ${q(b)} · gesamt ${q(b + sl)} · Delta ${q(b - sl)}` +
-      ` · ${scaleTxt}`
+      `${which} · ${px(r * p.width)}–${px((r + 1) * p.width)}${marks ? ` ${marks}` : ''}` +
+      ` · Bid ${q(sl)} · Ask ${q(b)} · Δ ${q(b - sl)} · Σ ${q(b + sl)} ${base}` +
+      ` · ${scaleTxt}${h.range ? '' : ` · ${sessionLabel(p.from, displayZone())}`}`
     );
   }
 

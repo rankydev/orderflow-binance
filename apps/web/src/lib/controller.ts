@@ -514,7 +514,7 @@ export class ChartController {
     const time = `${fmtShown(p.t * 1000)} ${zoneLabel(p.t * 1000, displayZone())}`;
     // über einem gezeichneten Profil: dessen Zeile (exakte Werte)
     const prof = this.profile.hoverText(p.x, unit);
-    if (prof) return `${time} · ${prof}`;
+    if (prof) return `${prof} · ${time}`;
     // N8: wo Kerzen gezeichnet werden, Kerzenwerte zeigen (keine Footprint-Werte aus dem Cache)
     const candles = this.mode === 'candle' || this.rc.stats.lod === 1;
     const hit = candles ? null : this.lookupBar(p.t);
@@ -543,13 +543,14 @@ export class ChartController {
     const qd = this.sym.qtyDecimals;
     const base = this.sym.name.replace(/USDT$/, '');
     const px = (u: number) => exactDecimal(u, pd);
-    const q = (lots: number) => `${lots} Lots = ${exactDecimal(lots, qd)} ${base}`;
-    const iv = `[${px(row * width)}, ${px((row + 1) * width)})`;
+    const q = (lots: number) => exactDecimal(lots, qd);
+    const iv = `${px(row * width)}–${px((row + 1) * width)}`;
     if (lo >= tile.levelOffset[bi + 1]! || tile.row[lo] !== row)
       return `${time} · Zeile ${iv}: keine Trades${liveNote}`;
     const b = tile.buy[lo]!;
     const sl = tile.sell[lo]!;
-    return `${time} · Zeile ${iv} · Bid (Verkäufer) ${q(sl)} · Ask (Käufer) ${q(b)} · Delta ${q(b - sl)}${liveNote}`;
+    // kompakt, wichtigste Werte zuerst (exakt in Basiswährung; Lots nur in der Diagnose)
+    return `${time} · Zeile ${iv} · Bid ${q(sl)} · Ask ${q(b)} · Δ ${q(b - sl)} ${base}${liveNote}`;
   }
 
   /** Kachel und Bar-Index zur Zeit t (aktuelle Zeilengröße, sonst die vorige), mit Zeilenbreite. */
