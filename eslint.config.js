@@ -31,7 +31,8 @@ export default tseslint.config(
     languageOptions: { globals: { ...globals.browser } },
   },
   {
-    files: ['**/*.svelte'],
+    // auch Svelte-Module mit Runen (*.svelte.ts): Svelte-Parser mit TypeScript darunter
+    files: ['**/*.svelte', '**/*.svelte.ts'],
     languageOptions: { parserOptions: { parser: tseslint.parser } },
   },
   prettier,

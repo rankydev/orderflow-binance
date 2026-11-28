@@ -890,7 +890,7 @@ export class TpoView {
     ctx.rect(0, 0, pw, this.H);
     ctx.clip();
     const rowH = (this.R * s.tickRefUnits * ph) / (this.pTop - this.pBot);
-    this.lod = rowH >= TPO_ROW.letterMin ? 'letters' : 'blocks';
+    this.lod = !this.opts.blocks && rowH >= TPO_ROW.letterMin ? 'letters' : 'blocks';
     this.lodHist = false;
     for (let d = vis[0]; d <= vis[1]; d++) {
       const x0 = this.dayX(d);

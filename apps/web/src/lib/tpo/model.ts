@@ -28,6 +28,11 @@ export interface TpoOptions {
   split: boolean;
   /** Volumenprofil neben jedem TPO-Profil */
   volume: boolean;
+  /**
+   * Darstellung immer als Blöcke (URL tbl=1). Standard: Buchstaben, sobald Zeile und Spalte groß genug
+   * sind (sonst automatisch Blöcke, wie bisher).
+   */
+  blocks: boolean;
   /** manuelle Zeilengröße (Ticks) oder null = automatisch */
   R: number | null;
 }
@@ -39,6 +44,7 @@ export const TPO_DEFAULTS: TpoOptions = {
   vaPct: 70,
   split: false,
   volume: true,
+  blocks: false,
   R: null,
 };
 
@@ -438,6 +444,7 @@ export function parseTpoParams(q: URLSearchParams): { view: 'chart' | 'tpo'; tpo
       vaPct: d.vaPct,
       split: q.get('ts') === '1',
       volume: q.get('tvp') !== '0',
+      blocks: q.get('tbl') === '1',
       // H-6: nur Werte der Leiter {1, 2, 5}·10^k bis 1 000 000
       R: int('tr', isProfileLadderR, -1) > 0 ? Number(q.get('tr')) : null,
     },
@@ -452,6 +459,7 @@ export function tpoParamsQuery(view: 'chart' | 'tpo', o: TpoOptions): string {
   if (o.ibMin !== d.ibMin) q += `&tib=${o.ibMin}`;
   if (o.split) q += '&ts=1';
   if (!o.volume) q += '&tvp=0';
+  if (o.blocks) q += '&tbl=1';
   if (o.R !== null) q += `&tr=${o.R}`;
   return q;
 }

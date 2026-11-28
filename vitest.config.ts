@@ -1,3 +1,4 @@
+import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { defineConfig } from 'vitest/config';
 
 // Drei Projekte:
@@ -9,6 +10,8 @@ export default defineConfig({
   test: {
     projects: [
       {
+        // Svelte-Module mit Runen (*.svelte.ts, z. B. lib/panel-state.svelte.ts) brauchen den Compiler
+        plugins: [svelte({ configFile: false })],
         test: {
           name: 'unit',
           include: ['{packages,apps}/*/test/**/*.test.ts'],

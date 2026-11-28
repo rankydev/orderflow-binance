@@ -1,0 +1,216 @@
+// Zustand eines Chart-Panels (Etappe 2): Einstellungen (URL), Werkzeugzustand und die zuletzt gelesenen
+// Anzeigewerte des Controllers. Reine Zustandslogik ohne Controller-Zugriff – angewendet wird in
+// Panel.svelte. Getestet in test/panel-state.test.ts (Svelte-Runen über den Compiler in Vitest).
+import { STAT_ROWS, type StatRow } from './stats-grid.ts';
+import {
+  chartStyleOf,
+  chartStylePatch,
+  type ChartStyle,
+  type FootprintOptions,
+} from './footprint-options.ts';
+import type { ProfileMode, ProfileParams } from './profile/model.ts';
+import type { TpoOptions } from './tpo/model.ts';
+import type { ColorMode, ColorScope, SymbolInfo } from './types.ts';
+import type { LiveInfo, Readout } from './controller.ts';
+import type { ProfileReadout, RangeSummary } from './profile/layer.ts';
+import type { BigTradesReadout } from './bigtrades/layer.ts';
+import { MAX_MIN_USDT } from './bigtrades/model.ts';
+import type { TpoReadout } from './tpo/view.ts';
+import type { DataStand } from './ui-state.ts';
+import { parsePanelUrl, panelQuery, type PanelUrl, type PanelViewKind } from './url-state.ts';
+
+/**
+ * Werkzeug im Chart. 'range' = Bereich messen (zwei Klicks); später kommen Zeichenwerkzeuge dazu
+ * (Etappe 3). Immer genau ein Werkzeug: nie zwei Modi, die gleichzeitig Klicks verbrauchen.
+ */
+export type Tool = 'none' | 'range';
+
+export class PanelState {
+  /** URL-Präfix ('' = erstes Panel mit den bisherigen Parameternamen) */
+  readonly prefix: string;
+  /** Zustand beim Laden (URL), z. B. für at= und die Big-Trades-Schwelle der URL */
+  readonly init: PanelUrl;
+
+  // ---------------------------------------------------------------- Einstellungen (URL)
+  sym = $state('');
+  tf = $state('');
+  /** Zeilengröße: 'auto' oder Ticks (Text) */
+  rMode = $state('auto');
+  fpo = $state<FootprintOptions>() as FootprintOptions;
+  prof = $state<ProfileParams>() as ProfileParams;
+  view = $state<PanelViewKind>('chart');
+  tpo = $state<TpoOptions>() as TpoOptions;
+  btOn = $state(false);
+  btMin = $state<number | null>(null);
+  /** Färbung der Footprint-Zellen (nicht in der URL, wie bisher) */
+  colorMode = $state<ColorMode>('gradient');
+  colorScope = $state<ColorScope>('visible');
+  /** zuletzt eingeschalteter Profilmodus (für den Hauptklick „Profil" an/aus) */
+  lastProfileMode = $state<Exclude<ProfileMode, 'off'>>('daily');
+
+  // ---------------------------------------------------------------- Werkzeug und Ansicht
+  tool = $state<Tool>('none');
+  /** Karte der Bereichszusammenfassung geschlossen (bis zum nächsten Bereich) */
+  summaryHidden = $state(false);
+  /** Controller gestartet (Symbol und Zeitrahmen bekannt) */
+  ready = $state(false);
+
+  // ---------------------------------------------------------------- Anzeigewerte (vom Controller)
+  symbols = $state.raw<string[]>([]);
+  symInfo = $state.raw<SymbolInfo | null>(null);
+  timeframes = $state.raw<string[]>([]);
+  rOptions = $state.raw<number[]>([]);
+  profLadder = $state.raw<number[]>([]);
+  /** höchste wählbare Big-Trades-Schwelle (Server-Grenze) */
+  btMaxMin = $state(MAX_MIN_USDT);
+  dataTo = $state(0);
+  ro = $state.raw<Readout | null>(null);
+  live = $state.raw<LiveInfo | null>(null);
+  pro = $state.raw<ProfileReadout | null>(null);
+  tro = $state.raw<TpoReadout | null>(null);
+  bro = $state.raw<BigTradesReadout | null>(null);
+  summary = $state.raw<RangeSummary | null>(null);
+  stand = $state.raw<DataStand | null>(null);
+  atLiveEdge = $state(true);
+  error = $state('');
+  noData = $state(false);
+  /** Hover-Text (Chart/TPO) und ob er nach Verlassen des Charts abgeblendet stehen bleibt */
+  hover = $state('');
+  hoverStale = $state(false);
+
+  // ---------------------------------------------------------------- abgeleitet
+  readonly style: ChartStyle = $derived(chartStyleOf(this.fpo));
+  readonly base: string = $derived(this.sym.replace(/USDT$/, ''));
+  readonly profileOn: boolean = $derived(this.prof.mode !== 'off');
+  readonly btFloor: number | null = $derived(this.symInfo?.bigTrades?.minUsdt ?? null);
+
+  constructor(url: PanelUrl, prefix = '') {
+    this.prefix = prefix;
+    this.init = url;
+    this.sym = url.sym;
+    this.tf = url.tf;
+    this.rMode = url.r;
+    this.fpo = url.fpo;
+    this.prof = url.prof;
+    this.view = url.view;
+    this.tpo = url.tpo;
+    this.btOn = url.bt.on;
+    if (url.prof.mode !== 'off') this.lastProfileMode = url.prof.mode;
+  }
+
+  static fromSearch(q: URLSearchParams, prefix = ''): PanelState {
+    return new PanelState(parsePanelUrl(q, prefix), prefix);
+  }
+
+  // ---------------------------------------------------------------- Footprint
+
+  patchFp(patch: Partial<FootprintOptions>): void {
+    this.fpo = { ...this.fpo, ...patch };
+  }
+
+  patchImb(patch: Partial<FootprintOptions['imb']>): void {
+    this.patchFp({ imb: { ...this.fpo.imb, ...patch } });
+  }
+
+  /** Stats-Zeile an/aus in fester Reihenfolge; die letzte Zeile bleibt (false = nichts geändert). */
+  toggleStatRow(r: StatRow): boolean {
+    const has = this.fpo.statsRows.includes(r);
+    const rows = STAT_ROWS.map((x) => x.id).filter((x) =>
+      x === r ? !has : this.fpo.statsRows.includes(x),
+    );
+    if (rows.length === 0) return false;
+    this.patchFp({ statsRows: rows });
+    return true;
+  }
+
+  /** Auswahl „Kerzen | Delta | …" (genau eine aktiv); false = schon gewählt. */
+  chooseStyle(v: ChartStyle): boolean {
+    if (v === this.style) return false;
+    this.patchFp(chartStylePatch(v));
+    return true;
+  }
+
+  // ---------------------------------------------------------------- Profil
+
+  patchProf(patch: Partial<ProfileParams>): void {
+    const next = { ...this.prof, ...patch };
+    if (next.mode !== 'off') this.lastProfileMode = next.mode;
+    this.prof = next;
+  }
+
+  /**
+   * Hauptklick „Profil": aus ↔ zuletzt eingeschalteter Modus. Ohne Bereich wird ein gemerktes „nur
+   * Bereich" zu „Tage" (sonst wäre nach dem Einschalten nichts zu sehen).
+   */
+  toggleProfile(): void {
+    if (this.prof.mode !== 'off') {
+      this.patchProf({ mode: 'off' });
+      return;
+    }
+    const m = this.lastProfileMode;
+    this.patchProf({ mode: m === 'range' && !this.prof.range ? 'daily' : m });
+  }
+
+  // ---------------------------------------------------------------- TPO
+
+  patchTpo(patch: Partial<TpoOptions>): void {
+    this.tpo = { ...this.tpo, ...patch };
+  }
+
+  /** Ansicht wechseln; ein laufendes Werkzeug endet (TPO hat keine Bereichsauswahl). */
+  setView(v: PanelViewKind): boolean {
+    if (v === this.view) return false;
+    this.view = v;
+    this.tool = 'none';
+    return true;
+  }
+
+  // ---------------------------------------------------------------- Werkzeug
+
+  /** Werkzeug wählen; 'range' nur in der Chart-Ansicht mit gestartetem Controller. */
+  setTool(t: Tool): Tool {
+    this.tool = t === 'range' && (this.view !== 'chart' || !this.ready) ? 'none' : t;
+    return this.tool;
+  }
+
+  /** Knopf eines Werkzeugs: aktiv → keins, sonst dieses. */
+  toggleTool(t: Exclude<Tool, 'none'>): Tool {
+    return this.setTool(this.tool === t ? 'none' : t);
+  }
+
+  // ---------------------------------------------------------------- Hover
+
+  /** Hover-Text von Chart/TPO: '' (Zeiger verlassen) lässt den letzten Text abgeblendet stehen. */
+  setHover(t: string): void {
+    if (t) {
+      this.hover = t;
+      this.hoverStale = false;
+    } else this.hoverStale = true;
+  }
+
+  clearHover(): void {
+    this.hover = '';
+    this.hoverStale = false;
+  }
+
+  // ---------------------------------------------------------------- URL
+
+  /** Query-Teil dieses Panels (mit führendem &, mit Präfix). */
+  query(): string {
+    return panelQuery(
+      {
+        sym: this.sym,
+        tf: this.tf,
+        r: this.rMode,
+        fpo: this.fpo,
+        prof: this.prof,
+        // vor dem Start: Schwelle der URL weitertragen (die Untergrenze ist noch unbekannt)
+        bt: { on: this.btOn, min: this.ready ? this.btMin : (this.btMin ?? this.init.bt.min) },
+        btFloor: this.btFloor,
+        view: this.view,
+        tpo: this.tpo,
+      },
+      this.prefix,
+    );
+  }
+}
