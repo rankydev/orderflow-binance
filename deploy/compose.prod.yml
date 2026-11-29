@@ -191,6 +191,8 @@ services:
       - /etc/orderflow-binance/api.env # OF_API_DB_PASSWORD (nur für api-role-password)
       - path: /etc/orderflow-binance/recorder.env # OF_RECORDER_DB_PASSWORD (Rollenpasswort setzen)
         required: false
+      - path: /etc/orderflow-binance/book.env # OF_BOOK_DB_PASSWORD (Rollenpasswort of_book, ab 0018)
+        required: false
     environment:
       OF_DB_HOST: db
       OF_DB_PORT: '5432'
@@ -321,6 +323,81 @@ services:
       # Daten-Minuten je Symbol und Minute → 8 h Rückstand ≈ 70 min. „healthy" verlangt frische
       # Trades aller Symbole; bis dahin zählt die Startphase (2,5 h) nicht als Fehlschlag.
       start_period: 9000s
+    logging: *logging
+
+  # Orderbuch-Recorder (Etappe A, KONZEPT §13): Profil „book" – startet nie von selbst, nur über
+  # deploy/book.sh start (bin/book-ctl.sh). Vom Trade-Recorder vollständig getrennt: eigener
+  # Container, eigene WebSocket-Verbindungen, eigene Rolle of_book (book.env), eigenes REST-Budget,
+  # kein Datenverzeichnis (schreibt nur in die DB), kein Port nach außen.
+  book-recorder:
+    image: orderflow-api:${OF_RELEASE:?OF_RELEASE in /opt/orderflow-binance/.env setzen}
+    container_name: orderflow-book-recorder
+    profiles: [book]
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - /etc/orderflow-binance/book.env # OF_BOOK_DB_PASSWORD (Rolle of_book)
+    environment:
+      OF_DB_HOST: db
+      OF_DB_PORT: '5432'
+      OF_DB_NAME: orderflow
+      OF_BOOK_DB_USER: of_book
+      OF_BOOK_SYMBOLS: BTCUSDT,ETHUSDT
+      # Rohdaten (book_diff/book_snap): 1 = an, 0 = ganz aus (book_1m, Liquidationen, Lücken laufen
+      # unabhängig weiter); Aufbewahrung in Tagen, beim Start per of_book_set_retention angewandt
+      OF_BOOK_DIFF: '1'
+      OF_BOOK_DIFF_RETENTION_DAYS: '14'
+      OF_BOOK_WINDOW_BP: '100'
+      OF_BOOK_ROW_TICKS: BTCUSDT:10,ETHUSDT:10
+      OF_BOOK_CHECK_MS: '300000'
+      # REST nur für Schnappschüsse: eigenes Budget 120/min (5 % von 2 400) und Warten, solange die
+      # IP (Trade-Recorder + dieser Prozess) mehr als 1 200 verbraucht hat
+      OF_BOOK_WEIGHT_PER_MIN: '120'
+      OF_BOOK_IP_WEIGHT_MAX: '1200'
+      # Notbremse Platte (Overlay-Dateisystem = Docker-Platte mit dem DB-Volume): Rohdaten < 20 GB,
+      # book_1m < 12 GB, Liquidationen < 8 GB frei – alle über der Spool-Grenze des Trade-Recorders
+      # (5 GB) und der Monitor-Grenze (10 GB)
+      OF_BOOK_DISK_PATH: /
+      OF_BOOK_DIFF_MIN_FREE_GB: '20'
+      OF_BOOK_1M_MIN_FREE_GB: '12'
+      OF_BOOK_LIQ_MIN_FREE_GB: '8'
+      OF_BOOK_QUEUE_MB: '48'
+      # Health nur im Container (Loopback; Monitor/book-ctl per docker exec), kein Compose-Netz nötig
+      OF_BOOK_HTTP_HOST: 127.0.0.1
+      OF_BOOK_HTTP_PORT: '7702'
+      # Heap: lokal gemessen heapUsed ≤ ≈ 40 MB, RSS ≈ 140–160 MB (2 Symbole, ±1 %, Probelauf
+      # 2026-11-29); 256 MB Old-Space lassen Reserve für Rückstau (≤ 48 MB Warteschlange) und
+      # Spitzen, deutlich unter dem Container-Limit
+      NODE_OPTIONS: --max-old-space-size=256
+    networks: [internal]
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    init: true
+    # Hartes Speicherlimit 512 MB (ohne Swap); bei globalem Speichermangel zuerst dieser Dienst
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 0.5
+    pids_limit: 64
+    oom_score_adj: 800
+    # Sauberes Beenden: Lücke ab Stopp, Teilminute und Blöcke schreiben (≤ 20 s Warteschlange)
+    stop_grace_period: 40s
+    command: ['node', 'apps/book-recorder/src/main.ts', 'run']
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:7702/health').then(r=>process.exit(r.status===200?0:1),()=>process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 4
+      # Start: Verbindung + REST-Schnappschuss je Symbol dauert Sekunden; 2 min Reserve
+      start_period: 120s
     logging: *logging
 
 networks:

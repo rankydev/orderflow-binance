@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Mac-Seite des Orderbuch-Recorders: ruft /opt/orderflow-binance/bin/book-ctl.sh auf dem Server auf
+# (Unterbefehle und welche davon schreiben: siehe dort bzw. RUNBOOK.md, „Release Book-Recorder").
+#
+#   deploy/book.sh [root@host] start [MIN] | stop | health | verify FROM TO [SYM]
+#   deploy/book.sh [root@host] report <name>   → Bericht nach $OF_RELEASE_DIR/state/book-<name>.txt
+set -euo pipefail
+. "$(dirname "$0")/lib.sh"
+resolve_host "${1:-}"
+[ "$SHIFTED" = 1 ] && shift
+sub=${1:?Unterbefehl fehlt (start|stop|health|report|verify)}
+shift
+if [ "$sub" = report ]; then
+  name=${1:?report braucht einen Namen, z. B. nach-start}
+  STATE="${OF_RELEASE_DIR:-$HOME/.cache/orderflow-binance}/state"
+  mkdir -p "$STATE"
+  out="$STATE/book-$name.txt"
+  remote <<'EOF' > "$out"
+set -euo pipefail
+/opt/orderflow-binance/bin/book-ctl.sh report
+EOF
+  log "Bericht → $out ($(wc -l < "$out") Zeilen)"
+  grep -E '^(status|gap_open|size|retention|mem)\|' "$out" >&2 || true
+  exit 0
+fi
+remote "$sub" "$@" <<'EOF'
+set -euo pipefail
+/opt/orderflow-binance/bin/book-ctl.sh "$@"
+EOF

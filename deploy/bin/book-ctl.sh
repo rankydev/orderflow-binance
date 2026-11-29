@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Orderbuch-Recorder (Etappe A) auf dem VPS – installiert unter /opt/orderflow-binance/bin/, vom Mac
+# über deploy/book.sh aufgerufen. Jeder Unterbefehl ist genau eine Handlung; schreibende markiert.
+#
+#   start [MIN]      [schreibt] Dienst book-recorder (Profil „book") starten, Haltemarke entfernen und
+#                               bis „healthy" warten (Standard ≤ 5 min). Verlangt book.env und 0018.
+#   stop             [schreibt] anhalten (Container bleibt), Haltemarke /opt/orderflow-binance/book.stopped
+#                               (Monitor/Postcheck melden das als Hinweis, nicht als Fehler)
+#   health           [liest]    Health-Auszug (Synchronität, Alter, Lücken, Rückstand, RSS, Platte)
+#   report           [liest]    Status je Symbol, offene/letzte Lücken, Größen je Tabelle,
+#                               Zeilen je Tag, Aufbewahrung, Speicher des Containers
+#   verify FROM TO [SYM]
+#                    [liest]    book-check verify (book_1m aus book_diff nachrechnen, Schnappschuss-
+#                               und Ketten-Probe) im ops-Container; FROM/TO ISO-UTC, Standard beide Symbole
+#
+# Pfade/Namen für lokale Tests überschreibbar: OF_ROOT, OF_COMPOSE, OF_DB_CONTAINER, OF_BOOK_CONTAINER.
+set -euo pipefail
+R=${OF_ROOT:-/opt/orderflow-binance}
+C=${OF_COMPOSE:-docker compose -p orderflow-binance -f $R/compose.prod.yml --env-file $R/.env}
+DBC=${OF_DB_CONTAINER:-orderflow-db}
+BKC=${OF_BOOK_CONTAINER:-orderflow-book-recorder}
+say() { printf '[book-ctl %s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
+psql_admin() { docker exec -i "$DBC" psql -X -At -v ON_ERROR_STOP=1 -U of_admin -d orderflow "$@"; }
+book_health() {
+  docker exec "$BKC" node -e "fetch('http://127.0.0.1:7702/health').then(async r=>{const j=await r.json();const s={};for(const[k,v]of Object.entries(j.symbols||{}))s[k]={state:v.state,lastEventAgeMs:v.lastEventAgeMs,eventLagMs:v.eventLagMs,gapOpenSince:v.bookGapOpenSince,resyncs:v.sync.resyncs,gaps:v.sync.gaps,checksPassed:v.sync.checksPassed,checksFailed:v.sync.checksFailed,lastCheck:v.out.lastCheck&&v.out.lastCheck.status,windowLevels:v.windowLevels,bookLevels:v.bookLevels,liq:v.liq.count};console.log(JSON.stringify({status:r.status,healthy:j.healthy,reasons:j.reasons,diffEnabled:j.diffEnabled,rssMb:j.rssMb,heapUsedMb:j.heapUsedMb,diskFreeGb:j.diskFreeGb,brake:j.brake,depthWs:j.depthWs,liqWs:j.liqWs,rest:j.rest,writer:{queued:j.writer.queued,queueBytes:j.writer.queueBytes,oldestQueuedAgeMs:j.writer.oldestQueuedAgeMs,errors:j.writer.errors,lastError:j.writer.lastError,dropped:j.writer.dropped},symbols:s}))},e=>{console.log(JSON.stringify({status:0,error:String(e)}));process.exit(1)})" </dev/null
+}
+migrated() { [ "$(psql_admin -c "SELECT count(*) FROM schema_migrations WHERE version = '0018'" </dev/null)" = 1 ]; }
+
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+case "$cmd" in
+  start)
+    [ -f /etc/orderflow-binance/book.env ] || [ -n "${OF_ROOT:-}" ] || { say "book.env fehlt – zuerst install-server.sh"; exit 1; }
+    migrated || { say "Migration 0018 fehlt – zuerst release.sh … --migrate 0018"; exit 1; }
+    wait_min=${1:-5}
+    printf '%s' "$wait_min" | grep -qE '^[0-9]+$' && [ "$wait_min" -ge 1 ] || { say "start [MIN]: MIN ≥ 1"; exit 2; }
+    rm -f "$R/book.stopped"
+    $C --profile book up -d book-recorder </dev/null
+    st=missing
+    for _ in $(seq 1 $(( wait_min * 6 ))); do
+      st=$(docker inspect -f '{{.State.Health.Status}}' "$BKC" 2>/dev/null || echo missing)
+      [ "$st" = healthy ] && break
+      [ "$(docker inspect -f '{{.State.Running}}' "$BKC" 2>/dev/null)" = true ] || { say "Book-Recorder läuft nicht"; docker logs --tail 30 "$BKC" >&2; exit 1; }
+      sleep 10
+    done
+    book_health || true
+    [ "$st" = healthy ] || { say "Book-Recorder nach $wait_min min nicht healthy (Status $st) – Health/Logs prüfen; er läuft weiter"; exit 1; }
+    say "Book-Recorder healthy"
+    ;;
+  stop)
+    $C --profile book stop book-recorder </dev/null
+    date -u +%FT%TZ > "$R/book.stopped"
+    say "Book-Recorder angehalten: $(docker inspect -f '{{.State.Status}}' "$BKC" 2>/dev/null || echo fehlt)"
+    ;;
+  health) book_health ;;
+  report)
+    psql_admin <<'SQL'
+SELECT 'status|' || s.name || '|since=' || coalesce(b.recording_since::text, '-') || '|last_written=' || coalesce(b.last_written::text, '-')
+       || '|synced=' || b.synced || '|diff=' || coalesce(b.diff_enabled::text, '-') || '|updated=' || b.updated_at
+  FROM book_status b JOIN symbol s USING (sym_id) ORDER BY s.name;
+SELECT 'gap_open|' || s.name || '|' || g.stream || '|' || g.from_ts || '|' || g.reason
+  FROM book_gap g JOIN symbol s USING (sym_id) WHERE g.to_ts IS NULL ORDER BY g.from_ts;
+SELECT 'gap|' || s.name || '|' || g.stream || '|' || g.from_ts || '|' || g.to_ts || '|' || g.reason
+  FROM (SELECT * FROM book_gap WHERE to_ts IS NOT NULL ORDER BY from_ts DESC LIMIT 20) g JOIN symbol s USING (sym_id) ORDER BY g.from_ts;
+SELECT 'size|' || hypertable_name || '|' || pg_size_pretty(hypertable_size(format('%I', hypertable_name)::regclass))
+  FROM timescaledb_information.hypertables WHERE hypertable_name IN ('book_diff', 'book_snap', 'book_1m', 'liq_event') ORDER BY 1;
+SELECT 'rows|' || t || '|' || s.name || '|' || day || '|' || n
+  FROM (SELECT 'book_1m' AS t, sym_id, ts::date AS day, count(*) AS n FROM book_1m WHERE ts > now() - interval '3 days' GROUP BY 1, 2, 3
+        UNION ALL SELECT 'book_diff', sym_id, ts::date, count(*) FROM book_diff WHERE ts > now() - interval '3 days' GROUP BY 1, 2, 3
+        UNION ALL SELECT 'liq_event', sym_id, ts::date, count(*) FROM liq_event WHERE ts > now() - interval '3 days' GROUP BY 1, 2, 3) x
+  JOIN symbol s USING (sym_id) ORDER BY 1;
+SELECT 'retention|' || hypertable_name || '|' || (config->>'drop_after')
+  FROM timescaledb_information.jobs WHERE proc_name = 'policy_retention' ORDER BY 1;
+SQL
+    docker stats --no-stream --format 'mem|{{.Name}}|{{.MemUsage}}|cpu {{.CPUPerc}}' "$BKC" 2>/dev/null || echo "mem|$BKC|nicht laufend"
+    ;;
+  verify)
+    from=${1:?verify FROM TO [SYM]} to=${2:?verify FROM TO [SYM]}
+    for sym in ${3:-BTCUSDT ETHUSDT}; do
+      $C run --rm -T ops node apps/book-recorder/src/cli/book-check.ts verify --symbol "$sym" --from "$from" --to "$to" </dev/null
+    done
+    ;;
+  *) sed -n '2,/^set -euo/p' "$0" | sed '$d' >&2; exit 2 ;;
+esac

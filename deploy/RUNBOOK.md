@@ -587,6 +587,90 @@ der Tage unverändert ist: wurde ein Tag auf dem Mac inzwischen neu importiert (
 passt er nicht mehr zum Serverstand und wird mit `skip` übergangen – eine Rücknahme also vor einem
 Neuimport auf dem Mac ausführen.
 
+## Release Book-Recorder (Etappe A) – vorbereitet, nicht ausgeführt
+
+Neu: eigener Dienst `book-recorder` (Container `orderflow-book-recorder`, Profil `book`, Image wie
+alle Node-Dienste), Migration 0018 (Tabellen `book_diff`, `book_snap`, `book_1m`, `liq_event`,
+`book_gap`, `book_status`, Rolle `of_book`, Funktion `of_book_set_retention`), Secret
+`/etc/orderflow-binance/book.env` (`OF_BOOK_DB_PASSWORD`, erzeugt von `install-server.sh`, nie
+ausgegeben), `bin/book-ctl.sh` bzw. `deploy/book.sh`. Vom Trade-Recorder vollständig getrennt: eigene
+WebSocket-Verbindungen (`/public` Tiefe, `/market` Liquidationen), eigene DB-Rolle und eigener
+Advisory-Lock, REST nur für Schnappschüsse mit eigenem Budget (120/min) und Warten, solange die IP
+mehr als 1 200/min verbraucht hat; keine Sperren auf Trade-Tabellen (0018 legt nur neue Objekte an).
+Kein Port nach außen (Health nur im Container auf 127.0.0.1:7702). Speicher hart 512 MB
+(`mem_limit`/`memswap_limit`), Heap 256 MB. Datenmodell und Grenzen: KONZEPT §13.
+
+Reihenfolge (genau so):
+
+1. Mac: `npm run check` und `npm run test:db:throwaway` grün; `ID=$(deploy/build-release.sh)`.
+2. `deploy/preflight.sh` (Baseline der Nachbarn, wie immer).
+3. `deploy/install-server.sh` – überträgt `compose.prod.yml` (neuer Dienst im Profil `book`),
+   `sql/` (Härtung kennt `of_book`), `bin/` (`book-ctl.sh`, Monitor mit Book-Teil), erzeugt
+   `book.env` (nur wenn fehlend, 0600). Startet nur `db` (unverändert ⇒ nichts). Laufende API und
+   Recorder bleiben unberührt.
+4. **Außerhalb des Finalisierungsfensters** (nicht zwischen 06:00 UTC und dem Abschluss des Vortags;
+   `release.sh` fragt sonst nach): `deploy/release.sh "$ID" --migrate 0018`. Ablauf: Härtung vor den
+   Migrationen, `cli.ts up` (genau 0018), Härtung danach (verlangt jetzt
+   `dbpriv|orderflow|of_book_connect=true|of_book_temp=false|of_book_create=false`), Passwörter von
+   of_api, of_recorder und **of_book** (aus `book.env`, nur der SCRAM-Verifier wird gesendet), API neu,
+   ein laufender Recorder wird wie bei jedem Release umgestellt. Der Book-Recorder läuft noch nicht
+   und wird nicht gestartet.
+5. `deploy/book.sh start` – `--profile book up -d book-recorder`, wartet ≤ 5 min auf „healthy"
+   (verlangt `book.env` und 0018). Erwartet: nach wenigen Sekunden beide Symbole synchron.
+
+Prüfen (alles nur lesend):
+
+- Sofort: `deploy/book.sh health` → `healthy: true`, je Symbol `state: synced`,
+  `lastEventAgeMs` < 1 000, `eventLagMs` ≈ 1–5 (E − T), `writer.errors` 0, `writer.dropped` alles 0,
+  `rest.ipWeight1m` weit unter 1 200, `rssMb` ≈ 140–170.
+- Nach 5–10 min: `checksPassed` ≥ 1 je Symbol, `checksFailed` 0 (Selbstprüfung gegen REST auf
+  derselben Update-ID; eine Abweichung führt automatisch zur Neusynchronisation und steht als Lücke
+  `check_mismatch` in `book_gap`).
+- `deploy/book.sh report nach-start` → `status|…|synced=t`, keine `gap_open|` außer ggf. `liq`,
+  `size|…`, `retention|book_diff|14 days`.
+- Nach ≥ 30 min: `deploy/book.sh verify 2026-MM-DDTHH:MM:00Z 2026-MM-DDTHH:MM:00Z` (Zeitraum der
+  ersten 30 min) → je Symbol `undetectedGaps 0`, `snapshotMismatches 0`, `minutesDiffer 0`,
+  `minutesEqual = minutesCompared` (Exit 0). Läuft im ops-Container als of_admin, nur lesend.
+- `deploy/postcheck.sh <baseline>` (prüft jetzt auch `orderflow-book-recorder`: healthy oder gültig
+  angehalten, kein Port, 7702 nicht auf dem Host) und `journalctl -u orderflow-monitor.service -n 3`.
+- Trade-Recorder unbeeinflusst: `deploy/recorder.sh health` wie vorher (keine neuen REST-Fehler,
+  `restWeightUsed1m` steigt höchstens um ≈ 20 je Selbstprüfung).
+
+Speicher und Platte überwachen:
+
+- `deploy/book.sh report <name>` → `mem|orderflow-book-recorder|<cgroup>|cpu …` und Health `rssMb`.
+  Health wird `unhealthy` ab RSS > 450 MB (Monitor meldet es); das harte Limit 512 MB beendet den
+  Prozess (Neustart durch Docker, Lücke wird vermerkt).
+- Plattenbedarf (Probelauf, ruhiger Markt; KONZEPT §13.6): Rohdaten ≈ 0,35–0,4 GB/Tag beide Symbole
+  → ≈ 5–6 GB bei 14 Tagen Aufbewahrung; `book_1m` komprimiert ≈ 10–20 MB/Tag. Notbremse: unter
+  20 GB frei hält der Prozess zuerst die Rohdaten an (`book_gap` stream `diff`, reason `disk_low`),
+  unter 12 GB `book_1m`, unter 8 GB die Liquidationen – alles vor der Spool-Grenze des Trade-
+  Recorders (5 GB) und gemeldet als `unhealthy` (Monitor-Alarm). Freigabe mit 1 GB Hysterese.
+
+Abschalten / Einstellungen (ohne Release):
+
+- Ganz aus: `deploy/book.sh stop` (Haltemarke `book.stopped`; Monitor und Postcheck melden das als
+  Hinweis, nie als Fehler – auch nicht nach 24 h). Wieder an: `deploy/book.sh start`. Beim Stopp
+  schreibt der Prozess die offenen Blöcke und die Teilminute und vermerkt eine Lücke ab Stopp; der
+  nächste Start schließt sie.
+- Nur Rohdaten aus: in `deploy/compose.prod.yml` `OF_BOOK_DIFF: '0'`, `deploy/install-server.sh`,
+  dann `deploy/book.sh stop` + `start` (start erstellt den Container mit der neuen Konfiguration
+  neu). `book_1m`, `liq_event`, `book_gap` laufen unverändert weiter. Aufbewahrung ändern:
+  `OF_BOOK_DIFF_RETENTION_DAYS` (1…365) ebenso; der Prozess setzt die Policy beim Start
+  (`of_book_set_retention`), ältere Chunks löscht die Policy beim nächsten Lauf.
+- Wer von Hand auf dem Server ändert, braucht beim nächsten Release `OF_ALLOW_COMPOSE_DIFF=1` oder
+  überträgt die Änderung ins Repo.
+
+Rollback:
+
+- Nur den Dienst: `deploy/book.sh stop` (sofort, ohne Release; alles andere läuft weiter).
+- Release: `deploy/release.sh --rollback` – enthält das vorige Image keinen Book-Recorder, hält
+  `release.sh` einen laufenden selbst an (Haltemarke); API und Trade-Recorder wie gewohnt.
+- Migration 0018 bleibt (die Tabellen stören nichts; ohne laufenden Book-Recorder schreibt niemand
+  hinein, die Aufbewahrung räumt `book_diff`/`book_snap` nach 14 Tagen leer). `cli.ts down` verweigert
+  die Produktionsdatenbank (Marker); eine vollständige Entfernung wäre eine bewusste, eigene
+  Entscheidung (Daten gehen verloren) mit `0018_book.down.sql` von Hand.
+
 ## Nach dem Rollout – wichtig
 
 - **Niemand wird alarmiert.** Der Monitor schreibt nur ins Journal (und markiert die Unit als
@@ -620,6 +704,10 @@ Neuimport auf dem Mac ausführen.
 | R11     | `recorder-ctl.sh catchup-range FROM TO`: `importer download` (aggTrades, Klines) nach `/var/lib/orderflow-binance/data/raw`, `importer import … --db --online`                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | R12     | `recorder-ctl.sh start`: `--profile recorder up -d recorder` (Container `orderflow-recorder`, kein Host-Port), entfernt die Haltemarke                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | –       | `recorder-ctl.sh stop` (Rücknahme): `--profile recorder stop recorder`, schreibt die Haltemarke `/opt/orderflow-binance/recorder.stopped`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| B3      | `install-server.sh` (wie 2): zusätzlich `/etc/orderflow-binance/book.env` erzeugen (nur wenn fehlend, 0600), `bin/book-ctl.sh`, neue `compose.prod.yml` (Dienst `book-recorder` im Profil `book`)                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| B4      | `release.sh … --migrate 0018`: wie R4, zusätzlich `book-role-password.ts` (ALTER ROLE of_book PASSWORD, SCRAM-Verifier); läuft ein Book-Recorder: `--profile book up -d book-recorder` bzw. ohne Book-Recorder im Ziel-Image `stop book-recorder` + Haltemarke `/opt/orderflow-binance/book.stopped`                                                                                                                                                                                                                                                                                                                                    |
+| B5      | `book-ctl.sh start`: `--profile book up -d book-recorder` (Container `orderflow-book-recorder`, kein Port), entfernt die Haltemarke; der Prozess setzt beim Start die Aufbewahrung (`of_book_set_retention`) und schreibt nur in die Tabellen aus 0018                                                                                                                                                                                                                                                                                                                                                                                  |
+| –       | `book-ctl.sh stop` (Rücknahme): `--profile book stop book-recorder`, schreibt die Haltemarke `/opt/orderflow-binance/book.stopped`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | –       | Jeder Restore (`restore-db.sh`, auch `transfer-db.sh --replace`): `post-restore.sql` setzt den Produktionsmarker neu; `--replace` verlangt gestoppte API **und** gestoppten Recorder                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | 5       | `install` `/etc/nginx/conf.d/orderflow-binance.conf`, `/etc/nginx/snippets/orderflow-binance-headers.conf`, `/etc/nginx/snippets/orderflow-binance-proxy.conf`, `/etc/nginx/sites-available/orderflow.rankyhub.com` (erst Bootstrap, dann endgültig), `ln -sfn` nach `sites-enabled/zz-orderflow.rankyhub.com`; Probe-Datei im ACME-Webroot (wieder gelöscht)                                                                                                                                                                                                                                                                           |
 | 5       | `nginx -t && systemctl reload nginx` (zweimal)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |

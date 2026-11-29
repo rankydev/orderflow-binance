@@ -8,6 +8,7 @@
 set -uo pipefail
 # Namen/Pfade für lokale Tests überschreibbar
 DBC=${OF_DB_CONTAINER:-orderflow-db} APIC=${OF_API_CONTAINER:-orderflow-api} RECC=${OF_REC_CONTAINER:-orderflow-recorder}
+BKC=${OF_BOOK_CONTAINER:-orderflow-book-recorder}
 HOT_SQL=${OF_HOT_SQL:-/opt/orderflow-binance/sql/hot-chunks.sql}
 ROOT=${OF_ROOT:-/opt/orderflow-binance}
 reasons=()
@@ -91,6 +92,22 @@ PY
     echo "info: Recorder-Container entfernt, Haltemarke seit $(cat "$ROOT/recorder.stopped")"
   else
     reasons+=("recorder container missing (spool present, no recent stop marker)")
+  fi
+fi
+# Orderbuch-Recorder (Etappe A) ist OPTIONAL: fehlt der Container (nie gestartet) oder ist er bewusst
+# angehalten (book-ctl.sh stop bzw. release.sh schreiben /opt/orderflow-binance/book.stopped; gültig wie
+# beim Recorder), ist das kein Fehler – auch nicht nach 24 h (er speist nur Zusatzdaten). Läuft er bzw.
+# soll er laufen (Container da, keine gültige Marke) und ist nicht healthy → Alarm mit seinen Gründen.
+if docker inspect "$BKC" >/dev/null 2>&1; then
+  bsm=$(stop_marker "$BKC" "$ROOT/book.stopped")
+  if [ "${bsm%% *}" = valid ]; then
+    echo "info: Book-Recorder bewusst angehalten seit $(cat "$ROOT/book.stopped") (${bsm#valid } h)"
+  else
+    h=$(health "$BKC")
+    if [ "$h" != healthy ]; then
+      br=$(docker exec "$BKC" node -e "fetch('http://127.0.0.1:7702/health').then(r=>r.json()).then(j=>console.log((j.reasons||[]).join('; ')),()=>console.log('health unreachable'))" 2>/dev/null) || br="health unreachable"
+      reasons+=("$BKC: $h${br:+ ($br)}")
+    fi
   fi
 fi
 # Offene komprimierte Chunks unabhängig vom Recorder (sql/hot-chunks.sql; nie normal)

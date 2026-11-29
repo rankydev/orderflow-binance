@@ -16,7 +16,10 @@
 # sich Image (OF_RELEASE) oder ihre Compose-Konfiguration geändert haben, sonst bleibt sie laufen;
 # ein LAUFENDER Recorder wird genauso auf das Release umgestellt (`up -d recorder`), ein angehaltener
 # bleibt stehen (dann deploy/recorder.sh start). Die Vorprüfung warnt (mit Bestätigung, OF_YES=1),
-# wenn das den Recorder während einer fälligen Finalisierung neu erstellen würde.
+# wenn das den Recorder während einer fälligen Finalisierung neu erstellen würde. Ebenso der
+# Orderbuch-Recorder (Dienst book-recorder, Profil „book"): läuft er, wird er nach dem Recorder auf das
+# Release umgestellt (Neustart ≈ 10–20 s, als Lücke in book_gap vermerkt) bzw. angehalten, wenn das
+# Ziel-Image ihn nicht enthält; ein angehaltener bleibt stehen (dann deploy/book.sh start).
 #
 # Ablauf: Upload nach /opt/orderflow-binance/releases/<id>/ → sha256sum -c → docker load →
 # Migrationsstand prüfen (ausstehende Migrationen nur mit --migrate) → Passwort der API-Rolle aus
@@ -75,7 +78,7 @@ fi
 #     Finalisierung bricht diese ab.
 PRE_FILES=compose.prod.yml
 for f in "$DEPLOY_DIR"/sql/*.sql; do PRE_FILES="$PRE_FILES sql/${f##*/}"; done
-for f in restore-db.sh orderflow-monitor hot-chunks.sh recorder-ctl.sh; do PRE_FILES="$PRE_FILES bin/$f"; done
+for f in restore-db.sh orderflow-monitor hot-chunks.sh recorder-ctl.sh book-ctl.sh; do PRE_FILES="$PRE_FILES bin/$f"; done
 # shellcheck disable=SC2086
 PRE=$(remote "$ID" "$ROLLBACK" $PRE_FILES <<'EOF'
 set -uo pipefail
@@ -91,6 +94,15 @@ if [ "$ROLLBACK" = 1 ]; then # Ziel wie im Rollback unten bestimmen
   PREV=$(sed -n 's/^OF_RELEASE=//p' "$R/.env")
   ID=$(ls -1 "$R/releases" 2>/dev/null | grep -E '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]+$' | sort | awk -v cur="$PREV" '$0 < cur' | tail -1)
   printf 'target|id|%s\n' "${ID:-none}"
+fi
+bk=$(docker inspect -f '{{.State.Running}}' orderflow-book-recorder 2>/dev/null || echo false)
+printf 'bk|running|%s\n' "$bk"
+if [ "$bk" = true ] && [ -n "$ID" ] && docker image inspect "orderflow-api:$ID" >/dev/null 2>&1; then
+  if docker run --rm --network none --entrypoint test "orderflow-api:$ID" -f apps/book-recorder/src/main.ts </dev/null; then
+    printf 'target|book|yes\n'
+  else
+    printf 'target|book|no\n'
+  fi
 fi
 running=$(docker inspect -f '{{.State.Running}}' orderflow-recorder 2>/dev/null || echo false)
 printf 'rec|running|%s\n' "$running"
@@ -204,6 +216,18 @@ if [ "$(pre 'rec|running')" = true ]; then
   fi
 fi
 
+if [ "$(pre 'bk|running')" = true ]; then
+  bhas=$(pre 'target|book')
+  if [ -z "$bhas" ] && [ -n "$GIT" ] && git -C "$REPO_DIR" cat-file -e "$GIT^{commit}" 2>/dev/null; then
+    if git -C "$REPO_DIR" cat-file -e "$GIT:apps/book-recorder/src/main.ts" 2>/dev/null; then bhas=yes; else bhas=no; fi
+  fi
+  if [ "$bhas" = no ]; then
+    warn "Book-Recorder läuft; das Ziel-Image enthält ihn nicht – das Release wird ihn ANHALTEN (Haltemarke book.stopped; Orderbuch-Lücke bis zum nächsten Release mit Book-Recorder)"
+  else
+    log "Book-Recorder läuft; das Release stellt ihn nach dem Recorder um (Neustart ≈ 10–20 s, als Lücke in book_gap vermerkt)"
+  fi
+fi
+
 if [ "$ROLLBACK" = 0 ]; then
   log "Upload $ID"
   remote "$SRV_ROOT/releases/$ID" <<'EOF'
@@ -225,11 +249,12 @@ dbq() { docker exec orderflow-db psql -X -At -v ON_ERROR_STOP=1 -U of_admin -d o
 marker_ok() { [ "$(dbq "SELECT coalesce(shobj_description(oid, 'pg_database') LIKE '%orderflow:production%', false) FROM pg_database WHERE datname = 'orderflow'")" = t ]; }
 # Härtung ausführen und prüfen; ab Migration 0013 muss of_recorder CONNECT auf orderflow haben
 harden_check() { # $1 = Bezeichnung (vor/nach den Migrationen)
-  local h rec
+  local h rec bk
   say "Härtung ($1): sql/harden-db.sql"
   h=$(docker exec -i orderflow-db psql -X -At -v ON_ERROR_STOP=1 -U of_admin -d orderflow < "$R/sql/harden-db.sql")
   printf '%s\n' "$h" >&2
   rec=$(dbq "SELECT count(*) FROM schema_migrations WHERE version = '0013'")
+  bk=$(dbq "SELECT count(*) FROM schema_migrations WHERE version = '0018'")
   printf '%s\n' "$h" | grep -qx 'dbpriv|orderflow|of_api_connect=true|of_api_temp=false|of_api_create=false' \
     && ! printf '%s\n' "$h" | grep -E '^dbpriv\|' | grep -v '^dbpriv|orderflow|' | grep -q 'connect=true' \
     && ! printf '%s\n' "$h" | grep -q '_temp=true' \
@@ -237,6 +262,7 @@ harden_check() { # $1 = Bezeichnung (vor/nach den Migrationen)
     && printf '%s\n' "$h" | grep -q '^public_connect|false|public_temp|false|' \
     && printf '%s\n' "$h" | grep -qx 'prodmarker|true' \
     && { [ "$rec" = 0 ] || printf '%s\n' "$h" | grep -qx 'dbpriv|orderflow|of_recorder_connect=true|of_recorder_temp=false|of_recorder_create=false'; } \
+    && { [ "$bk" = 0 ] || printf '%s\n' "$h" | grep -qx 'dbpriv|orderflow|of_book_connect=true|of_book_temp=false|of_book_create=false'; } \
     || { say "Härtung ($1) nicht wie erwartet – Abbruch, API bleibt auf dem bisherigen Release"; exit 1; }
 }
 cd "$R/releases"
@@ -293,6 +319,14 @@ else
     say "Passwort der Rolle of_recorder aus recorder.env setzen"
     OF_RELEASE=$ID $C run --rm -T ops node apps/recorder/src/cli/recorder-role-password.ts </dev/null
   fi
+  # Rolle of_book (ab 0018, Orderbuch-Recorder): Passwort aus book.env, gleiches Verfahren
+  if [ "$(dbq "SELECT count(*) FROM schema_migrations WHERE version = '0018'")" = 1 ]; then
+    [ -f /etc/orderflow-binance/book.env ] || { say "book.env fehlt – zuerst deploy/install-server.sh; Abbruch"; exit 1; }
+    OF_RELEASE=$ID $C run --rm -T ops test -f apps/book-recorder/src/cli/book-role-password.ts </dev/null \
+      || { say "Release enthält book-role-password nicht, Schema ist ab 0018 – Abbruch"; exit 1; }
+    say "Passwort der Rolle of_book aus book.env setzen"
+    OF_RELEASE=$ID $C run --rm -T ops node apps/book-recorder/src/cli/book-role-password.ts </dev/null
+  fi
 fi
 
 printf 'OF_RELEASE=%s\n' "$ID" > "$R/.env.new" && mv -f "$R/.env.new" "$R/.env"
@@ -329,6 +363,26 @@ if [ "$(docker inspect -f '{{.State.Running}}' orderflow-recorder 2>/dev/null)" 
     say "!!! Release $ID enthält keinen Recorder – Recorder wird ANGEHALTEN (keine Live-Daten, bis ein Release mit Recorder läuft)"
     $C --profile recorder stop recorder </dev/null
     date -u +%FT%TZ > "$R/recorder.stopped"
+  fi
+fi
+# Orderbuch-Recorder: nur wenn er läuft – auf das Release umstellen bzw. anhalten (ohne Book-Recorder
+# im Image). Erst nach dem Trade-Recorder: der hat Vorrang, beide teilen die IP.
+if [ "$(docker inspect -f '{{.State.Running}}' orderflow-book-recorder 2>/dev/null)" = true ]; then
+  if docker run --rm --network none --entrypoint test "orderflow-api:$ID" -f apps/book-recorder/src/main.ts </dev/null; then
+    say "Book-Recorder läuft – auf $ID umstellen"
+    $C --profile book up -d book-recorder </dev/null
+    bst=missing
+    for _ in $(seq 1 18); do # ≤ 3 min: Verbindung + REST-Schnappschüsse
+      bst=$(docker inspect -f '{{.State.Health.Status}}' orderflow-book-recorder 2>/dev/null || echo missing)
+      [ "$bst" = healthy ] && break
+      sleep 10
+    done
+    [ "$bst" = healthy ] || { say "!!! Book-Recorder nach dem Umstellen auf $ID nicht healthy (Status $bst) – deploy/book.sh health; API/Web/Recorder sind umgestellt"; exit 1; }
+    say "Book-Recorder healthy auf $ID"
+  else
+    say "!!! Release $ID enthält keinen Book-Recorder – er wird ANGEHALTEN"
+    $C --profile book stop book-recorder </dev/null
+    date -u +%FT%TZ > "$R/book.stopped"
   fi
 fi
 say "current → $(readlink "$R/current")"

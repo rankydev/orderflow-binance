@@ -133,8 +133,22 @@ if docker inspect orderflow-recorder >/dev/null 2>&1; then
   fi
   [ -z "$(docker inspect -f '{{range $p, $b := .NetworkSettings.Ports}}{{if $b}}{{$p}} {{end}}{{end}}' orderflow-recorder)" ] || { echo "  Recorder veröffentlicht einen Port"; exit 1; }
 fi
-# Recorder-Health/Ereignisse (7701) nur im Compose-Netz – auf dem Host lauscht niemand darauf
+# Orderbuch-Recorder (optional): nur wenn angelegt – dann healthy oder gültig bewusst angehalten,
+# kein veröffentlichter Port
+if docker inspect orderflow-book-recorder >/dev/null 2>&1; then
+  st=$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' orderflow-book-recorder)
+  echo "  orderflow-book-recorder: $st"
+  if [ "$st" != "running healthy" ]; then
+    sm=$(stop_marker orderflow-book-recorder /opt/orderflow-binance/book.stopped)
+    [ "${sm%% *}" = valid ] || { echo "  Book-Recorder weder healthy noch gültig bewusst angehalten ($sm)"; exit 1; }
+    echo "  Book-Recorder bewusst angehalten (Marke gültig, ${sm#valid } h)"
+  fi
+  [ -z "$(docker inspect -f '{{range $p, $b := .NetworkSettings.Ports}}{{if $b}}{{$p}} {{end}}{{end}}' orderflow-book-recorder)" ] || { echo "  Book-Recorder veröffentlicht einen Port"; exit 1; }
+fi
+# Recorder-Health/Ereignisse (7701) nur im Compose-Netz, Book-Health (7702) nur im Container – auf
+# dem Host lauscht niemand darauf
 [ -z "$(ss -ltnH 'sport = :7701')" ] || { echo "  Port 7701 lauscht auf dem Host"; exit 1; }
+[ -z "$(ss -ltnH 'sport = :7702')" ] || { echo "  Port 7702 lauscht auf dem Host"; exit 1; }
 # (Produktionsmarker: oben vor diesem Block geprüft, Exit 4/5)
 systemctl is-active orderflow-monitor.timer >/dev/null && journalctl -u orderflow-monitor.service -n 1 --no-pager -o cat || echo "  Monitor-Timer noch nicht aktiv"
 EOF

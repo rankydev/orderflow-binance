@@ -35,7 +35,7 @@ install -d -m 755 -o root -g root "$R" "$R/bin" "$R/sql" "$R/releases" /var/www/
 install -d -m 700 -o root -g root "$E" "$V" "$V/transfer"
 install -m 644 "$STAGE/compose.prod.yml" "$R/compose.prod.yml"
 install -m 644 "$STAGE"/sql/*.sql "$R/sql/"
-install -m 755 "$STAGE/bin/restore-db.sh" "$STAGE/bin/orderflow-monitor" "$STAGE/bin/hot-chunks.sh" "$STAGE/bin/recorder-ctl.sh" "$R/bin/"
+install -m 755 "$STAGE/bin/restore-db.sh" "$STAGE/bin/orderflow-monitor" "$STAGE/bin/hot-chunks.sh" "$STAGE/bin/recorder-ctl.sh" "$STAGE/bin/book-ctl.sh" "$R/bin/"
 [ -f "$R/.env" ] || printf 'OF_RELEASE=none\n' > "$R/.env"
 chmod 644 "$R/.env"
 
@@ -56,7 +56,13 @@ if [ ! -f "$E/recorder.env" ]; then
   printf 'OF_RECORDER_DB_PASSWORD=%s\n' "$(gen)" > "$E/recorder.env"
   echo "recorder.env erzeugt"
 fi
-chmod 600 "$E/db.env" "$E/api.env" "$E/recorder.env"
+if [ ! -f "$E/book.env" ]; then
+  # Passwort der Rolle of_book (Migration 0018, Orderbuch-Recorder); gesetzt von release.sh nach
+  # den Migrationen, gelesen vom Container book-recorder
+  printf 'OF_BOOK_DB_PASSWORD=%s\n' "$(gen)" > "$E/book.env"
+  echo "book.env erzeugt"
+fi
+chmod 600 "$E/db.env" "$E/api.env" "$E/recorder.env" "$E/book.env"
 
 # systemd-Units (nur eigene Dateien)
 install -m 644 "$STAGE/systemd/orderflow-monitor.service" "$STAGE/systemd/orderflow-monitor.timer" /etc/systemd/system/

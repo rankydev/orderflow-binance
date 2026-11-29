@@ -1,6 +1,6 @@
 -- Auf der QUELLE (Mac) ausgeführt von deploy/transfer-db.sh (nur lesend). Erzeugt roles-source.sql:
 -- Anlage bzw. Angleichung der Anwendungsrollen, die es auf der Quelle gibt (of_api ab 0009,
--- of_recorder ab 0013), mit deren Attributen und Rolleneinstellungen. pg_dump sichert keine Rollen,
+-- of_recorder ab 0013, of_book ab 0018), mit deren Attributen und Rolleneinstellungen. pg_dump sichert keine Rollen,
 -- nur die GRANTs an sie; ohne diese Datei bräche pg_restore an „role … does not exist" ab.
 -- Dazu die Datenbankrechte dieser Rollen und von PUBLIC auf `orderflow` (datacl, z. B. CONNECT aus
 -- 0009/0013) – pg_dump ohne --create sichert sie nicht. Rollen gelten clusterweit: eine Rolle kann
@@ -19,7 +19,7 @@ BEGIN
   -- in of_admin oder in einer Superuser-Rolle → Abbruch
   IF EXISTS (
     SELECT FROM pg_roles r
-     WHERE r.rolname IN ('of_api', 'of_recorder')
+     WHERE r.rolname IN ('of_api', 'of_recorder', 'of_book')
        AND (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls
             OR EXISTS (SELECT FROM pg_roles g
                         WHERE g.oid <> r.oid
@@ -31,7 +31,7 @@ BEGIN
   -- SET name = 'wert' nicht verlustfrei übertragen → ablehnen statt verfälschen
   IF EXISTS (
     SELECT FROM pg_roles r, unnest(r.rolconfig) c
-     WHERE r.rolname IN ('of_api', 'of_recorder')
+     WHERE r.rolname IN ('of_api', 'of_recorder', 'of_book')
        AND lower(split_part(c, '=', 1)) IN ('search_path', 'temp_tablespaces',
                                              'session_preload_libraries', 'local_preload_libraries')) THEN
     RAISE EXCEPTION 'Listen-Einstellung an einer Anwendungsrolle – nicht automatisch übertragbar, Transfer abgebrochen';
@@ -42,31 +42,31 @@ SELECT s FROM (
   SELECT r.rolname AS n, 0 AS o,
          format('DO $do$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = %L) THEN '
                 'CREATE ROLE %I; END IF; END $do$;', r.rolname, r.rolname) AS s
-    FROM pg_roles r WHERE r.rolname IN ('of_api', 'of_recorder')
+    FROM pg_roles r WHERE r.rolname IN ('of_api', 'of_recorder', 'of_book')
   UNION ALL
   SELECT r.rolname, 1,
          format('ALTER ROLE %I %s NOSUPERUSER NOCREATEDB NOCREATEROLE %s NOREPLICATION NOBYPASSRLS '
                 'CONNECTION LIMIT %s;', r.rolname,
                 CASE WHEN r.rolcanlogin THEN 'LOGIN' ELSE 'NOLOGIN' END,
                 CASE WHEN r.rolinherit THEN 'INHERIT' ELSE 'NOINHERIT' END, r.rolconnlimit)
-    FROM pg_roles r WHERE r.rolname IN ('of_api', 'of_recorder')
+    FROM pg_roles r WHERE r.rolname IN ('of_api', 'of_recorder', 'of_book')
   UNION ALL
   SELECT r.rolname, 2, format('ALTER ROLE %I RESET ALL;', r.rolname)
-    FROM pg_roles r WHERE r.rolname IN ('of_api', 'of_recorder')
+    FROM pg_roles r WHERE r.rolname IN ('of_api', 'of_recorder', 'of_book')
   UNION ALL
   SELECT r.rolname, 3, format('ALTER ROLE %I SET %s = %L;', r.rolname,
                               -- Name je Teil gequotet (eigene Parameter wie timescaledb.x)
                               array_to_string(ARRAY(SELECT quote_ident(x)
                                                       FROM unnest(string_to_array(split_part(c, '=', 1), '.')) x), '.'),
                               substr(c, strpos(c, '=') + 1))
-    FROM pg_roles r, unnest(r.rolconfig) c WHERE r.rolname IN ('of_api', 'of_recorder')
+    FROM pg_roles r, unnest(r.rolconfig) c WHERE r.rolname IN ('of_api', 'of_recorder', 'of_book')
   UNION ALL
   SELECT r.rolname, 4, format('GRANT %s ON DATABASE %I TO %I;',
                               string_agg(a.privilege_type, ', ' ORDER BY a.privilege_type),
                               current_database(), r.rolname)
     FROM pg_database d, aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a
     JOIN pg_roles r ON r.oid = a.grantee
-   WHERE d.datname = current_database() AND r.rolname IN ('of_api', 'of_recorder')
+   WHERE d.datname = current_database() AND r.rolname IN ('of_api', 'of_recorder', 'of_book')
    GROUP BY r.rolname
   UNION ALL
   -- PUBLIC wie auf der Quelle (Standard: CONNECT + TEMPORARY; nach harden-db.sql: nichts), damit

@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Laufzeit-Image für alle Node-Prozesse auf dem VPS: API (Standard-Kommando), Recorder
-# (apps/recorder, eigener Compose-Dienst), Importer und die Betriebswerkzeuge (Migrationen,
+# (apps/recorder, eigener Compose-Dienst), Orderbuch-Recorder (apps/book-recorder, eigener Dienst), Importer und die Betriebswerkzeuge (Migrationen,
 # Rollenpasswörter, repair-open-chunks) – ein Release liefert alles mit einer Commit-ID.
 #
 # Gebaut auf dem Mac für linux/amd64 (deploy/build-release.sh), per `docker save` übertragen;
@@ -20,10 +20,12 @@ COPY packages/db/package.json packages/db/
 COPY apps/api/package.json apps/api/
 COPY apps/importer/package.json apps/importer/
 COPY apps/recorder/package.json apps/recorder/
+COPY apps/book-recorder/package.json apps/book-recorder/
 COPY apps/web/package.json apps/web/
 # Nur Produktionsabhängigkeiten der Node-Dienste (API; Importer/Recorder teilen dieselben Pakete).
 RUN npm ci --omit=dev --ignore-scripts \
       --workspace=@orderflow/api --workspace=@orderflow/importer --workspace=@orderflow/recorder \
+      --workspace=@orderflow/book-recorder \
       --include-workspace-root=false \
  && npm cache clean --force
 
@@ -46,6 +48,8 @@ COPY apps/importer/package.json apps/importer/
 COPY apps/importer/src apps/importer/src
 COPY apps/recorder/package.json apps/recorder/
 COPY apps/recorder/src apps/recorder/src
+COPY apps/book-recorder/package.json apps/book-recorder/
+COPY apps/book-recorder/src apps/book-recorder/src
 # Eigene, auf dem Host nicht vergebene UID (nicht 1000 = „ubuntu" auf dem VPS); Dateien gehören root
 # und sind nur lesbar, der Container läuft zusätzlich mit read_only-Dateisystem (Compose).
 USER 10001:10001

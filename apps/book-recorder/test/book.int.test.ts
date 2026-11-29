@@ -208,6 +208,33 @@ describe('Schreiben, Idempotenz, Kompression', () => {
     }
   });
 
+  it('DB-Fehler: Einträge bleiben in der Warteschlange und werden nachgeschrieben; Lock nach Neuverbindung', async () => {
+    const logs: string[] = [];
+    const w = writer({ log: (m) => logs.push(m) });
+    await w.open();
+    try {
+      await sql`REVOKE INSERT ON book_gap FROM of_book`;
+      w.gapOpen(1, 'liq', 1_700_000_200_000, 'retry-probe');
+      await w.flush();
+      expect(w.errors).toBe(1);
+      expect(w.queued).toBe(1);
+      await sql`GRANT INSERT ON book_gap TO of_book`;
+      await w.flush();
+      expect(w.queued).toBe(0);
+      // Verbindung serverseitig getrennt: nächster Schreibvorgang verbindet neu und holt den Lock
+      await sql`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'orderflow-book-recorder' AND datname = current_database()`;
+      w.gapClose(1, 'liq', 1_700_000_200_000, 1_700_000_201_000);
+      for (let i = 0; i < 3 && w.queued; i++) await w.flush();
+      expect(w.queued).toBe(0);
+      expect(logs).toContain('Book-Lock nach Verbindungsneuaufbau neu erworben');
+      const [g] = await sql`SELECT to_ts FROM book_gap WHERE reason = 'retry-probe'`;
+      expect(g!.to_ts).toEqual(new Date(1_700_000_201_000));
+    } finally {
+      await sql`GRANT INSERT ON book_gap TO of_book`;
+      await w.close();
+    }
+  });
+
   it('Datenfehler blockiert die Warteschlange nicht: Eintrag verworfen, als Lücke gemeldet', async () => {
     const dropped: string[] = [];
     const w = writer({ onMinuteDropped: (s, f, t) => dropped.push(`${s}:${f}:${t}`) });

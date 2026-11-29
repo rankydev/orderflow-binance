@@ -14,6 +14,11 @@ BEGIN
   IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'of_recorder') THEN
     EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM of_recorder', current_database());
   END IF;
+  -- of_book (ab Migration 0018, Orderbuch-Recorder): wie of_recorder – CONNECT nur aus der
+  -- Migration, nie TEMPORARY
+  IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'of_book') THEN
+    EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM of_book', current_database());
+  END IF;
 END
 $$;
 -- Wartungsdatenbanken: keine Verbindung für Anwendungsrollen (CREATE DATABASE als Superuser geht weiter)
@@ -22,13 +27,13 @@ REVOKE CONNECT, TEMPORARY ON DATABASE template1 FROM PUBLIC;
 -- Produktionsmarker vorhanden (harte Zielprüfung; transfer-db.sh und release.sh verlangen true)
 SELECT 'prodmarker|' || coalesce(shobj_description(oid, 'pg_database') LIKE '%orderflow:production%', false)
   FROM pg_database WHERE datname = current_database();
--- Kontrolle: of_api/of_recorder nur mit orderflow verbindbar, nirgends TEMP oder CREATE
+-- Kontrolle: of_api/of_recorder/of_book nur mit orderflow verbindbar, nirgends TEMP oder CREATE
 SELECT 'dbpriv|' || d.datname || '|' || r.rolname || '_connect='
        || has_database_privilege(r.oid, d.datname, 'CONNECT')
        || '|' || r.rolname || '_temp=' || has_database_privilege(r.oid, d.datname, 'TEMPORARY')
        || '|' || r.rolname || '_create=' || has_database_privilege(r.oid, d.datname, 'CREATE')
   FROM pg_database d CROSS JOIN pg_roles r
- WHERE d.datallowconn AND r.rolname IN ('of_api', 'of_recorder')
+ WHERE d.datallowconn AND r.rolname IN ('of_api', 'of_recorder', 'of_book')
  ORDER BY d.datname, r.rolname;
 -- Kontrolle: PUBLIC ohne c/T, of_api nur c
 SELECT 'datacl|' || array_to_string(ARRAY(SELECT unnest(datacl)::text ORDER BY 1), ',')
