@@ -61,6 +61,13 @@
   let { ps, app, act, width, tzNow, split = null }: Props = $props();
   /** trägt dieses Panel die app-weiten Elemente (Split, Zeitzone, „⋯")? Ohne Split-Hülle: ja */
   const global = $derived(split?.global ?? true);
+  /** sehr schmal (Telefon): Umschalter nur „A | B" (voller Name im Tooltip) */
+  const tiny = $derived(width < 600);
+  const splitTitle = $derived(
+    split?.on
+      ? 'Split beenden (das aktive Panel bleibt; das andere wird für dieses Tab gemerkt)'
+      : 'Split View: zweites Panel daneben – startet als Kopie dieses Panels (bzw. wie zuletzt in diesem Tab)',
+  );
   /** offene Menüs dieses Panels (Etappe 6: je Panel, ein Menü im anderen sperrt hier nichts) */
   const popovers = popoverScope();
 
@@ -452,7 +459,7 @@
         />
       </Popover>
     {/if}
-    {#if split?.on}
+    {#if split?.on && !split.narrow}
       <button
         class="icon panel-close"
         data-testid="panel-close"
@@ -471,8 +478,8 @@
         <Segmented
           options={split.labels.map((l, i) => ({
             value: String(i),
-            label: l,
-            title: `Panel ${i === 0 ? 'A' : 'B'} zeigen (beide bleiben geladen)`,
+            label: tiny ? (i === 0 ? 'A' : 'B') : l,
+            title: `Panel ${i === 0 ? 'A' : 'B'} (${l}) zeigen – beide bleiben geladen`,
             testid: `split-show-${i}`,
           }))}
           value={String(split.shown)}
@@ -481,61 +488,39 @@
           onchange={(v) => split.show(Number(v))}
         />
       {/if}
-      <SplitButton
-        label="Split"
-        on={split.on}
-        testid="split-toggle"
-        title={split.on
-          ? 'Split beenden (das aktive Panel bleibt; das andere wird für dieses Tab gemerkt)'
-          : 'Split View: zweites Panel daneben – startet als Kopie dieses Panels (bzw. wie zuletzt in diesem Tab)'}
-        settingsTitle="Split: Kopplung, Seiten tauschen, Teiler"
-        ontoggle={() => split.toggle()}
-        align="end"
-      >
-        <span class="sec">Split View</span>
-        <Toggle
-          on={split.xhair}
-          label="Fadenkreuz koppeln"
-          title="Zeit unter dem Zeiger im anderen Panel zeigen (gleiches Symbol: auch der Preis; TPO: Tagesspalte) – je Gerät gemerkt"
-          testid="split-xhair"
-          onclick={() => split.setXhair(!split.xhair)}
-        />
-        <Toggle
-          on={split.range && !split.rangeReason}
-          label="Zeitbereich synchronisieren"
-          title={split.rangeReason
-            ? `Zeitbereich synchronisieren: ${split.rangeReason}`
-            : 'Verschieben/Zoomen einer Seite verschiebt die andere mit (gleicher Zeitrahmen, beide Chart) – je Gerät gemerkt'}
-          testid="split-range"
-          disabled={!split.on || !!split.rangeReason}
-          onclick={() => split.setRange(!split.range)}
-        />
-        {#if split.on && split.rangeReason}
-          <span class="hint-small" data-testid="split-range-reason">
-            Zeitbereich: {split.rangeReason}
-          </span>
-        {/if}
-        <button
-          data-testid="split-swap"
-          disabled={!split.on}
-          title="Linkes und rechtes Panel tauschen"
-          onclick={() => split.swap()}
+      {#if tiny}
+        <!-- Telefon: Split nur als Menü „⧉" (spart Platz für Symbol, Zeitrahmen und Ansicht) -->
+        <Popover
+          label="Split View"
+          title="Split View: an/aus, Kopplung, Seiten tauschen"
+          testid="split-menu"
+          triggerClass="icon"
+          pressed={split.on}
+          align="end"
         >
-          ⇄ Seiten tauschen
-        </button>
-        <button
-          data-testid="split-reset"
-          disabled={!split.on || split.narrow || split.sp === 0.5}
-          title="Teiler in die Mitte (auch Doppelklick auf den Teiler)"
-          onclick={() => split.resetSp()}
+          {#snippet trigger()}⧉{/snippet}
+          <Toggle
+            on={split.on}
+            label="Split View"
+            title={splitTitle}
+            testid="split-toggle"
+            onclick={() => split.toggle()}
+          />
+          {@render splitMenu(split)}
+        </Popover>
+      {:else}
+        <SplitButton
+          label="Split"
+          on={split.on}
+          testid="split-toggle"
+          title={splitTitle}
+          settingsTitle="Split: Kopplung, Seiten tauschen, Teiler"
+          ontoggle={() => split.toggle()}
+          align="end"
         >
-          Teiler 50 %
-        </button>
-        <span class="hint-small">
-          Klick oder Tab in ein Panel macht es aktiv; Tastenkürzel wirken nur dort. Zeichnungen
-          gelten je Symbol in beiden Panels.
-        </span>
-      </SplitButton>
+          {@render splitMenu(split)}
+        </SplitButton>
+      {/if}
     </div>
   {/if}
   {#if global}
@@ -780,6 +765,52 @@
     </Popover>
   {/if}
 </div>
+
+{#snippet splitMenu(split: SplitUi)}
+  <span class="sec">Split View</span>
+  <Toggle
+    on={split.xhair}
+    label="Fadenkreuz koppeln"
+    title="Zeit unter dem Zeiger im anderen Panel zeigen (gleiches Symbol: auch der Preis; TPO: Tagesspalte) – je Gerät gemerkt"
+    testid="split-xhair"
+    onclick={() => split.setXhair(!split.xhair)}
+  />
+  <Toggle
+    on={split.range && !split.rangeReason}
+    label="Zeitbereich synchronisieren"
+    title={split.rangeReason
+      ? `Zeitbereich synchronisieren: ${split.rangeReason}`
+      : 'Verschieben/Zoomen einer Seite verschiebt die andere mit (gleicher Zeitrahmen, beide Chart) – je Gerät gemerkt'}
+    testid="split-range"
+    disabled={!split.on || !!split.rangeReason}
+    onclick={() => split.setRange(!split.range)}
+  />
+  {#if split.on && split.rangeReason}
+    <span class="hint-small" data-testid="split-range-reason">
+      Zeitbereich: {split.rangeReason}
+    </span>
+  {/if}
+  <button
+    data-testid="split-swap"
+    disabled={!split.on}
+    title="Linkes und rechtes Panel tauschen"
+    onclick={() => split.swap()}
+  >
+    ⇄ Seiten tauschen
+  </button>
+  <button
+    data-testid="split-reset"
+    disabled={!split.on || split.narrow || split.sp === 0.5}
+    title="Teiler in die Mitte (auch Doppelklick auf den Teiler)"
+    onclick={() => split.resetSp()}
+  >
+    Teiler 50 %
+  </button>
+  <span class="hint-small">
+    Klick oder Tab in ein Panel macht es aktiv; Tastenkürzel wirken nur dort. Zeichnungen gelten je
+    Symbol in beiden Panels.
+  </span>
+{/snippet}
 
 {#snippet styleSeg()}
   <!-- Eine Auswahl (P1-4): genau eine Darstellung aktiv; Kerzen = Footprint aus, Typ bleibt gemerkt -->
