@@ -24,7 +24,7 @@ import type {
 } from 'lightweight-charts';
 import { DOWN_COLOR, UP_COLOR } from '../footprint-series.ts';
 import { exactDecimal } from '../format.ts';
-import { RequestQueue, type FetchFn, type Want } from '../request-queue.ts';
+import { plainFetch, RequestQueue, type FetchFn, type Want } from '../request-queue.ts';
 import { chunkSpanSec } from '../tiles.ts';
 import { displayZone, fmtShown, zoneLabel } from '../time-format.ts';
 import type { BarItem, SymbolInfo } from '../types.ts';
@@ -311,7 +311,7 @@ export class BigTradesLayer implements IPanePrimitive<Time> {
     this.queue = new RequestQueue(
       (key, buf) => this.onLoaded(key, buf),
       (key, status, err, body) => this.onRejected(key, status, err, body),
-      fetchFn ?? ((u, i) => fetch(u, i)),
+      fetchFn ?? plainFetch,
       BIGTRADES_MAX_PARALLEL,
     );
     this.queue.label = () => 'Big Trades';

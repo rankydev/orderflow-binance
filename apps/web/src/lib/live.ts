@@ -375,6 +375,11 @@ export class LiveClient {
     return this.sym;
   }
 
+  /** EventSource offen (verbindet oder verbunden) – belegt eine Verbindung des Browsers zum Host. */
+  get open(): boolean {
+    return this.es !== null;
+  }
+
   setSymbol(sym: string): void {
     if (sym === this.sym || this.closed) return;
     this.sym = sym;

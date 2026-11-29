@@ -23,7 +23,7 @@ import type {
 } from 'lightweight-charts';
 import { exactDecimal, fmtQty, priceStepLabel } from '../format.ts';
 import { edgeLogical } from '../time-axis.ts';
-import { RequestQueue, type FetchFn, type Want } from '../request-queue.ts';
+import { plainFetch, RequestQueue, type FetchFn, type Want } from '../request-queue.ts';
 import type { BarItem, SymbolInfo } from '../types.ts';
 import {
   batchOfDay,
@@ -296,7 +296,7 @@ export class ProfileLayer implements IPanePrimitive<Time> {
     this.queue = new RequestQueue(
       (key, buf) => this.onLoaded(key, buf),
       (key, status, _err, body) => this.onRejected(key, status, body),
-      fetchFn ?? ((u, i) => fetch(u, i)),
+      fetchFn ?? plainFetch,
       PROFILE_MAX_PARALLEL,
     );
     this.queue.label = (k) => (k.startsWith('pd|') ? 'Tagesprofile' : 'Bereichsprofil');

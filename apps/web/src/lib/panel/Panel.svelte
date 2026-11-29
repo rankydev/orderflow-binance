@@ -34,6 +34,7 @@
   import type { PanelState, Tool } from '../panel-state.svelte.ts';
   import type { AppState } from '../app-state.svelte.ts';
   import type { PanelActions } from './actions.ts';
+  import type { PanelServices } from '../services.ts';
   import PanelToolbar from './PanelToolbar.svelte';
   import { CHART_CONTROL, chartClickBlocked } from '../ui/popover-registry.svelte.ts';
   import Legend from './Legend.svelte';
@@ -74,8 +75,18 @@
     onurl: () => void;
     /** Zeichnungen (eine Instanz für alle Panels; null = ohne Zeichnungen) */
     drawings?: DrawingStore | null;
+    /** geteilte Dienste (Etappe 6: Live je Symbol, Abfrage-Begrenzer, /symbols); null = eigene */
+    svc?: PanelServices | null;
   }
-  let { ps, app, active = true, exposeDebug = true, onurl, drawings = null }: Props = $props();
+  let {
+    ps,
+    app,
+    active = true,
+    exposeDebug = true,
+    onurl,
+    drawings = null,
+    svc = null,
+  }: Props = $props();
 
   const NO_DATA_MS = 15_000;
   let root: HTMLDivElement;
@@ -129,7 +140,7 @@
   );
 
   onMount(() => {
-    const c = new ChartController(el);
+    const c = new ChartController(el, undefined, svc ?? undefined);
     ctl = c;
     if (debugGlobals()) (window as unknown as { __of: ChartController }).__of = c;
     c.setType(ps.fpo.type);
@@ -848,6 +859,7 @@
       const c = ctl;
       tpoView = new TpoView(el, {
         api: new ApiClient(),
+        fetchFn: c.queueFetch((p) => p === 0),
         sym: () => c.symbols.find((s) => s.name === ps.sym) ?? null,
         offsetH: () => ps.prof.offsetH,
       });

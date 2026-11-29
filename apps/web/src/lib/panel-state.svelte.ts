@@ -21,9 +21,14 @@ import { parsePanelUrl, panelQuery, type PanelUrl, type PanelViewKind } from './
 import { isDrawTool, toolInTpo, type Tool } from './tools.ts';
 
 export type { Tool } from './tools.ts';
+
+let panelSeq = 0;
+
 export class PanelState {
-  /** URL-Präfix ('' = erstes Panel mit den bisherigen Parameternamen) */
-  readonly prefix: string;
+  /** Feste Kennung (Etappe 6: bleibt beim Tauschen der Seiten; Vorrang im Abfrage-Begrenzer) */
+  readonly id = `p${++panelSeq}`;
+  /** URL-Präfix ('' = erstes Panel mit den bisherigen Parameternamen; Etappe 6: 'b.' = zweites) */
+  prefix: string;
   /** Zustand beim Laden (URL), z. B. für at= und die Big-Trades-Schwelle der URL */
   readonly init: PanelUrl;
 
@@ -231,8 +236,8 @@ export class PanelState {
 
   // ---------------------------------------------------------------- URL
 
-  /** Query-Teil dieses Panels (mit führendem &, mit Präfix). */
-  query(): string {
+  /** Query-Teil dieses Panels (mit führendem &, mit Präfix; Standard: das eigene). */
+  query(prefix = this.prefix): string {
     return panelQuery(
       {
         sym: this.sym,
@@ -246,7 +251,7 @@ export class PanelState {
         view: this.view,
         tpo: this.tpo,
       },
-      this.prefix,
+      prefix,
     );
   }
 }

@@ -11,6 +11,8 @@
   import Panel from './lib/panel/Panel.svelte';
   import { DrawingStore } from './lib/drawings/store.svelte.ts';
   import { openBackend } from './lib/drawings/storage.ts';
+  import { AppServices } from './lib/services.ts';
+  import { STATS_HEIGHT_KEY } from './lib/ui-state.ts';
 
   const params = new URLSearchParams(location.search);
   const app = new AppState(parseAppUrl(params), import.meta.env.DEV);
@@ -20,6 +22,10 @@
   const drawings = DrawingStore.forBrowser(openBackend());
   // aktives Panel: Tastatur, Fenstertitel (mit einem Panel immer das erste)
   const activeIndex = 0;
+  // geteilte Dienste: eine SSE-Verbindung je Symbol, globaler Abfrage-Begrenzer, /symbols einmal
+  const services = new AppServices();
+  services.setActive(panels[activeIndex]!.id);
+  const svcOf = (i: number) => services.forPanel(panels[i]!.id, STATS_HEIGHT_KEY);
 
   function syncUrl(): void {
     history.replaceState(
@@ -37,7 +43,15 @@
 
 <main>
   {#each panels as ps, i (ps.prefix)}
-    <Panel {ps} {app} {drawings} active={i === activeIndex} exposeDebug={i === 0} onurl={syncUrl} />
+    <Panel
+      {ps}
+      {app}
+      {drawings}
+      svc={svcOf(i)}
+      active={i === activeIndex}
+      exposeDebug={i === 0}
+      onurl={syncUrl}
+    />
   {/each}
 </main>
 

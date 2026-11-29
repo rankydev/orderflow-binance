@@ -77,8 +77,14 @@ export class IncompatibleServerError extends Error {
 
 export class ApiClient {
   readonly base: string;
-  constructor(base: string = import.meta.env.VITE_API_BASE ?? '') {
+  /** Abfrage für /symbols (Etappe 6: über den globalen Begrenzer) */
+  private readonly fetchFn: (url: string, init: RequestInit) => Promise<Response>;
+  constructor(
+    base: string = import.meta.env.VITE_API_BASE ?? '',
+    fetchFn?: (url: string, init: RequestInit) => Promise<Response>,
+  ) {
     this.base = base;
+    this.fetchFn = fetchFn ?? ((u, i) => fetch(u, i));
   }
 
   symbolsUrl(): string {
@@ -96,7 +102,7 @@ export class ApiClient {
   }
 
   async symbols(signal?: AbortSignal): Promise<SymbolsResponse> {
-    const res = await fetch(this.symbolsUrl(), signal ? { signal } : {});
+    const res = await this.fetchFn(this.symbolsUrl(), signal ? { signal } : {});
     if (!res.ok) {
       // Nur der Status ist für die Anzeige; den (gekürzten) Text nur in die Konsole – hinter nginx wäre
       // es eine HTML-Fehlerseite mit Serverdetails

@@ -24,13 +24,7 @@ import {
   type Time,
   type WhitespaceData,
 } from 'lightweight-charts';
-import {
-  ApiClient,
-  IncompatibleServerError,
-  SERVER_MISMATCH,
-  SymbolsHttpError,
-  timeoutSignal,
-} from './api.ts';
+import { ApiClient, IncompatibleServerError, SERVER_MISMATCH, timeoutSignal } from './api.ts';
 import { exactDecimal, fmtQty, priceStepLabel } from './format.ts';
 import { displayZone, fmtShown, tickMarkLabel, zoneLabel } from './time-format.ts';
 import { GestureTracker } from './gesture.ts';
@@ -96,7 +90,9 @@ import {
   type StatsItem,
 } from './stats-grid.ts';
 import { loadStatsHeight, storeStatsHeight } from './ui-state.ts';
-import { isTransient, RequestQueue, type Want } from './request-queue.ts';
+import { RequestQueue, type FetchFn, type Want } from './request-queue.ts';
+import { panelFetch, queueFetch, standaloneServices, type PanelServices } from './services.ts';
+import type { LiveSub } from './live-hub.ts';
 import { BAR_CHUNK_BARS, chunkIndexAt, chunkSpanSec, wantedTiles, windowChunks } from './tiles.ts';
 import type { BarItem, ColorMode, ColorScope, FootprintType, Lod, SymbolInfo } from './types.ts';
 import {
@@ -111,7 +107,6 @@ import {
   composeLive,
   LIVE_LABELS,
   LIVE_RELOAD_JITTER_MS,
-  LiveClient,
   mergeLive,
   type LiveUiState,
 } from './live.ts';
@@ -157,6 +152,10 @@ export interface LiveInfo {
 
 /** Live-Bucket nicht sichtbar: höchstens so oft (ms) einarbeiten. */
 export const LIVE_OFFSCREEN_APPLY_MS = 1_000;
+/** Etappe 6: Panel nicht aktiv (Split) – höchstens so oft (ms) einarbeiten und neu zeichnen. */
+export const LIVE_INACTIVE_APPLY_MS = 500;
+/** Etappe 6: Panel unsichtbar (schmales Fenster, Umschalter) – höchstens so oft (ms). */
+export const LIVE_HIDDEN_APPLY_MS = 5_000;
 /** Fenster zum Live-Rand wachsen lassen: höchstens so oft (ms). */
 export const LIVE_BEYOND_ENSURE_MS = 5_000;
 
@@ -326,8 +325,29 @@ export class ChartController {
     maxPrepareMs: 0,
   };
 
-  /** Live-Strom (SSE /api/v1/live) des aktuellen Symbols */
-  private readonly live: LiveClient;
+  /** Live-Strom (SSE /api/v1/live) des aktuellen Symbols – geteilt je Symbol (live-hub.ts) */
+  private readonly live: LiveSub;
+  /** Geteilte Dienste (Live, Begrenzer, /symbols) bzw. eigene des alleinstehenden Controllers */
+  private readonly svc: PanelServices;
+  /**
+   * Live seltener einarbeiten (ms, 0 = jedes Frame): Etappe 6, nicht aktives bzw. unsichtbares Panel
+   * (vom Panel gesetzt, LIVE_INACTIVE_APPLY_MS / LIVE_HIDDEN_APPLY_MS).
+   */
+  private liveThrottleMs = 0;
+  private lastThrottledApply = 0;
+
+  /** Live-Einarbeitung drosseln (Etappe 6); kürzer/aus wirkt sofort. */
+  setLiveThrottle(ms: number): void {
+    if (ms === this.liveThrottleMs) return;
+    const sooner = ms < this.liveThrottleMs;
+    this.liveThrottleMs = ms;
+    if (sooner && !this.destroyed) {
+      if (this.liveRetry) clearTimeout(this.liveRetry);
+      this.liveRetry = null;
+      this.lastThrottledApply = 0;
+      this.scheduleLiveApply();
+    }
+  }
   private liveReq = 0;
   /** Ende der neuesten Live-Minute (ms): Fenster darf bis hierher wachsen (dataTo kommt aus /symbols) */
   private liveEdgeMs = 0;
@@ -359,9 +379,10 @@ export class ChartController {
     lastMismatch: '',
   };
 
-  constructor(container: HTMLElement, api = new ApiClient()) {
+  constructor(container: HTMLElement, api = new ApiClient(), svc?: PanelServices) {
     this.api = api;
-    this.live = new LiveClient({ base: api.base, onChange: (k, m) => this.onLive(k, m) });
+    this.svc = svc ?? standaloneServices(api);
+    this.live = this.svc.live.subscribe((k, m) => this.onLive(k, m));
     this.chart = createChart(container, {
       autoSize: true,
       layout: {
@@ -408,57 +429,66 @@ export class ChartController {
     this.rc.palette = palette(this.rc.colorMode);
     this.rc.onFirstFootprint = () => performance.mark('of:first-footprint');
 
+    // Vorrang im globalen Begrenzer: Bars des mittleren Abschnitts ± 1 und sichtbare Kacheln
     this.barQueue = new RequestQueue(
       (key, buf) => this.onBarChunk(key, buf),
       (key) => this.onBarRejected(key),
+      this.queueFetch((p) => p <= 1),
     );
     this.barQueue.label = (k) => `Bars ${tileLabel(k)}`;
     this.fpQueue = new RequestQueue(
       (key, buf) => this.onFpTile(key, buf),
       (key, status, err, body) => this.onFpRejected(key, status, err, body),
+      this.queueFetch((p) => p < 1000),
     );
     this.fpQueue.label = (k) => `Kachel ${tileLabel(k)}`;
 
-    this.profile = new ProfileLayer({
-      chart: this.chart,
-      apiBase: api.base,
-      sym: () => this.sym ?? null,
-      tfSec: () => this.tfSec,
-      items: () => this.items,
-      visibleTimeRange: () => this.visibleTimeRange(),
-      priceToY: (price) =>
-        (this.mode === 'footprint' ? this.fp : this.candle).priceToCoordinate(price),
-      barsCoverFinal: (fromMs, toMs) => this.barsCoverFinal(fromMs, toMs),
-      // H-1: Modus vom Gestenende, nicht die Detailstufe je Frame (sonst springt die Profilbreite)
-      footprintActive: () => this.mode === 'footprint',
-      gestureActive: () => this.gestureActive,
-      limits: () => this.profileLimits,
-      // W-4: Kacheln und Bars zuerst (die API hat 4 Datenbank-Slots)
-      busy: () => {
-        const f = this.fpQueue.stats;
-        const b = this.barQueue.stats;
-        return f.inFlight + f.queued + b.inFlight + b.queued > 0;
+    this.profile = new ProfileLayer(
+      {
+        chart: this.chart,
+        apiBase: api.base,
+        sym: () => this.sym ?? null,
+        tfSec: () => this.tfSec,
+        items: () => this.items,
+        visibleTimeRange: () => this.visibleTimeRange(),
+        priceToY: (price) =>
+          (this.mode === 'footprint' ? this.fp : this.candle).priceToCoordinate(price),
+        barsCoverFinal: (fromMs, toMs) => this.barsCoverFinal(fromMs, toMs),
+        // H-1: Modus vom Gestenende, nicht die Detailstufe je Frame (sonst springt die Profilbreite)
+        footprintActive: () => this.mode === 'footprint',
+        gestureActive: () => this.gestureActive,
+        limits: () => this.profileLimits,
+        // W-4: Kacheln und Bars zuerst (die API hat 4 Datenbank-Slots)
+        busy: () => {
+          const f = this.fpQueue.stats;
+          const b = this.barQueue.stats;
+          return f.inFlight + f.queued + b.inFlight + b.queued > 0;
+        },
       },
-    });
+      this.queueFetch((p) => p === 0),
+    );
     this.chart.panes()[0]!.attachPrimitive(this.profile);
-    this.bigTrades = new BigTradesLayer({
-      chart: this.chart,
-      apiBase: api.base,
-      sym: () => this.sym ?? null,
-      tf: () => this.tf,
-      tfSec: () => this.tfSec,
-      items: () => this.items,
-      visibleTimeRange: () => this.visibleTimeRange(),
-      priceToY: (price) =>
-        (this.mode === 'footprint' ? this.fp : this.candle).priceToCoordinate(price),
-      footprintActive: () => this.mode === 'footprint',
-      gestureActive: () => this.gestureActive,
-      busy: () => {
-        const f = this.fpQueue.stats;
-        const b = this.barQueue.stats;
-        return f.inFlight + f.queued + b.inFlight + b.queued > 0;
+    this.bigTrades = new BigTradesLayer(
+      {
+        chart: this.chart,
+        apiBase: api.base,
+        sym: () => this.sym ?? null,
+        tf: () => this.tf,
+        tfSec: () => this.tfSec,
+        items: () => this.items,
+        visibleTimeRange: () => this.visibleTimeRange(),
+        priceToY: (price) =>
+          (this.mode === 'footprint' ? this.fp : this.candle).priceToCoordinate(price),
+        footprintActive: () => this.mode === 'footprint',
+        gestureActive: () => this.gestureActive,
+        busy: () => {
+          const f = this.fpQueue.stats;
+          const b = this.barQueue.stats;
+          return f.inFlight + f.queued + b.inFlight + b.queued > 0;
+        },
       },
-    });
+      this.queueFetch((p) => p === 0),
+    );
     this.chart.panes()[0]!.attachPrimitive(this.bigTrades);
     this.drawings = new DrawingLayer(this.drawSource, () => this.drawView());
     this.chart.panes()[0]!.attachPrimitive(this.drawings);
@@ -563,6 +593,14 @@ export class ChartController {
     });
     ro.observe(container);
     this.listeners.push(() => ro.disconnect());
+  }
+
+  /**
+   * FetchFn einer Abfrage-Warteschlange dieses Panels (über den globalen Begrenzer, falls vorhanden);
+   * auch für die TPO-Ansicht des Panels. `urgentIf`: Priorität des Bedarfs → sichtbarer Bereich?
+   */
+  queueFetch(urgentIf: (priority: number) => boolean): FetchFn {
+    return queueFetch(this.svc, urgentIf);
   }
 
   /** Rückruf für die Hover-Anzeige (Text oder ''), gesetzt vom UI. */
@@ -839,7 +877,7 @@ export class ChartController {
     }
     let r;
     try {
-      r = await this.api.symbols(timeoutSignal(REFETCH_TIMEOUT_MS * 3));
+      r = await this.svc.symbols.load(REFETCH_TIMEOUT_MS * 3);
     } catch (e) {
       this.blocked = e instanceof Error ? e.message : String(e);
       throw e;
@@ -922,38 +960,27 @@ export class ChartController {
   onSymbols: (() => void) | null = null;
   private cancelSymbolsRefresh: (() => void) | null = null;
 
-  private scheduleSymbolsRefresh(delayMs = SYMBOLS_REFRESH_MS): void {
+  /** /symbols-Auffrischung (app-weit eine, symbols-hub.ts) abonnieren. */
+  private scheduleSymbolsRefresh(): void {
     this.cancelSymbolsRefresh?.();
-    let next = SYMBOLS_REFRESH_MS;
-    const id = setTimeout(() => {
-      this.cancelSymbolsRefresh = null;
-      if (this.destroyed) return;
-      this.api
-        .symbols(timeoutSignal(REFETCH_TIMEOUT_MS))
-        .then((r) => {
-          if (this.destroyed) return;
-          const s = r.symbols.find((x) => x.name === this.sym.name);
-          if (s && tileConfigChanged(this.sym, s)) this.applyNewSymbols(r.symbols);
-          else {
-            // gleiche Kachelkonfiguration: nur Liste und Datenbereich übernehmen
-            this.symbols = r.symbols;
-            if (s) this.sym = s;
-          }
-          this.onSymbols?.();
-        })
-        .catch((e: unknown) => {
-          // 5: neuere API nach einem Deployment → sichtbar „Seite neu laden"; Netzfehler still (nächster
-          // Versuch in SYMBOLS_REFRESH_MS)
-          if (!this.destroyed && e instanceof IncompatibleServerError)
-            this.blocked = SERVER_MISMATCH;
-          // 503/429 (+ Retry-After), z. B. veralteter Katalog: wie jede vorübergehende Antwort früher
-          // erneut, Retry-After beachtet (begrenzt)
-          if (e instanceof SymbolsHttpError && isTransient(e.status))
-            next = Math.min(SYMBOLS_REFRESH_MS, Math.max(2_000, e.retryAfterMs ?? 10_000));
-        })
-        .finally(() => this.scheduleSymbolsRefresh(next));
-    }, delayMs);
-    this.cancelSymbolsRefresh = () => clearTimeout(id);
+    this.cancelSymbolsRefresh = this.svc.symbols.subscribe(
+      (r) => {
+        if (this.destroyed) return;
+        const s = r.symbols.find((x) => x.name === this.sym.name);
+        if (s && tileConfigChanged(this.sym, s)) this.applyNewSymbols(r.symbols);
+        else {
+          // gleiche Kachelkonfiguration: nur Liste und Datenbereich übernehmen
+          this.symbols = r.symbols;
+          if (s) this.sym = s;
+        }
+        this.onSymbols?.();
+      },
+      (e) => {
+        // 5: neuere API nach einem Deployment → sichtbar „Seite neu laden"; Netzfehler still (nächster
+        // Versuch durch die Auffrischung, bei 503/429 früher)
+        if (!this.destroyed && e instanceof IncompatibleServerError) this.blocked = SERVER_MISMATCH;
+      },
+    );
   }
 
   /** Zeitrahmen, die der Server für das aktuelle Symbol anbietet (aufsteigend). */
@@ -1113,7 +1140,7 @@ export class ChartController {
         created,
         rows: rows.length,
         prevRows: this.statsRowCount,
-        stored: loadStatsHeight(),
+        stored: loadStatsHeight(undefined, this.svc.statsKey),
         current: pane.getHeight(),
       });
       if (h !== null) this.applyStatsHeight(h);
@@ -1176,7 +1203,7 @@ export class ChartController {
       const total = this.chart.panes().reduce((a, q) => a + q.getHeight(), 0);
       const r = statsDragResult(from, h, this.statsCtx.rows.length, total);
       if (r === null) return;
-      storeStatsHeight(r.keep);
+      storeStatsHeight(r.keep, undefined, this.svc.statsKey);
       // sofort begrenzen (nicht erst bei der nächsten Größenänderung): über Zeilen × 40 + 8 hinaus
       // gezogen bzw. so weit, dass die Hauptpane unter max(200 px, 40 %) fiele → zurück auf die Grenze
       if (r.apply !== null) this.applyStatsHeight(r.keep);
@@ -2064,8 +2091,8 @@ export class ChartController {
     const act = this.recovery.onMismatch(responseCfg, this.sym.tileConfigVersion, Date.now());
     if (act !== 'refetch') return;
     const before = this.sym;
-    this.api
-      .symbols(timeoutSignal(REFETCH_TIMEOUT_MS)) // d: nie ewig „refetching"
+    this.svc.symbols
+      .refetch(REFETCH_TIMEOUT_MS) // d: nie ewig „refetching"
       .then((r) => {
         if (this.destroyed) return;
         const s = r.symbols.find((x) => x.name === before.name);
@@ -2286,6 +2313,20 @@ export class ChartController {
   /** Live-Stand auf die Serien (series.update), Preislinie; höchstens einmal je Frame. */
   private applyLive(): void {
     if (this.destroyed) return;
+    // Etappe 6: nicht aktives/unsichtbares Panel seltener (auch die Preislinie: kein Neuzeichnen)
+    if (this.liveThrottleMs > 0) {
+      const t = performance.now();
+      const wait = this.liveThrottleMs - (t - this.lastThrottledApply);
+      if (wait > 0) {
+        if (!this.liveRetry)
+          this.liveRetry = setTimeout(() => {
+            this.liveRetry = null;
+            this.scheduleLiveApply();
+          }, wait);
+        return;
+      }
+      this.lastThrottledApply = t;
+    }
     // Live-Rand außerhalb des sichtbaren Bereichs (Historie): höchstens 1 Hz einarbeiten
     const lr = this.logicalRange();
     const offscreen = !!lr && lr.to < this.items.length - 2;
@@ -2394,7 +2435,7 @@ export class ChartController {
     const to = from + span;
     this.liveStats.reloads++;
     let done = false;
-    fetch(this.api.barsUrl(sym.name, tf, from, to, this.barsStats), {
+    panelFetch(this.svc, this.api.barsUrl(sym.name, tf, from, to, this.barsStats), {
       cache: 'no-cache',
       signal: timeoutSignal(REFETCH_TIMEOUT_MS),
     })
@@ -2525,7 +2566,7 @@ export class ChartController {
     if (book?.ready && book.eventMs !== null && state !== 'disconnected') {
       const lag = ((book.recvMs ?? book.serverMs) - book.eventMs) / 1000;
       title.push(`Verzögerung Binance → Recorder ${lag.toFixed(1)} s`);
-      const quiet = this.live.health.quietMs / 1000;
+      const quiet = (this.live.health?.quietMs ?? 0) / 1000;
       if (quiet >= 5) title.push(`seit ${quiet.toFixed(0)} s keine Trades`);
     }
     if (st && st.backlog > 1) title.push(`${st.backlog} Minuten noch nicht geschrieben`);
@@ -2714,7 +2755,7 @@ export function offeredTimeframes(s: Pick<SymbolInfo, 'tiles'>): string[] {
 }
 
 /** Abstand der /symbols-Aktualisierung (neue Symbole, dataTo; Konfigurationswechsel). */
-export const SYMBOLS_REFRESH_MS = 5 * 60_000;
+export { SYMBOLS_REFRESH_MS } from './symbols-hub.ts';
 
 /**
  * Gilt die Startansicht (rechter Rand, folgt neuen Bars) noch? Nur solange der letzte Bar sichtbar

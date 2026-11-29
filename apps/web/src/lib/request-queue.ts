@@ -29,9 +29,14 @@ export interface QueueStats {
 
 export type FetchFn = (
   url: string,
-  init: { signal: AbortSignal; cache?: RequestCache },
+  /** priority: Priorität des Bedarfs (für einen globalen Begrenzer, fetch-limiter.ts; fetch ignoriert sie) */
+  init: { signal: AbortSignal; cache?: RequestCache; priority?: number },
 ) => Promise<Response>;
 export type Scheduler = (fn: () => void, ms: number) => () => void;
+
+/** fetch ohne die Priorität des Bedarfs (RequestInit.priority ist im Browser ein anderes Feld). */
+export const plainFetch: FetchFn = (u, i) =>
+  fetch(u, i.cache ? { signal: i.signal, cache: i.cache } : { signal: i.signal });
 
 const RETRYABLE = new Set([408, 425, 429]);
 export const PARK_MS = 30_000;
@@ -83,7 +88,7 @@ export class RequestQueue {
   constructor(
     onLoaded: (key: string, buf: ArrayBuffer) => void,
     onRejected: (key: string, status: number, error?: unknown, body?: string) => void,
-    fetchFn: FetchFn = (u, i) => fetch(u, i),
+    fetchFn: FetchFn = plainFetch,
     maxParallel = 4,
     now: () => number = () => performance.now(),
     schedule: Scheduler = (fn, ms) => {
@@ -192,7 +197,12 @@ export class RequestQueue {
     const release = () => {
       if (this.inFlight.get(w.key) === ac) this.inFlight.delete(w.key);
     };
-    this.fetchFn(w.url, w.reload ? { signal: ac.signal, cache: 'reload' } : { signal: ac.signal })
+    this.fetchFn(
+      w.url,
+      w.reload
+        ? { signal: ac.signal, cache: 'reload', priority: w.priority }
+        : { signal: ac.signal, priority: w.priority },
+    )
       .then(async (res) => {
         if (ac.signal.aborted) return;
         if (res.ok) {

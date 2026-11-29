@@ -18,10 +18,17 @@ export const STATS_HEIGHT_KEY = 'ofb.stats.height';
 /** Schlüssel: Legende aufgeklappt ('1') oder eingeklappt. */
 export const LEGEND_OPEN_KEY = 'ofb.legend.open';
 
-/** Gemerkte Stats-Höhe (ganze CSS-px, 30…4000) oder null (nichts/ungültig/kein Speicher). */
-export function loadStatsHeight(store: KV | null = defaultStorage()): number | null {
+/**
+ * Gemerkte Stats-Höhe (ganze CSS-px, 30…4000) oder null (nichts/ungültig/kein Speicher). `key`: je Panel
+ * (Etappe 6: das zweite Panel merkt seine Höhe unter `ofb.stats.height.b`, ohne eigene gilt die erste).
+ */
+export function loadStatsHeight(
+  store: KV | null = defaultStorage(),
+  key = STATS_HEIGHT_KEY,
+): number | null {
   try {
-    const v = store?.getItem(STATS_HEIGHT_KEY) ?? null;
+    const own = store?.getItem(key) ?? null;
+    const v = own ?? (key !== STATS_HEIGHT_KEY ? (store?.getItem(STATS_HEIGHT_KEY) ?? null) : null);
     if (v === null || !/^\d{1,4}$/.test(v)) return null;
     const n = Number(v);
     return n >= 30 && n <= 4000 ? n : null;
@@ -30,9 +37,13 @@ export function loadStatsHeight(store: KV | null = defaultStorage()): number | n
   }
 }
 
-export function storeStatsHeight(px: number, store: KV | null = defaultStorage()): void {
+export function storeStatsHeight(
+  px: number,
+  store: KV | null = defaultStorage(),
+  key = STATS_HEIGHT_KEY,
+): void {
   try {
-    store?.setItem(STATS_HEIGHT_KEY, String(Math.round(px)));
+    store?.setItem(key, String(Math.round(px)));
   } catch {
     // privater Modus / voller Speicher: Höhe gilt dann nur bis zum Neuladen
   }

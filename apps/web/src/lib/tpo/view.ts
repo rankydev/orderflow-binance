@@ -34,7 +34,7 @@ import {
   type Rect,
 } from '../profile/model.ts';
 import { clampBatch, PROFILE_COLORS, vwapProblem } from '../profile/layer.ts';
-import { RequestQueue, type Want } from '../request-queue.ts';
+import { plainFetch, RequestQueue, type FetchFn, type Want } from '../request-queue.ts';
 import type { SymbolInfo } from '../types.ts';
 import { GestureTracker } from '../gesture.ts';
 import type { DrawHost } from '../drawings/host.ts';
@@ -74,6 +74,8 @@ import {
 
 export interface TpoHost {
   api: ApiClient;
+  /** Abfragen (Etappe 6: über den globalen Begrenzer des Panels); Standard fetch */
+  fetchFn?: FetchFn;
   sym(): SymbolInfo | null;
   /** Tagesgrenze (Stunden) wie die Volumenprofile */
   offsetH(): number;
@@ -179,6 +181,10 @@ export class TpoView {
   private dataSpan = 0;
   private axisDrag = false;
   private hoverPos: { x: number; y: number } | null = null;
+  /** Zeigerlage über dem Canvas (CSS-px) oder null – für die Fadenkreuz-Kopplung (Etappe 6) */
+  get pointer(): { x: number; y: number } | null {
+    return this.hoverPos;
+  }
   private hoverReq = 0;
   private readonly ro: ResizeObserver;
   private readonly listeners: (() => void)[] = [];
@@ -229,6 +235,7 @@ export class TpoView {
         if (!this.fitted && this.visibleLoaded()) this.fit();
         this.onChange?.();
       },
+      host.fetchFn ?? plainFetch,
     );
     this.queue.label = () => 'TPO-Bars';
     this.vpQueue = new RequestQueue(
@@ -259,7 +266,7 @@ export class TpoView {
               : `TPO-Volumenprofil: HTTP ${status}`;
         this.onChange?.();
       },
-      undefined,
+      host.fetchFn ?? plainFetch,
       2,
     );
     this.vpQueue.label = () => 'TPO-Volumenprofil';
