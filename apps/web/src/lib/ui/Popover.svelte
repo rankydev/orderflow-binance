@@ -9,7 +9,7 @@
 -->
 <script lang="ts">
   import { tick, untrack, type Snippet } from 'svelte';
-  import { blockChartClick, isChartSurface, popovers } from './popover-registry.svelte.ts';
+  import { isChartSurface, popoverScope, scopeOf } from './popover-registry.svelte.ts';
 
   interface Props {
     /** Inhalt des Knopfs */
@@ -43,6 +43,8 @@
   }: Props = $props();
 
   const id = $props.id();
+  /** Bereich (Panel) dieses Felds: zählt offene Felder nur dort (Etappe 6) */
+  const scope = popoverScope();
   let btn: HTMLButtonElement;
   let pane: HTMLDivElement | null = $state(null);
   let pos = $state({ left: 0, top: 0, maxH: 400, maxW: 400 });
@@ -165,7 +167,7 @@
 
   $effect(() => {
     if (!open) return;
-    untrack(() => popovers.open++);
+    untrack(() => scope.open++);
     const onDown = (e: PointerEvent) => {
       const t = e.target as Element | null;
       if (t && (pane?.contains(t) || btn?.contains(t))) return;
@@ -178,7 +180,7 @@
           e.stopPropagation();
           e.preventDefault();
           swallowRest();
-        } else blockChartClick();
+        } else (scopeOf(t) ?? scope).blockChartClick(); // nur der Chart, der getippt wurde
       }
       close();
     };
@@ -198,7 +200,7 @@
     window.addEventListener('keydown', onKey, true);
     window.addEventListener('resize', onResize);
     return () => {
-      untrack(() => popovers.open--);
+      untrack(() => scope.open--);
       window.removeEventListener('pointerdown', onDown, true);
       window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('resize', onResize);

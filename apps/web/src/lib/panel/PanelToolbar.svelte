@@ -34,7 +34,7 @@
     thresholdSteps,
   } from '../bigtrades/model.ts';
   import { APP_TITLE } from '../../app-info.ts';
-  import { popovers } from '../ui/popover-registry.svelte.ts';
+  import { popoverScope } from '../ui/popover-registry.svelte.ts';
   import { DRAW_KEYS } from '../drawings/keys.ts';
   import {
     FIT_START,
@@ -57,6 +57,8 @@
     tzNow: string;
   }
   let { ps, app, act, width, tzNow }: Props = $props();
+  /** offene Menüs dieses Panels (Etappe 6: je Panel, ein Menü im anderen sperrt hier nichts) */
+  const popovers = popoverScope();
 
   // Einklappen messbasiert und mehrstufig (lib/toolbar-fit.ts): nach jedem Layout prüfen, ob eine Zeile
   // überläuft, dann eine Stufe weiter einklappen; zurück erst mit Hysterese. Solange ein Menü offen ist,

@@ -36,7 +36,12 @@
   import type { PanelActions } from './actions.ts';
   import type { PanelServices } from '../services.ts';
   import PanelToolbar from './PanelToolbar.svelte';
-  import { CHART_CONTROL, chartClickBlocked } from '../ui/popover-registry.svelte.ts';
+  import {
+    CHART_CONTROL,
+    PopoverScope,
+    SCOPE_ATTR,
+    setPopoverScope,
+  } from '../ui/popover-registry.svelte.ts';
   import Legend from './Legend.svelte';
   import { bindPointer, DrawInteraction } from '../drawings/interaction.ts';
   import DrawingTools, { type DrawActions } from '../drawings/DrawingTools.svelte';
@@ -87,6 +92,12 @@
     drawings = null,
     svc = null,
   }: Props = $props();
+
+  // Menüs und Touch-Sperre dieses Panels (Etappe 6: je Panel statt modulweit)
+  // svelte-ignore state_referenced_locally
+  const pscope = new PopoverScope(ps.id);
+  const unregScope = setPopoverScope(pscope);
+  const chartClickBlocked = () => pscope.chartClickBlocked();
 
   const NO_DATA_MS = 15_000;
   let root: HTMLDivElement;
@@ -296,6 +307,7 @@
   });
 
   onDestroy(() => {
+    unregScope();
     removeDrawings?.();
     if (drawNoteTimer) clearTimeout(drawNoteTimer);
     tpoView?.destroy();
@@ -1127,6 +1139,7 @@
   bind:this={root}
   bind:clientWidth={width}
   data-testid="panel"
+  {...{ [SCOPE_ATTR]: ps.id }}
 >
   <header class="head">
     <PanelToolbar {ps} {app} {act} {width} {tzNow} />
