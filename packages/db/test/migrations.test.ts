@@ -27,6 +27,7 @@ describe('Migrationsdateien im Repo', () => {
       '0015',
       '0016',
       '0017',
+      '0018',
     ]);
     for (const m of real) {
       expect(m.upSql.trim().length).toBeGreaterThan(0);

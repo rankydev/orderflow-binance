@@ -38,6 +38,13 @@ const P1_TABLES = [
   'recorder_quality',
   // P5 (Migration 0017)
   'big_order',
+  // Orderbuch Etappe A (Migration 0018)
+  'book_diff',
+  'book_snap',
+  'book_1m',
+  'liq_event',
+  'book_gap',
+  'book_status',
 ];
 // KONZEPT §3.9: Chunk-Intervall und Columnstore-Frist je Hypertable
 // afterDays null = kein Columnstore (Jahres-Chunk-Tabellen, Migration 0006 / Review N5).
@@ -52,6 +59,11 @@ const HYPERTABLES: Record<string, { chunkDays: number; afterDays: number | null 
   bar_1m: { chunkDays: 30, afterDays: 4 },
   kline_1m: { chunkDays: 30, afterDays: 4 },
   big_order: { chunkDays: 30, afterDays: 4 },
+  // 0018: Rohdaten ohne Columnstore (schon zstd-komprimiert), Aufbewahrung per Retention-Policy
+  book_diff: { chunkDays: 1, afterDays: null },
+  book_snap: { chunkDays: 1, afterDays: null },
+  book_1m: { chunkDays: 7, afterDays: 4 },
+  liq_event: { chunkDays: 30, afterDays: 4 },
   fp_1d_b100: { chunkDays: 365, afterDays: null },
   fp_1d_b1000: { chunkDays: 365, afterDays: null },
   bar_1h: { chunkDays: 365, afterDays: null },
@@ -162,7 +174,7 @@ describe('Migrationen', () => {
   it('0017 auf bestehenden Daten: alte Digests werden Version 1, Untergrenzen aus den Einheiten, down entfernt alles', async () => {
     const all = loadMigrations(MIGRATIONS_DIR);
     const i17 = all.findIndex((m) => m.version === '0017');
-    expect(await migrateDown(sql, all.length - i17)).toEqual(['0017_big_order']);
+    expect(await migrateDown(sql, all.length - i17)).toEqual(['0018_book', '0017_big_order']);
     await sql`INSERT INTO symbol (sym_id, name, price_unit, price_decimals, tick_ref_units, qty_unit, qty_decimals, data_from)
               VALUES (1, 'BTCUSDT', 0.01, 2, 10, 0.001, 3, '2025-01-01'),
                      (2, 'ETHUSDT', 0.001, 3, 10, 0.001, 3, '2025-01-01')`;
@@ -242,7 +254,7 @@ describe('Migrationen', () => {
     } else {
       await sql`SELECT of_recompress_chunk(${ch!.c as string}::regclass)`;
     }
-    expect(await migrateDown(sql, 1)).toEqual(['0017_big_order']);
+    expect(await migrateDown(sql, 2)).toEqual(['0018_book', '0017_big_order']);
     const [gone] = await sql`
       SELECT to_regclass('big_order') AS t,
              (SELECT count(*)::int FROM information_schema.columns

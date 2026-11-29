@@ -346,7 +346,18 @@ const RECORDER_WRITES = [
   'live_kline_check',
   'recorder_quality',
 ];
-const RECORDER_READS_ONLY = ['symbol', 'schema_migrations', 'verify_run'];
+const RECORDER_READS_ONLY = [
+  'symbol',
+  'schema_migrations',
+  'verify_run',
+  // Orderbuch (0018): gehört dem Book-Recorder (Rolle of_book); of_recorder nur lesend (Standardrechte)
+  'book_diff',
+  'book_snap',
+  'book_1m',
+  'liq_event',
+  'book_gap',
+  'book_status',
+];
 const ROLE_DAY = '2026-09-14';
 const H3_DAY = '2026-09-15';
 
