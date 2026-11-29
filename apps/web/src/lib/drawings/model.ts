@@ -310,6 +310,11 @@ export function checkDrawing(raw: unknown): Drawing | null {
     if (raw.span !== undefined) {
       const sp = checkSpan(raw.span);
       if (!sp) return null;
+      // die Spanne gehört zu den Punkten: sie muss [min tA − tf, max tB + tf] schneiden
+      const ta = Math.min(pts[0]!.t!, pts[1]!.t!);
+      const tb = Math.max(pts[0]!.t!, pts[1]!.t!);
+      const w = sp.tf * 1000;
+      if (!(sp.from <= tb + w && sp.to >= ta - w)) return null;
       d.span = sp;
     } else if (d.mode !== 'price') return null; // Zeitmessung ohne feste Spanne: unbrauchbar
   }

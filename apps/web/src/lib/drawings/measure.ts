@@ -23,7 +23,7 @@ import { rangeFromBars } from '../profile/model.ts';
 import { fracLogical } from '../time-axis.ts';
 import { displayZone, fmtShown, zoneLabel } from '../time-format.ts';
 
-import type { MeasureMode, MeasureSpan } from './model.ts';
+import { SPAN_TFS, type DrawPoint, type MeasureMode, type MeasureSpan } from './model.ts';
 export type { MeasureMode, MeasureSpan } from './model.ts';
 
 /**
@@ -206,7 +206,18 @@ export function measureSpan(
   return rangeFromBars(barUnder(items, tA / 1000, tfSec), barUnder(items, tB / 1000, tfSec), tfSec);
 }
 
-/** Feste Spanne einer Messung im Zeitrahmen tfSec (beim Messen bzw. Verschieben festgelegt). */
+/** Zeitrahmen (s), auf deren Bar-Raster beide Kanten liegen – dort sind die Summen exakt. */
+export function exactTfs(from: number, to: number): number[] {
+  return SPAN_TFS.filter((tf) => from % (tf * 1000) === 0 && to % (tf * 1000) === 0);
+}
+
+/** Spanne [from, to) mit tf = gröbster Zeitrahmen, auf dessen Raster beide Kanten liegen. */
+export function fixSpan(from: number, to: number): MeasureSpan {
+  const tfs = exactTfs(from, to);
+  return { from, to, tf: tfs.length ? tfs[tfs.length - 1]! : 60 };
+}
+
+/** Feste Spanne einer Messung aus den Bars unter A und B im Zeitrahmen tfSec (beim Messen). */
 export function spanOf(
   items: readonly MeasureBar[],
   tA: number,
@@ -214,7 +225,40 @@ export function spanOf(
   tfSec: number,
 ): MeasureSpan {
   const [from, to] = measureSpan(items, tA, tB, tfSec);
-  return { from, to, tf: tfSec };
+  return fixSpan(from, to);
+}
+
+/**
+ * Punkte einer Messung auf die Kanten ihrer Spanne setzen (Preise bleiben): der frühere Punkt auf den
+ * Beginn, der spätere auf das Ende. Punkte und Spanne laufen so nie auseinander.
+ */
+export function pinPoints(pts: readonly DrawPoint[], span: MeasureSpan): DrawPoint[] {
+  const [a, b] = pts as [DrawPoint, DrawPoint];
+  const aFirst = (a.t ?? 0) <= (b.t ?? 0);
+  return [
+    { ...a, t: aFirst ? span.from : span.to },
+    { ...b, t: aFirst ? span.to : span.from },
+  ];
+}
+
+/** Verschieben: um k ganze Bars des aktuellen Zeitrahmens (barMs), die Länge bleibt exakt. */
+export function shiftSpan(span: MeasureSpan, k: number, barMs: number): MeasureSpan {
+  if (k === 0) return { ...span };
+  return fixSpan(span.from + k * barMs, span.to + k * barMs);
+}
+
+/**
+ * Griff ziehen: nur die gezogene Kante ändert sich – auf das Raster des aktuellen Zeitrahmens (Bar unter
+ * dem Zeiger: Beginn bzw. Ende) –, die gegenüberliegende bleibt exakt; mindestens ein Bar breit.
+ */
+export function dragEdge(
+  span: MeasureSpan,
+  edge: 'from' | 'to',
+  bar: { from: number; to: number },
+): MeasureSpan {
+  const w = bar.to - bar.from;
+  if (edge === 'from') return fixSpan(Math.min(bar.from, span.to - w), span.to);
+  return fixSpan(span.from, Math.max(bar.to, span.from + w));
 }
 
 /** Zeitwerte der festen Spanne in den Bars des aktuellen Zeitrahmens (Präfixsummen). */
@@ -383,7 +427,7 @@ export function measureText(r: MeasureResult, s: MeasureSym, timeless = ''): Mea
       );
     else if (!t.aligned)
       notes.push(
-        `Spanne (angelegt in ${tfName(t.spanTf)}) liegt nicht auf ${tfName(t.tf)}-Grenzen – in ≤ ${tfName(t.spanTf)} exakt`,
+        `Spanne liegt nicht auf ${tfName(t.tf)}-Grenzen – exakt in ${exactTfs(t.from, t.to).map(tfName).join(', ')}`,
       );
     else {
       if (t.beforeStart) notes.push('beginnt vor dem Datenanfang');

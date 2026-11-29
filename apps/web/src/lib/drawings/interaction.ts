@@ -37,8 +37,9 @@ import {
   type DrawStyle,
   type Drawing,
   type MeasureMode,
+  type MeasureSpan,
 } from './model.ts';
-import { classifyGesture } from './measure.ts';
+import { classifyGesture, dragEdge, pinPoints, shiftSpan } from './measure.ts';
 import { isDrawTool, toolInTpo, type Tool } from '../tools.ts';
 
 /** Zeigereingabe in CSS-px der Pane. */
@@ -595,7 +596,9 @@ export class DrawInteraction {
               ];
       }
       if (d.kind === 'measure') {
-        // Messung: flüchtig (Karte im Chart); erst „anheften" legt sie als Zeichnung an
+        // Messung: flüchtig (Karte im Chart); erst „anheften" legt sie als Zeichnung an. Punkte auf die
+        // Kanten der festen Spanne (sie laufen beim späteren Verschieben nie auseinander)
+        if (done.span && done.mode !== 'price') done.pts = pinPoints(done.pts, done.span);
         this.measure = done;
         this.selected = null;
       } else {
@@ -611,6 +614,14 @@ export class DrawInteraction {
   private moved(h: DrawHost, e: Edit, p: PointerIn): Drawing | null {
     // angenähert (TPO): nur im Preis verschieben, die Zeit bleibt
     const dx = h.approx ? 0 : p.x - e.start.x;
+    const o = e.orig;
+    if (o.kind === 'measure' && o.span && o.mode !== 'price') {
+      // Messung: Spanne um ganze Bars des aktuellen Zeitrahmens versetzen (Länge exakt), Preise frei
+      const span = this.shiftedSpan(h, o.span, dx);
+      const pr = this.movedPrices(h, o.pts, p.y - e.start.y);
+      if (!span || !pr) return null;
+      return revise(o, { span, pts: pinPoints(pr, span) }, this.deps.now());
+    }
     const dy = p.y - e.start.y;
     const pts: DrawPoint[] = [];
     for (const q of e.orig.pts) {
@@ -631,8 +642,36 @@ export class DrawInteraction {
       pts.push(n);
     }
     // horizontale Linie: nur der Preis wandert sichtbar (die Zeit hält nur den Griff); vertikal umgekehrt
-    // Messung: Spanne im dann aktuellen Zeitrahmen neu festlegen
-    return withSpan(h, revise(e.orig, { pts }, this.deps.now()));
+    return revise(e.orig, { pts }, this.deps.now());
+  }
+
+  /** Spanne um den Zeigerweg dx (px) in ganzen Bars des aktuellen Zeitrahmens versetzt. */
+  private shiftedSpan(h: DrawHost, span: MeasureSpan, dx: number): MeasureSpan | null {
+    if (dx === 0 || !h.spanOf) return { ...span };
+    const bar = h.spanOf(span.from, span.from);
+    if (!bar) return null;
+    const w = bar.to - bar.from;
+    const ex = (t: number) => (h.edgeX ? h.edgeX(t) : h.xOfTime(t));
+    const x0 = ex(bar.from);
+    const x1 = ex(bar.to);
+    if (x0 === null || x1 === null || !(x1 > x0)) return null;
+    return shiftSpan(span, Math.round(dx / (x1 - x0)), w);
+  }
+
+  /** Preise der Punkte um dy (px) versetzt. */
+  private movedPrices(h: DrawHost, pts: readonly DrawPoint[], dy: number): DrawPoint[] | null {
+    const out: DrawPoint[] = [];
+    for (const q of pts) {
+      const n: DrawPoint = { ...q };
+      if (q.p !== undefined) {
+        const y = h.yOfPrice(q.p);
+        const u = y === null ? null : h.priceOfY(y + dy);
+        if (u === null) return null;
+        n.p = Math.max(1, Math.round(u));
+      }
+      out.push(n);
+    }
+    return out;
   }
 
   /** Griff ziehen: Punkt bzw. Ecke an den Zeiger (Magnet, Umschalt relativ zum Gegenpunkt). */
@@ -659,7 +698,28 @@ export class DrawInteraction {
       const mode = d.mode ?? 'both';
       // die Art bleibt: Zeitmessung waagrecht, Preismessung senkrecht (A bestimmt die feste Achse)
       const n = e.index === 0 ? normalizeMeasure(a, other, mode) : normalizeMeasure(other, a, mode);
-      return withSpan(h, revise(d, { pts: n }, this.deps.now()));
+      if (!d.span || mode === 'price' || !h.spanOf || a.t === undefined)
+        return revise(d, { pts: n }, this.deps.now());
+      // nur die gezogene Kante ändert sich (Raster des aktuellen Zeitrahmens), die andere bleibt exakt
+      const aFirst = (d.pts[0]!.t ?? 0) <= (d.pts[1]!.t ?? 0);
+      const edge = (e.index === 0) === aFirst ? 'from' : 'to';
+      const bar = h.spanOf(a.t, a.t);
+      if (!bar) return null;
+      const span = dragEdge(d.span, edge, bar);
+      return revise(
+        d,
+        {
+          span,
+          pts: pinPoints(
+            d.pts.map((q, i) => {
+              const np = n[i]!.p;
+              return np === undefined ? q : { ...q, p: np };
+            }),
+            span,
+          ),
+        },
+        this.deps.now(),
+      );
     }
     if (d.kind === 'hline' || d.kind === 'vline') {
       const a = this.anchor(h, p, d.kind, null);

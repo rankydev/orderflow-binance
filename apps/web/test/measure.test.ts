@@ -11,6 +11,7 @@ import {
   measureSpan,
   measureText,
   spanOf,
+  exactTfs,
   measureValues,
   type MeasureBar,
   type MeasureData,
@@ -272,8 +273,15 @@ describe('Feste Spanne: eine angeheftete Messung hat in jedem Zeitrahmen dieselb
       sum += m.v;
       dsum += m.b - m.s;
     }
-  it('Spanne = ganze Bars der Entstehung (1h): 23:00–04:00', () => {
+  it('Spanne = ganze Bars der Entstehung (1h): 23:00–04:00; tf = gröbstes passendes Raster', () => {
     expect(span).toEqual({ from: (T0 + 23 * 3600) * 1000, to: (T0 + 28 * 3600) * 1000, tf: 3600 });
+  });
+  it('Hinweis nennt die Zeitrahmen, in denen die Spanne tatsächlich exakt ist (nicht „≤")', () => {
+    // 5m-Raster, nicht 3m: 00:05–00:20
+    const sp = { from: T0 * 1000 + 5 * 60_000, to: T0 * 1000 + 20 * 60_000, tf: 300 };
+    expect(exactTfs(sp.from, sp.to)).toEqual([60, 300]);
+    const tx = measureText(measureValues(a, b, 'both', view(900), new BarSums(), sp), SYM).time!;
+    expect(tx.note).toBe('Spanne liegt nicht auf 15m-Grenzen – exakt in 1m, 5m');
   });
   it('gleicher und feinerer Zeitrahmen (1h, 15m, 1m): identische Spanne, Volumen und Delta', () => {
     for (const tf of [3600, 900, 300, 60]) {
@@ -311,7 +319,7 @@ describe('Feste Spanne: eine angeheftete Messung hat in jedem Zeitrahmen dieselb
       SYM,
     ).time!;
     expect(tx.vol).toBe('–');
-    expect(tx.note).toBe('Spanne (angelegt in 1h) liegt nicht auf 4h-Grenzen – in ≤ 1h exakt');
+    expect(tx.note).toBe('Spanne liegt nicht auf 4h-Grenzen – exakt in 1m, 3m, 5m, 15m, 30m, 1h');
     expect(tx.dur).toBe('5 h');
     const td = measureText(
       measureValues(a, b, 'both', view(86_400), new BarSums(), span),
@@ -320,7 +328,7 @@ describe('Feste Spanne: eine angeheftete Messung hat in jedem Zeitrahmen dieselb
     expect(td.bars).toBe('– Bars');
     expect(td.vol).toBe('–');
     // kein ganz enthaltener Bar ist nicht „außerhalb der Daten"
-    expect(td.note).toBe('Spanne (angelegt in 1h) liegt nicht auf 1d-Grenzen – in ≤ 1h exakt');
+    expect(td.note).toBe('Spanne liegt nicht auf 1d-Grenzen – exakt in 1m, 3m, 5m, 15m, 30m, 1h');
     // 13:00–19:00 in 4h: kein ganz enthaltener Bar, Hinweis ebenso
     const sp = { from: (T0 + 13 * 3600) * 1000, to: (T0 + 19 * 3600) * 1000, tf: 3600 };
     const t4b = measureValues(a, b, 'both', view(14_400), new BarSums(), sp).time!;

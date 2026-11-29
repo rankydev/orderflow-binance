@@ -15,6 +15,8 @@ import { DrawingStore } from '../src/lib/drawings/store.svelte.ts';
 import { DrawInteraction, type InteractionDeps } from '../src/lib/drawings/interaction.ts';
 import type { DrawHost } from '../src/lib/drawings/host.ts';
 import type { Tool } from '../src/lib/tools.ts';
+import { fracLogical, timeOfFracLogical } from '../src/lib/time-axis.ts';
+import { spanOf } from '../src/lib/drawings/measure.ts';
 
 const NOW = 1_795_000_000_000;
 let n = 0;
@@ -209,9 +211,11 @@ describe('Messwerkzeug: Bedienung', () => {
     ia.up(P(300, 510));
     expect(items()).toHaveLength(0);
     expect(ia.measure?.mode).toBe('time');
+    // Punkte liegen auf den Kanten der festen Spanne (B auf dem Preis von A)
+    const sp = ia.measure!.span!;
     expect(ia.measure?.pts).toEqual([
-      { t: NOW + 10 * MIN, p: 5000 },
-      { t: NOW + 30 * MIN, p: 5000 },
+      { t: sp.from, p: 5000 },
+      { t: sp.to, p: 5000 },
     ]);
     expect(s.tool).toBe('select'); // wie die Zeichenwerkzeuge zurück auf Auswahl
     expect(ia.view().measure).toBe(ia.measure);
@@ -274,11 +278,12 @@ describe('Messwerkzeug: Bedienung', () => {
     expect(items()[0]).toMatchObject({ kind: 'measure', mode: 'both', v: 2 });
     expect(ia.selected).toBe(pid);
     expect(ia.measure).toBeNull();
-    // Körper ziehen
+    // Körper ziehen: 50 px = 5 Bars à 1 min
+    const sp0 = items()[0]!.span!;
     ia.down(P(200, 400));
     ia.move(P(250, 400), true);
     ia.up(P(250, 400));
-    expect(items()[0]!.pts[0]!.t).toBe(NOW + 15 * MIN);
+    expect(items()[0]!.pts[0]!.t).toBe(sp0.from + 5 * MIN);
     // Griff B einer Zeitmessung bleibt waagrecht
   });
   it('Griff einer angehefteten Zeitmessung: B bleibt auf dem Preis von A', () => {
@@ -287,10 +292,14 @@ describe('Messwerkzeug: Bedienung', () => {
     ia.move(P(300, 500), true);
     ia.up(P(300, 500));
     ia.pin();
-    ia.down(P(310, 500)); // Griff B liegt an der Kante der Spanne (Ende des Bars unter B)
+    const sp0 = items()[0]!.span!;
+    const xB = ((sp0.to - NOW) / MIN) * 10; // Griff B an der Kante der Spanne
+    ia.down(P(xB, 500));
     ia.move(P(400, 350), true);
     ia.up(P(400, 350));
-    expect(items()[0]!.pts[1]).toEqual({ t: NOW + 40 * MIN, p: 5000 });
+    const bar = (t: number) => Math.floor((t + 30_000) / MIN) * MIN;
+    expect(items()[0]!.span!.from).toBe(sp0.from); // Gegenkante exakt
+    expect(items()[0]!.pts[1]).toEqual({ t: bar(NOW + 40 * MIN) + MIN, p: 5000 });
   });
 });
 
@@ -390,14 +399,142 @@ describe('Feste Spanne beim Messen und Verschieben', () => {
     ia.up(P(300, 300));
     const bar = (t: number) => Math.floor((t + 30_000) / MIN) * MIN;
     const sp = ia.measure!.span!;
-    expect(sp.tf).toBe(60);
-    expect(sp.from).toBe(bar(ia.measure!.pts[0]!.t!));
-    expect(sp.to).toBe(bar(ia.measure!.pts[1]!.t!) + MIN);
+    expect(sp.from % MIN).toBe(0);
+    expect(sp.from).toBe(bar(NOW + 10 * MIN));
+    expect(sp.to).toBe(bar(NOW + 30 * MIN) + MIN);
+    expect(ia.measure!.pts.map((q) => q.t)).toEqual([sp.from, sp.to]);
     ia.pin();
     // Körper um 50 px (5 min) ziehen
     ia.down(P(200, 400));
     ia.move(P(250, 400), true);
     ia.up(P(250, 400));
-    expect(items()[0]!.span).toEqual({ from: sp.from + 5 * MIN, to: sp.to + 5 * MIN, tf: 60 });
+    expect(items()[0]!.span).toMatchObject({ from: sp.from + 5 * MIN, to: sp.to + 5 * MIN });
+  });
+});
+
+describe('P3: angeheftete 1h-Messung in 15m bearbeiten – die feste Spanne wird nie verfälscht', () => {
+  const T0 = Date.UTC(2026, 10, 26, 0) / 1000;
+  const H = 3_600_000;
+  const items = Array.from({ length: 3 * 96 }, (_, i) => ({ time: T0 + i * 900 }));
+  // Chart-Host wie im Controller: 10 px je 15m-Bar, Bar-Beginn = Bar-Mitte, Kanten ± ½ Bar
+  const chart15: DrawHost = {
+    xOfTime: (t) => fracLogical(items, t / 1000, 900)! * 10,
+    timeOfX: (x) => timeOfFracLogical(items, x / 10, 900)! * 1000,
+    edgeX: (t) => (fracLogical(items, t / 1000, 900)! - 0.5) * 10,
+    spanOf: (a, b) =>
+      spanOf(
+        items.map((x) => ({ ...x, v: 0, b: 0, s: 0 })),
+        a,
+        b,
+        900,
+      ),
+    yOfPrice: (u) => 1000 - u / 1000,
+    priceOfY: (y) => (1000 - y) * 1000,
+    size: () => ({ w: 4000, h: 1000 }),
+  };
+  const from = T0 * 1000 + 23 * H;
+  const to = T0 * 1000 + 28 * H;
+  async function setup() {
+    const store = new DrawingStore(
+      new MemoryBackend(),
+      null,
+      (() => {
+        let t = NOW;
+        return () => ++t;
+      })(),
+    );
+    await store.ensure('BTCUSDT');
+    const m = makeDrawing(
+      'BTCUSDT',
+      'measure',
+      [
+        { t: from, p: 500_000 },
+        { t: to, p: 300_000 },
+      ],
+      defaultStyle('measure'),
+      NOW,
+      id(),
+      'both',
+      { from, to, tf: 3600 },
+    );
+    store.add(m);
+    const ia = new DrawInteraction({
+      source: { frame: () => chart15 },
+      sym: () => 'BTCUSDT',
+      list: (s) => store.list(s),
+      add: (d) => store.add(d),
+      replace: (s, next, label) => store.replace(s, next, label),
+      remove: (s, ids) => void store.remove(s, ids),
+      tool: () => 'select',
+      finished: () => {},
+      magnet: () => false,
+      visible: () => true,
+      style: (k) => defaultStyle(k),
+      now: () => Date.now(),
+      changed: () => {},
+      lockChart: () => {},
+    });
+    const get = () => store.get('BTCUSDT', m.id)!;
+    const ex = (t: number) => chart15.edgeX!(t)!;
+    return { store, ia, get, ex, m };
+  }
+  const iso = (t: number) => new Date(t).toISOString().slice(11, 16);
+  it('nur senkrecht verschoben: Spanne bleibt [23:00, 04:00), nur die Preise ändern sich; Undo', async () => {
+    const { store, ia, get, ex } = await setup();
+    const x = (ex(from) + ex(to)) / 2;
+    ia.down(P(x, 700));
+    ia.move(P(x, 640), true);
+    ia.up(P(x, 640));
+    expect(get().span).toEqual({ from, to, tf: 3600 });
+    expect(get().pts.map((q) => q.t)).toEqual([from, to]);
+    expect(get().pts[0]!.p).toBe(560_000);
+    store.undo('BTCUSDT');
+    expect(get().pts[0]!.p).toBe(500_000);
+  });
+  it('waagrecht +30 min (2 Bars à 15m): [23:30, 04:30), Länge exakt; Undo stellt [23:00, 04:00) her', async () => {
+    const { store, ia, get, ex } = await setup();
+    const x = (ex(from) + ex(to)) / 2;
+    ia.down(P(x, 700));
+    ia.move(P(x + 21, 700), true);
+    ia.up(P(x + 21, 700));
+    const s = get().span!;
+    expect([iso(s.from), iso(s.to), s.to - s.from]).toEqual(['23:30', '04:30', 5 * H]);
+    expect(s.tf).toBe(1800);
+    expect(get().pts.map((q) => q.t)).toEqual([s.from, s.to]);
+    store.undo('BTCUSDT');
+    expect(get().span).toEqual({ from, to, tf: 3600 });
+  });
+  it('Griff B gezogen: nur das Ende ändert sich (15m-Raster), der Anfang bleibt 23:00; Undo', async () => {
+    const { store, ia, get, ex } = await setup();
+    ia.select(get().id); // ausgewählt: Griffe greifbar
+    ia.down(P(ex(to), 700)); // Griff B (Kante 04:00, Preis 300)
+    const xNew = chart15.xOfTime(T0 * 1000 + 29 * H + 5 * 60_000)!; // 05:05: über Bar 05:00
+    ia.move(P(xNew, 700), true);
+    ia.up(P(xNew, 700));
+    const s = get().span!;
+    expect([iso(s.from), iso(s.to)]).toEqual(['23:00', '05:15']);
+    expect(s.from).toBe(from);
+    expect(s.tf).toBe(900);
+    store.undo('BTCUSDT');
+    expect(get().span).toEqual({ from, to, tf: 3600 });
+  });
+  it('Spanne muss zu den Punkten passen (sonst unbrauchbar)', () => {
+    const m = makeDrawing(
+      'BTCUSDT',
+      'measure',
+      [
+        { t: from, p: 1 },
+        { t: to, p: 2 },
+      ],
+      defaultStyle('measure'),
+      NOW,
+      id(),
+      'both',
+      { from, to, tf: 3600 },
+    );
+    expect(checkDrawing(m)).not.toBeNull();
+    expect(
+      checkDrawing({ ...m, span: { from: from + 30 * H, to: to + 30 * H, tf: 3600 } }),
+    ).toBeNull();
   });
 });
