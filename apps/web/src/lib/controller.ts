@@ -159,6 +159,17 @@ export const LIVE_HIDDEN_APPLY_MS = 5_000;
 /** Fenster zum Live-Rand wachsen lassen: höchstens so oft (ms). */
 export const LIVE_BEYOND_ENSURE_MS = 5_000;
 
+/** Preislinie der Kopplung (Preis aus dem anderen Panel ohne Zeit, z. B. TPO). */
+const SYNC_LINE = {
+  price: 0,
+  color: '#8b949e',
+  lineWidth: 1 as const,
+  lineStyle: LineStyle.Dotted,
+  lineVisible: false,
+  axisLabelVisible: false,
+  title: '',
+};
+
 /** Neuladen des letzten vorläufigen Bar-Abschnitts nach commit (höchstens so viele Versuche). */
 export const LIVE_RELOAD_ATTEMPTS = 4;
 
@@ -538,8 +549,24 @@ export class ChartController {
         p.point && p.time !== undefined
           ? { t: p.time as number, x: p.point.x, y: p.point.y, pane: p.paneIndex ?? 0 }
           : null;
+      // Etappe 6: nur echte Zeigerbewegungen koppeln (ein von außen gesetztes Fadenkreuz hat kein
+      // sourceEvent bzw. fällt in applyingSync) – keine Rückkopplung
+      const user = !!p.sourceEvent && !this.applyingSync;
+      if (user) {
+        if (this.syncHorzHidden) this.restoreCrosshairLines();
+        if (this.onPointerSync) {
+          let price: number | null = null;
+          if (p.point && (p.paneIndex ?? 0) === 0) {
+            const v = (this.mode === 'footprint' ? this.fp : this.candle).coordinateToPrice(
+              p.point.y,
+            );
+            price = v === null ? null : Math.round(v * this.rc.priceScale);
+          }
+          this.onPointerSync(p.time === undefined ? null : (p.time as number), price);
+        }
+      }
       // Auswahlvorschau: nur im Auswahlmodus mit gesetztem Anfang wird neu gezeichnet
-      if (this.profile.selecting)
+      if (this.profile.selecting && !this.applyingSync)
         this.profile.pointer(p.time === undefined ? null : (p.time as number));
       if (this.hoverReq || !this.onHover) return;
       this.hoverReq = requestAnimationFrame(() => {
@@ -843,6 +870,9 @@ export class ChartController {
 
   destroy(): void {
     this.destroyed = true;
+    if (this.syncEvalTimer) clearTimeout(this.syncEvalTimer);
+    this.onPointerSync = null;
+    this.onUserRange = null;
     this.live.close();
     if (this.liveReq) cancelAnimationFrame(this.liveReq);
     if (this.liveRetry) clearTimeout(this.liveRetry);
@@ -1705,7 +1735,120 @@ export class ChartController {
   private readonly onRangeChange = (): void => {
     this.gesture.rangeChange();
     this.scheduleFrame();
+    // Etappe 6: nur Nutzergesten (Ziehen, Rad, Tasten) an das andere Panel weitergeben
+    if (this.onUserRange && this.gesture.active && !this.applyingSync) {
+      const v = this.visibleTimeRange();
+      if (v) this.onUserRange(v[0], v[1]);
+    }
   };
+
+  // ---------------------------------------------------------------- Kopplung (Etappe 6, Split)
+
+  /** Zeiger über dem Chart (Zeit s des Bars, Preis in Einheiten oder null); null = kein Bar. */
+  onPointerSync: ((tSec: number | null, priceUnits: number | null) => void) | null = null;
+  /** Sichtbarer Zeitbereich durch eine Nutzergeste geändert (s). */
+  onUserRange: ((fromSec: number, toSec: number) => void) | null = null;
+  /** gerade wird ein Zustand des anderen Panels angewendet (dessen Rückmeldungen nicht weitergeben) */
+  private applyingSync = false;
+  private syncHorzHidden = false;
+  private syncPriceLines: { candle: IPriceLine; fp: IPriceLine } | null = null;
+  private syncEvalTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private restoreCrosshairLines(): void {
+    this.syncHorzHidden = false;
+    this.chart.applyOptions({ crosshair: { horzLine: { visible: true, labelVisible: true } } });
+  }
+
+  /**
+   * Fadenkreuz des anderen Panels zeigen: Zeit → Fadenkreuz am Bar, der sie enthält (anderer Zeitrahmen:
+   * der umfassende Bar; ohne Preis nur die senkrechte Linie), nur Preis → gestrichelte Preislinie,
+   * null → nichts.
+   */
+  showSync(s: { tMs: number | null; pUnits: number | null } | null): void {
+    if (this.destroyed || this.suspended) return;
+    this.applyingSync = true;
+    try {
+      const series = this.mode === 'footprint' ? this.fp : this.candle;
+      const items = this.items;
+      let crossAt: number | null = null;
+      if (s?.tMs != null && items.length > 0 && this.sym) {
+        const tSec = s.tMs / 1000;
+        const i = indexAtOrBefore(items, tSec);
+        const it = items[i];
+        if (it && tSec < it.time + this.tfSec) crossAt = i;
+      }
+      if (crossAt !== null) {
+        const it = items[crossAt]!;
+        const hidePrice = s!.pUnits === null;
+        if (hidePrice !== this.syncHorzHidden) {
+          this.syncHorzHidden = hidePrice;
+          this.chart.applyOptions({
+            crosshair: { horzLine: { visible: !hidePrice, labelVisible: !hidePrice } },
+          });
+        }
+        const price = s!.pUnits !== null ? s!.pUnits / this.rc.priceScale : it.close;
+        this.chart.setCrosshairPosition(price, it.time, series);
+      } else this.chart.clearCrosshairPosition();
+      // nur Preis (z. B. aus der TPO-Ansicht desselben Symbols): Preislinie
+      const priceOnly = crossAt === null && s?.pUnits != null ? s.pUnits : null;
+      if (priceOnly !== null || this.syncPriceLines) {
+        const pl = (this.syncPriceLines ??= {
+          candle: this.candle.createPriceLine(SYNC_LINE),
+          fp: this.fp.createPriceLine(SYNC_LINE),
+        });
+        const show = priceOnly !== null;
+        const price = (priceOnly ?? 0) / this.rc.priceScale;
+        pl.candle.applyOptions({
+          price,
+          lineVisible: show && this.mode === 'candle',
+          axisLabelVisible: show && this.mode === 'candle',
+        });
+        pl.fp.applyOptions({
+          price,
+          lineVisible: show && this.mode === 'footprint',
+          axisLabelVisible: show && this.mode === 'footprint',
+        });
+      }
+    } finally {
+      this.applyingSync = false;
+    }
+  }
+
+  /**
+   * Zeitbereich des anderen Panels übernehmen (gleicher Zeitrahmen, beide Chart): liegt er im Fenster,
+   * wird er direkt gesetzt (Bar-Abstand aus der eigenen Breite), sonst das Fenster dort aufgebaut.
+   */
+  syncRange(fromSec: number, toSec: number): void {
+    if (this.destroyed || this.suspended || !this.sym || this.items.length === 0) return;
+    if (this.gesture.active || !(toSec > fromSec)) return;
+    this.applyingSync = true;
+    try {
+      this.initialView = false;
+      this.edge.cancel();
+      if (this.anchor?.live) this.anchor = null;
+      const items = this.items;
+      const first = items[0]!.time;
+      const last = items[items.length - 1]!.time;
+      const w = this.chart.timeScale().width() || this.chart.paneSize(0).width || 1200;
+      const bars = (toSec - fromSec) / this.tfSec;
+      if (fromSec >= first && toSec <= last + 2 * this.tfSec) {
+        const a = logicalIndexOfTime(items, fromSec, this.tfSec);
+        const b = a + bars;
+        this.setRange({ from: a, to: b }, Math.max(0.1, w / Math.max(1, bars)));
+      } else {
+        this.anchor = { centerSec: (fromSec + toSec) / 2, logicalWidth: bars };
+        this.ensureWindow(true);
+      }
+    } finally {
+      this.applyingSync = false;
+    }
+    // wie ein Gestenende bewerten (Zeilengröße, Modus, Bedarf), gebündelt
+    if (this.syncEvalTimer) clearTimeout(this.syncEvalTimer);
+    this.syncEvalTimer = setTimeout(() => {
+      this.syncEvalTimer = null;
+      if (!this.destroyed) this.evaluate();
+    }, 150);
+  }
 
   private get gestureActive(): boolean {
     return this.gesture.active;

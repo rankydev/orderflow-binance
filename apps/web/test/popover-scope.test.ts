@@ -11,14 +11,20 @@ import {
 } from '../src/lib/ui/popover-registry.svelte.ts';
 
 /** Element mit closest() über eine Kette von Vorfahren (nur Attribut SCOPE_ATTR). */
-function node(scope: string | null, parent: ReturnType<typeof node> | null = null) {
-  const self = {
+interface FakeEl {
+  scope: string | null;
+  parent: FakeEl | null;
+  getAttribute(n: string): string | null;
+  closest(sel: string): FakeEl | null;
+}
+function node(scope: string | null, parent: FakeEl | null = null): FakeEl {
+  const self: FakeEl = {
     scope,
     parent,
-    getAttribute: (n: string) => (n === SCOPE_ATTR ? self.scope : null),
-    closest(sel: string): typeof self | null {
+    getAttribute: (n) => (n === SCOPE_ATTR ? self.scope : null),
+    closest(sel) {
       if (sel !== `[${SCOPE_ATTR}]`) return null;
-      for (let e: typeof self | null = self; e; e = e.parent) if (e.scope !== null) return e;
+      for (let e: FakeEl | null = self; e; e = e.parent) if (e.scope !== null) return e;
       return null;
     },
   };

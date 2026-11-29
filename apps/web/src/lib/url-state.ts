@@ -1,8 +1,8 @@
 // URL-Zustand der App (Etappe 2): ein Codec je Chart-Panel mit optionalem Präfix plus die wenigen
 // App-weiten Parameter. Panel 0 hat KEIN Präfix und behält exakt die bisherigen Parameternamen und deren
 // Reihenfolge (sym, tf, type, r, Footprint, Profil, Big Trades, TPO), damit jeder alte Link unverändert
-// funktioniert. Ein späteres zweites Panel bekäme das Präfix `b.` (b.sym, b.tf, …) – vorbereitet und
-// getestet, aber noch nicht aktiviert. App-weit (nie mit Präfix): tz, debug.
+// funktioniert. Das zweite Panel (Split View, Etappe 6) hat das Präfix `b.` (b.sym, b.tf, …), dazu
+// split=1&sp=… (split.ts). App-weit (nie mit Präfix): tz, debug.
 //
 // Die Einzel-Codecs (footprint-options, profile/model, bigtrades/model, tpo/model, time-format) bleiben
 // die Quelle der Wahrheit; dieses Modul setzt sie nur je Panel zusammen.
@@ -137,7 +137,10 @@ export function appQuery(a: AppUrl): string {
   return `${zoneSettingQuery(a.tz)}${a.debug ? '&debug' : ''}`;
 }
 
-/** Vollständige Suche (`?…`): Panels in ihrer Reihenfolge, danach die App-Parameter. */
-export function buildSearch(panels: readonly string[], app: AppUrl): string {
-  return `?${(panels.join('') + appQuery(app)).replace(/^&/, '')}`;
+/**
+ * Vollständige Suche (`?…`): Panels in ihrer Reihenfolge, danach `extra` (Etappe 6: `&split=1&sp=…`,
+ * split.ts), danach die App-Parameter. Ohne extra exakt die bisherige Form.
+ */
+export function buildSearch(panels: readonly string[], app: AppUrl, extra = ''): string {
+  return `?${(panels.join('') + extra + appQuery(app)).replace(/^&/, '')}`;
 }

@@ -15,7 +15,7 @@
   import Toggle from '../ui/Toggle.svelte';
   import type { SegOption } from '../ui/types.ts';
   import Legend from './Legend.svelte';
-  import type { PanelActions } from './actions.ts';
+  import type { PanelActions, SplitUi } from './actions.ts';
   import type { PanelState } from '../panel-state.svelte.ts';
   import type { AppState } from '../app-state.svelte.ts';
   import type { ChartStyle } from '../footprint-options.ts';
@@ -55,8 +55,12 @@
     width: number;
     /** Kurzname der Anzeigezone, z. B. UTC+1 */
     tzNow: string;
+    /** Split View (Etappe 6); null = ohne Split-Knopf (einzelnes Panel ohne App-Hülle) */
+    split?: SplitUi | null;
   }
-  let { ps, app, act, width, tzNow }: Props = $props();
+  let { ps, app, act, width, tzNow, split = null }: Props = $props();
+  /** trägt dieses Panel die app-weiten Elemente (Split, Zeitzone, „⋯")? Ohne Split-Hülle: ja */
+  const global = $derived(split?.global ?? true);
   /** offene Menüs dieses Panels (Etappe 6: je Panel, ein Menü im anderen sperrt hier nichts) */
   const popovers = popoverScope();
 
@@ -71,7 +75,7 @@
   const l2 = $derived(fit2.level);
   // Inhalt, der die Breite einer Zeile ändert (nicht die 4×/s wechselnden Anzeigewerte)
   const contentKey = $derived(
-    `${ps.sym}|${ps.view}|${ps.prof.range ? 1 : 0}|${ps.timeframes.length}|${ps.symbols.length}|${app.tz}|${ps.ready}`,
+    `${ps.sym}|${ps.view}|${ps.prof.range ? 1 : 0}|${ps.timeframes.length}|${ps.symbols.length}|${app.tz}|${ps.ready}|${global}|${split?.on}|${split?.narrow}`,
   );
   /** Läuft die Zeile über? Rechte Kante des äußersten sichtbaren Elements gegen die Innenkante. */
   function overflows(row: HTMLElement): boolean {
@@ -128,7 +132,8 @@
   const tpoTogglesInMenu = $derived(ps.view === 'tpo' && l2 >= 2);
   const tfAsSelect = $derived(l1 >= 1);
   const zoneInMore = $derived(l1 >= 2);
-  const legendInMore = $derived(l1 >= 3);
+  // ohne „⋯" (Panel ohne app-weite Elemente) bleibt die Legende „?" in der Zeile (nur 26 px)
+  const legendInMore = $derived(global && l1 >= 3);
   const priceHidden = $derived(l1 >= 4);
 
   const fpo = $derived(ps.fpo);
@@ -326,6 +331,11 @@
     ],
     ['Tab / Pfeile', 'Menüs bedienen (Enter/Leertaste öffnen)'],
     ...DRAW_KEYS,
+    [
+      'Klick / Tab in ein Panel',
+      'Split: macht es aktiv – Tastenkürzel wirken nur im aktiven Panel',
+    ],
+    ['Teiler: ← / →, Pos1 / Ende', 'Split: Breite ändern; Doppelklick oder Enter = 50 %'],
   ];
   let copied = $state<'' | 'ok' | 'fail'>('');
   async function copy(): Promise<void> {
@@ -396,7 +406,7 @@
     />
     <span class="spacer"></span>
     <!-- Platz für „Split" (Etappe 6): <span class="split-slot"></span> – bewusst noch nicht angezeigt -->
-    {#if !zoneInMore}
+    {#if global && !zoneInMore}
       <Popover
         label="Zeitzone"
         title={app.tz === 'local'
@@ -440,69 +450,156 @@
         />
       </Popover>
     {/if}
+    {#if split?.on}
+      <button
+        class="icon panel-close"
+        data-testid="panel-close"
+        title={`Dieses Panel (${split.index === 0 ? 'links' : 'rechts'}) schließen – das andere bleibt`}
+        aria-label="Dieses Panel schließen"
+        onclick={() => split.close()}
+      >
+        ✕
+      </button>
+    {/if}
   </div>
-  <Popover
-    label="Weitere Funktionen"
-    title="Weitere Funktionen"
-    testid="more-menu"
-    triggerClass="icon"
-    align="end"
-  >
-    {#snippet trigger()}⋯{/snippet}
-    <span class="sec">{APP_TITLE}</span>
-    {#if zoneInMore}
-      <span class="sec">Zeitanzeige</span>
-      <Segmented
-        options={zoneOpts}
-        value={app.tz}
-        label="Zeitanzeige"
-        testid="tz-more"
-        onchange={(v) => act.setZone(v)}
-      />
-    {/if}
-    {#if legendInMore}
-      <span class="sec">Legende · {ps.view === 'tpo' ? 'TPO' : 'Chart'}</span>
-      <div class="legend-pop" data-testid="legend-pop"><Legend {ps} /></div>
-      <Toggle
-        on={app.legendPinned}
-        label="Legende in der Fußzeile anheften"
-        title="Legende dauerhaft unter dem Chart zeigen (je Gerät gemerkt)"
-        testid="legend-pin"
-        onclick={() => act.toggleLegendPin()}
-      />
-      <span class="sec">Weitere</span>
-    {/if}
-    <Toggle
-      on={app.tipOn}
-      label="Tooltip am Zeiger"
-      title="Werte unter dem Zeiger zusätzlich als schwebenden Tooltip am Zeiger zeigen (je Gerät gemerkt)"
-      testid="tip-toggle"
-      onclick={() => act.toggleTip()}
-    />
-    <Toggle
-      on={app.diagOpen}
-      label="Diagnose"
-      title="Technische Details (Zeilengröße, Detailstufe, Anfragen) in der Fußzeile"
-      testid="diag-toggle"
-      onclick={() => act.toggleDiag()}
-    />
-    <button
-      data-testid="copy-link"
-      title="Link mit allen Einstellungen in die Zwischenablage kopieren"
-      onclick={copy}
+  {#if split && global}
+    <!-- app-weite Elemente (gelten für beide Panels): Split, Umschalter im schmalen Fenster, „⋯" -->
+    <div class="global" data-testid="global-cluster" title="gilt für beide Panels">
+      {#if split.on && split.narrow}
+        <Segmented
+          options={split.labels.map((l, i) => ({
+            value: String(i),
+            label: l,
+            title: `Panel ${i === 0 ? 'A' : 'B'} zeigen (beide bleiben geladen)`,
+            testid: `split-show-${i}`,
+          }))}
+          value={String(split.shown)}
+          label="Angezeigtes Panel"
+          testid="split-switch"
+          onchange={(v) => split.show(Number(v))}
+        />
+      {/if}
+      <SplitButton
+        label="Split"
+        on={split.on}
+        testid="split-toggle"
+        title={split.on
+          ? 'Split beenden (das aktive Panel bleibt; das andere wird für dieses Tab gemerkt)'
+          : 'Split View: zweites Panel daneben – startet als Kopie dieses Panels (bzw. wie zuletzt in diesem Tab)'}
+        settingsTitle="Split: Kopplung, Seiten tauschen, Teiler"
+        ontoggle={() => split.toggle()}
+        align="end"
+      >
+        <span class="sec">Split View</span>
+        <Toggle
+          on={split.xhair}
+          label="Fadenkreuz koppeln"
+          title="Zeit unter dem Zeiger im anderen Panel zeigen (gleiches Symbol: auch der Preis; TPO: Tagesspalte) – je Gerät gemerkt"
+          testid="split-xhair"
+          onclick={() => split.setXhair(!split.xhair)}
+        />
+        <Toggle
+          on={split.range && !split.rangeReason}
+          label="Zeitbereich synchronisieren"
+          title={split.rangeReason
+            ? `Zeitbereich synchronisieren: ${split.rangeReason}`
+            : 'Verschieben/Zoomen einer Seite verschiebt die andere mit (gleicher Zeitrahmen, beide Chart) – je Gerät gemerkt'}
+          testid="split-range"
+          disabled={!split.on || !!split.rangeReason}
+          onclick={() => split.setRange(!split.range)}
+        />
+        {#if split.on && split.rangeReason}
+          <span class="hint-small" data-testid="split-range-reason">
+            Zeitbereich: {split.rangeReason}
+          </span>
+        {/if}
+        <button
+          data-testid="split-swap"
+          disabled={!split.on}
+          title="Linkes und rechtes Panel tauschen"
+          onclick={() => split.swap()}
+        >
+          ⇄ Seiten tauschen
+        </button>
+        <button
+          data-testid="split-reset"
+          disabled={!split.on || split.narrow || split.sp === 0.5}
+          title="Teiler in die Mitte (auch Doppelklick auf den Teiler)"
+          onclick={() => split.resetSp()}
+        >
+          Teiler 50 %
+        </button>
+        <span class="hint-small">
+          Klick oder Tab in ein Panel macht es aktiv; Tastenkürzel wirken nur dort. Zeichnungen
+          gelten je Symbol in beiden Panels.
+        </span>
+      </SplitButton>
+    </div>
+  {/if}
+  {#if global}
+    <Popover
+      label="Weitere Funktionen"
+      title="Weitere Funktionen"
+      testid="more-menu"
+      triggerClass="icon"
+      align="end"
     >
-      {copied === 'ok'
-        ? '✓ Link kopiert'
-        : copied === 'fail'
-          ? 'Kopieren nicht möglich'
-          : 'Link kopieren'}
-    </button>
-    <span class="sec">Tastenkürzel (Fokus im Chart)</span>
-    <dl class="keys" data-testid="keys">
-      {#each KEYS as [k, d] (k)}<dt>{k}</dt>
-        <dd>{d}</dd>{/each}
-    </dl>
-  </Popover>
+      {#snippet trigger()}⋯{/snippet}
+      <span class="sec">{APP_TITLE}</span>
+      {#if zoneInMore}
+        <span class="sec">Zeitanzeige</span>
+        <Segmented
+          options={zoneOpts}
+          value={app.tz}
+          label="Zeitanzeige"
+          testid="tz-more"
+          onchange={(v) => act.setZone(v)}
+        />
+      {/if}
+      {#if legendInMore}
+        <span class="sec">Legende · {ps.view === 'tpo' ? 'TPO' : 'Chart'}</span>
+        <div class="legend-pop" data-testid="legend-pop"><Legend {ps} /></div>
+        <Toggle
+          on={app.legendPinned}
+          label="Legende in der Fußzeile anheften"
+          title="Legende dauerhaft unter dem Chart zeigen (je Gerät gemerkt)"
+          testid="legend-pin"
+          onclick={() => act.toggleLegendPin()}
+        />
+        <span class="sec">Weitere</span>
+      {/if}
+      <Toggle
+        on={app.tipOn}
+        label="Tooltip am Zeiger"
+        title="Werte unter dem Zeiger zusätzlich als schwebenden Tooltip am Zeiger zeigen (je Gerät gemerkt)"
+        testid="tip-toggle"
+        onclick={() => act.toggleTip()}
+      />
+      <Toggle
+        on={app.diagOpen}
+        label="Diagnose"
+        title="Technische Details (Zeilengröße, Detailstufe, Anfragen) in der Fußzeile"
+        testid="diag-toggle"
+        onclick={() => act.toggleDiag()}
+      />
+      <button
+        data-testid="copy-link"
+        title="Link mit allen Einstellungen in die Zwischenablage kopieren"
+        onclick={copy}
+      >
+        {copied === 'ok'
+          ? '✓ Link kopiert'
+          : copied === 'fail'
+            ? 'Kopieren nicht möglich'
+            : 'Link kopieren'}
+      </button>
+      <span class="sec">Tastenkürzel (Fokus im Chart)</span>
+      <dl class="keys" data-testid="keys">
+        {#each KEYS as [k, d] (k)}<dt>{k}</dt>
+          <dd>{d}</dd>{/each}
+      </dl>
+    </Popover>
+  {/if}
 </div>
 
 <div class="tb-row row2" data-testid="toolbar-row2" bind:this={row2}>
@@ -1053,6 +1150,19 @@
   }
   .row1 {
     border-bottom: 1px solid #1a1f27;
+  }
+  /* app-weite Elemente: abgesetzt, immer sichtbar (klappen nicht ein) */
+  .global {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 6px;
+    height: 100%;
+    padding-left: 8px;
+    border-left: 1px solid #2a313c;
+  }
+  .panel-close {
+    color: #8b949e;
   }
   .row2 {
     border-bottom: 1px solid #222934;

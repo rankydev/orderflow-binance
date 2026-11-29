@@ -33,7 +33,11 @@
   import type { ColorMode, ColorScope } from '../types.ts';
   import type { PanelState, Tool } from '../panel-state.svelte.ts';
   import type { AppState } from '../app-state.svelte.ts';
-  import type { PanelActions } from './actions.ts';
+  import type { PanelActions, SplitUi } from './actions.ts';
+  import type { SyncPoint, SyncShow } from '../coupling.ts';
+  import { panelKeyFocus } from '../split.ts';
+  import { columnX, dayOf, tpoPriceOfY, tpoTimeOfX, tpoYOfPrice } from '../drawings/tpo-host.ts';
+  import { LIVE_HIDDEN_APPLY_MS, LIVE_INACTIVE_APPLY_MS } from '../controller.ts';
   import type { PanelServices } from '../services.ts';
   import PanelToolbar from './PanelToolbar.svelte';
   import {
@@ -82,6 +86,15 @@
     drawings?: DrawingStore | null;
     /** geteilte Dienste (Etappe 6: Live je Symbol, Abfrage-Begrenzer, /symbols); null = eigene */
     svc?: PanelServices | null;
+    /** Etappe 6 (Split): Lage des Panels (0 links, 1 rechts) für Aktivierung per Klick/Fokus */
+    slot?: number;
+    /** Split-Bedienung für die Kopfzeile (null = ohne Split-Knopf) */
+    split?: SplitUi | null;
+    /** unsichtbar (schmales Fenster, Umschalter A/B): nicht bedienbar, Live stark gedrosselt */
+    hidden?: boolean;
+    /** Kopplung: Zeiger über Chart/TPO (null = weg) bzw. Nutzergeste am Zeitbereich (s) */
+    onsync?: ((p: SyncPoint | null) => void) | null;
+    onrange?: ((fromSec: number, toSec: number) => void) | null;
   }
   let {
     ps,
@@ -91,6 +104,11 @@
     onurl,
     drawings = null,
     svc = null,
+    slot = 0,
+    split = null,
+    hidden = false,
+    onsync = null,
+    onrange = null,
   }: Props = $props();
 
   // Menüs und Touch-Sperre dieses Panels (Etappe 6: je Panel statt modulweit)
@@ -153,6 +171,20 @@
   onMount(() => {
     const c = new ChartController(el, undefined, svc ?? undefined);
     ctl = c;
+    // Entwicklung/Diagnose: Zugriff je Panel am Wurzelelement (Split: beide Panels), nicht global
+    if (import.meta.env.DEV || app.debug)
+      (root as unknown as { __panel: unknown }).__panel = {
+        ps,
+        get ctl() {
+          return ctl;
+        },
+        get tpo() {
+          return tpoView;
+        },
+        get ia() {
+          return ia;
+        },
+      };
     if (debugGlobals()) (window as unknown as { __of: ChartController }).__of = c;
     c.setType(ps.fpo.type);
     applyProfile();
@@ -181,9 +213,14 @@
         targetTag: t?.tagName ?? '',
         editable: !!t?.isContentEditable,
         inMenu: !!t?.closest?.('[data-popover]'),
-        // nur mit Fokus im Chart dieses Panels oder ohne Fokus (body); nie in der Eigenschaften-Leiste
-        chartFocus:
-          !t || t === document.body || (el.contains(t) && !t.closest?.('[data-chart-control]')),
+        // nur im aktiven Panel, mit Fokus im eigenen Chart oder ohne Fokus (body); nie in der
+        // Eigenschaften-Leiste (split.ts panelKeyFocus)
+        chartFocus: panelKeyFocus({
+          active,
+          target: t,
+          isBody: !t || t === document.body,
+          inOwnChart: !!t && el.contains(t),
+        }),
       };
       const act = inChart ? chartKeyAction(keyIn) : null;
       // Zeichnungen: Buchstabe Werkzeug, Entf löschen, Strg/Cmd+Z (+Umschalt) – gleiche Fokusregel; auch
@@ -222,6 +259,7 @@
     const onLeave = () => {
       tipPtr = null;
       if (tipEl) tipEl.style.transform = 'translate(0px, 0px)';
+      onsync?.(null); // Kopplung: Zeiger hat dieses Panel verlassen
     };
     el.addEventListener('pointermove', onMove, { passive: true });
     el.addEventListener('pointerleave', onLeave, { passive: true });
@@ -232,6 +270,14 @@
       if (tipReq) cancelAnimationFrame(tipReq);
     };
     c.onHover = (t) => ps.setHover(t);
+    // Kopplung (Split): echte Zeigerbewegungen im Chart an das andere Panel
+    c.onPointerSync = (tSec, pUnits) => {
+      if (ps.view !== 'chart' || !ps.ready) return;
+      onsync?.({ sym: ps.sym, view: 'chart', tMs: tSec === null ? null : tSec * 1000, pUnits });
+    };
+    c.onUserRange = (a, b) => {
+      if (ps.view === 'chart' && ps.ready) onrange?.(a, b);
+    };
     c.clickBlocked = chartClickBlocked;
     if (drawings) setupDrawings(c, drawings);
     c.onSymbols = () => {
@@ -875,7 +921,10 @@
         sym: () => c.symbols.find((s) => s.name === ps.sym) ?? null,
         offsetH: () => ps.prof.offsetH,
       });
-      tpoView.onHover = (t) => ps.setHover(t);
+      tpoView.onHover = (t) => {
+        ps.setHover(t);
+        emitTpoSync();
+      };
       tpoView.onChange = () => {
         if (tpoView) ps.tro = tpoView.readout();
       };
@@ -884,6 +933,7 @@
       tv.drawClaimed = () => drawClaimed();
       tv.overlay = (ctx, dpr) => {
         const g = tv.drawGeom();
+        if (g && syncShow) paintTpoSync(ctx, dpr, g, syncShow);
         const host = g ? tv.drawHost() : null;
         if (!ia || !g || !host) {
           placeProps(null, 0, 0);
@@ -901,6 +951,83 @@
     tpoView.setOptions({ ...$state.snapshot(ps.tpo), vaPct: ps.prof.va } as TpoOptions);
     ctl.suspend(); // H-2: der verdeckte Chart lädt nichts, solange TPO sichtbar ist
   }
+
+  // ---------------------------------------------------------------- Kopplung (Etappe 6, Split)
+
+  /** Was das andere Panel gerade zeigt (Fadenkreuz/Preis), für die TPO-Ansicht */
+  let syncShow: SyncShow | null = null;
+
+  /** Zeiger über dem TPO-Canvas → Tag (Näherung) und Preis an das andere Panel */
+  function emitTpoSync(): void {
+    if (!onsync || !tpoView) return;
+    const p = tpoView.pointer;
+    const g = tpoView.drawGeom();
+    if (!p || !g || p.x > g.pw || p.y < g.headerH || p.y > g.headerH + g.ph) {
+      onsync(null);
+      return;
+    }
+    onsync({
+      sym: ps.sym,
+      view: 'tpo',
+      tMs: tpoTimeOfX(g, p.x),
+      pUnits: Math.round(tpoPriceOfY(g, p.y)),
+    });
+  }
+
+  /** Markierung der Kopplung im TPO: Spalte des Tages, gestrichelte Preislinie (CSS-px). */
+  function paintTpoSync(
+    ctx: CanvasRenderingContext2D,
+    dpr: number,
+    g: NonNullable<ReturnType<TpoView['drawGeom']>>,
+    s: SyncShow,
+  ): void {
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.beginPath();
+    ctx.rect(0, 0, g.pw, g.headerH + g.ph);
+    ctx.clip();
+    if (s.tMs !== null) {
+      const x0 = columnX(g, dayOf(s.tMs, g.offsetH));
+      ctx.fillStyle = 'rgba(121, 184, 255, 0.08)';
+      ctx.fillRect(x0, g.headerH, g.colW, g.ph);
+      ctx.strokeStyle = 'rgba(121, 184, 255, 0.55)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(
+        Math.round(x0) + 0.5,
+        g.headerH + 0.5,
+        Math.max(1, Math.round(g.colW) - 1),
+        g.ph - 1,
+      );
+    }
+    if (s.pUnits !== null) {
+      const y = Math.round(tpoYOfPrice(g, s.pUnits)) + 0.5;
+      ctx.strokeStyle = 'rgba(201, 209, 217, 0.7)';
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(g.pw, y);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  /** Fadenkreuz/Preis des anderen Panels zeigen (null = nichts). */
+  export function showSync(s: SyncShow | null): void {
+    syncShow = s;
+    if (ps.view === 'chart') ctl?.showSync(s);
+    else tpoView?.schedule();
+  }
+
+  /** Zeitbereich des anderen Panels übernehmen (nur Chart, gleicher Zeitrahmen; prüft die App). */
+  export function syncRange(fromSec: number, toSec: number): void {
+    if (ps.view === 'chart' && ps.ready) ctl?.syncRange(fromSec, toSec);
+  }
+
+  // Live-Einarbeitung drosseln: nicht aktives Panel seltener, unsichtbares (schmales Fenster) selten
+  $effect(() => {
+    const ms = hidden ? LIVE_HIDDEN_APPLY_MS : split?.on && !active ? LIVE_INACTIVE_APPLY_MS : 0;
+    ctl?.setLiveThrottle(ms);
+  });
 
   // ---------------------------------------------------------------- Footprint
 
@@ -989,6 +1116,9 @@
     setView(v: 'chart' | 'tpo') {
       if (ps.view === v) return;
       setTool('none');
+      ctl?.showSync(null); // Anzeige der Kopplung gehört zur alten Ansicht
+      syncShow = null;
+      onsync?.(null);
       ps.setView(v);
       if (v === 'tpo') showTpo();
       else {
@@ -1136,13 +1266,19 @@
   class="panel"
   class:expanded={app.diagOpen || app.legendPinned}
   class:tools-compact={toolsCompact}
+  class:split-active={!!split?.on && active}
+  class:split-on={!!split?.on}
+  data-panel-slot={slot}
+  data-active={active ? '1' : '0'}
+  inert={hidden}
+  aria-hidden={hidden ? 'true' : undefined}
   bind:this={root}
   bind:clientWidth={width}
   data-testid="panel"
   {...{ [SCOPE_ATTR]: ps.id }}
 >
   <header class="head">
-    <PanelToolbar {ps} {app} {act} {width} {tzNow} />
+    <PanelToolbar {ps} {app} {act} {width} {tzNow} {split} />
   </header>
 
   {#if drawings && !toolsCompact}
@@ -1473,6 +1609,15 @@
   }
   .panel.tools-compact {
     --tools-w: 0px;
+  }
+  /* Split (Etappe 6): aktives Panel mit dezentem farbigem Kopfstreifen und Rand */
+  .panel.split-on {
+    box-shadow: inset 0 2px 0 transparent;
+  }
+  .panel.split-active {
+    box-shadow:
+      inset 0 2px 0 #5b8ad6,
+      inset 0 0 0 1px rgba(91, 138, 214, 0.35);
   }
   .head {
     grid-area: head;

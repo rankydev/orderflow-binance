@@ -33,3 +33,33 @@ export interface PanelActions {
   /** aktuelle URL in die Zwischenablage; true = kopiert */
   copyLink(): Promise<boolean>;
 }
+
+/** Split View (Etappe 6): Zustand und Bedienung für die Kopfzeile eines Panels. */
+export interface SplitUi {
+  /** zwei Panels aktiv */
+  on: boolean;
+  /** dieses Panel trägt die app-weiten Elemente (Split-Knopf, Zeitzone, „⋯") */
+  global: boolean;
+  /** schmales Fenster: Umschalter statt Nebeneinander */
+  narrow: boolean;
+  /** Lage dieses Panels (0 links/A, 1 rechts/B) */
+  index: number;
+  /** angezeigtes Panel im schmalen Fenster */
+  shown: number;
+  /** Kurzbezeichnung beider Panels (Umschalter), z. B. „BTC TPO" */
+  labels: string[];
+  xhair: boolean;
+  range: boolean;
+  /** '' = Zeitbereich synchronisierbar, sonst der Grund (Tooltip) */
+  rangeReason: string;
+  /** Teilerposition (Anteil links) */
+  sp: number;
+  toggle(): void;
+  /** dieses Panel schließen (das andere wird Panel 0) */
+  close(): void;
+  swap(): void;
+  show(i: number): void;
+  setXhair(on: boolean): void;
+  setRange(on: boolean): void;
+  resetSp(): void;
+}
