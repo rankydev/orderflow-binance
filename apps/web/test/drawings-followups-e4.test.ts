@@ -77,6 +77,11 @@ describe('Tastatur: Autorepeat und Caps Lock', () => {
       kind: 'tool',
       tool: 'ray',
     });
+    // macOS: Caps Lock + Umschalt liefert weiter „T" – ebenfalls der Strahl
+    expect(drawKeyAction(key({ key: 'T', code: 'KeyT', shiftKey: true, capsLock: true }))).toEqual({
+      kind: 'tool',
+      tool: 'ray',
+    });
     expect(drawKeyAction(key({ key: 'M', code: 'KeyM', capsLock: true }))).toEqual({
       kind: 'magnet',
     });
@@ -122,7 +127,19 @@ describe('Verdichten: keine Wiederbelebung über den localStorage-Fallback', () 
     const tombB = { ...b, deleted: true as const, updated: b.updated - 10 };
     purgeOlder(ls, [tombA, tombB]);
     expect((await src.load('BTCUSDT')).map((d) => d.id).sort()).toEqual([b.id, c.id].sort());
+    // ein Datensatz, den diese Fassung nicht versteht (z. B. v3 einer neueren App), bleibt stehen
+    const raw = JSON.parse(ls.getItem(LS_PREFIX + 'BTCUSDT')!) as unknown[];
+    ls.setItem(LS_PREFIX + 'BTCUSDT', JSON.stringify([...raw, { id: 'future-0001', v: 3 }]));
     purgeOlder(ls, [{ ...c, deleted: true, updated: c.updated }]);
+    expect(ls.getItem(LS_PREFIX + 'BTCUSDT')).toContain('future-0001');
+    ls.setItem(
+      LS_PREFIX + 'BTCUSDT',
+      JSON.stringify(
+        (JSON.parse(ls.getItem(LS_PREFIX + 'BTCUSDT')!) as { id: string }[]).filter(
+          (x) => x.id !== 'future-0001',
+        ),
+      ),
+    );
     purgeOlder(ls, [{ ...b, deleted: true, updated: b.updated + 1 }]);
     expect(ls.getItem(LS_PREFIX + 'BTCUSDT')).toBeNull();
   });

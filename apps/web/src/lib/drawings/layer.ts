@@ -75,7 +75,16 @@ export function shapeOf(d: Drawing, h: DrawHost): ScreenShape | null {
     if (x === null || y === null || !Number.isFinite(x) || !Number.isFinite(y)) return null;
     pts.push({ x, y });
   }
-  return { id: d.id, kind: d.kind, pts, locked: !!d.locked };
+  const s: ScreenShape = { id: d.id, kind: d.kind, pts, locked: !!d.locked };
+  if (d.kind === 'measure' && (d.mode === 'time' || d.mode === 'price')) {
+    const [a, b] = pts as [Pt, Pt];
+    const top = h.top ?? 0;
+    s.band =
+      d.mode === 'time'
+        ? { x0: Math.min(a.x, b.x), x1: Math.max(a.x, b.x), y0: top, y1: hh }
+        : { x0: 0, x1: w, y0: Math.min(a.y, b.y), y1: Math.max(a.y, b.y) };
+  }
+  return s;
 }
 
 type DrawPointT = { t: number; p: number };

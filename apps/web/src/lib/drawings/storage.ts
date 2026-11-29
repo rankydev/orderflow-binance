@@ -62,11 +62,6 @@ export class LocalStorageBackend implements DrawingBackend {
     this.ls = ls;
   }
 
-  /** alle gültigen Datensätze unter dem Schlüssel des Symbols */
-  readAll(sym: string): Drawing[] {
-    return this.read(sym);
-  }
-
   private read(sym: string): Drawing[] {
     const raw = this.ls.getItem(LS_PREFIX + sym);
     if (!raw) return [];
@@ -285,13 +280,16 @@ export function purgeOlder(ls: KV, items: readonly Drawing[]): void {
       m.set(d.id, d.updated);
       bySym.set(d.sym, m);
     }
-    const src = new LocalStorageBackend(ls);
     for (const [sym, gone] of bySym) {
-      if (ls.getItem(LS_PREFIX + sym) === null) continue;
-      const all = src.readAll(sym);
-      const rest = all.filter((d) => {
-        const u = gone.get(d.id);
-        return u === undefined || d.updated > u;
+      const raw = ls.getItem(LS_PREFIX + sym);
+      if (raw === null) continue;
+      // roh filtern: Datensätze, die diese Fassung nicht versteht (neuere App, kaputt), bleiben stehen
+      const all: unknown = JSON.parse(raw);
+      if (!Array.isArray(all)) continue;
+      const rest = all.filter((d: unknown) => {
+        const r = d as { id?: unknown; updated?: unknown } | null;
+        const u = typeof r?.id === 'string' ? gone.get(r.id) : undefined;
+        return u === undefined || typeof r?.updated !== 'number' || r.updated > u;
       });
       if (rest.length === all.length) continue;
       if (rest.length) ls.setItem(LS_PREFIX + sym, JSON.stringify(rest));

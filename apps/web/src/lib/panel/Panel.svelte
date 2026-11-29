@@ -494,6 +494,7 @@
   let measureEl: HTMLDivElement | null = $state(null);
   let measureKey = '';
   let cardH = 0;
+  let cardW = 0;
   /** Lage der Eigenschaften-Leiste im letzten Frame (die Messkarte weicht ihr aus) */
   let propsBox: Box | null = null;
   /** andere Überlagerungen im Chart (Bereichskarte, Legende, …), höchstens 4×/s neu gelesen */
@@ -508,7 +509,14 @@
   function measureInputKey(d: Drawing): string {
     const data = ps.view === 'chart' ? ctl?.measureData() : null;
     const pts = d.pts.map((q) => `${q.t},${q.p}`).join(';');
-    return `${d.id}|${d.mode}|${pts}|${ps.view}|${data ? `${data.tfSec}|${data.rev}` : '-'}|${app.tz}|${ps.sym}`;
+    const dk = data
+      ? `${data.tfSec}|${data.rev}|${data.cover.join(',')}|${data.data.join(',')}`
+      : '-';
+    const si = ps.symInfo;
+    const sk = si ? `${si.name},${si.priceDecimals},${si.qtyDecimals}` : '-';
+    // flüchtig oder angeheftet (gleiche id und Punkte nach „anheften")
+    const pin = drawings?.get(d.sym, d.id) ? 'P' : 'T';
+    return `${d.id}|${d.mode}|${pts}|${ps.view}|${dk}|${app.tz}|${ps.sym}|${sk}|${pin}`;
   }
 
   function measureTextOf(d: Drawing): MeasureText | null {
@@ -529,7 +537,8 @@
     const c = labelCache.get(d.id);
     if (c && c.key === key) return c.text;
     const t = measureTextOf(d);
-    const text = t ? measureLabel(t) : '';
+    if (!t) return ''; // noch ohne Symbolangaben: nicht zwischenspeichern
+    const text = measureLabel(t);
     if (labelCache.size > 500) labelCache.clear();
     labelCache.set(d.id, { key, text });
     return text;
@@ -548,8 +557,9 @@
     const draft = !!ia?.drawing;
     if (draft !== measureDraft) measureDraft = draft;
     if (key !== measureKey) {
-      measureKey = key;
       measureT = measureTextOf(m.d);
+      // ohne Ergebnis (Symbolangaben fehlen noch) beim nächsten Frame erneut versuchen
+      measureKey = measureT ? key : '';
       measurePinned = !!drawings?.get(m.d.sym, m.d.id);
       const data = ps.view === 'chart' ? ctl?.measureData() : null;
       const a = m.d.pts[0];
@@ -572,7 +582,7 @@
       y1 = Math.max(y1, q.y);
     }
     const avoid = propsBox && drawSel ? [...avoidBoxes, propsBox] : avoidBoxes;
-    const w = c.offsetWidth || 292;
+    const w = cardW || 292;
     const { x, y } = placeCard({ x0, y0, x1, y1 }, w, cardH || 120, W, H, avoid);
     c.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
     c.style.visibility = 'visible';
@@ -583,6 +593,7 @@
     if (!c) return;
     const ro = new ResizeObserver(() => {
       cardH = c.offsetHeight;
+      cardW = c.offsetWidth;
       ctl?.drawings.redraw();
       tpoView?.schedule();
     });

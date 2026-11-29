@@ -24,15 +24,16 @@ export interface DrawKeyInput extends KeyInput {
 }
 
 /**
- * Buchstabe so, wie er ohne Feststelltaste käme: bei Caps Lock liefert der Browser „H" ohne Umschalt
- * bzw. „h" mit Umschalt – beides umkehren, damit H weiter die Linie und Umschalt+T weiter der Strahl ist.
+ * Buchstabe so, wie er ohne Feststelltaste käme: bei Caps Lock hängt die Groß-/Kleinschreibung von
+ * e.key vom System ab (Windows/Linux: Umschalt hebt Caps Lock auf, macOS nicht) – daher allein aus
+ * Umschalt ableiten, damit H weiter die Linie und Umschalt+T weiter der Strahl ist.
  */
 function plainKey(e: DrawKeyInput): string {
   if (!e.capsLock || e.key.length !== 1) return e.key;
   const lo = e.key.toLowerCase();
   const up = e.key.toUpperCase();
   if (lo === up) return e.key; // kein Buchstabe
-  return e.key === lo ? up : lo;
+  return e.shiftKey ? up : lo;
 }
 
 /** Buchstabe (ohne Modifikator) → Werkzeug; Umschalt+T = Strahl, die Variante der Trendlinie */

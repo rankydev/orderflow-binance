@@ -189,8 +189,14 @@ export class DrawInteraction {
       this.emit();
       return true;
     }
-    // Zeiger: Auswahl, Griff, Körper
-    if (!this.deps.visible()) return false;
+    // Zeiger: Auswahl, Griff, Körper (ausgeblendet: nur die flüchtige Messung per Klick ins Leere weg)
+    if (!this.deps.visible()) {
+      if (this.measure && !this.insideMeasure(h, p)) {
+        this.measure = null;
+        this.emit();
+      }
+      return false;
+    }
     const hit = this.hitAt(h, p);
     if (!hit) {
       // Klick ins Leere: Auswahl und flüchtige Messung weg (ein Druck auf die Messung selbst behält sie)
@@ -388,6 +394,9 @@ export class DrawInteraction {
   private insideMeasure(h: DrawHost, p: Pt): boolean {
     const s = this.measure ? shapeOf(this.measure, h) : null;
     if (!s) return false;
+    // gezeichnete Fläche (Zeit: Band über die ganze Höhe, Preis: über die ganze Breite)
+    const b = s.band;
+    if (b && p.x >= b.x0 && p.x <= b.x1 && p.y >= b.y0 && p.y <= b.y1) return true;
     return hitTest([s], p, null) !== null;
   }
 

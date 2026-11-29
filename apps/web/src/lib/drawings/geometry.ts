@@ -14,6 +14,11 @@ export interface ScreenShape {
   /** Ankerpunkte in Pixeln (hline: y gültig, x = Lage des Griffs; vline: x gültig, y = Griff) */
   pts: Pt[];
   locked: boolean;
+  /**
+   * Gezeichnete Fläche, wenn sie über die Punkte hinausgeht (Zeitmessung: Band über die ganze Höhe,
+   * Preismessung: über die ganze Breite) – für Sichtbarkeit und den Klick in die flüchtige Messung.
+   */
+  band?: { x0: number; y0: number; x1: number; y1: number };
 }
 
 /** Größter Abstand eines Treffers (Linie, Kante, Griff) in CSS-px. */
@@ -146,6 +151,7 @@ export function edgeDistance(s: ScreenShape, p: Pt): number {
 
 /** Liegt die Zeichnung (mit Rand m) im Rechteck [0, W] × [0, H]? Für das Auslassen beim Zeichnen. */
 export function shapeVisible(s: ScreenShape, W: number, H: number, m = 8): boolean {
+  if (s.band) return s.band.x1 >= -m && s.band.x0 <= W + m && s.band.y1 >= -m && s.band.y0 <= H + m;
   const inX = (x: number) => x >= -m && x <= W + m;
   const inY = (y: number) => y >= -m && y <= H + m;
   switch (s.kind) {

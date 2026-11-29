@@ -330,3 +330,34 @@ describe('Angenäherte Ansicht (TPO): Bedienung', () => {
     expect(it2()[0]!.pts).toEqual(m.pts);
   });
 });
+
+describe('Zeit-/Preismessung: gezeichnete Fläche', () => {
+  it('Band bestimmt Sichtbarkeit und den Klick in die flüchtige Messung', async () => {
+    const { shapeOf } = await import('../src/lib/drawings/layer.ts');
+    const { shapeVisible } = await import('../src/lib/drawings/geometry.ts');
+    const m = makeDrawing(
+      'BTCUSDT',
+      'measure',
+      [
+        { t: NOW + 10 * MIN, p: 50_000 }, // Preis weit über dem Bild (y < 0)
+        { t: NOW + 30 * MIN, p: 50_000 },
+      ],
+      defaultStyle('measure'),
+      NOW,
+      id(),
+      'time',
+    );
+    const s = shapeOf(m, host())!;
+    expect(s.band).toEqual({ x0: 100, x1: 300, y0: 0, y1: 1000 });
+    expect(shapeVisible(s, 1000, 1000)).toBe(true);
+    const { ia, s: st } = make('measure');
+    ia.down(P(100, 500));
+    ia.move(P(300, 505), true);
+    ia.up(P(300, 505));
+    st.tool = 'select';
+    ia.down(P(200, 900)); // im Band, weit weg vom Pfeil: Messung bleibt
+    expect(ia.measure).not.toBeNull();
+    ia.down(P(600, 900)); // außerhalb: weg
+    expect(ia.measure).toBeNull();
+  });
+});

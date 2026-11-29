@@ -925,6 +925,8 @@ export class TpoView {
       ctx.fillStyle = '#8b949e';
       ctx.font = '12px system-ui, sans-serif';
       ctx.fillText('TPO: Daten werden geladen …', 12, 30);
+      // Zeichnungen: noch keine Geometrie – Leiste/Karte einer vorigen Ansicht ausblenden
+      this.overlay?.(ctx, dpr, this.W, this.H);
       return;
     }
     const pw = this.plotW();
