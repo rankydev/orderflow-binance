@@ -63,7 +63,13 @@ export async function openColumnstoreChunks(
  * als `shortMaxAgeMs` sind. Jede andere offene Transaktion zählt unabhängig vom Alter – auch ein
  * gerade begonnener REPEATABLE-READ-Leser (Prüfbericht, Dump), der den Chunk noch nicht gelesen hat.
  */
-export const SHORT_LIVED_APPS = ['orderflow-api', 'orderflow-api-catalog', 'orderflow-recorder'];
+// orderflow-book-recorder (Etappe A): schreibt nur die Tabellen aus 0018, Transaktionen ≈ 20 ms
+export const SHORT_LIVED_APPS = [
+  'orderflow-api',
+  'orderflow-api-catalog',
+  'orderflow-recorder',
+  'orderflow-book-recorder',
+];
 export const SHORT_LIVED_MAX_AGE_MS = 5000;
 export async function otherOpenTransactions(
   sql: Sql,

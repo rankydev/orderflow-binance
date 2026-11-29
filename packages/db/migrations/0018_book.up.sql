@@ -1,6 +1,9 @@
 -- Orderbuch und Liquidationen, Etappe A (KONZEPT §13): Aufzeichnung durch den eigenen Prozess
 -- apps/book-recorder mit eigener Rolle of_book. Keine Änderung an Trade-Tabellen, keine Sperren auf
 -- ihnen (nur neue Objekte); der Trade-Recorder und der Importer sind unberührt.
+-- Sperren mit begrenzter Wartezeit (wie 0017): GRANT auf symbol wartet höchstens 5 s hinter einem
+-- langen Leser/Schreiber, dann bricht die Migration ab (zurückgerollt, einfach erneut ausführen).
+SET LOCAL lock_timeout = '5s';
 --
 -- Tabellen:
 --   book_diff   Rohdaten: je Symbol und Block (Standard 10 s) ein Datensatz mit binär gepacktem,
@@ -35,10 +38,13 @@ CREATE TABLE book_snap (
   sym_id smallint    NOT NULL,
   ts     timestamptz NOT NULL,     -- T der Nachricht u
   u      bigint      NOT NULL,     -- Zustand nach Anwendung aller Datensätze mit u' ≤ u
-  kind   text        NOT NULL CHECK (kind IN ('start', 'sync', 'periodic', 'check', 'resume')),
+  -- 'rest': unabhängiger Stand der Börse (REST-Schnappschuss der Selbstprüfung bei u = lastUpdateId),
+  -- nur Stufen im Fenster und im verglichenen Bereich [bid_lo, ask_hi]; kein Startpunkt für die
+  -- Rekonstruktion, sondern Prüfstand für book-check verify
+  kind   text        NOT NULL CHECK (kind IN ('start', 'sync', 'periodic', 'check', 'resume', 'rest')),
   win_lo integer     NOT NULL,     -- Fenster in price_unit (einschließlich)
   win_hi integer     NOT NULL,
-  bid_lo bigint      NOT NULL,     -- vollständig bekannt: Gebote ≥ bid_lo, Angebote ≤ ask_hi
+  bid_lo bigint      NOT NULL,     -- vollständig bekannt: Gebote ≥ bid_lo, Angebote ≤ ask_hi (rest: verglichener Bereich)
   ask_hi bigint      NOT NULL,
   n_lev  integer     NOT NULL,
   data   bytea       NOT NULL,
@@ -55,7 +61,9 @@ CREATE TABLE book_1m (
   ts       timestamptz NOT NULL,   -- Minutenbeginn (UTC)
   side     smallint    NOT NULL CHECK (side IN (1, 2)),   -- 1 = Gebote (bid), 2 = Angebote (ask)
   px       integer     NOT NULL,   -- untere Grenze der Zeile in price_unit
-  h        integer     NOT NULL CHECK (h > 0),            -- Zeilenhöhe in price_unit
+  h        integer     NOT NULL CHECK (h > 0),            -- Zeilenhöhe in price_unit (Teil des Schlüssels:
+                                   -- ein späterer Rollup, z. B. alte Minuten auf 50 Ticks, schreibt
+                                   -- Zeilen anderer Höhe ohne Schemaänderung, dann löscht er die feinen)
   qms      bigint      NOT NULL CHECK (qms >= 0),         -- ∫ Ruhemenge dt in Lot·ms
   q_max    bigint      NOT NULL CHECK (q_max >= 0),
   q_end    bigint,                 -- NULL: Buch am Minutenende nicht gültig
@@ -63,13 +71,19 @@ CREATE TABLE book_1m (
   q_dec    bigint      NOT NULL CHECK (q_dec >= 0),       -- Σ Abnahmen echter Diffs (Lots)
   cover_ms integer     NOT NULL CHECK (cover_ms > 0 AND cover_ms <= 60000),
   complete boolean     NOT NULL,   -- Zeile ganz im Fenster und im vollständig bekannten Bereich
-  PRIMARY KEY (sym_id, ts, side, px)
+  PRIMARY KEY (sym_id, ts, side, h, px)
 );
-SELECT create_hypertable('book_1m', by_range('ts', INTERVAL '7 days'), create_default_indexes => false);
+-- Chunk 1 Tag (≈ 0,45 GB roh je Tag beide Symbole): geschrieben wird nur die gerade abgeschlossene
+-- Minute (nie nachträglich), gelesen später über Zeitbereiche. Columnstore nach 4 Tagen wie alle
+-- Projekttabellen (0016): eine kürzere Frist ist nicht möglich, ohne die Marge offener Chunks
+-- (of_hot_margin() = 3 Tage) zu unterschreiten – der Trade-Recorder meldet jeden komprimierten
+-- Chunk eines public-Hypertables innerhalb der Marge als Alarm (hotCompressedChunks). Roh liegen
+-- damit höchstens ≈ 5 Tage (statt 11 bei 7-Tage-Chunks).
+SELECT create_hypertable('book_1m', by_range('ts', INTERVAL '1 day'), create_default_indexes => false);
 ALTER TABLE book_1m SET (
   timescaledb.enable_columnstore = true,
   timescaledb.segmentby = 'sym_id, side',
-  timescaledb.orderby = 'ts, px'
+  timescaledb.orderby = 'ts, h, px'
 );
 CALL add_columnstore_policy('book_1m', after => INTERVAL '4 days', if_not_exists => true);
 
@@ -130,6 +144,8 @@ CREATE TABLE book_status (
   synced          boolean     NOT NULL DEFAULT false,
   last_u          bigint,
   diff_enabled    boolean,
+  last_start      timestamptz,     -- Prozessstart (Start-Backoff gegen Absturzschleifen)
+  recent_starts   integer     NOT NULL DEFAULT 0,   -- Starts in Folge mit < 10 min Abstand
   details         jsonb,
   updated_at      timestamptz NOT NULL DEFAULT now()
 );

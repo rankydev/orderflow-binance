@@ -205,6 +205,11 @@ describe('Kette Synchronisation → Rohdaten → Minuten; Nachrechnen aus den Ro
     expect(r.snapshotMismatches).toEqual([]);
     expect(r.snapshotsChecked).toBeGreaterThan(10);
     expect(r.orphanMsgs).toBe(0);
+    // unabhängige Probe: Rekonstruktion bei u = L = REST-Stand der Börse (wahres Buch) ∩ Fenster ∩ Bereich
+    expect(r.restChecked).toBeGreaterThanOrEqual(4);
+    expect(r.restLevelsCompared).toBeGreaterThan(500);
+    expect(r.restMismatches).toEqual([]);
+    expect(d.book.stats.viewErrors).toBe(0);
     expect(r.msgs).toBe(st.applied - 2); // die beiden ersten Ereignisse stecken im Schnappschuss
     expect(compareMinutes(cap, ours)).toBeGreaterThan(10);
     // Rekonstruktion zu beliebigen Zeitpunkten = Live-Fenster zu diesem Zeitpunkt
@@ -292,6 +297,61 @@ describe('Kette Synchronisation → Rohdaten → Minuten; Nachrechnen aus den Ro
     const touches = (ts: number) =>
       diffGaps.some((g) => g.from < ts + 60_000 && (g.to ?? Infinity) >= ts);
     expect(compareMinutes(cap, ours, touches)).toBeGreaterThan(3);
+  });
+
+  it('absichtlicher Emitter-Fehler (verlorene Fenster-Änderung) wird live erkannt und vom unabhängigen REST-Vergleich aufgedeckt', () => {
+    const cap = new Capture();
+    const d = setup(13, cap);
+    d.book.start(null);
+    d.book.sync.connected();
+    drive(d, 1210); // danach direkt nach einem periodischen Schnappschuss
+    // Fehler: die nächste Nachricht verliert die mittelpreisnächste Fenster-Änderung
+    const em = d.book.emitter;
+    const orig = em.message.bind(em);
+    let dropped: { side: number; px: number } | null = null;
+    em.message = (bids, asks, T, u, pu, changes) => {
+      if (dropped === null && changes.length > 0) {
+        const mid = em.center;
+        const inWin = changes.filter((l) => l.px >= em.view.window.lo && l.px <= em.view.window.hi);
+        const c = [...inWin]
+          .filter((l) => l.q !== em.view.side(l.side).get(l.px))
+          .sort((x, y) => Math.abs(x.px - mid) - Math.abs(y.px - mid))[0];
+        if (c) {
+          dropped = { side: c.side, px: c.px };
+          const m = orig(
+            bids,
+            asks,
+            T,
+            u,
+            pu,
+            changes.filter((l) => l !== c),
+          );
+          // die Sicht des Emitters bleibt beim alten Wert (wie ein echter Fehler im Strom)
+          return m;
+        }
+      }
+      return orig(bids, asks, T, u, pu, changes);
+    };
+    for (let i = 0; i < 20 && dropped === null; i++) drive(d, 1);
+    expect(dropped).not.toBeNull();
+    em.message = orig;
+    // Selbstprüfung unmittelbar danach (REST-Stand bei der aktuellen Update-ID)
+    d.book.sync.check(d.mkt.snapshot(300));
+    drive(d, 3);
+    drive(d, 1300);
+    d.book.stop('stop');
+    // live: Fensterstrom-Fehler gezählt, diff- und 1m-Lücke mit Grund
+    expect(d.book.stats.viewErrors).toBeGreaterThanOrEqual(1);
+    expect(d.book.stats.lastViewError!.reason).toMatch(/check_extra|periodic_invariant/);
+    const wm = cap.gaps.filter((g) => g.reason === 'window_mismatch');
+    expect(wm.map((g) => g.stream).sort()).toEqual(['1m', 'diff']);
+    // Nachrechnen: der unabhängige REST-Vergleich deckt den Fehler auf; die Schnappschuss-Probe
+    // besteht (der Hilfsdatensatz hat das Fenster vor dem nächsten Schnappschuss korrigiert)
+    const r = replay(cap.snaps, cap.blocks, cap.gaps, 100, () => {});
+    expect(r.restMismatches.length).toBeGreaterThanOrEqual(1);
+    expect(JSON.stringify(r.restMismatches[0]!.first)).toContain(`${dropped!.side}|${dropped!.px}`);
+    expect(r.snapshotMismatches).toEqual([]);
+    expect(r.undetectedGaps).toEqual([]);
   });
 
   it('OF_BOOK_DIFF=0: keine Rohdaten, Minuten und Lücken trotzdem', () => {

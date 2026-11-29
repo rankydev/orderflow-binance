@@ -62,7 +62,7 @@ const HYPERTABLES: Record<string, { chunkDays: number; afterDays: number | null 
   // 0018: Rohdaten ohne Columnstore (schon zstd-komprimiert), Aufbewahrung per Retention-Policy
   book_diff: { chunkDays: 1, afterDays: null },
   book_snap: { chunkDays: 1, afterDays: null },
-  book_1m: { chunkDays: 7, afterDays: 4 },
+  book_1m: { chunkDays: 1, afterDays: 4 },
   liq_event: { chunkDays: 30, afterDays: 4 },
   fp_1d_b100: { chunkDays: 365, afterDays: null },
   fp_1d_b1000: { chunkDays: 365, afterDays: null },

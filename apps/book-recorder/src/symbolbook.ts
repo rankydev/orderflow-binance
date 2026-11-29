@@ -12,10 +12,16 @@ import {
   type MinuteRow,
   type SymbolSpec,
 } from '@orderflow/core';
-import { BookSync, type CheckResult, type DepthEvent, type DepthSnapshot } from './sync.ts';
+import {
+  BookSync,
+  levelKey,
+  type CheckResult,
+  type DepthEvent,
+  type DepthSnapshot,
+} from './sync.ts';
 
 export type GapStream = 'book' | 'diff' | '1m' | 'liq';
-export type SnapKind = 'start' | 'sync' | 'periodic' | 'check' | 'resume';
+export type SnapKind = 'start' | 'sync' | 'periodic' | 'check' | 'resume' | 'rest';
 
 export interface DiffBlockRow {
   symId: number;
@@ -79,6 +85,14 @@ export interface SymbolBookStats {
   windowMoves: number;
   entries: number;
   diffs: number;
+  /** REST-Prüfstände in book_snap (Art 'rest') */
+  restSnapshots: number;
+  /**
+   * Fensterstrom-Fehler: das gespeicherte Fenster wich vom vollen Buch ab (periodische Invariante)
+   * bzw. eine Selbstprüfung änderte Fensterstufen, die sie nicht neu gelernt hat. Nie normal.
+   */
+  viewErrors: number;
+  lastViewError: { at: number; reason: string; levels: number; first: unknown[] } | null;
 }
 
 export class SymbolBook {
@@ -113,6 +127,9 @@ export class SymbolBook {
     windowMoves: 0,
     entries: 0,
     diffs: 0,
+    restSnapshots: 0,
+    viewErrors: 0,
+    lastViewError: null,
   };
   log: (msg: string, f?: Record<string, unknown>) => void = () => {};
 
@@ -235,15 +252,11 @@ export class SymbolBook {
         first: r.mismatches.slice(0, 5),
       });
     else this.log('self-check', { symbol: this.cfg.spec.name, ...this.stats.lastCheck });
+    if (r.rest && r.region) this.writeRest(r.L, r.rest, r.region);
     if (r.status !== 'pass') return;
-    // Ergänzte Stufen ins Fenster übernehmen (Hilfsdatensatz), neue Coverage, Schnappschuss
-    const aux = this.emitter.resyncView(
-      this.sync.bids,
-      this.sync.asks,
-      this.sync.lastT,
-      this.sync.lastU,
-    );
-    if (aux) this.push(aux);
+    // Ergänzte Stufen ins Fenster übernehmen (Hilfsdatensatz), neue Coverage, Schnappschuss.
+    // Erlaubt sind nur Änderungen an neu gelernten Stufen; jede andere ist ein Fensterstrom-Fehler.
+    const aux = this.syncView(r.learnedKeys ?? new Set(), 'check_extra');
     const changed =
       r.coverageAfter.bidLo !== r.coverageBefore.bidLo ||
       r.coverageAfter.askHi !== r.coverageBefore.askHi;
@@ -273,6 +286,8 @@ export class SymbolBook {
     if (this.pendingSnap === null) return;
     const kind = this.pendingSnap;
     this.pendingSnap = null;
+    // Invariante vor jedem Schnappschuss: gefenstertes Buch = volles Buch ∩ Fenster
+    this.syncView(new Set(), 'periodic_invariant');
     if (kind === 'periodic') {
       // Speicherband: weit entfernte Stufen verwerfen (nie innerhalb des Fensters)
       const mid = this.emitter.center;
@@ -283,6 +298,74 @@ export class SymbolBook {
       if (c.bidLo !== before.bidLo || c.askHi !== before.askHi) this.agg.setCoverage(c, t);
     }
     this.writeSnapshot(kind, this.emitter.view.snapshot(t, this.sync.lastU, this.sync.coverage));
+  }
+
+  /**
+   * Gefenstertes Buch an das volle Buch angleichen (Hilfsdatensatz). Änderungen an Stufen
+   * außerhalb von `allowed` sind Fehler: Zähler, Log und Lücken (diff, 1m) ab dem letzten
+   * Schnappschuss, denn Rohdaten und Minutenwerte dazwischen sind nicht verlässlich.
+   */
+  private syncView(allowed: Set<number>, reason: string): BookMsg | null {
+    const aux = this.emitter.resyncView(
+      this.sync.bids,
+      this.sync.asks,
+      this.sync.lastT,
+      this.sync.lastU,
+    );
+    if (!aux) return null;
+    const bad = aux.entries.filter((l) => !allowed.has(levelKey(l.side, l.px)));
+    if (bad.length) {
+      const t = this.sync.lastT;
+      const from = Math.min(this.lastSnapAt || t, t);
+      this.stats.viewErrors += bad.length;
+      this.stats.lastViewError = {
+        at: t,
+        reason,
+        levels: bad.length,
+        first: bad.slice(0, 5).map((l) => ({ side: l.side, px: l.px, q: l.q })),
+      };
+      this.log('WINDOW STREAM MISMATCH', {
+        symbol: this.cfg.spec.name,
+        ...this.stats.lastViewError,
+      });
+      for (const st of ['diff', '1m'] as const) {
+        this.sink.gapOpen(this.symId, st, from, 'window_mismatch', { reason, levels: bad.length });
+        this.sink.gapClose(this.symId, st, from, t);
+      }
+    }
+    this.push(aux);
+    return aux;
+  }
+
+  /** REST-Prüfstand der Selbstprüfung (unabhängig vom eigenen Strom) für book-check verify. */
+  private writeRest(
+    L: number,
+    rest: DepthSnapshot,
+    region: { bidLo: number; askHi: number },
+  ): void {
+    if (!this.cfg.diffEnabled || this.diffPaused || this.needResume) return;
+    const w = this.emitter.view.window;
+    const levels = [...rest.bids, ...rest.asks].filter(
+      (l) =>
+        l.q > 0 &&
+        l.px >= w.lo &&
+        l.px <= w.hi &&
+        (l.side === 1 ? l.px >= region.bidLo : l.px <= region.askHi),
+    );
+    const snap: BookSnapshot = {
+      T: rest.T,
+      u: L,
+      window: { ...w },
+      coverage: { ...region },
+      levels,
+    };
+    const data = packBook(
+      encodeBookSnapshot(snap, this.cfg.spec.tickRefUnits),
+      true,
+      this.cfg.zstdLevel ?? 3,
+    );
+    this.stats.restSnapshots++;
+    this.sink.snapshot({ symId: this.symId, kind: 'rest', snap, data });
   }
 
   private writeSnapshot(kind: SnapKind, snap: BookSnapshot): void {

@@ -164,6 +164,22 @@ export class BookWriter implements BookSink {
     };
   }
 
+  /** Start zählen (Absturzschleife): liefert die Starts in Folge mit < 10 min Abstand. */
+  async registerStart(symId: number): Promise<number> {
+    const [r] = await this.db`
+      INSERT INTO book_status (sym_id, last_start, recent_starts) VALUES (${symId}, now(), 1)
+      ON CONFLICT (sym_id) DO UPDATE SET
+        recent_starts = CASE WHEN book_status.last_start > now() - interval '10 minutes'
+                             THEN book_status.recent_starts + 1 ELSE 1 END,
+        last_start = now()
+      RETURNING recent_starts`;
+    return r!.recent_starts as number;
+  }
+
+  async resetStarts(symId: number): Promise<void> {
+    await this.db`UPDATE book_status SET recent_starts = 0 WHERE sym_id = ${symId}`;
+  }
+
   /**
    * Offene Lücken eines früheren Laufs bereinigen: diff/1m schließen (die book-Lücke übernimmt);
    * von mehreren offenen book- bzw. liq-Lücken bleibt nur die früheste offen.
@@ -524,20 +540,34 @@ export class BookWriter implements BookSink {
   async close(timeoutMs = 20_000): Promise<{ left: number }> {
     this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
-    if (this.flushing) await this.flushing;
     const until = Date.now() + timeoutMs;
-    while (this.queue.length && Date.now() < until) {
-      await this.flush();
-      if (this.queue.length) await new Promise((r) => setTimeout(r, 500));
-    }
+    // gesamtes Leeren mit hartem Zeitlimit (eine hängende DB hält das Beenden nie auf)
+    const drain = (async () => {
+      if (this.flushing) await this.flushing;
+      while (this.queue.length && Date.now() < until) {
+        await this.flush();
+        if (this.queue.length) await new Promise((r) => setTimeout(r, 500));
+      }
+    })();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = await Promise.race([
+      drain.then(
+        () => false,
+        () => false,
+      ),
+      new Promise<boolean>((r) => (timer = setTimeout(() => r(true), timeoutMs + 1000))),
+    ]);
+    clearTimeout(timer);
+    if (timedOut) this.o.log?.('writer close: Zeitlimit erreicht', { left: this.queue.length });
     const left = this.queue.length;
     if (this.sql) {
-      try {
-        await this.sql`SELECT pg_advisory_unlock(${BOOK_LOCK_KEY})`.catch(() => {});
-      } finally {
-        await this.sql.end({ timeout: 5 });
-        this.sql = null;
-      }
+      const db = this.sql;
+      this.sql = null;
+      await Promise.race([
+        db`SELECT pg_advisory_unlock(${BOOK_LOCK_KEY})`.catch(() => {}),
+        new Promise((r) => setTimeout(r, 2000)),
+      ]);
+      await db.end({ timeout: 5 }).catch(() => {});
     }
     return { left };
   }

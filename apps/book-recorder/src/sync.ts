@@ -40,7 +40,15 @@ export interface CheckResult {
   learned: number;
   coverageBefore: Coverage;
   coverageAfter: Coverage;
+  /** übernommene Stufen (Schlüssel px · 2 + side − 1) – nur sie dürfen das Fenster ändern */
+  learnedKeys?: Set<number>;
+  /** der REST-Schnappschuss und der verglichene Bereich (Gebote ≥ bidLo, Angebote ≤ askHi) */
+  rest?: DepthSnapshot;
+  region?: Coverage;
 }
+
+/** Schlüssel einer Stufe (Seite, Preis) – wie in den Prüfungen. */
+export const levelKey = (side: number, px: number): number => px * 2 + side - 1;
 
 export interface SyncHooks {
   /** Schnappschuss anfordern (asynchron; Ergebnis über snapshot()). */
@@ -375,6 +383,10 @@ export class BookSync {
     let compared = 0;
     const theirs = new Map<number, number>();
     for (const l of [...s.bids, ...s.asks]) theirs.set(key(l.side, l.px), l.q);
+    const region: Coverage = {
+      bidLo: Math.max(snapBidLo, before.bidLo),
+      askHi: Math.min(snapAskHi, before.askHi),
+    };
     const inRegion = (side: number, px: number) =>
       side === BID
         ? px >= Math.max(snapBidLo, before.bidLo)
@@ -418,6 +430,8 @@ export class BookSync {
         learned: 0,
         coverageBefore: before,
         coverageAfter: before,
+        rest: s,
+        region,
       };
       this.hooks.onCheck?.(r);
       this.resync('check_mismatch', {
@@ -430,6 +444,7 @@ export class BookSync {
     // 3. Bereich erweitern: Stufen jenseits des bisher vollständigen Bereichs übernehmen, soweit sie
     //    seit L nicht geändert wurden (sonst ist der eigene Stand ohnehin der neuere, exakte)
     let learned = 0;
+    const learnedKeys = new Set<number>();
     const fresh = (side: number, px: number) => {
       const kk = key(side, px);
       return !excluded.has(kk) && !atL.has(kk);
@@ -438,11 +453,13 @@ export class BookSync {
       for (const [px] of [...this.bids.range(snapBidLo, before.bidLo - 1)])
         if (fresh(BID, px) && !theirs.has(key(BID, px))) {
           this.bids.set(px, 0);
+          learnedKeys.add(key(BID, px));
           learned++;
         }
       for (const l of s.bids)
         if (l.px < before.bidLo && fresh(BID, l.px) && this.bids.get(l.px) !== l.q) {
           this.bids.set(l.px, l.q);
+          learnedKeys.add(key(BID, l.px));
           learned++;
         }
     }
@@ -450,11 +467,13 @@ export class BookSync {
       for (const [px] of [...this.asks.range(before.askHi + 1, snapAskHi)])
         if (fresh(ASK, px) && !theirs.has(key(ASK, px))) {
           this.asks.set(px, 0);
+          learnedKeys.add(key(ASK, px));
           learned++;
         }
       for (const l of s.asks)
         if (l.px > before.askHi && fresh(ASK, l.px) && this.asks.get(l.px) !== l.q) {
           this.asks.set(l.px, l.q);
+          learnedKeys.add(key(ASK, l.px));
           learned++;
         }
     }
@@ -472,6 +491,9 @@ export class BookSync {
       learned,
       coverageBefore: before,
       coverageAfter: { ...this.coverage },
+      learnedKeys,
+      rest: s,
+      region,
     });
   }
 }

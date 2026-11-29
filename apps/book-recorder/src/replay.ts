@@ -45,6 +45,15 @@ export interface ReplayReport {
   invalidations: number;
   firstT: number | null;
   lastT: number | null;
+  /**
+   * Unabhängige Probe gegen die Börse: rekonstruiertes Fenster bei u = L gegen den gespeicherten
+   * REST-Prüfstand ('rest'), im gemeinsamen Fenster und verglichenen Bereich; Stufen der Nachricht,
+   * deren Spanne L enthält, ausgenommen.
+   */
+  restChecked: number;
+  restLevelsCompared: number;
+  restMismatches: { u: number; T: number; diff: number; first: unknown[] }[];
+  restSkipped: number;
 }
 
 type Ev =
@@ -89,7 +98,10 @@ export function replay(
   for (const m of msgs) evs.push({ o: 0, u: m.u, seq: seq++, m });
   for (const s of snaps) evs.push({ o: 1, u: s.snap.u, seq: seq++, s });
   for (const g of gaps) {
-    if (g.stream !== 'book' && g.stream !== 'diff') continue; // diff-Lücke: Rohdaten fehlen
+    // diff-Lücke: Rohdaten fehlen → ungültig bis zum nächsten Wiederaufsetzen. Ausnahme
+    // window_mismatch: die Daten sind vorhanden, ein Hilfsdatensatz korrigiert das Fenster (die
+    // Minuten der Lücke werden nur nicht verglichen)
+    if (g.stream !== 'book' && (g.stream !== 'diff' || g.reason === 'window_mismatch')) continue;
     let u = g.lastU;
     if (u === null) {
       // nach Zeit: letzte Nachricht mit T ≤ from (binäre Suche über T, monoton)
@@ -118,12 +130,49 @@ export function replay(
     invalidations: 0,
     firstT: null,
     lastT: null,
+    restChecked: 0,
+    restLevelsCompared: 0,
+    restMismatches: [],
+    restSkipped: 0,
   };
   const agg = new MinuteAggregator(rowPx, (rows, ts) => onMinute(ts, rows));
   let valid = false;
   let prevU = 0;
   let lastT = 0;
+  let pendingRest: BookSnapshot | null = null;
+  const evalRest = (s: BookSnapshot, next: BookMsg | null) => {
+    // Stand bei L: exakt, wenn die letzte Nachricht u = L hatte; sonst ohne die Stufen der
+    // nächsten Nachricht (ihre Spanne (prevU, u] enthält L)
+    let excluded = new Set<string>();
+    if (prevU < s.u) {
+      if (!next) {
+        r.restSkipped++;
+        return;
+      }
+      excluded = new Set(next.diffs.map((l) => `${l.side}|${l.px}`));
+    }
+    const v = agg.view;
+    const lo = Math.max(v.window.lo, s.window.lo);
+    const hi = Math.min(v.window.hi, s.window.hi);
+    const keep = (l: Level) =>
+      l.px >= lo &&
+      l.px <= hi &&
+      (l.side === 1 ? l.px >= s.coverage.bidLo : l.px <= s.coverage.askHi) &&
+      !excluded.has(`${l.side}|${l.px}`);
+    const ours = v.levels().filter(keep);
+    const theirs = s.levels.filter(keep);
+    const d = sameLevels(ours, theirs);
+    r.restChecked++;
+    r.restLevelsCompared += Math.max(ours.length, theirs.length);
+    if (d.n) r.restMismatches.push({ u: s.u, T: s.T, diff: d.n, first: d.first });
+  };
   for (const e of evs) {
+    if (pendingRest) {
+      const s = pendingRest;
+      pendingRest = null;
+      if (valid) evalRest(s, e.o === 0 && !e.m.aux ? e.m : null);
+      else r.restSkipped++;
+    }
     if (e.o === 0) {
       const m = e.m;
       if (!valid) {
@@ -144,6 +193,12 @@ export function replay(
       r.lastT = m.T;
     } else if (e.o === 1) {
       const { kind, snap } = e.s;
+      if (kind === 'rest') {
+        // Prüfstand, kein Startpunkt; ausgewertet vor dem nächsten Ereignis
+        if (valid) pendingRest = snap;
+        else r.restSkipped++;
+        continue;
+      }
       if (kind === 'start' || kind === 'sync' || kind === 'resume' || !valid) {
         if (kind === 'start' || kind === 'sync') {
           if (valid) {
@@ -182,6 +237,10 @@ export function replay(
         valid = false;
       }
     }
+  }
+  if (pendingRest) {
+    if (valid) evalRest(pendingRest, null);
+    else r.restSkipped++;
   }
   if (valid) agg.invalidate(lastT);
   agg.flush();

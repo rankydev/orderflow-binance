@@ -3,6 +3,7 @@
 // Columnstore, Ende-zu-Ende: synthetischer Markt → BookWriter → DB → Nachrechnen und Rekonstruktion.
 import { getSymbol, parseConfig, unitString, type DbConfig } from '@orderflow/core';
 import { connect, dropAndCreateDatabase, migrateUp, type Sql } from '@orderflow/db';
+import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { reconstructAt } from '../src/replay.ts';
@@ -333,6 +334,10 @@ describe('Ende zu Ende: Markt → DB → Nachrechnen / Rekonstruktion', () => {
       expect(r.minutesCompared).toBeGreaterThanOrEqual(12);
       expect(r.minutesEqual).toBe(r.minutesCompared);
       expect(r.snapshotsChecked).toBeGreaterThan(10);
+      // unabhängiger REST-Prüfstand (Art 'rest') = Rekonstruktion bei u = L
+      expect(r.restChecked).toBeGreaterThanOrEqual(5);
+      expect(r.restMismatches).toEqual([]);
+      expect(r.restUndetected).toBe(0);
       expect(book.sync.stats.checksPassed).toBeGreaterThan(3);
       // in Fenstern nachrechnen (wie das CLI): gleiche Antwort
       let eq = 0;
@@ -357,4 +362,133 @@ describe('Ende zu Ende: Markt → DB → Nachrechnen / Rekonstruktion', () => {
       await w.close();
     }
   });
+
+  it('Rückstau verwirft Blöcke mitten im laufenden Block: diff-Lücke, Wiederaufsetzen, verify ohne Abweichung', async () => {
+    await sql`DELETE FROM book_1m`;
+    await sql`DELETE FROM book_gap`;
+    await sql`DELETE FROM book_diff`;
+    await sql`DELETE FROM book_snap`;
+    const box: {
+      book: SymbolBook | null;
+      pending: { at: number; s: ReturnType<Market['snapshot']> } | null;
+    } = { book: null, pending: null };
+    const w = writer({
+      maxQueueBytes: 400_000,
+      onDiffDropped: (_s, from) => box.book!.diffDropped(from, 'backlog'),
+      onMinuteDropped: (_s, from, to) => box.book!.minuteDropped(from, to, 'backlog'),
+    });
+    await w.open();
+    const T0 = Date.parse('2026-11-21T10:00:00Z');
+    const mkt = new Market(77, 6_000_000, T0);
+    let n = 0;
+    const book = new SymbolBook(
+      {
+        spec: BTC,
+        windowBp: 100,
+        stepBp: 10,
+        keepBp: 500,
+        rowPx: 100,
+        blockMs: 10_000,
+        snapshotMs: 60_000,
+        diffEnabled: true,
+      },
+      w,
+      () => (box.pending = { at: n + 2, s: mkt.snapshot(300) }),
+      () => mkt.T,
+    );
+    box.book = book;
+    try {
+      await w.writeStatus({
+        symId: 1,
+        recordingSince: null,
+        synced: false,
+        lastU: null,
+        diffEnabled: true,
+        details: {},
+      });
+      book.start(null);
+      book.sync.connected();
+      for (let i = 0; i < 6000; i++) {
+        n++;
+        book.sync.event(mkt.next(100, n % 211 === 0 ? 130 : 0));
+        if (box.pending && n >= box.pending.at) {
+          const s = box.pending.s;
+          box.pending = null;
+          book.snapshot(s);
+        }
+        if (n % 900 === 0) book.sync.check(mkt.snapshot(300));
+        // zwischen 1 500 und 4 500 schreibt die DB nicht (Rückstau baut sich auf), sonst laufend
+        if (n % 50 === 0 && (n < 1500 || n > 4500)) await w.flush();
+      }
+      book.stop('stop');
+      await w.flush();
+      expect(w.dropped.diff + w.dropped.snap).toBeGreaterThan(0);
+      const gaps =
+        await sql`SELECT stream, reason, to_ts IS NOT NULL AS closed FROM book_gap WHERE stream = 'diff'`;
+      expect(gaps.length).toBeGreaterThanOrEqual(1);
+      expect(gaps.every((g) => g.reason === 'backlog' && g.closed)).toBe(true);
+      // reicht das Verwerfen der Rohdaten nicht, folgen Minuten – beides als Lücke vermerkt
+      const [rs] = await sql`SELECT count(*)::int AS n FROM book_snap WHERE kind = 'resume'`;
+      expect(rs!.n).toBeGreaterThanOrEqual(1);
+      const r = await verifyRange(sql, 1, 100, T0, mkt.T + 60_000);
+      expect(r.undetectedGaps).toEqual([]);
+      expect(r.snapshotMismatches).toEqual([]);
+      expect(r.minutesDiffer).toEqual([]);
+      expect(r.restUndetected).toBe(0);
+      expect(r.minutesCompared).toBeGreaterThanOrEqual(2);
+      expect(r.skippedReasons['diff:backlog']).toBeGreaterThan(0);
+    } finally {
+      await w.close();
+    }
+  });
+
+  it('main.ts: SIGTERM beendet geordnet (Exit 0, Stopp-Lücke, Lock frei) – ohne erreichbares Binance', async () => {
+    const env = {
+      ...process.env,
+      OF_DB_NAME: cfg.database,
+      OF_DB_USER: '',
+      OF_DB_PASSWORD: '',
+      OF_BOOK_DB_USER: ROLE,
+      OF_BOOK_DB_PASSWORD: PW,
+      OF_BOOK_SYMBOLS: 'BTCUSDT',
+      OF_BOOK_HTTP_PORT: '0',
+      OF_BINANCE_WS_PUBLIC: 'ws://127.0.0.1:9',
+      OF_BINANCE_WS_MARKET: 'ws://127.0.0.1:9',
+      OF_BINANCE_REST_BASE: 'http://127.0.0.1:9',
+      OF_BOOK_DIFF_MIN_FREE_GB: '0',
+      OF_BOOK_1M_MIN_FREE_GB: '0',
+      OF_BOOK_LIQ_MIN_FREE_GB: '0',
+    };
+    await sql`UPDATE book_status SET recent_starts = 0, last_start = NULL`;
+    const p = spawn(process.execPath, ['apps/book-recorder/src/main.ts', 'run'], {
+      cwd: new URL('../../..', import.meta.url).pathname,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    p.stdout.on('data', (b: Buffer) => (out += b.toString()));
+    p.stderr.on('data', (b: Buffer) => (out += b.toString()));
+    const exited = new Promise<number | null>((r) => p.on('exit', (c) => r(c)));
+    for (let i = 0; i < 100 && !out.includes('"msg":"start"'); i++)
+      await new Promise((r) => setTimeout(r, 100));
+    expect(out).toContain('"msg":"start"');
+    await new Promise((r) => setTimeout(r, 1500));
+    p.kill('SIGTERM');
+    const code = await Promise.race([
+      exited,
+      new Promise<string>((r) => setTimeout(() => r('timeout'), 30_000)),
+    ]);
+    expect(code, out.slice(-2000)).toBe(0);
+    expect(out).toContain('"msg":"shutdown","signal":"SIGTERM"');
+    expect(out).toContain('"msg":"stopped"');
+    const [lk] =
+      await sql`SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND objid = 7042027`;
+    expect(lk!.n).toBe(0);
+    // offene liq-Lücke (Binance nie erreichbar; Grund crash/stop je nach Vorgeschichte der Test-DB)
+    const [g] =
+      await sql`SELECT count(*)::int AS n FROM book_gap WHERE stream = 'liq' AND to_ts IS NULL`;
+    expect(g!.n).toBeGreaterThanOrEqual(1);
+    const [st] = await sql`SELECT recent_starts FROM book_status WHERE sym_id = 1`;
+    expect(st!.recent_starts).toBe(1);
+  }, 60_000);
 });

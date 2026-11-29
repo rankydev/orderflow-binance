@@ -11,7 +11,7 @@ import {
   type RawDepthSnapshot,
 } from '../src/binance.ts';
 import { bookConfig, bookDbConfig } from '../src/config.ts';
-import { BookRecorder } from '../src/recorder.ts';
+import { BookRecorder, snapshotDelayMs, startDelayMs } from '../src/recorder.ts';
 import { BookWriter } from '../src/writer.ts';
 import { DualFeed, type SocketLike } from '../src/ws.ts';
 import { Market } from './sim.ts';
@@ -394,6 +394,44 @@ describe('Binance-Zugriff', () => {
     expect(b.waitFor(20)).toBe(7000);
     t = 7000;
     expect(b.waitFor(20)).toBe(0);
+  });
+});
+
+describe('Resync-Sturm und Absturzschleife gegen das Budget', () => {
+  it('40 Schnappschuss-Anforderungen hintereinander: nie mehr als das Minutenbudget, Rücksicht auf die IP', async () => {
+    let t = 1_800_000_000_000;
+    const budget = new BookWeightBudget(120, 1200, () => t);
+    const calls: number[] = [];
+    let ip = 0;
+    const fetchFn = (async () => {
+      calls.push(t);
+      ip += 20;
+      return new Response('{"lastUpdateId":1,"T":1,"bids":[],"asks":[]}', {
+        status: 200,
+        headers: { 'x-mbx-used-weight-1m': String(ip) },
+      });
+    }) as unknown as typeof fetch;
+    const rest = new BookRest('http://x', budget, fetchFn, async (ms) => {
+      t += ms;
+      if (Math.floor(t / 60_000) !== Math.floor((t - ms) / 60_000)) ip = 0; // IP-Zähler je Kalenderminute
+    });
+    for (let i = 0; i < 40; i++) await rest.depth('BTCUSDT');
+    expect(calls).toHaveLength(40);
+    for (const c of calls)
+      expect(calls.filter((x) => x > c - 60_000 && x <= c).length * 20).toBeLessThanOrEqual(120);
+    // ≈ 6 je Minute → 40 Anforderungen brauchen ≥ 6 min
+    expect(calls.at(-1)! - calls[0]!).toBeGreaterThanOrEqual(6 * 60_000);
+    // Die IP ist schon fast voll (Trade-Recorder): warten bis zur nächsten Minute
+    const b2 = new BookWeightBudget(120, 1200, () => t);
+    b2.serverUsed = 1185;
+    expect(b2.waitFor(20)).toBeGreaterThan(0);
+  });
+
+  it('Backoff der Neusynchronisation und des Starts nach Neustarts', () => {
+    expect([0, 1, 2, 3, 7, 30].map(snapshotDelayMs)).toEqual([0, 1000, 2000, 4000, 60_000, 60_000]);
+    expect([1, 2, 3, 4, 6, 10].map(startDelayMs)).toEqual([
+      0, 10_000, 20_000, 40_000, 160_000, 300_000,
+    ]);
   });
 });
 

@@ -139,6 +139,11 @@ async function main(argv: string[]): Promise<number> {
         undetectedGaps: 0,
         snapshotsChecked: 0,
         snapshotMismatches: 0,
+        restChecked: 0,
+        restLevelsCompared: 0,
+        restMismatches: 0,
+        restUndetected: 0,
+        restSkipped: 0,
         resets: 0,
         invalidations: 0,
         minutesCompared: 0,
@@ -159,6 +164,11 @@ async function main(argv: string[]): Promise<number> {
         tot.undetectedGaps += r.undetectedGaps.length;
         tot.snapshotsChecked += r.snapshotsChecked;
         tot.snapshotMismatches += r.snapshotMismatches.length;
+        tot.restChecked += r.restChecked;
+        tot.restLevelsCompared += r.restLevelsCompared;
+        tot.restMismatches += r.restMismatches.length;
+        tot.restUndetected += r.restUndetected;
+        tot.restSkipped += r.restSkipped;
         tot.resets += r.resets;
         tot.invalidations += r.invalidations;
         tot.minutesCompared += r.minutesCompared;
@@ -168,11 +178,19 @@ async function main(argv: string[]): Promise<number> {
         tot.rowsCompared += r.rowsCompared;
         for (const [k, n] of Object.entries(r.skippedReasons))
           tot.skippedReasons[k] = (tot.skippedReasons[k] ?? 0) + n;
-        for (const x of [...r.undetectedGaps, ...r.snapshotMismatches, ...r.minutesDiffer])
+        for (const x of [
+          ...r.undetectedGaps,
+          ...r.snapshotMismatches,
+          ...r.restMismatches,
+          ...r.minutesDiffer,
+        ])
           if (tot.examples.length < 10) tot.examples.push(x);
       }
       console.log(JSON.stringify(tot, null, 1));
-      return tot.undetectedGaps === 0 && tot.snapshotMismatches === 0 && tot.minutesDiffer === 0
+      return tot.undetectedGaps === 0 &&
+        tot.snapshotMismatches === 0 &&
+        tot.minutesDiffer === 0 &&
+        tot.restUndetected === 0
         ? 0
         : 1;
     }

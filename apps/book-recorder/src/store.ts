@@ -31,7 +31,8 @@ export async function loadSnaps(
 /** Letzter Schnappschuss mit ts ≤ t (beliebige Art) – Startpunkt der Rekonstruktion. */
 export async function snapBefore(sql: Sql, symId: number, t: number): Promise<ReplaySnap | null> {
   const [r] = await sql`
-    SELECT kind, data FROM book_snap WHERE sym_id = ${symId} AND ts <= ${d(t)} ORDER BY ts DESC, u DESC LIMIT 1`;
+    SELECT kind, data FROM book_snap WHERE sym_id = ${symId} AND ts <= ${d(t)} AND kind <> 'rest'
+     ORDER BY ts DESC, u DESC LIMIT 1`;
   return r
     ? { kind: r.kind as SnapKind, snap: decodeBookSnapshot(unpackBook(bytes(r.data))) }
     : null;
@@ -83,6 +84,8 @@ export interface VerifyResult extends ReplayReport {
   minutesSkipped: number;
   skippedReasons: Record<string, number>;
   rowsCompared: number;
+  /** REST-Abweichungen, die der Live-Prozess NICHT selbst als check_mismatch vermerkt hat */
+  restUndetected: number;
 }
 
 const MIN = 60_000;
@@ -126,7 +129,7 @@ export async function verifyRange(
   const stored = new Map<number, Record<string, unknown>[]>();
   const rows = await sql`
     SELECT (extract(epoch FROM ts) * 1000)::bigint AS t, side, px, qms, q_max, q_end, q_inc, q_dec, cover_ms, complete
-      FROM book_1m WHERE sym_id = ${symId} AND ts >= ${d(lo)} AND ts < ${d(hi)} ORDER BY ts, side, px`;
+      FROM book_1m WHERE sym_id = ${symId} AND h = ${rowPx} AND ts >= ${d(lo)} AND ts < ${d(hi)} ORDER BY ts, side, px`;
   for (const r of rows) {
     const t = Number(r.t);
     let a = stored.get(t);
@@ -144,6 +147,20 @@ export async function verifyRange(
     minutesSkipped: 0,
     skippedReasons: {},
     rowsCompared: 0,
+    restUndetected: rep.restMismatches.filter(
+      (x) =>
+        !gaps.some(
+          (g) =>
+            (g.stream === 'book' &&
+              g.reason === 'check_mismatch' &&
+              g.from >= x.T - 1000 &&
+              g.from <= x.T + 120_000) ||
+            (g.stream === 'diff' &&
+              g.reason === 'window_mismatch' &&
+              g.from <= x.T &&
+              (g.to ?? Infinity) >= x.T),
+        ),
+    ).length,
   };
   for (let m = lo; m < hi; m += MIN) {
     const a = ours.get(m) ?? [];

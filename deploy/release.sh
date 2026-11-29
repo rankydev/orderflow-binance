@@ -19,7 +19,9 @@
 # wenn das den Recorder während einer fälligen Finalisierung neu erstellen würde. Ebenso der
 # Orderbuch-Recorder (Dienst book-recorder, Profil „book"): läuft er, wird er nach dem Recorder auf das
 # Release umgestellt (Neustart ≈ 10–20 s, als Lücke in book_gap vermerkt) bzw. angehalten, wenn das
-# Ziel-Image ihn nicht enthält; ein angehaltener bleibt stehen (dann deploy/book.sh start).
+# Ziel-Image ihn nicht enthält; ein angehaltener bleibt stehen (dann deploy/book.sh start). Wird er
+# danach nicht binnen 3 min healthy, läuft das Release trotzdem zu Ende (Rauchtest, Aufräumen) und
+# endet mit Exit 2 („Release aktiv, Book-Recorder ungesund"); Exit 1 bleibt für echte Fehler.
 #
 # Ablauf: Upload nach /opt/orderflow-binance/releases/<id>/ → sha256sum -c → docker load →
 # Migrationsstand prüfen (ausstehende Migrationen nur mit --migrate) → Passwort der API-Rolle aus
@@ -377,8 +379,13 @@ if [ "$(docker inspect -f '{{.State.Running}}' orderflow-book-recorder 2>/dev/nu
       [ "$bst" = healthy ] && break
       sleep 10
     done
-    [ "$bst" = healthy ] || { say "!!! Book-Recorder nach dem Umstellen auf $ID nicht healthy (Status $bst) – deploy/book.sh health; API/Web/Recorder sind umgestellt"; exit 1; }
-    say "Book-Recorder healthy auf $ID"
+    # optionaler Dienst: nur warnen, das Release läuft bis Rauchtest und Aufräumen durch (Exit 2 am Ende)
+    if [ "$bst" = healthy ]; then
+      say "Book-Recorder healthy auf $ID"
+    else
+      BOOK_WARN="Book-Recorder nach dem Umstellen auf $ID nicht healthy (Status $bst) – deploy/book.sh health / report; er läuft weiter, alles andere ist umgestellt"
+      say "!!! $BOOK_WARN"
+    fi
   else
     say "!!! Release $ID enthält keinen Book-Recorder – er wird ANGEHALTEN"
     $C --profile book stop book-recorder </dev/null
@@ -404,6 +411,10 @@ for d in $(ls -1 | grep -E '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]+$'); do
     say "entfernt: $d"
   fi
 done
+if [ -n "${BOOK_WARN:-}" ]; then
+  say "Release $ID aktiv – WARNUNG (optionaler Dienst): $BOOK_WARN"
+  exit 2
+fi
 say "Release $ID aktiv"
 EOF
 log "fertig"

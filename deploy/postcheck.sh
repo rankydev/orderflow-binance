@@ -145,10 +145,10 @@ if docker inspect orderflow-book-recorder >/dev/null 2>&1; then
   fi
   [ -z "$(docker inspect -f '{{range $p, $b := .NetworkSettings.Ports}}{{if $b}}{{$p}} {{end}}{{end}}' orderflow-book-recorder)" ] || { echo "  Book-Recorder veröffentlicht einen Port"; exit 1; }
 fi
-# Recorder-Health/Ereignisse (7701) nur im Compose-Netz, Book-Health (7702) nur im Container – auf
-# dem Host lauscht niemand darauf
+# Recorder-Health/Ereignisse (7701) nur im Compose-Netz – auf dem Host lauscht niemand darauf.
+# Book-Health (7702) lauscht nur auf 127.0.0.1 IM Container (eigener Netz-Namensraum): ein Dienst
+# auf Host-Port 7702 gehört nicht uns und ist kein Fehler; geprüft ist oben „kein veröffentlichter Port"
 [ -z "$(ss -ltnH 'sport = :7701')" ] || { echo "  Port 7701 lauscht auf dem Host"; exit 1; }
-[ -z "$(ss -ltnH 'sport = :7702')" ] || { echo "  Port 7702 lauscht auf dem Host"; exit 1; }
 # (Produktionsmarker: oben vor diesem Block geprüft, Exit 4/5)
 systemctl is-active orderflow-monitor.timer >/dev/null && journalctl -u orderflow-monitor.service -n 1 --no-pager -o cat || echo "  Monitor-Timer noch nicht aktiv"
 EOF

@@ -226,6 +226,11 @@ async function report(): Promise<number> {
         undetectedGaps: 0,
         snapshotsChecked: 0,
         snapshotMismatches: 0,
+        restChecked: 0,
+        restLevelsCompared: 0,
+        restMismatches: 0,
+        restUndetected: 0,
+        viewErrors: 0,
         minutesCompared: 0,
         minutesEqual: 0,
         minutesDiffer: 0,
@@ -242,6 +247,10 @@ async function report(): Promise<number> {
         agg.undetectedGaps += r.undetectedGaps.length;
         agg.snapshotsChecked += r.snapshotsChecked;
         agg.snapshotMismatches += r.snapshotMismatches.length;
+        agg.restChecked += r.restChecked;
+        agg.restLevelsCompared += r.restLevelsCompared;
+        agg.restMismatches += r.restMismatches.length;
+        agg.restUndetected += r.restUndetected;
         agg.minutesCompared += r.minutesCompared;
         agg.minutesEqual += r.minutesEqual;
         agg.minutesDiffer += r.minutesDiffer.length;
@@ -257,10 +266,22 @@ async function report(): Promise<number> {
         fail(`${name}: ${agg.snapshotMismatches} Schnappschüsse nicht rekonstruierbar`);
       if (agg.minutesDiffer) fail(`${name}: ${agg.minutesDiffer} Minuten weichen ab`);
       if (agg.minutesCompared < 1) fail(`${name}: keine Minute verglichen`);
+      // Selbstprüfungen über Neustarts hinweg aus der DB: jeder REST-Prüfstand ist eine Prüfung,
+      // eine Abweichung steht als book-Lücke check_mismatch, ein Fensterstrom-Fehler als window_mismatch
+      const [ck] = await sql`
+        SELECT (SELECT count(*)::int FROM book_snap WHERE sym_id = ${spec.symId} AND kind = 'rest' AND ts >= ${new Date(from)} AND ts < ${new Date(to)}) AS rest,
+               (SELECT count(*)::int FROM book_gap WHERE sym_id = ${spec.symId} AND reason = 'check_mismatch' AND from_ts >= ${new Date(from)} AND from_ts < ${new Date(to)}) AS failed,
+               (SELECT count(*)::int FROM book_gap WHERE sym_id = ${spec.symId} AND reason = 'window_mismatch' AND stream = 'diff' AND from_ts >= ${new Date(from)} AND from_ts < ${new Date(to)}) AS view_err`;
+      agg.viewErrors = ck!.view_err as number;
+      if (!((ck!.rest as number) >= 1))
+        fail(`${name}: keine Selbstprüfung (REST-Prüfstand) im Zeitraum`);
+      if (ck!.failed) fail(`${name}: ${ck!.failed as number} Selbstprüfungen mit Abweichung`);
+      if (ck!.view_err) fail(`${name}: ${ck!.view_err as number} Fensterstrom-Fehler`);
+      if (agg.restMismatches)
+        fail(`${name}: ${agg.restMismatches} REST-Prüfstände weichen von der Rekonstruktion ab`);
+      if (agg.restChecked < 1) fail(`${name}: kein REST-Prüfstand nachgerechnet`);
       const [st] = await sql`SELECT details FROM book_status WHERE sym_id = ${spec.symId}`;
       const sync = (st?.details as { sync?: Record<string, number> } | undefined)?.sync ?? {};
-      if (!(sync.checksPassed! >= 1)) fail(`${name}: keine bestandene Selbstprüfung`);
-      if (sync.checksFailed) fail(`${name}: ${sync.checksFailed} Selbstprüfungen mit Abweichung`);
       const gaps = await loadGaps(sql, spec.symId, from, to);
       const [cnt] = await sql`
         SELECT (SELECT count(*)::int FROM liq_event WHERE sym_id = ${spec.symId} AND ts >= ${new Date(from)} AND ts < ${new Date(to)}) AS liq,
@@ -294,10 +315,14 @@ async function report(): Promise<number> {
       syms[name] = {
         verify: agg,
         selfChecks: {
-          passed: sync.checksPassed,
-          failed: sync.checksFailed,
-          skipped: sync.checksSkipped,
-          learnedLevels: sync.learnedLevels,
+          restSnapshots: ck!.rest,
+          failedGaps: ck!.failed,
+          lastProcess: {
+            passed: sync.checksPassed,
+            failed: sync.checksFailed,
+            skipped: sync.checksSkipped,
+            learnedLevels: sync.learnedLevels,
+          },
         },
         sync: {
           applied: sync.applied,

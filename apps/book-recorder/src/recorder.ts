@@ -49,6 +49,16 @@ interface SymState {
 
 const GB = 1024 ** 3;
 
+/** Wartezeit vor dem n-ten REST-Schnappschuss einer Neusynchronisationsfolge (0, 1, 2, 4 … 60 s). */
+export function snapshotDelayMs(attempts: number): number {
+  return attempts === 0 ? 0 : Math.min(60_000, 1000 * 2 ** (attempts - 1));
+}
+
+/** Wartezeit beim Start nach n Starts binnen 10 min (1: sofort, 2: 10 s, 3: 20 s … höchstens 5 min). */
+export function startDelayMs(recentStarts: number): number {
+  return recentStarts <= 1 ? 0 : Math.min(300_000, 10_000 * 2 ** (recentStarts - 2));
+}
+
 export function diskFree(path: string): number {
   const s = statfsSync(path);
   return s.bavail * s.bsize;
@@ -65,6 +75,8 @@ export class BookRecorder {
   private readonly now: () => number;
   private readonly freeBytes: () => number;
   private timers: ReturnType<typeof setInterval>[] = [];
+  private abortStartWait: (() => void) | null = null;
+  private startsReset = false;
   private stopping = false;
   private readonly liqSeen = new Map<string, number>();
   brake = { diff: false, minute: false, liq: false };
@@ -185,6 +197,23 @@ export class BookRecorder {
 
   /** Startzustand aus der DB übernehmen (offene Lücken, Absturz) und Verbindungen öffnen. */
   async start(): Promise<void> {
+    // Start-Backoff über Neustarts (Absturzschleife): jeder Start kostet je Symbol einen
+    // REST-Schnappschuss (Gewicht 20); ab dem zweiten Start binnen 10 min wird gewartet
+    let starts = 1;
+    for (const s of this.sym.values())
+      starts = Math.max(starts, await this.writer.registerStart(s.spec.symId));
+    const wait = startDelayMs(starts);
+    if (wait > 0) {
+      this.log('start backoff (recent restarts)', { recentStarts: starts, waitMs: wait });
+      await new Promise<void>((r) => {
+        const tm = setTimeout(r, wait);
+        this.abortStartWait = () => {
+          clearTimeout(tm);
+          r();
+        };
+      });
+      if (this.stopping) return;
+    }
     const t = this.now();
     for (const s of this.sym.values()) {
       const st = await this.writer.startState(s.spec.symId);
@@ -217,6 +246,11 @@ export class BookRecorder {
           this.writer
             .writeStatus(this.statusRow(s))
             .catch((e: unknown) => this.log('status write failed', { error: String(e) }));
+        // stabil gelaufen: Zähler der Neustarts zurücksetzen
+        if (!this.startsReset && this.now() - this.startedAt > 600_000) {
+          this.startsReset = true;
+          for (const s of this.sym.values()) this.writer.resetStarts(s.spec.symId).catch(() => {});
+        }
       }, 10_000),
     );
     for (const t of this.timers) t.unref?.();
@@ -307,22 +341,30 @@ export class BookRecorder {
     // Backoff bei wiederholten Synchronisationen (Lücken, veraltete Schnappschüsse)
     const t = this.now();
     if (t - s.snapLastAt > 600_000) s.snapAttempts = 0;
-    const delay = s.snapAttempts === 0 ? 0 : Math.min(60_000, 1000 * 2 ** (s.snapAttempts - 1));
+    const delay = snapshotDelayMs(s.snapAttempts);
     s.snapAttempts++;
     s.snapLastAt = t;
     setTimeout(() => {
-      this.rest
-        .depth(name)
-        .then((raw) => {
+      this.rest.depth(name).then(
+        (raw) => {
           s.snapInFlight = false;
           if (this.stopping) return;
-          s.book.snapshot(parseDepthSnapshot(raw, s.spec));
-        })
-        .catch((e: unknown) => {
+          let snap;
+          try {
+            snap = parseDepthSnapshot(raw, s.spec);
+          } catch (e) {
+            this.log('depth snapshot unreadable', { symbol: name, error: String(e) });
+            this.safe(s, () => s.book.snapshot(null));
+            return;
+          }
+          this.safe(s, () => s.book.snapshot(snap));
+        },
+        (e: unknown) => {
           s.snapInFlight = false;
           this.log('depth snapshot failed', { symbol: name, reason, error: String(e) });
-          if (!this.stopping) s.book.snapshot(null);
-        });
+          if (!this.stopping) this.safe(s, () => s.book.snapshot(null));
+        },
+      );
     }, delay).unref?.();
   }
 
@@ -338,16 +380,17 @@ export class BookRecorder {
       if (t < s.nextCheck || s.checkInFlight) continue;
       s.checkInFlight = true;
       s.nextCheck = t + this.cfg.checkMs * (0.9 + Math.random() * 0.2);
-      this.rest
-        .depth(s.spec.name)
-        .then((raw) => {
+      this.rest.depth(s.spec.name).then(
+        (raw) => {
           s.checkInFlight = false;
-          if (!this.stopping) s.book.sync.check(parseDepthSnapshot(raw, s.spec));
-        })
-        .catch((e: unknown) => {
+          if (!this.stopping)
+            this.safe(s, () => s.book.sync.check(parseDepthSnapshot(raw, s.spec)));
+        },
+        (e: unknown) => {
           s.checkInFlight = false;
           this.log('self-check snapshot failed', { symbol: s.spec.name, error: String(e) });
-        });
+        },
+      );
     }
   }
 
@@ -501,6 +544,8 @@ export class BookRecorder {
       reasons.push('Schreib-Warteschlange > 50 %');
     if (this.brake.diff || this.brake.minute || this.brake.liq)
       reasons.push('Notbremse Platte aktiv');
+    const ve = [...this.sym.values()].reduce((a, s) => a + s.book.stats.viewErrors, 0);
+    if (ve) reasons.push(`Fensterstrom-Fehler: ${ve} Stufen (siehe lastViewError)`);
     if (mem.rss > 450 * 2 ** 20) reasons.push(`RSS ${Math.round(mem.rss / 2 ** 20)} MB > 450 MB`);
     return {
       healthy: reasons.length === 0,
@@ -554,6 +599,7 @@ export class BookRecorder {
   /** Sauberes Beenden: Lücken ab Stopp, Teilminuten und Blöcke schreiben, Verbindungen schließen. */
   async stop(): Promise<{ left: number }> {
     this.stopping = true;
+    this.abortStartWait?.();
     for (const t of this.timers) clearInterval(t);
     for (const s of this.sym.values()) {
       s.book.stop('stop');

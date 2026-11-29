@@ -551,7 +551,7 @@ SELECT count(*) > 0 AS open_tx,
   FROM pg_stat_activity
  WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
    AND xact_start IS NOT NULL
-   AND NOT (application_name IN ('orderflow-api', 'orderflow-api-catalog', 'orderflow-recorder')
+   AND NOT (application_name IN ('orderflow-api', 'orderflow-api-catalog', 'orderflow-recorder', 'orderflow-book-recorder')
             AND xact_start >= statement_timestamp() - interval '5 seconds') \gset
 \if :open_tx
 SELECT 'check|chunk_abschluss|zurückgestellt|offene Transaktionen: ' || :'open_list';

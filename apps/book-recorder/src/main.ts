@@ -62,8 +62,17 @@ async function run(): Promise<number> {
     checkMs: cfg.checkMs,
     weightPerMin: cfg.weightPerMin,
   });
+  // Signale zuerst: auch ein Stopp während des Start-Backoffs endet geordnet
+  const stopped = new Promise<void>((resolve) => {
+    const stop = (sig: string) => {
+      logLine('shutdown', { signal: sig });
+      resolve();
+    };
+    process.once('SIGINT', () => stop('SIGINT'));
+    process.once('SIGTERM', () => stop('SIGTERM'));
+  });
   writer.start();
-  await rec.start();
+  await Promise.race([rec.start(), stopped]);
   const server =
     cfg.httpPort > 0
       ? createServer((req, res) => {
@@ -75,14 +84,7 @@ async function run(): Promise<number> {
         }).listen(cfg.httpPort, cfg.httpHost)
       : null;
   const statsLog = setInterval(() => logLine('stats', rec!.health()), 60_000);
-  await new Promise<void>((resolve) => {
-    const stop = (sig: string) => {
-      logLine('shutdown', { signal: sig });
-      resolve();
-    };
-    process.once('SIGINT', () => stop('SIGINT'));
-    process.once('SIGTERM', () => stop('SIGTERM'));
-  });
+  await stopped;
   clearInterval(statsLog);
   const r = await rec.stop();
   server?.close();
