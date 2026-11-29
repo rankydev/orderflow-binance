@@ -1,0 +1,21 @@
+{
+  "name": "@orderflow/book-recorder",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Daemon: lokales Orderbuch (Diff-Stream + REST-Schnappschuss), book_diff/book_snap/book_1m, Liquidationen, Lücken (Etappe A); getrennt vom Trade-Recorder",
+  "scripts": {
+    "start": "node --env-file-if-exists=../../.env src/main.ts run",
+    "role:password": "node --env-file-if-exists=../../.env src/cli/book-role-password.ts",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "fast-check": "4.11.0"
+  },
+  "dependencies": {
+    "@orderflow/core": "0.0.0",
+    "@orderflow/db": "0.0.0",
+    "postgres": "4.1.1"
+  }
+}

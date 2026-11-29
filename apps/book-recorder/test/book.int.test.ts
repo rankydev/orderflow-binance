@@ -1,0 +1,333 @@
+// Orderbuch ↔ Datenbank (Migration 0018) auf einer eigenen Test-DB: Rollenrechte (of_book nichts an
+// Trade-Tabellen, of_api nur lesend), Schreiben/Lesen idempotent, Lücken, Aufbewahrung,
+// Columnstore, Ende-zu-Ende: synthetischer Markt → BookWriter → DB → Nachrechnen und Rekonstruktion.
+import { getSymbol, parseConfig, unitString, type DbConfig } from '@orderflow/core';
+import { connect, dropAndCreateDatabase, migrateUp, type Sql } from '@orderflow/db';
+import { randomBytes } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { reconstructAt } from '../src/replay.ts';
+import { loadBlocks, snapBefore, verifyRange } from '../src/store.ts';
+import { SymbolBook } from '../src/symbolbook.ts';
+import { BookWriter } from '../src/writer.ts';
+import { Market } from './sim.ts';
+
+const base = parseConfig(process.env).db;
+const cfg: DbConfig = { ...base, database: `${base.database}_test_book` };
+const BTC = getSymbol('BTCUSDT');
+const ROLE = `of_book_t_${randomBytes(4).toString('hex')}`;
+const APIR = `of_api_t_${randomBytes(4).toString('hex')}`;
+const PW = randomBytes(18).toString('hex');
+let sql: Sql;
+let bookCfg: DbConfig;
+
+beforeAll(async () => {
+  await dropAndCreateDatabase(cfg);
+  sql = connect(cfg);
+  await migrateUp(sql);
+  await sql`
+    INSERT INTO symbol (sym_id, name, price_unit, price_decimals, tick_ref_units, qty_unit, qty_decimals, data_from)
+    VALUES (${BTC.symId}, ${BTC.name}, ${unitString(BTC.priceDecimals)}::numeric, ${BTC.priceDecimals}, ${BTC.tickRefUnits},
+            ${unitString(BTC.qtyDecimals)}::numeric, ${BTC.qtyDecimals}, '2025-01-01')`;
+  // Test-Login-Rollen als Mitglieder (gleiche Rechte, kein Eigentum)
+  await sql.unsafe(`CREATE ROLE ${ROLE} LOGIN PASSWORD '${PW}' IN ROLE of_book`);
+  await sql.unsafe(`CREATE ROLE ${APIR} LOGIN PASSWORD '${PW}' IN ROLE of_api`);
+  await sql.unsafe(`ALTER ROLE ${APIR} SET default_transaction_read_only = on`);
+  bookCfg = { ...cfg, user: ROLE, password: PW };
+});
+afterAll(async () => {
+  await sql?.end();
+  const admin = connect(base);
+  await admin.unsafe(`DROP DATABASE IF EXISTS ${cfg.database} WITH (FORCE)`).catch(() => {});
+  await admin.unsafe(`DROP ROLE IF EXISTS ${ROLE}`).catch(() => {});
+  await admin.unsafe(`DROP ROLE IF EXISTS ${APIR}`).catch(() => {});
+  await admin.end();
+});
+
+const writer = (o: Partial<ConstructorParameters<typeof BookWriter>[1]> = {}) =>
+  new BookWriter(bookCfg, { maxQueueBytes: 32 * 1024 ** 2, rowPx: () => 100, ...o });
+
+describe('Rollen und Rechte (0018)', () => {
+  it('of_book: nur die eigenen Tabellen, nichts an Trade-/Footprint-/Recorder-Tabellen, kein DDL', async () => {
+    const b = connect(bookCfg);
+    try {
+      for (const t of [
+        'fp_1m',
+        'bar_1m',
+        'data_day',
+        'ingest_status',
+        'big_order',
+        'kline_1m',
+        'raw_file',
+      ]) {
+        await expect(b.unsafe(`SELECT 1 FROM ${t} LIMIT 1`), `${t} lesen`).rejects.toMatchObject({
+          code: '42501',
+        });
+        await expect(b.unsafe(`DELETE FROM ${t}`), `${t} löschen`).rejects.toMatchObject({
+          code: '42501',
+        });
+      }
+      await expect(
+        b`INSERT INTO symbol (sym_id, name, price_unit, price_decimals, tick_ref_units, qty_unit, qty_decimals, data_from) VALUES (9, 'X', 1, 0, 1, 1, 0, '2025-01-01')`,
+      ).rejects.toMatchObject({ code: '42501' });
+      await expect(b`CREATE TABLE of_book_probe (x int)`).rejects.toMatchObject({ code: '42501' });
+      await expect(b`UPDATE book_diff SET n_lev = 0`).rejects.toMatchObject({ code: '42501' });
+      await expect(b`DELETE FROM book_1m`).rejects.toMatchObject({ code: '42501' });
+      await expect(b`TRUNCATE liq_event`).rejects.toMatchObject({ code: '42501' });
+      expect((await b`SELECT count(*)::int AS n FROM symbol`)[0]!.n).toBe(1);
+      await b`INSERT INTO book_status (sym_id) VALUES (1) ON CONFLICT DO NOTHING`;
+      const [p] = await sql`
+        SELECT has_table_privilege('of_book', 'fp_1m', 'SELECT') AS fp, has_table_privilege('of_book', 'book_gap', 'UPDATE') AS gap,
+               has_table_privilege('of_book', 'book_1m', 'UPDATE') AS m_upd, has_schema_privilege('of_book', 'public', 'CREATE') AS ddl,
+               pg_has_role('of_book', 'of_recorder', 'MEMBER') AS rec`;
+      expect(p).toEqual({ fp: false, gap: true, m_upd: false, ddl: false, rec: false });
+    } finally {
+      await b.end();
+    }
+  });
+
+  it('of_api: liest die neuen Tabellen, schreibt nichts, darf die Aufbewahrung nicht ändern', async () => {
+    const a = connect({ ...cfg, user: APIR, password: PW });
+    try {
+      for (const t of ['book_diff', 'book_snap', 'book_1m', 'liq_event', 'book_gap', 'book_status'])
+        await a.unsafe(`SELECT count(*) FROM ${t}`);
+      await expect(
+        a`INSERT INTO book_gap (sym_id, stream, from_ts, reason) VALUES (1, 'liq', now(), 'x')`,
+      ).rejects.toThrow(/read-only|permission/);
+      await expect(a`SELECT of_book_set_retention(3)`).rejects.toThrow();
+    } finally {
+      await a.end();
+    }
+  });
+
+  it('Aufbewahrung der Rohdaten über of_book_set_retention (nur 1…365, nur book_diff/book_snap)', async () => {
+    const w = writer();
+    await w.open();
+    try {
+      expect(await w.applyRetention(7)).toEqual({ before: 14, after: 7 });
+      const jobs = await sql`
+        SELECT hypertable_name AS t, config->>'drop_after' AS d FROM timescaledb_information.jobs
+         WHERE proc_name = 'policy_retention' ORDER BY 1`;
+      expect(jobs.map((j) => [j.t, j.d])).toEqual([
+        ['book_diff', '7 days'],
+        ['book_snap', '7 days'],
+      ]);
+      await expect(w.db`SELECT of_book_set_retention(0)`).rejects.toThrow(/außerhalb/);
+      expect(await w.applyRetention(14)).toEqual({ before: 7, after: 14 });
+      expect(await w.elevatedRole()).toBeNull();
+      await w.checkSymbol(BTC);
+      await expect(w.checkSymbol(getSymbol('ETHUSDT'))).rejects.toThrow(/fehlt oder passt nicht/);
+    } finally {
+      await w.close();
+    }
+    // ein zweiter Book-Recorder bekommt den Lock nicht
+    const a = writer();
+    const b = writer();
+    await a.open();
+    await expect(b.open()).rejects.toThrow(/Book-Lock/);
+    await a.close();
+  });
+});
+
+describe('Schreiben, Idempotenz, Kompression', () => {
+  it('Liquidationen und Lücken: Wiederholung schreibt nichts doppelt; Minutenwerte im Columnstore unverändert lesbar', async () => {
+    const w = writer();
+    await w.open();
+    try {
+      await w.writeStatus({
+        symId: 1,
+        recordingSince: 1_700_000_000_000,
+        synced: true,
+        lastU: 5,
+        diffEnabled: true,
+        details: {},
+      });
+      const ev = {
+        symbol: 'BTCUSDT',
+        T: 1_700_000_000_123,
+        E: 1_700_000_000_130,
+        side: 2 as const,
+        px: 5_900_010,
+        avgPx: '59012.3456',
+        qty: 10,
+        filled: 10,
+        lastQ: 10,
+        status: 'FILLED',
+        orderType: 'LIMIT',
+        tif: 'IOC',
+      };
+      w.liq(1, ev);
+      w.liq(1, ev);
+      w.gapOpen(1, 'liq', 1_700_000_001_000, 'ws_down');
+      w.gapClose(1, 'liq', 1_700_000_001_000, 1_700_000_003_000);
+      w.gapClose(1, 'liq', 1_700_000_001_000, 1_700_000_009_000); // zweites Schließen ändert nichts
+      // alte Minute (Chunk vor > 4 Tagen) für die Kompression
+      const old = Date.parse('2026-01-05T10:00:00Z');
+      const rows = Array.from({ length: 50 }, (_, i) => ({
+        ts: old,
+        side: (1 + (i % 2)) as 1 | 2,
+        px: 5_900_000 + i * 100,
+        qms: i * 60_000,
+        qMax: i + 1,
+        qEnd: i % 3 ? i : null,
+        inc: i,
+        dec: 2 * i,
+        coverMs: 60_000,
+        complete: i % 2 === 0,
+      }));
+      w.minuteRows(1, old, rows);
+      w.minuteRows(1, old, rows); // Wiederholung
+      await w.flush();
+      await w.flush();
+      expect(w.errors).toBe(0);
+      const [n] =
+        await sql`SELECT (SELECT count(*)::int FROM liq_event) AS liq, (SELECT count(*)::int FROM book_1m) AS m,
+                                   (SELECT to_ts FROM book_gap WHERE stream = 'liq') AS gto,
+                                   (SELECT avg_px::text FROM liq_event) AS ap, (SELECT side FROM liq_event) AS side`;
+      expect(n).toEqual({
+        liq: 1,
+        m: 50,
+        gto: new Date(1_700_000_003_000),
+        ap: '59012.3456',
+        side: 2,
+      });
+      const before = await sql`SELECT * FROM book_1m ORDER BY side, px`;
+      const [ch] =
+        await sql`SELECT format('%I.%I', chunk_schema, chunk_name) AS c FROM timescaledb_information.chunks WHERE hypertable_name = 'book_1m'`;
+      await sql.unsafe('CALL convert_to_columnstore($1::regclass)', [ch!.c as string]);
+      const [cs] =
+        await sql`SELECT is_compressed FROM timescaledb_information.chunks WHERE hypertable_name = 'book_1m'`;
+      expect(cs!.is_compressed).toBe(true);
+      expect(await sql`SELECT * FROM book_1m ORDER BY side, px`).toEqual(before);
+      // Wiederholung nach der Kompression: ON CONFLICT greift weiter
+      w.minuteRows(1, old, rows);
+      await w.flush();
+      expect(w.errors).toBe(0);
+      expect((await sql`SELECT count(*)::int AS n FROM book_1m`)[0]!.n).toBe(50);
+    } finally {
+      await w.close();
+    }
+  });
+
+  it('Datenfehler blockiert die Warteschlange nicht: Eintrag verworfen, als Lücke gemeldet', async () => {
+    const dropped: string[] = [];
+    const w = writer({ onMinuteDropped: (s, f, t) => dropped.push(`${s}:${f}:${t}`) });
+    await w.open();
+    try {
+      const bad = [
+        {
+          ts: 1_700_000_100_000,
+          side: 1 as const,
+          px: 1,
+          qms: -1,
+          qMax: 0,
+          qEnd: null,
+          inc: 0,
+          dec: 0,
+          coverMs: 1,
+          complete: true,
+        },
+      ];
+      w.minuteRows(1, 1_700_000_100_000, bad);
+      w.gapOpen(1, 'diff', 1_700_000_100_000, 'probe');
+      await w.flush();
+      expect(dropped).toEqual(['1:1700000100000:1700000160000']);
+      expect(w.dropped.poison).toBe(1);
+      expect(
+        (await sql`SELECT count(*)::int AS n FROM book_gap WHERE reason = 'probe'`)[0]!.n,
+      ).toBe(1);
+    } finally {
+      await w.close();
+    }
+  });
+});
+
+describe('Ende zu Ende: Markt → DB → Nachrechnen / Rekonstruktion', () => {
+  it('book_1m aus book_diff exakt nachrechenbar, Schnappschüsse rekonstruierbar, keine unentdeckte Lücke', async () => {
+    await sql`DELETE FROM book_1m`;
+    await sql`DELETE FROM book_gap`;
+    const w = writer();
+    await w.open();
+    const mkt = new Market(99, 6_000_000, Date.parse('2026-11-20T10:00:00Z'));
+    const box: { pending: { at: number; s: ReturnType<Market['snapshot']> } | null } = {
+      pending: null,
+    };
+    let n = 0;
+    const book = new SymbolBook(
+      {
+        spec: BTC,
+        windowBp: 100,
+        stepBp: 10,
+        keepBp: 500,
+        rowPx: 100,
+        blockMs: 10_000,
+        snapshotMs: 60_000,
+        diffEnabled: true,
+      },
+      w,
+      () => (box.pending = { at: n + 2, s: mkt.snapshot(300) }),
+      () => mkt.T,
+    );
+    const views: { t: number; levels: unknown }[] = [];
+    try {
+      await w.writeStatus({
+        symId: 1,
+        recordingSince: null,
+        synced: false,
+        lastU: null,
+        diffEnabled: true,
+        details: {},
+      });
+      book.start(null);
+      book.sync.connected();
+      for (let i = 0; i < 8000; i++) {
+        n++;
+        const ev = mkt.next(100, n % 173 === 0 ? 140 : n % 251 === 0 ? -170 : 0);
+        if (n === 3500) continue; // Sequenzlücke
+        book.sync.event(ev);
+        if (box.pending && n >= box.pending.at) {
+          const s = box.pending.s;
+          box.pending = null;
+          book.snapshot(s);
+        }
+        if (n % 1200 === 0) book.sync.check(mkt.snapshot(300));
+        if (n % 1531 === 0 && book.sync.state === 'synced')
+          views.push({ t: book.sync.lastT, levels: book.emitter.view.levels() });
+        if (n % 50 === 0) await w.flush();
+      }
+      book.stop('stop');
+      await w.flush();
+      expect(w.errors).toBe(0);
+      const from = Date.parse('2026-11-20T10:00:00Z');
+      const to = mkt.T + 60_000;
+      const r = await verifyRange(sql, 1, 100, from, to);
+      expect(r.undetectedGaps).toEqual([]);
+      expect(r.snapshotMismatches).toEqual([]);
+      expect(r.minutesDiffer).toEqual([]);
+      expect(r.minutesCompared).toBeGreaterThanOrEqual(12);
+      expect(r.minutesEqual).toBe(r.minutesCompared);
+      expect(r.snapshotsChecked).toBeGreaterThan(10);
+      expect(book.sync.stats.checksPassed).toBeGreaterThan(3);
+      // in Fenstern nachrechnen (wie das CLI): gleiche Antwort
+      let eq = 0;
+      for (let a = from; a < to; a += 5 * 60_000)
+        eq += (await verifyRange(sql, 1, 100, a, Math.min(to, a + 5 * 60_000))).minutesDiffer
+          .length;
+      expect(eq).toBe(0);
+      for (const v of views) {
+        const s = (await snapBefore(sql, 1, v.t))!;
+        const msgs = (await loadBlocks(sql, 1, s.snap.T, v.t + 1)).flat();
+        expect(reconstructAt(s.snap, msgs, v.t).levels).toEqual(v.levels);
+      }
+      const gaps =
+        await sql`SELECT stream, reason, to_ts IS NOT NULL AS closed FROM book_gap ORDER BY from_ts`;
+      expect(gaps.map((g) => [g.stream, g.reason, g.closed])).toEqual([
+        ['book', 'sequence_gap', true],
+        ['book', 'stop', false],
+      ]);
+      const [st] = await sql`SELECT last_written FROM book_status WHERE sym_id = 1`;
+      expect((st!.last_written as Date).getTime()).toBeGreaterThan(from);
+    } finally {
+      await w.close();
+    }
+  });
+});

@@ -1,0 +1,541 @@
+// Orderbuch-Recorder: zwei eigene WebSocket-Verbindungen (Diff-Tiefe unter /public, Liquidationen
+// unter /market), REST nur für Schnappschüsse (Synchronisation, Selbstprüfung) mit eigenem Budget,
+// je Symbol ein SymbolBook, Notbremse Platte, Schreiber mit Rückstau-Grenze.
+import { statfsSync } from 'node:fs';
+import type { SymbolSpec } from '@orderflow/core';
+import {
+  type BookRest,
+  liqKey,
+  parseDepthEvent,
+  parseDepthSnapshot,
+  parseForceOrder,
+  type RawDepth,
+  type RawForceOrder,
+} from './binance.ts';
+import type { BookConfig } from './config.ts';
+import { SymbolBook } from './symbolbook.ts';
+import type { DepthEvent } from './sync.ts';
+import type { BookWriter } from './writer.ts';
+import { DualFeed, type Role, type SocketFactory } from './ws.ts';
+
+export type Log = (msg: string, f?: Record<string, unknown>) => void;
+
+export interface RecorderDeps {
+  cfg: BookConfig;
+  writer: BookWriter;
+  rest: BookRest;
+  factory: SocketFactory;
+  log: Log;
+  now?: () => number;
+  freeBytes?: () => number;
+}
+
+interface SymState {
+  spec: SymbolSpec;
+  book: SymbolBook;
+  /** Ereignisse der zweiten Verbindung während des Wechsels */
+  pending: DepthEvent[];
+  snapInFlight: boolean;
+  snapAttempts: number;
+  snapLastAt: number;
+  checkInFlight: boolean;
+  nextCheck: number;
+  liqCount: number;
+  liqDup: number;
+  liqLastAt: number;
+  liqGapFrom: number | null;
+  parseErrors: number;
+}
+
+const GB = 1024 ** 3;
+
+export function diskFree(path: string): number {
+  const s = statfsSync(path);
+  return s.bavail * s.bsize;
+}
+
+export class BookRecorder {
+  readonly cfg: BookConfig;
+  readonly writer: BookWriter;
+  readonly rest: BookRest;
+  readonly sym = new Map<string, SymState>();
+  readonly depth: DualFeed;
+  readonly liqFeed: DualFeed;
+  private readonly log: Log;
+  private readonly now: () => number;
+  private readonly freeBytes: () => number;
+  private timers: ReturnType<typeof setInterval>[] = [];
+  private stopping = false;
+  private readonly liqSeen = new Map<string, number>();
+  brake = { diff: false, minute: false, liq: false };
+  freeBytesLast = 0;
+  readonly startedAt: number;
+
+  constructor(d: RecorderDeps) {
+    this.cfg = d.cfg;
+    this.writer = d.writer;
+    this.rest = d.rest;
+    this.log = d.log;
+    this.now = d.now ?? Date.now;
+    this.freeBytes = d.freeBytes ?? (() => diskFree(this.cfg.diskPath));
+    this.startedAt = this.now();
+    for (const spec of d.cfg.symbols) {
+      const book = new SymbolBook(
+        {
+          spec,
+          windowBp: d.cfg.windowBp,
+          stepBp: d.cfg.stepBp,
+          keepBp: d.cfg.keepBp,
+          rowPx: d.cfg.rowTicks[spec.name]! * spec.tickRefUnits,
+          blockMs: d.cfg.blockMs,
+          snapshotMs: d.cfg.snapshotMs,
+          diffEnabled: d.cfg.diffEnabled,
+        },
+        d.writer,
+        (reason) => this.requestSnapshot(spec.name, reason),
+        this.now,
+      );
+      book.log = this.log;
+      this.sym.set(spec.name, {
+        spec,
+        book,
+        pending: [],
+        snapInFlight: false,
+        snapAttempts: 0,
+        snapLastAt: 0,
+        checkInFlight: false,
+        nextCheck: 0,
+        liqCount: 0,
+        liqDup: 0,
+        liqLastAt: 0,
+        liqGapFrom: null,
+        parseErrors: 0,
+      });
+    }
+    const streams = d.cfg.symbols.map((s) => `${s.name.toLowerCase()}@depth@100ms`).join('/');
+    this.depth = new DualFeed({
+      url: `${d.cfg.wsPublic}/stream?streams=${streams}`,
+      factory: d.factory,
+      onMessage: (role, stream, data) => this.onDepth(role, stream, data),
+      onUp: () => {
+        this.log('depth ws up');
+        for (const s of this.sym.values()) s.book.sync.connected();
+      },
+      onDown: (reason) => {
+        if (this.stopping) return;
+        this.log('depth ws down', { reason });
+        for (const s of this.sym.values()) {
+          s.pending = [];
+          s.book.sync.disconnected(`ws_down: ${reason}`);
+        }
+      },
+      onRotation: (phase, info) => {
+        this.log(`depth ws rotation ${phase}`, { info });
+        if (phase !== 'done') for (const s of this.sym.values()) s.pending = [];
+      },
+      now: this.now,
+    });
+    // Liquidationen + markPrice@1s als Herzschlag (forceOrder kann minutenlang still sein)
+    const liqStreams = [
+      ...d.cfg.symbols.map((s) => `${s.name.toLowerCase()}@forceOrder`),
+      ...d.cfg.symbols.map((s) => `${s.name.toLowerCase()}@markPrice@1s`),
+    ].join('/');
+    this.liqFeed = new DualFeed({
+      url: `${d.cfg.wsMarket}/stream?streams=${liqStreams}`,
+      factory: d.factory,
+      onMessage: (role, stream, data) => this.onLiq(role, stream, data),
+      onUp: () => {
+        this.log('liq ws up');
+        const t = this.now();
+        for (const s of this.sym.values()) {
+          if (s.liqGapFrom !== null) {
+            this.writer.gapClose(s.spec.symId, 'liq', s.liqGapFrom, t);
+            s.liqGapFrom = null;
+          }
+        }
+        // überlappende zweite Verbindung beim geplanten Wechsel: umschalten, sobald sie Daten hat
+      },
+      onDown: (reason) => {
+        if (this.stopping) return;
+        this.log('liq ws down', { reason });
+        this.openLiqGaps(`ws_down: ${reason}`);
+      },
+      onRotation: (phase, info) => this.log(`liq ws rotation ${phase}`, { info }),
+      now: this.now,
+    });
+  }
+
+  private openLiqGaps(reason: string, at?: number): void {
+    for (const s of this.sym.values()) {
+      if (s.liqGapFrom !== null) continue;
+      const from = at ?? (this.liqFeed.lastMsgAt || this.now());
+      s.liqGapFrom = from;
+      this.writer.gapOpen(s.spec.symId, 'liq', from, reason);
+    }
+  }
+
+  /** Startzustand aus der DB übernehmen (offene Lücken, Absturz) und Verbindungen öffnen. */
+  async start(): Promise<void> {
+    const t = this.now();
+    for (const s of this.sym.values()) {
+      const st = await this.writer.startState(s.spec.symId);
+      const stale = await this.writer.closeStaleGaps(s.spec.symId, t);
+      if (stale)
+        this.log('closed stale diff/1m gaps of previous run', { symbol: s.spec.name, n: stale });
+      let bookGap = st.openBookGap;
+      if (bookGap === null && st.lastWritten !== null) {
+        // voriger Lauf endete ohne geordnetes Beenden (keine offene Lücke): ab zuletzt geschrieben
+        bookGap = st.lastWritten;
+        this.writer.gapOpen(s.spec.symId, 'book', bookGap, 'crash');
+      }
+      s.book.recordingSince = st.recordingSince;
+      s.book.start(bookGap);
+      if (st.openLiqGap !== null) s.liqGapFrom = st.openLiqGap;
+      else if (st.lastWritten !== null) {
+        s.liqGapFrom = st.lastWritten;
+        this.writer.gapOpen(s.spec.symId, 'liq', st.lastWritten, 'crash');
+      }
+      await this.writer.writeStatus(this.statusRow(s));
+    }
+    this.checkDisk();
+    this.depth.start();
+    this.liqFeed.start();
+    this.timers.push(setInterval(() => this.tick(), 1000));
+    this.timers.push(setInterval(() => this.checkDisk(), 15_000));
+    this.timers.push(
+      setInterval(() => {
+        for (const s of this.sym.values())
+          this.writer
+            .writeStatus(this.statusRow(s))
+            .catch((e: unknown) => this.log('status write failed', { error: String(e) }));
+      }, 10_000),
+    );
+    for (const t of this.timers) t.unref?.();
+  }
+
+  private statusRow(s: SymState) {
+    const b = s.book;
+    return {
+      symId: s.spec.symId,
+      recordingSince: b.recordingSince,
+      synced: b.sync.state === 'synced',
+      lastU: b.sync.lastU || null,
+      diffEnabled: this.cfg.diffEnabled,
+      details: this.symbolHealth(s),
+    };
+  }
+
+  // ---- Tiefe ----
+  private symbolOf(stream: string): SymState | undefined {
+    const name = stream.split('@')[0]!.toUpperCase();
+    return this.sym.get(name);
+  }
+
+  private onDepth(role: Role, stream: string, data: unknown): void {
+    const s = this.symbolOf(stream);
+    if (!s) return;
+    let ev: DepthEvent;
+    try {
+      ev = parseDepthEvent(data as RawDepth, s.spec);
+    } catch (e) {
+      s.parseErrors++;
+      this.log('depth parse error', { symbol: s.spec.name, error: String(e) });
+      // eine nicht lesbare Nachricht ist eine Lücke in der Folge
+      s.book.sync.resync('parse_error', { error: String(e) });
+      return;
+    }
+    if (role === 'primary') {
+      s.book.sync.event(ev);
+      if (this.depth.rotating && s.pending.length) this.maybePromote();
+      return;
+    }
+    s.pending.push(ev);
+    if (s.pending.length > 600) s.pending.shift();
+    this.maybePromote();
+  }
+
+  /**
+   * Umschalten auf die zweite Verbindung, sobald sie für jedes synchrone Symbol lückenlos an den
+   * Stand der ersten anschließt (ihr erstes gepuffertes Ereignis hat u ≤ lastU).
+   */
+  private maybePromote(): void {
+    for (const s of this.sym.values()) {
+      if (s.book.sync.state !== 'synced') continue;
+      const first = s.pending[0];
+      if (!first || first.u > s.book.sync.lastU) return;
+    }
+    const queued = [...this.sym.values()].map((s) => [s, s.pending] as const);
+    for (const s of this.sym.values()) s.pending = [];
+    this.depth.promote();
+    for (const [s, evs] of queued) for (const ev of evs) s.book.sync.event(ev);
+  }
+
+  // ---- REST-Schnappschüsse ----
+  private requestSnapshot(name: string, reason: string): void {
+    const s = this.sym.get(name)!;
+    if (s.snapInFlight) return;
+    s.snapInFlight = true;
+    // Backoff bei wiederholten Synchronisationen (Lücken, veraltete Schnappschüsse)
+    const t = this.now();
+    if (t - s.snapLastAt > 600_000) s.snapAttempts = 0;
+    const delay = s.snapAttempts === 0 ? 0 : Math.min(60_000, 1000 * 2 ** (s.snapAttempts - 1));
+    s.snapAttempts++;
+    s.snapLastAt = t;
+    setTimeout(() => {
+      this.rest
+        .depth(name)
+        .then((raw) => {
+          s.snapInFlight = false;
+          if (this.stopping) return;
+          s.book.snapshot(parseDepthSnapshot(raw, s.spec));
+        })
+        .catch((e: unknown) => {
+          s.snapInFlight = false;
+          this.log('depth snapshot failed', { symbol: name, reason, error: String(e) });
+          if (!this.stopping) s.book.snapshot(null);
+        });
+    }, delay).unref?.();
+  }
+
+  private tick(): void {
+    const t = this.now();
+    if (this.cfg.checkMs <= 0) return;
+    for (const s of this.sym.values()) {
+      if (s.book.sync.state !== 'synced') {
+        s.nextCheck = 0;
+        continue;
+      }
+      if (s.nextCheck === 0) s.nextCheck = t + this.cfg.checkMs * (0.5 + Math.random() * 0.5);
+      if (t < s.nextCheck || s.checkInFlight) continue;
+      s.checkInFlight = true;
+      s.nextCheck = t + this.cfg.checkMs * (0.9 + Math.random() * 0.2);
+      this.rest
+        .depth(s.spec.name)
+        .then((raw) => {
+          s.checkInFlight = false;
+          if (!this.stopping) s.book.sync.check(parseDepthSnapshot(raw, s.spec));
+        })
+        .catch((e: unknown) => {
+          s.checkInFlight = false;
+          this.log('self-check snapshot failed', { symbol: s.spec.name, error: String(e) });
+        });
+    }
+  }
+
+  // ---- Liquidationen ----
+  private onLiq(role: Role, stream: string, data: unknown): void {
+    const d = data as { e?: string };
+    if (role === 'secondary') {
+      // die zweite Verbindung liefert: übernehmen (Duplikate fängt der Schlüssel ab)
+      this.liqFeed.promote();
+    }
+    if (d.e !== 'forceOrder') return;
+    const s = this.symbolOf(stream);
+    if (!s) return;
+    try {
+      const ev = parseForceOrder(data as RawForceOrder, s.spec);
+      if (ev.symbol !== s.spec.name) return;
+      const k = liqKey(ev);
+      if (this.liqSeen.has(k)) {
+        s.liqDup++;
+        return;
+      }
+      this.liqSeen.set(k, ev.T);
+      if (this.liqSeen.size > 5000) {
+        const first = this.liqSeen.keys().next().value;
+        if (first !== undefined) this.liqSeen.delete(first);
+      }
+      s.liqCount++;
+      s.liqLastAt = this.now();
+      if (!this.brake.liq) this.writer.liq(s.spec.symId, ev);
+    } catch (e) {
+      s.parseErrors++;
+      this.log('forceOrder parse error', { symbol: s.spec.name, error: String(e) });
+    }
+  }
+
+  // ---- Notbremse Platte ----
+  checkDisk(): void {
+    let free: number;
+    try {
+      free = this.freeBytes();
+    } catch (e) {
+      this.log('disk check failed', { error: String(e) });
+      return;
+    }
+    this.freeBytesLast = free;
+    const hyst = GB;
+    const next = {
+      diff: this.brake.diff
+        ? free < this.cfg.diffMinFreeBytes + hyst
+        : free < this.cfg.diffMinFreeBytes,
+      minute: this.brake.minute
+        ? free < this.cfg.minuteMinFreeBytes + hyst
+        : free < this.cfg.minuteMinFreeBytes,
+      liq: this.brake.liq
+        ? free < this.cfg.liqMinFreeBytes + hyst
+        : free < this.cfg.liqMinFreeBytes,
+    };
+    if (next.diff !== this.brake.diff) {
+      this.log(next.diff ? 'DISK BRAKE: book_diff paused' : 'disk ok: book_diff resumed', {
+        freeGb: +(free / GB).toFixed(1),
+      });
+      for (const s of this.sym.values()) s.book.setDiffPaused(next.diff, 'disk_low');
+    }
+    if (next.minute !== this.brake.minute) {
+      this.log(next.minute ? 'DISK BRAKE: book_1m paused' : 'disk ok: book_1m resumed', {
+        freeGb: +(free / GB).toFixed(1),
+      });
+      for (const s of this.sym.values()) s.book.setMinutePaused(next.minute, 'disk_low');
+    }
+    if (next.liq !== this.brake.liq) {
+      this.log(next.liq ? 'DISK BRAKE: liquidations paused' : 'disk ok: liquidations resumed', {
+        freeGb: +(free / GB).toFixed(1),
+      });
+      const t = this.now();
+      for (const s of this.sym.values()) {
+        if (next.liq) this.writer.gapOpen(s.spec.symId, 'liq', t, 'disk_low');
+        else this.writer.gapClose(s.spec.symId, 'liq', this.brakeLiqFrom, t);
+      }
+      if (next.liq) this.brakeLiqFrom = t;
+    }
+    this.brake = next;
+  }
+  private brakeLiqFrom = 0;
+
+  // ---- Rückmeldungen des Schreibers ----
+  diffDropped(symId: number, from: number): void {
+    for (const s of this.sym.values())
+      if (s.spec.symId === symId) s.book.diffDropped(from, 'backlog');
+  }
+  minuteDropped(symId: number, from: number, to: number): void {
+    for (const s of this.sym.values())
+      if (s.spec.symId === symId) s.book.minuteDropped(from, to, 'backlog');
+  }
+  liqDropped(symId: number, from: number, to: number): void {
+    this.writer.gapOpen(symId, 'liq', from, 'backlog');
+    this.writer.gapClose(symId, 'liq', from, to);
+  }
+
+  // ---- Health ----
+  symbolHealth(s: SymState) {
+    const b = s.book;
+    const sy = b.sync;
+    const t = this.now();
+    return {
+      state: sy.state,
+      lastEventAgeMs: sy.lastE ? t - sy.lastE : null,
+      eventLagMs: sy.lastE && sy.lastT ? sy.lastE - sy.lastT : null,
+      lastU: sy.lastU || null,
+      coverage: sy.coverage,
+      window: b.emitter.view.window,
+      windowLevels: b.emitter.view.bids.size + b.emitter.view.asks.size,
+      bookLevels: sy.bids.size + sy.asks.size,
+      minuteRowsHeld: b.agg.rowCount,
+      bookGapOpenSince: b.bookGapFrom,
+      recordingSince: b.recordingSince,
+      diffPaused: b.isDiffPaused,
+      minutePaused: b.isMinutePaused,
+      sync: sy.stats,
+      out: b.stats,
+      liq: {
+        count: s.liqCount,
+        duplicates: s.liqDup,
+        lastAt: s.liqLastAt || null,
+        gapOpenSince: s.liqGapFrom,
+      },
+      pendingRotation: s.pending.length,
+      parseErrors: s.parseErrors,
+    };
+  }
+
+  health() {
+    const t = this.now();
+    const mem = process.memoryUsage();
+    const symbols = Object.fromEntries([...this.sym].map(([n, s]) => [n, this.symbolHealth(s)]));
+    const reasons: string[] = [];
+    for (const [n, s] of this.sym) {
+      const b = s.book;
+      if (
+        b.sync.state !== 'synced' &&
+        (b.bookGapFrom === null || t - Math.max(b.bookGapFrom, this.startedAt) > 120_000)
+      )
+        reasons.push(`${n}: nicht synchron`);
+      if (b.sync.lastE && t - b.sync.lastE > 30_000)
+        reasons.push(`${n}: keine Tiefe seit ${t - b.sync.lastE} ms`);
+    }
+    if (!this.liqFeed.up && t - this.startedAt > 60_000)
+      reasons.push('Liquidations-Strom getrennt');
+    if (this.writer.queued > 0 && this.writer.oldestQueuedAgeMs(t) > 60_000)
+      reasons.push('Schreibrückstand > 60 s');
+    if (this.writer.queueBytes > this.cfg.queueBytes * 0.5)
+      reasons.push('Schreib-Warteschlange > 50 %');
+    if (this.brake.diff || this.brake.minute || this.brake.liq)
+      reasons.push('Notbremse Platte aktiv');
+    if (mem.rss > 450 * 2 ** 20) reasons.push(`RSS ${Math.round(mem.rss / 2 ** 20)} MB > 450 MB`);
+    return {
+      healthy: reasons.length === 0,
+      reasons,
+      uptimeS: Math.round((t - this.startedAt) / 1000),
+      diffEnabled: this.cfg.diffEnabled,
+      rssMb: Math.round(mem.rss / 2 ** 20),
+      heapUsedMb: Math.round(mem.heapUsed / 2 ** 20),
+      diskFreeGb: +(this.freeBytesLast / GB).toFixed(2),
+      brake: this.brake,
+      depthWs: {
+        up: this.depth.up,
+        reconnects: this.depth.reconnects,
+        rotations: this.depth.rotations,
+        rotationAborts: this.depth.rotationAborts,
+        lastMsgAgeMs: this.depth.lastMsgAt ? t - this.depth.lastMsgAt : null,
+        messages: this.depth.messages,
+      },
+      liqWs: {
+        up: this.liqFeed.up,
+        reconnects: this.liqFeed.reconnects,
+        rotations: this.liqFeed.rotations,
+        lastMsgAgeMs: this.liqFeed.lastMsgAt ? t - this.liqFeed.lastMsgAt : null,
+      },
+      rest: {
+        requests: this.rest.requests,
+        weight: this.rest.weight,
+        errors: this.rest.errors,
+        ownWeight1m: this.rest.budget.used(),
+        ipWeight1m: this.rest.budget.serverUsed,
+      },
+      writer: {
+        queued: this.writer.queued,
+        queueBytes: this.writer.queueBytes,
+        queueMaxBytes: this.writer.queueMaxBytes,
+        oldestQueuedAgeMs: this.writer.oldestQueuedAgeMs(t),
+        writes: this.writer.writes,
+        writeMsAvg: this.writer.writes
+          ? Math.round(this.writer.writeMsTotal / this.writer.writes)
+          : null,
+        writeMsMax: Math.round(this.writer.writeMsMax),
+        errors: this.writer.errors,
+        lastError: this.writer.lastError,
+        dropped: this.writer.dropped,
+        rows: this.writer.rows,
+      },
+      symbols,
+    };
+  }
+
+  /** Sauberes Beenden: Lücken ab Stopp, Teilminuten und Blöcke schreiben, Verbindungen schließen. */
+  async stop(): Promise<{ left: number }> {
+    this.stopping = true;
+    for (const t of this.timers) clearInterval(t);
+    for (const s of this.sym.values()) {
+      s.book.stop('stop');
+      s.book.sync.disconnected('stop');
+    }
+    this.openLiqGaps('stop', this.now());
+    this.depth.stop();
+    this.liqFeed.stop();
+    for (const s of this.sym.values()) {
+      await this.writer.writeStatus(this.statusRow(s)).catch(() => {});
+    }
+    return this.writer.close();
+  }
+}

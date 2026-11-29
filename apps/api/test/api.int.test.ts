@@ -106,6 +106,13 @@ const API_READABLE = [
   'kline_1m',
   'symbol',
   'symbol_tick_history',
+  // Orderbuch Etappe A (Migration 0018): für die API-Etappe B freigegeben, nur lesend
+  'book_1m',
+  'book_diff',
+  'book_gap',
+  'book_snap',
+  'book_status',
+  'liq_event',
 ];
 
 function apiCfg(over: Partial<ApiConfig> = {}): ApiConfig {
