@@ -118,6 +118,9 @@ import {
 
 export type Mode = 'footprint' | 'candle';
 
+/** Neuversuche (Frames) der Profil-Zeilengröße, solange die Preisskala noch nicht vermessen ist */
+export const PROFILE_EVAL_RETRIES = 60;
+
 const NO_DRAWINGS: LayerView = {
   items: [],
   override: null,
@@ -1818,6 +1821,9 @@ export class ChartController {
     // Profile: Bedarf erst am Gestenende (die Profil-Zeilengröße wird dort neu bestimmt; sonst würde
     // während des Zoomens mit der alten Zeilengröße geladen)
     if (!this.gestureActive) {
+      // Profil-Zeilengröße noch nie bestimmt (die Bewertung nach dem ersten Fenster fiel in einen
+      // Moment ohne Preisskala): jetzt nachholen, sonst lädt kein Profil bis zur ersten Geste
+      if (this.profile.R === null) this.evaluateProfile();
       this.profile.frame();
       this.bigTrades.frame();
     }
@@ -2187,15 +2193,28 @@ export class ChartController {
     this.statsSeries?.applyOptions({});
   }
 
-  /** Profil-Zeilengröße nach der Pixelhöhe der Preisskala (Gestenende, unabhängig vom Footprint-R). */
-  private evaluateProfile(): void {
+  /**
+   * Profil-Zeilengröße nach der Pixelhöhe der Preisskala (Gestenende, unabhängig vom Footprint-R).
+   * Ist die Preisskala noch nicht vermessen und das Profil-R noch nie bestimmt, im nächsten Frame
+   * erneut (begrenzt, wie evaluate) – ein ruhender Chart ohne Live-Daten bliebe sonst ohne Profil.
+   */
+  private evaluateProfile(): boolean {
     const h = this.chart.paneSize(0).height;
     const s = this.mode === 'footprint' ? this.fp : this.candle;
     const pTop = s.coordinateToPrice(0);
     const pBot = s.coordinateToPrice(h);
-    if (pTop === null || pBot === null || h <= 0 || pTop <= pBot) return;
+    if (pTop === null || pBot === null || h <= 0 || pTop <= pBot) {
+      if (this.profile.R === null && this.profRetries++ < PROFILE_EVAL_RETRIES)
+        requestAnimationFrame(() => {
+          if (!this.destroyed && this.profile.R === null) this.evaluateProfile();
+        });
+      return false;
+    }
+    this.profRetries = 0;
     this.profile.evaluate(h / ((pTop - pBot) * this.rc.priceScale));
+    return true;
   }
+  private profRetries = 0;
 
   // ---------------------------------------------------------------- Live (KONZEPT §5.7, Etappe 1)
 
