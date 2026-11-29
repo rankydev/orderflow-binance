@@ -35,7 +35,7 @@ case "$cmd" in
     wait_min=${1:-5}
     printf '%s' "$wait_min" | grep -qE '^[0-9]+$' && [ "$wait_min" -ge 1 ] || { say "start [MIN]: MIN ≥ 1"; exit 2; }
     rm -f "$R/book.stopped"
-    $C --profile book up -d book-recorder </dev/null
+    $C --profile book up -d --no-deps book-recorder </dev/null
     st=missing
     for _ in $(seq 1 $(( wait_min * 6 ))); do
       st=$(docker inspect -f '{{.State.Health.Status}}' "$BKC" 2>/dev/null || echo missing)
@@ -76,9 +76,11 @@ SQL
     ;;
   verify)
     from=${1:?verify FROM TO [SYM]} to=${2:?verify FROM TO [SYM]}
+    rc=0
     for sym in ${3:-BTCUSDT ETHUSDT}; do
-      $C run --rm -T ops node apps/book-recorder/src/cli/book-check.ts verify --symbol "$sym" --from "$from" --to "$to" </dev/null
+      $C run --rm -T ops node apps/book-recorder/src/cli/book-check.ts verify --symbol "$sym" --from "$from" --to "$to" </dev/null || rc=1
     done
+    exit $rc
     ;;
   *) sed -n '2,/^set -euo/p' "$0" | sed '$d' >&2; exit 2 ;;
 esac

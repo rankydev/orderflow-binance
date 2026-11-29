@@ -160,11 +160,12 @@ describe('Verbindungswechsel der Tiefe ohne Datenlücke', () => {
     first.send('btcusdt@depth@100ms', rawDepth(mkt.next()));
     rec.depth.rotate();
     const second = socks[1]!;
+    // die zweite liefert a und b, bevor die erste a hat – dann reißt die erste ab
     const a = mkt.next();
-    first.send('btcusdt@depth@100ms', rawDepth(a));
     second.send('btcusdt@depth@100ms', rawDepth(a));
     const b = mkt.next();
-    second.send('btcusdt@depth@100ms', rawDepth(b)); // erste wird b nie liefern
+    second.send('btcusdt@depth@100ms', rawDepth(b));
+    expect(rec.depth.rotating).toBe(true);
     first.close();
     expect(rec.depth.rotating).toBe(false);
     second.send('btcusdt@depth@100ms', rawDepth(mkt.next()));

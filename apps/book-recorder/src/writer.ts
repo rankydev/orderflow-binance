@@ -164,10 +164,17 @@ export class BookWriter implements BookSink {
     };
   }
 
-  /** Offene diff/1m-Lücken eines früheren Laufs schließen (der Lauf endete; die book-Lücke übernimmt). */
+  /**
+   * Offene Lücken eines früheren Laufs bereinigen: diff/1m schließen (die book-Lücke übernimmt);
+   * von mehreren offenen book- bzw. liq-Lücken bleibt nur die früheste offen.
+   */
   async closeStaleGaps(symId: number, at: number): Promise<number> {
     const r = await this.db`
-      UPDATE book_gap SET to_ts = greatest(from_ts, ${ms(at)}) WHERE sym_id = ${symId} AND to_ts IS NULL AND stream IN ('diff', '1m')`;
+      UPDATE book_gap g SET to_ts = greatest(g.from_ts, ${ms(at)})
+       WHERE g.sym_id = ${symId} AND g.to_ts IS NULL
+         AND (g.stream IN ('diff', '1m')
+              OR EXISTS (SELECT 1 FROM book_gap e WHERE e.sym_id = g.sym_id AND e.stream = g.stream
+                           AND e.to_ts IS NULL AND e.from_ts < g.from_ts))`;
     return r.count;
   }
 
@@ -445,8 +452,9 @@ export class BookWriter implements BookSink {
                   i bigint, o bigint, c integer, x boolean)
       ON CONFLICT DO NOTHING`;
     this.rows.min += recs.length;
+    // Minutenbeginn (konservativ): eine Absturz-Lücke beginnt nie nach dem echten Datenende
     const last = new Map<number, number>();
-    for (const it of items) last.set(it.symId, Math.max(last.get(it.symId) ?? 0, it.t + 60_000));
+    for (const it of items) last.set(it.symId, Math.max(last.get(it.symId) ?? 0, it.t));
     for (const [sym, t] of last)
       await tx`UPDATE book_status SET last_written = greatest(last_written, ${ms(t)}) WHERE sym_id = ${sym}`;
   }

@@ -60,8 +60,12 @@ async function main(argv: string[]): Promise<number> {
     }
     if (!v.symbol) throw new Error('--symbol fehlt');
     const spec = getSymbol(v.symbol);
-    const rowTicks = Number(v['row-ticks'] ?? 10);
-    const rowPx = rowTicks * spec.tickRefUnits;
+    // Zeilenhöhe: gespeicherte Spalte book_1m.h (sonst --row-ticks bzw. 10 Ticks)
+    const [hr] =
+      await sql`SELECT h FROM book_1m WHERE sym_id = ${spec.symId} ORDER BY ts DESC LIMIT 1`;
+    const rowPx = v['row-ticks']
+      ? Number(v['row-ticks']) * spec.tickRefUnits
+      : ((hr?.h as number | undefined) ?? 10 * spec.tickRefUnits);
     if (cmd === 'reconstruct') {
       const t = time(v.at, '--at');
       const s = await snapBefore(sql, spec.symId, t);

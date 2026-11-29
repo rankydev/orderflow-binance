@@ -353,6 +353,10 @@ export class SymbolBook {
     if (this.diffGapFrom === null) {
       this.diffGapFrom = fromMs;
       this.sink.gapOpen(this.symId, 'diff', fromMs, reason);
+    } else if (fromMs < this.diffGapFrom) {
+      // verworfene Blöcke vor einer schon offenen Lücke (z. B. Notbremse): eigener Vermerk
+      this.sink.gapOpen(this.symId, 'diff', fromMs, reason);
+      this.sink.gapClose(this.symId, 'diff', fromMs, this.diffGapFrom);
     }
     if (!this.diffPaused) this.needResume = true;
     this.block = [];

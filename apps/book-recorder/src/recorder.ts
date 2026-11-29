@@ -132,6 +132,15 @@ export class BookRecorder {
       onRotation: (phase, info) => {
         this.log(`depth ws rotation ${phase}`, { info });
         if (phase !== 'done') for (const s of this.sym.values()) s.pending = [];
+        else {
+          // Übernahme nach Ausfall der ersten Verbindung (nicht über maybePromote): gepufferte
+          // Ereignisse der zweiten einspeisen (die Folgeprüfung entscheidet über Lücken)
+          for (const s of this.sym.values()) {
+            const evs = s.pending;
+            s.pending = [];
+            for (const ev of evs) this.safe(s, () => s.book.sync.event(ev));
+          }
+        }
       },
       now: this.now,
     });
@@ -239,13 +248,15 @@ export class BookRecorder {
       ev = parseDepthEvent(data as RawDepth, s.spec);
     } catch (e) {
       s.parseErrors++;
-      this.log('depth parse error', { symbol: s.spec.name, error: String(e) });
-      // eine nicht lesbare Nachricht ist eine Lücke in der Folge
-      s.book.sync.resync('parse_error', { error: String(e) });
+      this.log('depth parse error', { symbol: s.spec.name, role, error: String(e) });
+      // eine nicht lesbare Nachricht der ersten Verbindung ist eine Lücke in der Folge; auf der
+      // zweiten (Wechsel) nur verworfen – deren Kette prüft die Folgeprüfung nach dem Umschalten
+      if (role === 'primary')
+        this.safe(s, () => s.book.sync.resync('parse_error', { error: String(e) }));
       return;
     }
     if (role === 'primary') {
-      s.book.sync.event(ev);
+      this.safe(s, () => s.book.sync.event(ev));
       if (this.depth.rotating && s.pending.length) this.maybePromote();
       return;
     }
@@ -267,7 +278,25 @@ export class BookRecorder {
     const queued = [...this.sym.values()].map((s) => [s, s.pending] as const);
     for (const s of this.sym.values()) s.pending = [];
     this.depth.promote();
-    for (const [s, evs] of queued) for (const ev of evs) s.book.sync.event(ev);
+    for (const [s, evs] of queued) for (const ev of evs) this.safe(s, () => s.book.sync.event(ev));
+  }
+
+  /** Ausnahme im Datenpfad: nie den Prozess beenden – Buch neu synchronisieren (Lücke vermerkt). */
+  private safe(s: SymState, fn: () => void): void {
+    try {
+      fn();
+    } catch (e) {
+      s.parseErrors++;
+      this.log('BOOK PIPELINE ERROR, resync', {
+        symbol: s.spec.name,
+        error: e instanceof Error ? (e.stack ?? e.message) : String(e),
+      });
+      try {
+        s.book.sync.resync('pipeline_error', { error: String(e) });
+      } catch (e2) {
+        this.log('resync failed', { symbol: s.spec.name, error: String(e2) });
+      }
+    }
   }
 
   // ---- REST-Schnappschüsse ----

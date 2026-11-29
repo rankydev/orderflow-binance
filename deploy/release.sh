@@ -370,7 +370,7 @@ fi
 if [ "$(docker inspect -f '{{.State.Running}}' orderflow-book-recorder 2>/dev/null)" = true ]; then
   if docker run --rm --network none --entrypoint test "orderflow-api:$ID" -f apps/book-recorder/src/main.ts </dev/null; then
     say "Book-Recorder läuft – auf $ID umstellen"
-    $C --profile book up -d book-recorder </dev/null
+    $C --profile book up -d --no-deps book-recorder </dev/null
     bst=missing
     for _ in $(seq 1 18); do # ≤ 3 min: Verbindung + REST-Schnappschüsse
       bst=$(docker inspect -f '{{.State.Health.Status}}' orderflow-book-recorder 2>/dev/null || echo missing)

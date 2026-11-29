@@ -310,6 +310,22 @@ unless-stopped`, Health-Startphase 2,5 h (REST-Nachholen: ≈ 7 Daten-Minuten je
   stoppt dann den alten). Machbar, aber eine zusätzliche Komponente im Anfragepfad; empfohlen erst,
   wenn die Startzeit der API nach der laufenden Verbesserung noch deutlich über ≈ 10 s liegt.
 
+## Orderbuch-Recorder auf dem VPS (Etappe A, vorbereitet)
+
+- **Dienst:** `book-recorder` in `compose.prod.yml` (Profil `book`, Container
+  `orderflow-book-recorder`; gestartet nur über `deploy/book.sh start`). Gleiches Image (kopiert
+  `apps/book-recorder/src`), UID 10001, nur lesendes Wurzeldateisystem, kein Datenverzeichnis (schreibt
+  nur in die DB), kein Port (Health `127.0.0.1:7702` nur im Container, Monitor per `docker exec`).
+  DB-Zugang ausschließlich als `of_book` (Passwort aus `/etc/orderflow-binance/book.env`, 0600, von
+  `install-server.sh` erzeugt, von `release.sh` mit `book-role-password.ts` gesetzt). `mem_limit
+512m` ohne Swap, Heap 256 MB, `cpus 0.5`, `oom_score_adj 800` (vor allen anderen),
+  `stop_grace_period 40s`.
+- **Werkzeuge:** `bin/book-ctl.sh` (`start`, `stop`, `health`, `report`, `verify`), vom Mac
+  `deploy/book.sh`. `verify` läuft im ops-Container (`book-check.ts`, nur lesend).
+- **Optional:** fehlt der Container oder ist er bewusst angehalten (`book.stopped`), melden Monitor
+  und Postcheck nur einen Hinweis; läuft er und ist ungesund, ist das ein Alarm. Ablauf: RUNBOOK
+  „Release Book-Recorder (Etappe A)".
+
 ## Web-Release 2026-11-25, 14:43 UTC (ausgeführt)
 
 Release `20261125T144233Z-0749081bfb` (Inhalt Commit 0749081: Kerzen-Schalter, TPO-Interaktion;
