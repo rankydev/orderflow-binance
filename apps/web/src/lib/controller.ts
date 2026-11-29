@@ -1862,8 +1862,12 @@ export class ChartController {
       if (this.anchor?.live) this.anchor = null;
       const w = this.chart.timeScale().width() || this.chart.paneSize(0).width || 1200;
       const plan = syncRangePlan(this.items, this.tfSec, fromSec, toSec, w);
-      if (plan?.kind === 'set') this.setRange({ from: plan.from, to: plan.to }, plan.spacing);
-      else if (plan) {
+      if (plan?.kind === 'set') {
+        // getVisibleLogicalRange meldet `to − from` = sichtbare Bars − 1 (from = rechter Rand − Breite + 1):
+        // für einen deckungsgleichen Bereich eine Bar mehr Breite und die Mitte entsprechend links
+        const bars = plan.to - plan.from + 1;
+        this.setRange({ from: plan.from - 1, to: plan.to }, Math.max(0.1, w / bars));
+      } else if (plan) {
         // außerhalb des Fensters: Neuaufbau höchstens alle CHUNK_REQUEST_THROTTLE_MS (schnelles Ziehen
         // im anderen Panel baute sonst je Frame neu); der letzte Stand folgt mit dem Nachlauf unten
         const now = performance.now();
