@@ -27,7 +27,28 @@ describe('syncRangePlan / rangeTimes', () => {
     expect(p.kind === 'set' && [p.from, p.to]).toEqual([100.5, 160.25]);
   });
 
-  it('außerhalb der geladenen Bars → Anker (Mitte, Breite in Bars); ungültig → null', () => {
+  it('Bereich weit hinter dem letzten Bar (Zukunft): direkt gesetzt, logisch fortgesetzt', () => {
+    const items = bars(1_000_000, 100, 60);
+    const last = 1_000_000 + 99 * 60;
+    const p = syncRangePlan(items, 60, last - 30 * 60, last + 20 * 60, 600)!;
+    expect(p).toEqual({ kind: 'set', from: 69, to: 119, spacing: 12 });
+  });
+
+  it('Startansicht (rechter Rand 2–6 Bars hinter dem letzten Bar, auch mit Bruchteil): „set"', () => {
+    const items = bars(1_000_000, 4262, 60);
+    for (const pad of [2, 3.5, 5.6, 6]) {
+      const lr = { from: 4261 + pad - 32, to: 4261 + pad };
+      const t = rangeTimes(items, lr, 60)!;
+      const p = syncRangePlan(items, 60, t[0], t[1], 1000)!;
+      expect(p.kind).toBe('set');
+      if (p.kind === 'set') {
+        expect(p.from).toBeCloseTo(lr.from, 9);
+        expect(p.to).toBeCloseTo(lr.to, 9);
+      }
+    }
+  });
+
+  it('Anfang vor den geladenen Bars → Anker (Mitte, Breite in Bars); ungültig → null', () => {
     const items = bars(1_000_000, 100, 60);
     const p = syncRangePlan(items, 60, 1_000_000 - 3600, 1_000_000 - 1800, 800);
     expect(p).toEqual({ kind: 'anchor', centerSec: 1_000_000 - 2700, logicalWidth: 30 });

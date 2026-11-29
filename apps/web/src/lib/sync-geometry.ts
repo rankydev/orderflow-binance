@@ -19,9 +19,10 @@ export type RangePlan =
   | { kind: 'anchor'; centerSec: number; logicalWidth: number };
 
 /**
- * Zeitbereich [fromSec, toSec) im Ziel: liegt er in den geladenen Bars (rechts bis 2 Bars über den
- * letzten hinaus), wird der logische Bereich samt Bruchteil gesetzt (Bar-Abstand = Breite / Bars), sonst
- * muss das Fenster dort neu aufgebaut werden (Anker).
+ * Zeitbereich [fromSec, toSec) im Ziel: beginnt er in den geladenen Bars (das Ende darf beliebig weit
+ * hinter dem letzten Bar liegen, z. B. Startansicht mit Platz am rechten Rand), wird der logische Bereich
+ * samt Bruchteil gesetzt (Bar-Abstand = Breite / Bars), sonst muss das Fenster dort neu aufgebaut
+ * werden (Anker).
  */
 export function syncRangePlan(
   items: TimedBars,
@@ -33,8 +34,9 @@ export function syncRangePlan(
   const n = items.length;
   if (n === 0 || !(toSec > fromSec) || !(tfSec > 0)) return null;
   const first = items[0]!.time;
-  const last = items[n - 1]!.time;
-  if (fromSec >= first && toSec <= last + 2 * tfSec) {
+  // rechts ohne Grenze: hinter dem letzten Bar liegt die Zukunft (Startansicht, Live-Rand) – logisch
+  // fortgesetzt; nur ein Anfang vor dem Fenster braucht einen Neuaufbau
+  if (fromSec >= first && toSec > first) {
     const a = fracLogical(items, fromSec, tfSec)!;
     const b = fracLogical(items, toSec, tfSec)!;
     return { kind: 'set', from: a, to: b, spacing: Math.max(0.1, paneW / Math.max(1e-6, b - a)) };

@@ -96,6 +96,8 @@
     /** Kopplung: Zeiger über Chart/TPO (null = weg) bzw. Nutzergeste am Zeitbereich (s) */
     onsync?: ((p: SyncPoint | null) => void) | null;
     onrange?: ((fromSec: number, toSec: number) => void) | null;
+    /** Pos1/Ende bzw. „aktuell »" vom Nutzer (Kopplung des Zeitbereichs) */
+    onnav?: ((kind: 'start' | 'live') => void) | null;
   }
   let {
     ps,
@@ -110,6 +112,7 @@
     hidden = false,
     onsync = null,
     onrange = null,
+    onnav = null,
   }: Props = $props();
 
   // Menüs und Touch-Sperre dieses Panels (Etappe 6: je Panel statt modulweit)
@@ -246,8 +249,11 @@
         e.preventDefault();
         if (act.kind === 'pan') c.keyPan(act.dir, act.big);
         else if (act.kind === 'zoom') c.keyZoom(act.dir);
-        else if (act.kind === 'start') c.goStart();
-        else goLive();
+        else if (act.kind === 'start') {
+          c.muteRangeSync();
+          c.goStart();
+          onnav?.('start');
+        } else goLive();
       }
       // Esc (ein offenes Menü hat das erste Esc schon verbraucht: defaultPrevented): laufendes Zeichnen/
       // Ziehen abbrechen → Zeichenwerkzeug beenden (zurück auf Auswahl) → „Bereichsprofil" beenden →
@@ -1099,8 +1105,19 @@
   }
   function goLive(): void {
     if (ps.view !== 'chart' || !ps.ready) return;
+    ctl?.muteRangeSync();
     ctl?.goLive();
     if (ctl) ps.atLiveEdge = ctl.liveEdgeVisible();
+    onnav?.('live'); // Kopplung des Zeitbereichs: das andere Panel folgt
+  }
+
+  /** Pos1/Ende aus dem anderen Panel (Zeitbereich gekoppelt); meldet nichts zurück. */
+  export function nav(kind: 'start' | 'live'): void {
+    if (ps.view !== 'chart' || !ps.ready || !ctl) return;
+    ctl.muteRangeSync();
+    if (kind === 'start') ctl.goStart();
+    else ctl.goLive();
+    ps.atLiveEdge = ctl.liveEdgeVisible();
   }
 
   const act: PanelActions = {

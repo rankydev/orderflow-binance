@@ -1569,7 +1569,9 @@ export class ChartController {
     const oldItems = this.items;
     // Startansicht nur, solange der letzte Bar sichtbar ist: eine Live-/Fenster-Auffrischung darf
     // eine Ansicht in der Historie nie an den rechten Rand verschieben
-    this.initialView = this.stillInitial(lr, oldItems.length);
+    // ein Neuaufbau für die Kopplung (syncRange) lässt die Startansicht nie wieder aufleben (sonst
+    // spränge das Ziel an den rechten Rand und auf den Start-Bar-Abstand zurück)
+    this.initialView = !this.applyingSync && this.stillInitial(lr, oldItems.length);
     const items = this.bars.items(run[0], run[1]);
     // Live-Buckets (vorläufig) gleich mit setzen: DB-Anteil < committedTo + Live-Minuten ≥ committedTo
     this.overlayLive(items, run, true);
@@ -1773,9 +1775,21 @@ export class ChartController {
     if (this.gesture.active) this.emitUserRange();
   };
 
+  private rangeMutedUntil = 0;
+
+  /**
+   * Pos1/Ende: das andere Panel springt selbst (Panel.nav), die Zwischenstände dieses Sprungs (Fenster
+   * wird erst aufgebaut) nicht als Zeitbereich weitergeben.
+   */
+  muteRangeSync(ms = 1_500): void {
+    this.rangeMutedUntil = performance.now() + ms;
+    this.syncTrailing = null;
+  }
+
   /** Sichtbaren Bereich (Zeiten mit Bruchteil im Bar) an das andere Panel melden. */
   private emitUserRange(): void {
     if (!this.onUserRange || this.applyingSync || this.destroyed || this.suspended) return;
+    if (this.rangeMutedUntil > performance.now()) return;
     const lr = this.logicalRange();
     const v = lr ? rangeTimes(this.items, lr, this.tfSec) : null;
     if (v) this.onUserRange(v[0], v[1]);
@@ -1855,6 +1869,8 @@ export class ChartController {
   syncRange(fromSec: number, toSec: number): void {
     if (this.destroyed || this.suspended || !this.sym || this.items.length === 0) return;
     if (this.gesture.active || !(toSec > fromSec)) return;
+    // springt gerade selbst (Pos1/Ende): keine fremden Zwischenstände übernehmen
+    if (this.rangeMutedUntil > performance.now()) return;
     this.applyingSync = true;
     try {
       this.initialView = false;

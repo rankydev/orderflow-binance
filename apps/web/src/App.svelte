@@ -155,6 +155,12 @@
     rc.enabled = isSplit && rangeOn && !rangeReason && !narrow;
   });
   const indexOf = (ps: PanelState) => panels.indexOf(ps);
+  /** Pos1/Ende bei gekoppeltem Zeitbereich: das andere Panel folgt (nur mit Split, gleiche Bedingung) */
+  function navOther(ps: PanelState, kind: 'start' | 'live'): void {
+    if (!rc.enabled) return;
+    const other = panels[1 - indexOf(ps)];
+    if (other && other !== ps) refs[other.id]?.nav(kind);
+  }
 
   // ---------------------------------------------------------------- Teiler
 
@@ -293,6 +299,7 @@
         onurl={syncUrl}
         onsync={(p) => xc.send(indexOf(ps), p)}
         onrange={(a, b) => rc.send(indexOf(ps), [a, b])}
+        onnav={(k) => navOther(ps, k)}
       />
     </div>
   {/each}
