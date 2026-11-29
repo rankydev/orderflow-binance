@@ -641,8 +641,10 @@ Speicher und Platte überwachen:
 - `deploy/book.sh report <name>` → `mem|orderflow-book-recorder|<cgroup>|cpu …` und Health `rssMb`.
   Health wird `unhealthy` ab RSS > 450 MB (Monitor meldet es); das harte Limit 512 MB beendet den
   Prozess (Neustart durch Docker, Lücke wird vermerkt).
-- Plattenbedarf (Probelauf, ruhiger Markt; KONZEPT §13.6): Rohdaten ≈ 0,35–0,4 GB/Tag beide Symbole
-  → ≈ 5–6 GB bei 14 Tagen Aufbewahrung; `book_1m` komprimiert ≈ 10–20 MB/Tag. Notbremse: unter
+- Plattenbedarf (Probelauf 24 min, eher ruhiger Markt; KONZEPT §13.6): Rohdaten (`book_diff` +
+  `book_snap` inkl. Index) ≈ 0,7 GB/Tag beide Symbole → ≈ 10 GB bei 14 Tagen Aufbewahrung (bei
+  lebhaftem Markt mehr; `OF_BOOK_DIFF_RETENTION_DAYS` senken oder `OF_BOOK_DIFF=0`); `book_1m`
+  komprimiert ≈ 55 MB/Tag (≈ 1,7 GB/Monat, dauerhaft). Notbremse: unter
   20 GB frei hält der Prozess zuerst die Rohdaten an (`book_gap` stream `diff`, reason `disk_low`),
   unter 12 GB `book_1m`, unter 8 GB die Liquidationen – alles vor der Spool-Grenze des Trade-
   Recorders (5 GB) und gemeldet als `unhealthy` (Monitor-Alarm). Freigabe mit 1 GB Hysterese.

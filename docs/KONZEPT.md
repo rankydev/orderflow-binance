@@ -76,6 +76,7 @@ Bisherige Messungen gegen diese Budgets (Mac, warm, echte BTC-Daten bzw. Fixture
 | `api` | HTTP (Binärdaten), WebSocket (formender Bar), Health-Endpunkt, Big-Trade-Schwellen | VPS, Daemon | nichts (DB-Rolle nur lesend) |
 | `web` | statisches Frontend (Svelte 5 + lightweight-charts) | nginx (VPS), Vite (Mac) | – |
 | `verifier` | unabhängige Neuberechnung (Python + DuckDB) im Datei- und im DB-Modus (**gebaut**), Tiefenprüfung gegen trades-Dump | Mac; auf dem VPS nur in ruhigen Zeiten (2–4,7 GB RSS je Tag, gemessen; nie parallel zu schweren Abfragen) | nur `verify_run` |
+| `book-recorder` | Orderbuch (Diff-Tiefe + REST-Schnappschuss) und Liquidationen, vom `recorder` vollständig getrennt (eigene Verbindungen, Rolle `of_book`, Lock, REST-Budget); Etappe A nur Aufzeichnung (§13) | VPS, Container im Profil `book`, optional | `book_diff`, `book_snap`, `book_1m`, `liq_event`, `book_gap`, `book_status` |
 | `health-ping` | systemd-Timer alle 5 min: ruft Health ab, pingt Totmann-Dienst nur bei `healthy` | VPS | – |
 
 Begründung: Live-Ingestion, Import und Chart-API teilen sich keinen Event-Loop (PulseBot-Lektion); jeder Datenbereich hat genau einen Schreiber. Faktisch sind es zwei Daemons und drei Timer/CLIs.
@@ -1092,3 +1093,204 @@ Marktdaten-Weitergabe: Binance Vision hat eigene Nutzungsbedingungen (PDF auf da
 | Phasen (§8) | neue Reihenfolge: P1 Schnitt (teilweise erledigt) → M1 → P2 Volume Profile → P3 Live + ETH → P4 Footprint + Stats → P5 Big Trades → P6 TPO → P7 Reparatur; Stand je Phase; Aufwand ≈ 64–89 PT | Prioritätsänderung des Nutzers (Volume Profile mit Delta), zweistufige Historie, Review-Prozess |
 | Entscheidungen (§10) | OrbStack, Node/Python-Versionen, Prozessregel Review, Historie zweistufig, Feature-Reihenfolge; offene Fragen O1–O4 | Nutzerentscheidungen und gebauter Stand |
 | Big Trades (§3.7, §4.8, §6.4, §10.1) | absolute USDT-Schwelle zuerst, Perzentil-Modell und Zwei-Durchlauf-Untergrenze [später]; Untergrenze je Symbol als Daten (BTC 500 000, ETH 250 000 USDT); `big_order` gebaut (Migration 0017, `agg_n integer`); Ordersummen und verwendete Untergrenze in `data_day`; Digest-Version 2 mit Prüfung je gespeicherter Version | Nutzerentscheidung 2026-11-26; gebaut und an 2026-11-21 gemessen |
+
+---
+
+## 13. Orderbuch und Liquidationen (Etappe A: Aufzeichnung)
+
+Stand 2026-11-29. Etappe A zeichnet nur auf (keine API, keine Anzeige). Etappe B (API, Liquidations-Ebene, Live-Tiefenleiste) baut darauf auf.
+
+### 13.1 Prozess und Abgrenzung
+
+`apps/book-recorder` ist ein eigener Prozess bzw. Container (`book-recorder`, Profil `book`, optional). Mit dem Trade-Recorder teilt er nur die Bibliotheken `@orderflow/core` und `@orderflow/db`, keinen Laufzeitzustand.
+
+| | Trade-Recorder | Book-Recorder |
+|---|---|---|
+| WebSocket | `/market` aggTrade | eigene Verbindungen: `/public` `<sym>@depth@100ms` (beide Symbole in einer) und `/market` `<sym>@forceOrder` + `<sym>@markPrice@1s` als Herzschlag |
+| REST | aggTrades-Nachholen, Klines | nur `GET /fapi/v1/depth?limit=1000` (Gewicht 20) für Synchronisation und Selbstprüfung; eigenes Budget 120/min und Warten, solange `X-MBX-USED-WEIGHT-1M` der IP (beide Prozesse) über 1 200 liegt |
+| DB | `of_recorder`, Lock 7042026 | `of_book` (nur Tabellen aus 0018, lesend `symbol`), Lock 7042027, keine Sperren auf Trade-Tabellen |
+| Speicher | 1,5 GB | 512 MB hart, Heap 256 MB (gemessen RSS ≤ 201 MB, Heap ≤ 49 MB) |
+
+Verbindungen: höchstens 24 h, geplanter Wechsel nach 23 h mit Überlappung. Die zweite Verbindung wird gepuffert und übernommen, sobald ihr erstes Ereignis an den Stand der ersten anschließt (u ≤ lastU). Fällt die erste aus, übernimmt die zweite sofort mit ihrem Puffer. Stille länger als 15 s führt zum Neuaufbau mit Backoff. Ping/Pong beantwortet der WebSocket-Client selbst, der Prozess sendet keine Nachrichten an den Server.
+
+### 13.2 Lokales Buch
+
+Synchronisation nach der offiziellen Anleitung:
+
+- Stream puffern, Schnappschuss holen, `u < lastUpdateId` verwerfen.
+- Das erste Ereignis muss `U ≤ L ≤ u` erfüllen, danach gilt `pu ==` voriges `u`.
+- Mengen sind absolut; 0 löscht die Stufe.
+
+Ergänzung: Beim Verbindungswechsel ist ein Ereignis mit `pu < lastU < u` exakt anwendbar. Es enthält die Endstände aller Änderungen in (pu, u] und gilt deshalb als Überlappung. `pu > lastU` ist eine Lücke. Dann wird das Buch ungültig (Lücke in `book_gap`) und mit Backoff neu synchronisiert (1 s … 60 s).
+
+Gemessen hatten zwei Verbindungen identische Bündelgrenzen (5 415 von 5 415 Ereignissen).
+
+Struktur:
+
+- Je Seite zwei sortierte Arrays: Preis in `price_unit` und Menge in Lots, wie in `fp_1m`.
+- Stufen weiter als ±5 % (`OF_BOOK_KEEP_BP`) vom Mittelpreis werden alle 60 s verworfen.
+- Die Synchronisation hängt davon nicht ab (die `pu`-Kette betrifft das ganze Buch). Nur der „vollständig bekannte Bereich" (Coverage) wird gekappt.
+
+**Grenze der Vollständigkeit (gemessen):** REST liefert höchstens 1 000 Stufen je Seite. Das sind bei BTC nur ≈ ±0,24 % und bei ETH ≈ ±0,7 % um den Mittelpreis.
+
+- Jenseits davon kennt das Buch nur Stufen, die sich seit der Synchronisation geändert haben.
+- Ruhende große Orders weit außen fehlen, bis sie sich ändern.
+- Jede Selbstprüfung erweitert den vollständigen Bereich um ihren Schnappschuss (bei gleichem Stand), wenn sich der Preis bewegt.
+- Im Probelauf waren nach 24 min 41 % der BTC- und 77 % der ETH-Minutenzeilen im ±1-%-Fenster „vollständig" (`complete`).
+- Beides steht in `book_snap` (`bid_lo`, `ask_hi`) und je Zeile in `book_1m.complete`.
+
+**Selbstprüfung** (alle 5 min je Symbol): REST-Schnappschuss mit Update-ID L. Verglichen wird das lokale Buch bei genau L.
+
+- Die Werte bei L kommen aus einem Rückgängig-Puffer der letzten ≈ 300 Ereignisse.
+- Stufen der Nachricht, deren Spanne L enthält, sind ausgenommen.
+- Innerhalb des Schnappschusses und des vollständigen Bereichs muss jede Stufe exakt gleich sein.
+- Bei einer Abweichung: Zähler, Log, Lücke `check_mismatch`, Neusynchronisation.
+- Im Probelauf: 24 von 24 bestanden, je ≈ 1 700–1 900 verglichene Stufen; in den Vorläufen weitere 8 von 8.
+
+### 13.3 Datenmodell (Migration 0018)
+
+| Tabelle | Inhalt | Speicherung |
+|---|---|---|
+| `book_diff` | Rohdaten des Fensters ±1 % (Abschnitt 13.4): je Symbol und Block (10 s) eine Zeile mit `ts` = T der ersten Nachricht, `u_first`, `u_last`, `t_last`, Zählern und `data` (binär, zstd) | Hypertable 1 Tag, kein Columnstore (schon komprimiert, `STORAGE EXTERNAL`), Retention 14 Tage (`OF_BOOK_DIFF_RETENTION_DAYS`, beim Start per `of_book_set_retention` gesetzt); ganz abschaltbar mit `OF_BOOK_DIFF=0` |
+| `book_snap` | gefenstertes Buch nach Nachricht u: `start` (erste Synchronisation eines Prozesses), `sync`, `periodic` (60 s), `check` (nach Ergänzung), `resume` (nach einer diff-Lücke); Fenster, Coverage | wie `book_diff` |
+| `book_1m` | je Minute, Seite und Preiszeile (`px` = untere Grenze, `h` = Höhe): `qms` = ∫ Ruhemenge dt (Lot·ms; Mittel = `qms`/`cover_ms`), `q_max`, `q_end` (NULL = am Minutenende ungültig), `q_inc`/`q_dec` (Σ Zu-/Abnahmen echter Diffs), `cover_ms`, `complete` | Hypertable 7 Tage, Columnstore nach 4 Tagen (segmentby `sym_id, side`), dauerhaft |
+| `liq_event` | jede empfangene Liquidation: T, Seite (1 = BUY = Short liquidiert, 2 = SELL = Long liquidiert), `px` (p), `avg_px` (ap exakt als numeric), `qty`, `filled`, `last_q`, Status, E | Hypertable 30 Tage, Columnstore nach 4 Tagen; PK (sym, T, Seite, px, qty, filled) verwirft Duplikate (Überlappung, Neuverbindung) |
+| `book_gap` | Zeiten ohne Daten je Symbol und Strom: `book` (Buch nicht synchron: Lücke, Verbindung, Stopp, Absturz, Selbstprüfung), `diff` (nur Rohdaten fehlen: Notbremse, Rückstau), `1m`, `liq` | klein, dauerhaft |
+| `book_status` | Aufzeichnungsbeginn, zuletzt geschrieben, synchron, letzte u, Health-Auszug | eine Zeile je Symbol |
+
+`book_1m`, `liq_event` und `book_gap` entstehen im Prozess direkt aus dem lokalen Buch und hängen nicht von gespeicherten Rohdaten ab. Das Nachrechnen `book_1m ← book_diff` gibt es nur, wenn Rohdaten vorhanden sind.
+
+Zeitbezug: T (Zeit der Matching-Engine, ms) wie bei aggTrades. E − T ≈ 1–5 ms (gemessen). Minuten sind UTC wie in `fp_1m` (§3.3).
+
+### 13.4 Rohdatenstrom und Rekonstruktion
+
+Gespeichert wird nur das Fenster ±1 % (`OF_BOOK_WINDOW_BP`) um die Fenstermitte. Das Fenster wandert erst, wenn der Mittelpreis mehr als 0,1 % von der Mitte abweicht; im Probelauf geschah das ≈ 1-mal je 2 min.
+
+Je Binance-Nachricht entsteht ein Datensatz mit drei Teilen:
+
+1. **diffs:** geänderte Stufen im alten Fenster, absolut. Sie sind echte Zu- und Abnahmen.
+2. **window:** das neue Fenster (optional). Stufen außerhalb fallen heraus.
+3. **entries:** Stufen, die ins Fenster eintreten, mit ihrer aktuellen Menge.
+
+Ohne Eintritte wäre die Rekonstruktion nach einer Fensterbewegung falsch. Ergänzungen aus der Selbstprüfung werden als Hilfsdatensatz (`aux`) geschrieben.
+
+Zustand zu jedem Zeitpunkt = letzter Schnappschuss + alle Datensätze mit größerem u (Ordnung bei gleichem u: Nachricht → Hilfsdatensatz → Schnappschuss). Werkzeug: `book-check.ts reconstruct --at`. Jeder Block enthält auch u/pu aller Nachrichten, also ist die Lückenlosigkeit aus den gespeicherten Daten selbst prüfbar.
+
+**Format** (`packages/core/src/book/codec.ts`):
+
+- Varint und Zigzag, spaltenweise angeordnet.
+- Preise als Δ zur vorigen Stufe in Ticks.
+- Danach zstd.
+
+**Entscheidung Speicherformat (gemessen, BTC, 10 min Mitschnitt):**
+
+| Variante | Größe | Schreiblast |
+|---|---|---|
+| Block-Datensatz (gewählt) | 1,95 kB/s ≈ 170 MB/Tag | 1 Zeile je 10 s |
+| eine Zeile je Stufe, Hypertable mit Columnstore | 4,6 kB/s komprimiert, 37 MB unkomprimiert für 10 min (≈ 5,6 GB/Tag im offenen Chunk) | ≈ 900 Zeilen/s |
+
+- Blöcke sind ≈ 2,4× kleiner und brauchen keinen großen unkomprimierten Chunk.
+- zstd bringt nur ≈ 20 % (das Varint-Format ist schon dicht).
+- 1-s-Blöcke wären kaum größer (2,0 kB/s); 10 s halbieren die Zeilen und Indexeinträge.
+
+**Prüfbarkeit:** `book-check.ts verify` rechnet mit demselben `MinuteAggregator` wie der Prozess `book_1m` aus `book_snap` + `book_diff` + `book_gap` nach und vergleicht exakt. Dazu kommen zwei Proben:
+
+- **Schnappschuss-Probe:** Jeder periodische bzw. `check`-Schnappschuss muss exakt aus dem vorigen + Diffs entstehen.
+- **Ketten-Probe:** `pu` muss an das vorige `u` anschließen; sonst ist es eine unentdeckte Lücke.
+
+Ausgenommen sind Minuten mit diff-/1m-Lücke oder Absturz (dort fehlen Daten; das ist vermerkt). Die Startminute eines Prozesses wird live wie im Nachrechnen nicht gezählt (Schnappschuss `start`), damit eine beim Stopp geschriebene Teilminute eindeutig bleibt.
+
+### 13.5 Zeilenhöhe von `book_1m`
+
+Standard 10 Ticks (BTC 1 USDT, ETH 0,10 USDT), entspricht der Footprint-Stufe `fp_1m_b10`. Konfigurierbar je Symbol (`OF_BOOK_ROW_TICKS`); die Höhe steht in jeder Zeile (`h`).
+
+Zeilen je Minute im ±1-%-Fenster (gemessen):
+
+| Zeilenhöhe (Ticks) | 1 | 5 | 10 | 50 | 100 |
+|---|---|---|---|---|---|
+| BTC | 7 858 | 2 616 | 1 414 | 295 | 149 |
+| ETH | 3 373 | 788 | 399 | 82 | 42 |
+
+Im Columnstore sind das ≈ 22 Byte je Zeile. Dieser Wert ist eine obere Schranke, gemessen an einem 24-min-Chunk. Bei 10 Ticks ergibt das ≈ 55 MB/Tag für beide Symbole (≈ 1,7 GB/Monat, ≈ 20 GB/Jahr). Soll `book_1m` jahrelang dauerhaft bleiben, sind 50 Ticks (≈ 5× weniger) oder ein späteres Rollup nach z. B. 90 Tagen die Alternative. Das ist eine offene Produktentscheidung.
+
+### 13.6 Messung des Probelaufs (2026-11-29, 22:52–23:16 UTC, 24 min, beide Symbole, Wegwerf-DB)
+
+Das ist ein **eher ruhiger Markt** und ein kurzer Lauf. Hochrechnungen sind linear und gelten nur für ähnliche Aktivität; bei lebhaftem Markt mehr.
+
+| Größe | BTC | ETH |
+|---|---|---|
+| Diff-Nachrichten | 9,8/s | 9,8/s |
+| gespeicherte Stufen (Fenster) | 1 769/s | 1 305/s |
+| `book_diff` (Nutzdaten) | 3,6 kB/s ≈ 312 MB/Tag | 3,9 kB/s ≈ 333 MB/Tag |
+| `book_1m`-Zeilen | 1 341/min | 383/min |
+| Liquidationen | 47 (≈ 119/h) | 34 (≈ 86/h) |
+| Sequenzlücken / unentdeckt | 0 / 0 | 0 / 0 |
+| Selbstprüfungen bestanden | 12/12 | 12/12 |
+| Schnappschüsse rekonstruiert | 26/26 | 26/26 |
+| Minuten nachgerechnet, gleich | 21/21 (27 869 Zeilen) | 21/21 (7 990 Zeilen) |
+
+Tabellen gesamt, beide Symbole, inkl. Index/TOAST, hochgerechnet:
+
+| Tabelle | pro Tag | pro Monat |
+|---|---|---|
+| `book_diff` | 0,69 GB (14 Tage Aufbewahrung ≈ 9,7 GB) | Ringpuffer |
+| `book_snap` | 34 MB | Ringpuffer |
+| `book_1m` | 0,44 GB roh, **56 MB im Columnstore** (Faktor 7,9) | ≈ 1,7 GB |
+| `liq_event` | ≈ 4–5 MB | ≈ 0,15 GB |
+
+Prozess:
+
+- RSS 107–201 MB, Heap ≤ 49 MB. Das Plateau entsteht durch den zstd-/Allocator-Rücklauf (30 000 Kompressionen lokal: Plateau ≈ 170 MB, kein Leck).
+- CPU im Mittel 2,6 % eines Kerns, Spitze 11 %.
+- 10 Schreibtransaktionen/min, im Mittel 18 ms, höchstens 67 ms.
+- Warteschlange höchstens 0,4 MB (Grenze 48 MB), 0 Fehler, 0 Verluste.
+- Eine während des Laufs serverseitig getrennte DB-Verbindung baute der Schreiber selbst wieder auf, mit neuem Lock und ohne Fehler.
+
+### 13.7 Zwischenstufen ohne Rohdaten (gemessen und geschätzt)
+
+| Stufe | Speicher beide Symbole | kann | kann nicht |
+|---|---|---|---|
+| Rohdaten `book_diff` (100 ms, jede Stufe) | ≈ 0,7 GB/Tag, 14 Tage ≈ 10 GB | Buch zu jedem Zeitpunkt exakt; Absorption je Nachricht; nachträglich beliebige Aggregate und Zeilenhöhen; Beweis von `book_1m` | lange Historie (zu groß) |
+| 1-s-Aggregat je Zeile (Kennzahlen wie `book_1m`), geschätzt mit 22 B/Zeile | alle Zeilen mit Menge ≈ 64 Mio. Zeilen/Tag ≈ 1,4 GB/Tag; nur geänderte Zeilen ≈ 14 Mio./Tag ≈ 0,3 GB/Tag (plus Minutenstand als Basis) | Heatmap und Liquiditäts-Delta sekundengenau, Absorption grob | Reihenfolge innerhalb der Sekunde, einzelne Stufen, Neuberechnung anderer Zeilenhöhen; **größer als die Rohdaten** – kein Gewinn |
+| Lebenslauf großer Stufen (≥ 500 k bzw. 250 k USDT, Ende bei < Hälfte) | ≈ 0,33 Mio. Ereignisse/Tag ≈ 16 MB/Tag bei 48 B | große Stufen: erschienen, Maximum, verschwunden; dauerhaft billig | ausgeführt vs. abgezogen nur mit aggTrades-Abgleich (nicht gebaut); kleine Stufen; Heatmap |
+| `book_1m` (gewählt, dauerhaft) | ≈ 56 MB/Tag | Heatmap/Tiefenleiste je Minute, mittlere/max. Ruhemenge, Liquiditäts-Delta, Vollständigkeit | Vorgänge innerhalb der Minute, Absorption im Detail |
+
+Empfehlung bei Verzicht auf Rohdaten: `book_1m` plus Lebenslauf großer Stufen (≈ 70 MB/Tag zusammen). Ein 1-s-Aggregat lohnt sich nicht.
+
+### 13.8 Grenzen der Daten
+
+- **Nur L2:** aggregierte Menge je Preis, keine einzelnen Orders, keine Queue-Position.
+- **RPI-Orders** (Retail Price Improvement) sind laut Binance-Changelog 2025-11-18 nicht im Depth-Stream enthalten.
+- **Iceberg-Orders** zeigen nur ihren sichtbaren Teil.
+- **Takt:** Der 100-ms-Takt fasst Änderungen zusammen; was innerhalb von 100 ms kommt und wieder geht, ist unsichtbar.
+- **Tiefe:** Vollständigkeit nur im Bereich der REST-Tiefe (Abschnitt 13.2).
+- **Liquidationen** sind **unvollständig**: höchstens eine je Symbol und 1 000 ms. Laut Changelog 2026-04-10 ist es seither die **größte** im Intervall (vorher die letzte). Summen aus `liq_event` sind damit eine Untergrenze, keine Gesamtmenge.
+
+### 13.9 Notbremse, Rückstau, Betrieb
+
+**Platte** (Overlay-Dateisystem des Containers = Docker-Platte mit dem DB-Volume): Der Prozess hält bei weniger freiem Platz in dieser Reihenfolge an, jeweils mit Lücke und `unhealthy`:
+
+1. unter 20 GB frei: Rohdaten,
+2. unter 12 GB: `book_1m`,
+3. unter 8 GB: Liquidationen.
+
+Alle Schwellen liegen über der Spool-Grenze des Trade-Recorders (5 GB) und der Monitor-Grenze (10 GB). Hysterese 1 GB. Nach der Rückkehr der Rohdaten folgt ein `resume`-Schnappschuss.
+
+**Schreibpfad:**
+
+- Nur eingereiht, Takt 1 s, eine Transaktion, idempotent.
+- Bei DB-Ausfall bleibt alles in der Warteschlange (Backoff bis 30 s).
+- Über 48 MB werden zuerst die ältesten Rohdaten verworfen, dann Minuten, dann Liquidationen. Jeder Verwurf wird als Lücke vermerkt.
+
+**Beenden (SIGTERM):** Lücke ab Stopp, offene Blöcke und Teilminute schreiben, Warteschlange leeren (≤ 20 s). Nach einem Absturz beginnt die Lücke bei `last_written`.
+
+**Health** (`/health`, nur im Container): je Symbol synchron, Alter, Lücken, Prüfungen; dazu Rückstand, Fehler, RSS, Platte. Monitor und Postcheck behandeln den Dienst als optional. Betrieb: RUNBOOK „Release Book-Recorder (Etappe A)".
+
+### 13.10 Vorarbeit für Etappe B
+
+- `packages/core/src/book` (Decoder, gefenstertes Buch, Aggregator) ist für die API direkt nutzbar.
+- `of_api` liest alle sechs Tabellen.
+- `book_gap` und `book_1m.complete` kennzeichnen fehlende bzw. unsichere Bereiche.
+- `liq_event` ist mit T auf aggTrades bezogen.
+
+Für eine Live-Tiefenleiste fehlt noch eine Live-Tap des Book-Recorders, analog `/live` des Trade-Recorders. Der Health-Port ist heute nur im Container erreichbar; die API bräuchte ihn im Compose-Netz.
