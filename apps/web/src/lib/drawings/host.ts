@@ -1,6 +1,7 @@
 // Schnittstelle zwischen Zeichnungen und einer Ansicht (Etappe 3: Chart; Etappe 5: TPO, tpo-host.ts).
 // Alles in CSS-px der Zeichenfläche (Pane), Zeit in ms UTC, Preis in Ganzzahl-Einheiten.
 import type { SnapBar } from './geometry.ts';
+import type { MeasureSpan } from './model.ts';
 
 export interface DrawHost {
   /** x der Zeit (Bar-Beginn = Bar-Mitte, Anteil innerhalb des Bars); null = Achse leer */
@@ -27,6 +28,10 @@ export interface DrawHost {
   bandOf?(t0: number, t1: number): [number, number] | null;
   /** TPO: Zeitanker eines dort gezeichneten Rechtecks (Tagesgrenzen der überstrichenen Spalten) */
   bandAnchors?(tA: number, tB: number): [number, number];
+  /** Chart: feste Spanne einer Messung von A nach B (ganze Bars des aktuellen Zeitrahmens) */
+  spanOf?(tA: number, tB: number): MeasureSpan | null;
+  /** Chart: x der Bar-Kante zur Zeit t (Bar-Beginn = linke Kante; Spanne als ganze Bars zeichnen) */
+  edgeX?(tMs: number): number | null;
   /** Oberkante der Zeichenfläche (TPO: unter dem Spaltenkopf; Chart 0) */
   top?: number;
 }

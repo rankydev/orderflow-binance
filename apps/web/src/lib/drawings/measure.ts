@@ -3,17 +3,19 @@
 //
 // Regeln (alle so gewählt, dass die Karte EXAKT zu den angezeigten Daten passt):
 //  - Preis: Ganzzahl-Einheiten wie Bars/Achse; Δ und von/bis exakt (exactDecimal), % = Δ / Preis(A).
-//  - Zeit: jeder Punkt gehört zu dem Bar, über dem er im Chart liegt – mit genau der Rundung, mit der
-//    lightweight-charts einen Klick einem Bar zuordnet (Bar-Mitte ± ½ Bar-Abstand, Gleichstand links).
-//    So ergibt „als Bereichsprofil anzeigen" (rangeFromBars über beide Bars) dieselbe Spanne wie zwei
-//    Klicks mit „Bereichsprofil" an denselben Stellen. Bars, Dauer, von/bis und die Summen beziehen sich
-//    auf genau diese Spanne [Beginn Bar A, Ende Bar B).
-//  - Volumen und Delta: Summen von v bzw. b − s der Bars in der Spanne (Lots, ganzzahlig, exakt) –
-//    dieselben Werte und Formate wie Hover/Stats. Präfixsummen je Datenstand (rev): je Abfrage
-//    O(log n), neu aufgebaut nur, wenn sich die Bars ändern (Fenster, Live-Update).
-//  - Teilweise geladen (Spanne ragt aus dem geladenen Fenster, innerhalb der Daten): keine Summe,
-//    sondern „–" mit Hinweis, wie viele Bars geladen sind. Spannen über das Datenende (rechts vom
-//    Live-Rand) bzw. vor den Datenanfang zählen nur die vorhandenen Bars, mit Hinweis.
+//  - Zeit: beim Messen (und Verschieben) gehört jeder Punkt zu dem Bar, über dem er im Chart liegt –
+//    mit genau der Rundung, mit der lightweight-charts einen Klick einem Bar zuordnet (Bar-Mitte ± ½
+//    Bar-Abstand, Gleichstand links). Daraus entsteht EINE feste Spanne [Beginn Bar A, Ende Bar B) samt
+//    Zeitrahmen der Entstehung (spanOf, gespeichert in der Zeichnung). Dauer, von/bis, Band im Chart
+//    und „als Bereichsprofil anzeigen" (= zwei Bereichsprofil-Klicks an denselben Stellen) beziehen
+//    sich in jedem Zeitrahmen auf genau diese Spanne.
+//  - Volumen und Delta: Summen von v bzw. b − s der Bars, deren Intervall ganz in der Spanne liegt
+//    (Lots, ganzzahlig, exakt) – dieselben Formate wie Hover/Stats. Liegen die Grenzen der Spanne
+//    nicht auf Bar-Grenzen des aktuellen Zeitrahmens (gröber als die Entstehung), keine Summe („–"
+//    mit Hinweis). Präfixsummen je Datenstand (rev): je Abfrage O(log n).
+//  - Teilweise geladen (Spanne ragt aus dem geladenen Fenster, innerhalb der Daten): „–" mit Hinweis
+//    (Nachladen per Verschieben bzw. „zu groß – gröberen Zeitrahmen wählen"). Bars zählen vorhandene
+//    Bars; über das Datenende hinaus „(+n künftig)", Datenlücken „n ohne Daten".
 //  - Live-Bars (vorläufig) zählen mit und sind gekennzeichnet; die Karte rechnet bei jedem neuen
 //    Datenstand neu.
 import { exactDecimal, fmtQty, groupDecimal } from '../format.ts';
@@ -21,8 +23,8 @@ import { rangeFromBars } from '../profile/model.ts';
 import { fracLogical } from '../time-axis.ts';
 import { displayZone, fmtShown, zoneLabel } from '../time-format.ts';
 
-import type { MeasureMode } from './model.ts';
-export type { MeasureMode } from './model.ts';
+import type { MeasureMode, MeasureSpan } from './model.ts';
+export type { MeasureMode, MeasureSpan } from './model.ts';
 
 /**
  * Art der Messung aus der Geste (Pixel von A nach B): fast waagrecht (≤ 7° bzw. höchstens 4 px
@@ -61,6 +63,8 @@ export interface MeasureData {
   cover: [number, number];
   /** Datenbereich [from, to) in s (Ende = Live-Rand) */
   data: [number, number];
+  /** größtes Datenfenster dieses Modus (Bars); größere Spannen lassen sich nicht ganz laden */
+  cap?: number;
 }
 
 /** Erster Index mit time ≥ t. */
@@ -150,21 +154,30 @@ export interface PriceValues {
 }
 
 export interface TimeValues {
-  /** Spanne [from, to) in ms: Beginn von Bar A bis Ende von Bar B (wie das Bereichsprofil) */
+  /** feste Spanne [from, to) in ms und ihr Zeitrahmen (s) */
   from: number;
   to: number;
-  /** Zahl der Bars (tf-Intervalle) der Spanne */
-  bars: number;
-  /** Lots; null = nicht exakt bestimmbar (teilweise geladen, außerhalb der Daten) */
+  spanTf: number;
+  /** aktueller Zeitrahmen (s) */
+  tf: number;
+  /** Grenzen der Spanne liegen auf Bar-Grenzen des aktuellen Zeitrahmens */
+  aligned: boolean;
+  /** Bar-Intervalle des aktuellen Zeitrahmens ganz in der Spanne */
+  intervals: number;
+  /** vorhandene (geladene) Bars davon */
+  loaded: number;
+  /** Intervalle nach dem Datenende (künftig) und Intervalle ohne Bar innerhalb der Daten (Lücken) */
+  future: number;
+  gaps: number;
+  /** Lots; null = nicht exakt bestimmbar (teilweise geladen, nicht auf Bar-Grenzen, außerhalb) */
   vol: number | null;
   delta: number | null;
-  /** geladene Bars in der Spanne */
-  loaded: number;
   /** enthält vorläufige Live-Bars */
   live: boolean;
   /** Spanne ragt aus dem geladenen Fenster (innerhalb der Daten) */
   partial: boolean;
-  /** Spanne reicht über das Datenende bzw. vor den Datenanfang */
+  /** … und ist größer als das größte Fenster (Nachladen hilft nicht) */
+  tooBig: boolean;
   beyondEnd: boolean;
   beforeStart: boolean;
   /** Spanne liegt ganz außerhalb der Daten */
@@ -193,35 +206,58 @@ export function measureSpan(
   return rangeFromBars(barUnder(items, tA / 1000, tfSec), barUnder(items, tB / 1000, tfSec), tfSec);
 }
 
-/** Zeitwerte der Spanne aus den Bars (Summen über Präfixsummen). */
-export function timeValues(d: MeasureData, sums: BarSums, tA: number, tB: number): TimeValues {
+/** Feste Spanne einer Messung im Zeitrahmen tfSec (beim Messen bzw. Verschieben festgelegt). */
+export function spanOf(
+  items: readonly MeasureBar[],
+  tA: number,
+  tB: number,
+  tfSec: number,
+): MeasureSpan {
+  const [from, to] = measureSpan(items, tA, tB, tfSec);
+  return { from, to, tf: tfSec };
+}
+
+/** Zeitwerte der festen Spanne in den Bars des aktuellen Zeitrahmens (Präfixsummen). */
+export function timeValues(d: MeasureData, sums: BarSums, span: MeasureSpan): TimeValues {
   const tf = d.tfSec;
-  const [from, to] = measureSpan(d.items, tA, tB, tf);
-  const fs = from / 1000;
-  const ts = to / 1000;
-  const bars = Math.max(1, Math.round((ts - fs) / tf));
+  const w = tf * 1000;
+  const aligned = span.from % w === 0 && span.to % w === 0;
+  // Bars des aktuellen Zeitrahmens, deren Intervall ganz in der Spanne liegt
+  const fs = Math.ceil(span.from / w) * tf;
+  const ts = Math.max(fs, Math.floor(span.to / w) * tf);
+  const intervals = Math.round((ts - fs) / tf);
   const lo = Math.max(fs, d.data[0]);
   const hi = Math.min(ts, d.data[1]);
-  const outside = !(lo < hi);
+  // außerhalb der Daten: die Spanne selbst (nicht nur ihre ganz enthaltenen Bars dieses Zeitrahmens)
+  const outside = !(Math.max(span.from / 1000, d.data[0]) < Math.min(span.to / 1000, d.data[1]));
   const beyondEnd = ts > d.data[1];
   const beforeStart = fs < d.data[0];
+  const future = Math.max(0, Math.round((ts - Math.max(fs, d.data[1])) / tf));
   sums.sync(d.items, d.rev);
   const i0 = lowerBound(d.items, fs);
   const i1 = lowerBound(d.items, ts);
   const loaded = Math.max(0, i1 - i0);
-  // nur der Teil innerhalb der Daten muss geladen sein
-  const partial = !outside && (lo < d.cover[0] || hi > d.cover[1]);
+  const partial = !outside && intervals > 0 && (lo < d.cover[0] || hi > d.cover[1]);
+  const tooBig = partial && d.cap !== undefined && intervals > d.cap;
+  const gaps =
+    outside || partial || !(lo < hi) ? 0 : Math.max(0, Math.round((hi - lo) / tf) - loaded);
   const r = sums.range(i0, Math.max(i0, i1));
-  const exact = !outside && !partial;
+  const exact = aligned && !outside && !partial;
   return {
-    from,
-    to,
-    bars,
+    from: span.from,
+    to: span.to,
+    spanTf: span.tf,
+    tf,
+    aligned,
+    intervals,
+    loaded,
+    future,
+    gaps,
     vol: exact ? r.v : null,
     delta: exact ? r.d : null,
-    loaded,
     live: r.live > 0,
     partial,
+    tooBig,
     beyondEnd,
     beforeStart,
     outside,
@@ -229,8 +265,8 @@ export function timeValues(d: MeasureData, sums: BarSums, tA: number, tB: number
 }
 
 /**
- * Alle Werte einer Messung. data = null (z. B. TPO-Ansicht ohne Chart-Bars): Zeitwerte null, der
- * Preis bleibt exakt.
+ * Alle Werte einer Messung. data = null (z. B. TPO-Ansicht ohne Chart-Bars) oder ohne Spanne:
+ * Zeitwerte null, der Preis bleibt exakt.
  */
 export function measureValues(
   a: MeasurePoint,
@@ -238,14 +274,15 @@ export function measureValues(
   mode: MeasureMode,
   data: MeasureData | null,
   sums: BarSums,
+  span: MeasureSpan | undefined,
 ): MeasureResult {
   return {
     mode,
     price: mode === 'time' ? null : priceValues(a.p, b.p),
     time:
-      mode === 'price' || !data || data.items.length === 0
+      mode === 'price' || !data || !span || data.items.length === 0
         ? null
-        : timeValues(data, sums, a.t, b.t),
+        : timeValues(data, sums, span),
   };
 }
 
@@ -262,12 +299,22 @@ export function fmtDuration(ms: number): string {
   return parts.length ? parts.join(' ') : '0 min';
 }
 
-/** Prozent mit zwei Stellen und Vorzeichen („+0.52 %", „−1.20 %", „0.00 %"). */
+/**
+ * Prozent mit zwei Stellen und Vorzeichen („+0.52 %", „-1.20 %", „0.00 %"); symmetrisch gerundet
+ * (Betrag half-up), Minus wie die übrigen Zahlen der App (ASCII „-").
+ */
 export function fmtPct(pct: number | null): string {
   if (pct === null || !Number.isFinite(pct)) return '–';
-  const r = Math.round(pct * 100) / 100;
+  const r = Math.round(Math.abs(pct) * 100) / 100;
   if (r === 0) return '0.00 %';
-  return `${r > 0 ? '+' : '-'}${Math.abs(r).toFixed(2)} %`;
+  return `${pct > 0 ? '+' : '-'}${r.toFixed(2)} %`;
+}
+
+/** Kürzel eines Zeitrahmens (s), z. B. 900 → „15m". */
+export function tfName(sec: number): string {
+  if (sec % 86_400 === 0) return `${sec / 86_400}d`;
+  if (sec % 3600 === 0) return `${sec / 3600}h`;
+  return `${sec / 60}m`;
 }
 
 export interface MeasureSym {
@@ -305,6 +352,17 @@ export function fmtSpan(a: number, b: number): string {
     : `${fmtShown(a)} ${za} – ${fmtShown(b)} ${zb}`;
 }
 
+/** „n Bars" der Karte: vorhandene Bars, künftige und Lücken kenntlich. */
+export function barsText(t: TimeValues): string {
+  const noun = (n: number) => `${n} ${n === 1 ? 'Bar' : 'Bars'}`;
+  if (t.intervals === 0) return '– Bars';
+  if (t.partial || t.outside) return noun(t.intervals);
+  let s = noun(t.loaded);
+  if (t.future > 0) s += ` (+${t.future} künftig)`;
+  if (t.gaps > 0) s += ` · ${t.gaps} ohne Daten`;
+  return s;
+}
+
 export function measureText(r: MeasureResult, s: MeasureSym, timeless = ''): MeasureText {
   const quote = s.name.endsWith('USDT') ? 'USDT' : '';
   const base = s.name.replace(/USDT$/, '');
@@ -319,7 +377,13 @@ export function measureText(r: MeasureResult, s: MeasureSym, timeless = ''): Mea
     if (t.outside) notes.push('außerhalb der Daten');
     else if (t.partial)
       notes.push(
-        `nur teilweise geladen (${t.loaded} Bars geladen) – Ansicht verschieben lädt nach`,
+        t.tooBig
+          ? `zu groß für ${tfName(t.tf)} (${t.intervals} Bars) – gröberen Zeitrahmen wählen`
+          : `nur teilweise geladen (${t.loaded} Bars geladen) – Ansicht verschieben lädt nach`,
+      );
+    else if (!t.aligned)
+      notes.push(
+        `Spanne (angelegt in ${tfName(t.spanTf)}) liegt nicht auf ${tfName(t.tf)}-Grenzen – in ≤ ${tfName(t.spanTf)} exakt`,
       );
     else {
       if (t.beforeStart) notes.push('beginnt vor dem Datenanfang');
@@ -327,7 +391,7 @@ export function measureText(r: MeasureResult, s: MeasureSym, timeless = ''): Mea
     }
     if (t.live && t.vol !== null) notes.push('mit vorläufigem Live-Bar');
     time = {
-      bars: `${t.bars} ${t.bars === 1 ? 'Bar' : 'Bars'}`,
+      bars: barsText(t),
       dur: fmtDuration(t.to - t.from),
       range: fmtSpan(t.from, t.to),
       vol: t.vol === null ? '–' : q(t.vol),

@@ -9,8 +9,9 @@
 import type { DrawHost } from './host.ts';
 import { exactDecimal } from '../format.ts';
 import { fmtShown } from '../time-format.ts';
+import { DAY_MS, tpoDayOf, tpoDayStart } from '../tpo/model.ts';
 
-export const TPO_DAY_MS = 86_400_000;
+export const TPO_DAY_MS = DAY_MS;
 
 /** Geometrie der TPO-Ansicht eines Frames (CSS-px des Canvas). */
 export interface TpoGeom {
@@ -32,15 +33,11 @@ export interface TpoGeom {
   priceDecimals: number;
 }
 
-/** Tag (Nummer) eines Zeitpunkts mit Sitzungs-Offset (= tpoDayOf). */
-export function dayOf(tMs: number, offsetH: number): number {
-  return Math.floor((tMs - offsetH * 3_600_000) / TPO_DAY_MS);
-}
+/** Tag (Nummer) eines Zeitpunkts mit Sitzungs-Offset – dieselbe Funktion wie die TPO-Tage. */
+export const dayOf = tpoDayOf;
 
-/** Beginn (ms) des Tages d mit Sitzungs-Offset (= tpoDayStart). */
-export function dayStart(d: number, offsetH: number): number {
-  return d * TPO_DAY_MS + offsetH * 3_600_000;
-}
+/** Beginn (ms) des Tages d mit Sitzungs-Offset – dieselbe Funktion wie die TPO-Tage. */
+export const dayStart = tpoDayStart;
 
 /** Linke Kante (px) der Spalte des Tages d (wie TpoView.dayX). */
 export function columnX(g: TpoGeom, d: number): number {

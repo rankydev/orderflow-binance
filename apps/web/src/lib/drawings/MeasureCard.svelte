@@ -21,6 +21,8 @@
     onclose: () => void;
     /** Messung entsteht gerade (Zeiger zieht/zweiter Klick aus): Karte nimmt keine Zeigerereignisse an */
     drafting?: boolean;
+    /** schmale Variante bei kleinem Chart */
+    compact?: boolean;
     el?: HTMLDivElement | null;
   }
   let {
@@ -32,6 +34,7 @@
     onprofile,
     onclose,
     drafting = false,
+    compact = false,
     el = $bindable(null),
   }: Props = $props();
 
@@ -44,6 +47,7 @@
 <div
   class="mcard"
   class:drafting
+  class:compact
   bind:this={el}
   data-chart-control
   data-testid="measure-card"
@@ -86,7 +90,9 @@
   {#if t.price}
     <div class="row" data-k="price">
       <span class="big {dirCls}" data-k="dp">{t.price.delta}</span>
-      <span class={dirCls} data-k="pct">{t.price.pct}</span>
+      <span class={dirCls} title="Prozent bezogen auf den Preis bei A (Startpunkt der Messung)">
+        <span data-k="pct">{t.price.pct}</span><span class="muted"> zu A</span>
+      </span>
     </div>
     <div class="row muted" data-k="prange">
       <span>{t.price.from} → {t.price.to}</span>
@@ -150,6 +156,12 @@
       monospace;
     visibility: hidden;
     will-change: transform;
+  }
+  /* kleiner Chart: schmal, kleinere Schrift, Spannen-Zeilen umbrechen */
+  .mcard.compact {
+    width: 214px;
+    padding: 3px 6px 4px;
+    font-size: 11px;
   }
   /* während des Messens: Klicks gehen durch die Karte an den Chart (der zweite Klick darf sie treffen) */
   .mcard.drafting {

@@ -232,3 +232,62 @@ describe('Werkzeugspalte: Doppelklick auf ein aktives Werkzeug behält es', () =
     expect(toolAfterPress('trend', 'trend', 1).tool).toBe('select');
   });
 });
+
+describe('Speicher: Datensätze unbekannter Fassung bleiben erhalten', () => {
+  const future = { id: 'future-v3-0001', v: 3, sym: 'BTCUSDT', kind: 'spiral', extra: [1, 2] };
+  it('localStorage: put und remove schreiben unbekannte Rohdatensätze unverändert zurück', async () => {
+    const ls = new FakeLS();
+    const be = new LocalStorageBackend(ls);
+    ls.setItem(LS_PREFIX + 'BTCUSDT', JSON.stringify([future]));
+    const a = hline();
+    await be.put([a]);
+    expect(await be.load('BTCUSDT')).toHaveLength(1);
+    expect(JSON.parse(ls.getItem(LS_PREFIX + 'BTCUSDT')!)).toContainEqual(future);
+    await be.remove([a]);
+    expect(JSON.parse(ls.getItem(LS_PREFIX + 'BTCUSDT')!)).toEqual([future]);
+  });
+  it('Übernahme in den Hauptspeicher nimmt sie roh mit (erst danach aus dem localStorage entfernt)', async () => {
+    const ls = new FakeLS();
+    const a = hline();
+    ls.setItem(LS_PREFIX + 'BTCUSDT', JSON.stringify([a, future]));
+    const db = new MemoryBackend();
+    expect(await adoptLocalStorage(ls, db)).toBe(1);
+    expect((await db.loadAll()).map((d) => d.id)).toEqual([a.id]);
+    expect(db.raw.get(future.id)).toEqual(future);
+    expect(ls.getItem(LS_PREFIX + 'BTCUSDT')).toBeNull();
+    // ohne Rohablage (älterer Hauptspeicher): bleibt im localStorage
+    const ls2 = new FakeLS();
+    ls2.setItem(LS_PREFIX + 'BTCUSDT', JSON.stringify([a, future]));
+    const plain: DrawingBackend = {
+      kind: 'memory',
+      load: async () => [],
+      loadAll: async () => [],
+      put: async () => {},
+    };
+    await adoptLocalStorage(ls2, plain);
+    expect(JSON.parse(ls2.getItem(LS_PREFIX + 'BTCUSDT')!)).toEqual([future]);
+  });
+});
+
+describe('Laden: destroy() löst wartende Wiederholungen auf', () => {
+  it('ensure() hängt nach destroy() nicht', async () => {
+    vi.useFakeTimers();
+    try {
+      const flaky: DrawingBackend = {
+        kind: 'memory',
+        load: () => Promise.reject(new Error('busy')),
+        loadAll: async () => [],
+        put: async () => {},
+      };
+      const s = new DrawingStore(flaky, null, () => NOW);
+      await s.ensure('BTCUSDT');
+      let done = false;
+      void s.ensure('BTCUSDT').then(() => (done = true));
+      s.destroy();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(done).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

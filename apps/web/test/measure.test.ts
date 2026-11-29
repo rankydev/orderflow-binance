@@ -10,6 +10,7 @@ import {
   measureLabel,
   measureSpan,
   measureText,
+  spanOf,
   measureValues,
   type MeasureBar,
   type MeasureData,
@@ -67,15 +68,22 @@ describe('Bar unter einem Punkt = Klick-Rundung des Charts', () => {
   });
 });
 
+/** Messung wie im Chart: feste Spanne aus den Punkten im Zeitrahmen der Daten */
+const mv = (
+  a: { t: number; p: number },
+  b: { t: number; p: number },
+  mode: 'both' | 'time' | 'price',
+  d: MeasureData,
+  sums = new BarSums(),
+) => measureValues(a, b, mode, d, sums, spanOf(d.items, a.t, b.t, d.tfSec));
+
 describe('Werte: von Hand gerechnet', () => {
   it('Preis: Δ absolut, %, Richtung, von/bis (exakt)', () => {
-    const sums = new BarSums();
-    const r = measureValues(
+    const r = mv(
       { t: (B + 120) * 1000, p: 5_900_000 },
       { t: (B + 300) * 1000, p: 5_930_750 },
       'both',
       data(bars(10)),
-      sums,
     );
     expect(r.price).toEqual({
       from: 5_900_000,
@@ -92,7 +100,14 @@ describe('Werte: von Hand gerechnet', () => {
       to: '59307.50',
     });
     const down = measureText(
-      measureValues({ t: 0, p: 5_930_750 }, { t: 0, p: 5_900_000 }, 'price', null, sums),
+      measureValues(
+        { t: 0, p: 5_930_750 },
+        { t: 0, p: 5_900_000 },
+        'price',
+        null,
+        new BarSums(),
+        undefined,
+      ),
       SYM,
     );
     expect(down.price?.delta).toBe('-307.50 USDT');
@@ -101,19 +116,17 @@ describe('Werte: von Hand gerechnet', () => {
     expect(down.time).toBeNull();
   });
   it('Zeit: Bars, Dauer, Spanne, Volumen und Delta über genau die Bars unter A und B', () => {
-    const sums = new BarSums();
     // A in Bar 2, B bei L = 5.3 → Bar 5: Bars 2…5 = 4 Bars, 4 min
-    const r = measureValues(
+    const r = mv(
       { t: (B + 120) * 1000, p: 1 },
       { t: (B + 318) * 1000, p: 1 },
       'time',
       data(bars(10)),
-      sums,
     );
     const t = r.time!;
-    expect([t.from, t.to]).toEqual([(B + 120) * 1000, (B + 360) * 1000]);
-    expect(t.bars).toBe(4);
-    // v: 3000 + 4000 + 5000 + 6000; Delta: b − s = 1200·(i+1) − 1000·(i+1) = 200·(i+1) → 200·(3+4+5+6)
+    expect([t.from, t.to, t.spanTf]).toEqual([(B + 120) * 1000, (B + 360) * 1000, 60]);
+    expect([t.intervals, t.loaded, t.future, t.gaps]).toEqual([4, 4, 0, 0]);
+    // v: 3000 + 4000 + 5000 + 6000; Delta: b − s = 200·(i+1) → 200·(3+4+5+6)
     expect(t.vol).toBe(18_000);
     expect(t.delta).toBe(3_600);
     expect(t.partial).toBe(false);
@@ -126,58 +139,84 @@ describe('Werte: von Hand gerechnet', () => {
     expect(tx.delta).toBe('+3.600 BTC');
     expect(tx.range).toMatch(/^\d{4}-\d\d-\d\d \d\d:\d\d – \d{4}-\d\d-\d\d \d\d:\d\d UTC$/);
     // Reihenfolge der Punkte egal
-    const rev = measureValues(
+    const rev = mv(
       { t: (B + 318) * 1000, p: 1 },
       { t: (B + 120) * 1000, p: 1 },
       'time',
       data(bars(10)),
-      sums,
     );
     expect(rev.time).toEqual(t);
   });
   it('ein einzelner Bar (A und B im selben Bar)', () => {
-    const r = measureValues(
+    const r = mv(
       { t: (B + 60) * 1000, p: 1 },
       { t: (B + 70) * 1000, p: 2 },
       'both',
       data(bars(10)),
-      new BarSums(),
     );
-    expect(r.time).toMatchObject({ bars: 1, vol: 2000, delta: 400 });
+    expect(r.time).toMatchObject({ loaded: 1, vol: 2000, delta: 400 });
   });
-  it('teilweise geladen: keine Summe, sondern „–" mit Hinweis', () => {
+  it('teilweise geladen: keine Summe, sondern „–" mit Hinweis; zu groß für das Fenster: anderer Hinweis', () => {
     const items = bars(10);
-    // Datenbereich beginnt 100 Bars früher, geladen ist nur ab B
-    const r = measureValues(
+    const r = mv({ t: (B - 300) * 1000, p: 1 }, { t: (B + 120) * 1000, p: 1 }, 'time', data(items));
+    expect(r.time).toMatchObject({
+      partial: true,
+      tooBig: false,
+      vol: null,
+      delta: null,
+      loaded: 3,
+      intervals: 8,
+    });
+    const tx = measureText(r, SYM).time!;
+    expect(tx.bars).toBe('8 Bars');
+    expect(tx.vol).toBe('–');
+    expect(tx.note).toMatch(
+      /nur teilweise geladen \(3 Bars geladen\) – Ansicht verschieben lädt nach/,
+    );
+    const big = mv(
       { t: (B - 300) * 1000, p: 1 },
       { t: (B + 120) * 1000, p: 1 },
       'time',
-      data(items),
-      new BarSums(),
+      data(items, 60, 1, { cap: 5 }),
     );
-    expect(r.time).toMatchObject({ partial: true, vol: null, delta: null, loaded: 3, bars: 8 });
-    const tx = measureText(r, SYM).time!;
-    expect(tx.vol).toBe('–');
-    expect(tx.delta).toBe('–');
-    expect(tx.note).toMatch(/nur teilweise geladen \(3 Bars geladen\)/);
+    expect(big.time?.tooBig).toBe(true);
+    expect(measureText(big, SYM).time!.note).toMatch(
+      /zu groß für 1m \(8 Bars\) – gröberen Zeitrahmen wählen/,
+    );
   });
-  it('über das Datenende hinaus: nur vorhandene Bars, mit Hinweis; ganz außerhalb: „–"', () => {
+  it('über das Datenende hinaus: vorhandene Bars (+künftige); Lücken kenntlich; ganz außerhalb: „–"', () => {
     const items = bars(10);
-    const r = measureValues(
+    const r = mv(
       { t: (B + 8 * 60) * 1000, p: 1 },
       { t: (B + 15 * 60) * 1000, p: 1 },
       'time',
       data(items),
-      new BarSums(),
     );
-    expect(r.time).toMatchObject({ bars: 8, vol: 9000 + 10_000, beyondEnd: true, partial: false });
-    expect(measureText(r, SYM).time!.note).toMatch(/über das Datenende/);
-    const out = measureValues(
+    expect(r.time).toMatchObject({
+      intervals: 8,
+      loaded: 2,
+      future: 6,
+      vol: 9000 + 10_000,
+      beyondEnd: true,
+    });
+    const tx = measureText(r, SYM).time!;
+    expect(tx.bars).toBe('2 Bars (+6 künftig)');
+    expect(tx.note).toMatch(/über das Datenende/);
+    // Lücke: Bar 4 fehlt in den Daten
+    const gap = bars(10).filter((_, i) => i !== 4);
+    const g = mv(
+      { t: (B + 2 * 60) * 1000, p: 1 },
+      { t: (B + 6 * 60) * 1000, p: 1 },
+      'time',
+      data(gap),
+    );
+    expect(g.time).toMatchObject({ intervals: 5, loaded: 4, gaps: 1 });
+    expect(measureText(g, SYM).time!.bars).toBe('4 Bars · 1 ohne Daten');
+    const out = mv(
       { t: (B + 20 * 60) * 1000, p: 1 },
       { t: (B + 25 * 60) * 1000, p: 1 },
       'time',
       data(items),
-      new BarSums(),
     );
     expect(out.time).toMatchObject({ outside: true, vol: null });
   });
@@ -186,30 +225,113 @@ describe('Werte: von Hand gerechnet', () => {
     const sums = new BarSums();
     const a = { t: (B + 7 * 60) * 1000, p: 1 };
     const b = { t: (B + 9 * 60) * 1000, p: 1 };
-    const r1 = measureValues(a, b, 'time', data(items, 60, 1), sums);
+    const r1 = mv(a, b, 'time', data(items, 60, 1), sums);
     expect(r1.time).toMatchObject({ live: true, vol: 8000 + 9000 + 10_000 });
     expect(measureText(r1, SYM).time!.note).toMatch(/vorläufigem Live-Bar/);
-    // Live-Update: der letzte Bar wächst (im selben Array ersetzt, neuer Datenstand)
     items[9] = { ...items[9]!, v: 10_500, b: 6_300, s: 4_200 };
-    const r2 = measureValues(a, b, 'time', data(items, 60, 2), sums);
+    const r2 = mv(a, b, 'time', data(items, 60, 2), sums);
     expect(r2.time).toMatchObject({ vol: 8000 + 9000 + 10_500, delta: 200 * 8 + 200 * 9 + 2100 });
     expect(sums.builds).toBe(2);
-    // gleicher Datenstand: keine neue Präfixsumme (nicht je Frame über alle Bars)
-    measureValues(a, { t: b.t - 60_000, p: 1 }, 'time', data(items, 60, 2), sums);
+    mv(a, { t: b.t - 60_000, p: 1 }, 'time', data(items, 60, 2), sums);
     expect(sums.builds).toBe(2);
   });
-  it('Zeitrahmenwechsel: dieselben Punkte ergeben in 5m die 5m-Bars unter ihnen', () => {
-    const a = { t: (B + 2 * 60) * 1000, p: 1 }; // 1m: Bar 2
-    const b = { t: (B + 13 * 60) * 1000, p: 1 }; // 1m: Bar 13
-    const m1 = measureValues(a, b, 'time', data(bars(20)), new BarSums()).time!;
-    expect(m1.bars).toBe(12);
-    expect(m1.vol).toBe(1000 * (3 + 4 + 5 + 6 + 7 + 8 + 9 + 10 + 11 + 12 + 13 + 14));
-    // 5m-Bars ab B: A (2 min in Bar 0 → L 0.4 → Bar 0), B (13 min → L 2.6 → Bar 3)
-    const m5 = measureValues(a, b, 'time', data(bars(10, 300), 300), new BarSums()).time!;
-    expect([m5.from, m5.to]).toEqual([B * 1000, (B + 4 * 300) * 1000]);
-    expect(m5.bars).toBe(4);
-    expect(m5.vol).toBe(1000 + 2000 + 3000 + 4000);
-    expect(fmtDuration(m5.to - m5.from)).toBe('20 min');
+});
+
+describe('Feste Spanne: eine angeheftete Messung hat in jedem Zeitrahmen dieselbe Zeitspanne', () => {
+  // Reviewer-Beispiel: 1h-Messung über 5 Bars 23:00–04:00; Bars von 1d … 1m über dieselben Minuten
+  const T0 = Date.UTC(2026, 10, 27, 0) / 1000; // 00:00 UTC, auf 1d ausgerichtet
+  /** Minutenbars über 2 Tage: v = 1000 + (i mod 7), b − s abwechselnd */
+  const minutes: MeasureBar[] = Array.from({ length: 2 * 1440 }, (_, i) => {
+    const v = 1000 + (i % 7);
+    const b = i % 2 ? 600 : 400;
+    return { time: T0 + i * 60, v, b, s: v - b };
+  });
+  /** Bars eines gröberen Zeitrahmens aus den Minuten aggregiert */
+  const agg = (tf: number) => {
+    const out: MeasureBar[] = [];
+    for (const m of minutes) {
+      const t = Math.floor(m.time / tf) * tf;
+      const last = out.at(-1);
+      if (last && last.time === t)
+        Object.assign(last, { v: last.v + m.v, b: last.b + m.b, s: last.s + m.s });
+      else out.push({ time: t, v: m.v, b: m.b, s: m.s });
+    }
+    return out;
+  };
+  const view = (tf: number) => data(tf === 60 ? minutes : agg(tf), tf);
+  // im 1h-Chart: A über Bar 23:00 (Tag 1), B über Bar 03:00 (Tag 2) → Spanne 23:00–04:00 (5 Bars)
+  const h1 = view(3600);
+  const a = { t: (T0 + 23 * 3600 + 600) * 1000, p: 5_900_000 };
+  const b = { t: (T0 + 27 * 3600 + 900) * 1000, p: 5_850_000 };
+  const span = spanOf(h1.items, a.t, b.t, 3600);
+  const at = (tf: number) => measureValues(a, b, 'both', view(tf), new BarSums(), span).time!;
+  let sum = 0;
+  let dsum = 0;
+  for (const m of minutes)
+    if (m.time >= T0 + 23 * 3600 && m.time < T0 + 28 * 3600) {
+      sum += m.v;
+      dsum += m.b - m.s;
+    }
+  it('Spanne = ganze Bars der Entstehung (1h): 23:00–04:00', () => {
+    expect(span).toEqual({ from: (T0 + 23 * 3600) * 1000, to: (T0 + 28 * 3600) * 1000, tf: 3600 });
+  });
+  it('gleicher und feinerer Zeitrahmen (1h, 15m, 1m): identische Spanne, Volumen und Delta', () => {
+    for (const tf of [3600, 900, 300, 60]) {
+      const t = at(tf);
+      expect([t.from, t.to, t.aligned, t.vol, t.delta]).toEqual([
+        span.from,
+        span.to,
+        true,
+        sum,
+        dsum,
+      ]);
+      expect(t.intervals).toBe((5 * 3600) / tf);
+    }
+    setDisplayZone('utc');
+    const s = (tf: number) =>
+      measureText(measureValues(a, b, 'both', view(tf), new BarSums(), span), SYM).time!;
+    expect(s(900).range).toBe(s(60).range);
+    expect(s(900).dur).toBe('5 h');
+    expect(s(900).bars).toBe('20 Bars');
+    expect(s(60).bars).toBe('300 Bars');
+  });
+  it('gröberer Zeitrahmen ohne passende Grenzen (4h, 1d): keine verfälschte Summe, Spanne bleibt', () => {
+    const t4 = at(14_400);
+    expect([t4.aligned, t4.vol, t4.delta, t4.from, t4.to]).toEqual([
+      false,
+      null,
+      null,
+      span.from,
+      span.to,
+    ]);
+    // ganz enthaltene 4h-Bars: 00:00–04:00 des zweiten Tages
+    expect(t4.intervals).toBe(1);
+    const tx = measureText(
+      measureValues(a, b, 'both', view(14_400), new BarSums(), span),
+      SYM,
+    ).time!;
+    expect(tx.vol).toBe('–');
+    expect(tx.note).toBe('Spanne (angelegt in 1h) liegt nicht auf 4h-Grenzen – in ≤ 1h exakt');
+    expect(tx.dur).toBe('5 h');
+    const td = measureText(
+      measureValues(a, b, 'both', view(86_400), new BarSums(), span),
+      SYM,
+    ).time!;
+    expect(td.bars).toBe('– Bars');
+    expect(td.vol).toBe('–');
+    // kein ganz enthaltener Bar ist nicht „außerhalb der Daten"
+    expect(td.note).toBe('Spanne (angelegt in 1h) liegt nicht auf 1d-Grenzen – in ≤ 1h exakt');
+    // 13:00–19:00 in 4h: kein ganz enthaltener Bar, Hinweis ebenso
+    const sp = { from: (T0 + 13 * 3600) * 1000, to: (T0 + 19 * 3600) * 1000, tf: 3600 };
+    const t4b = measureValues(a, b, 'both', view(14_400), new BarSums(), sp).time!;
+    expect([t4b.intervals, t4b.outside, t4b.vol]).toEqual([0, false, null]);
+  });
+  it('gröberer Zeitrahmen mit passenden Grenzen (15m-Spanne 00:00–04:00 in 4h): exakt', () => {
+    const sp = { from: (T0 + 24 * 3600) * 1000, to: (T0 + 28 * 3600) * 1000, tf: 900 };
+    const t = measureValues(a, b, 'both', view(14_400), new BarSums(), sp).time!;
+    const t1 = measureValues(a, b, 'both', view(60), new BarSums(), sp).time!;
+    expect(t.aligned).toBe(true);
+    expect(t.vol).toBe(t1.vol);
   });
 });
 
@@ -250,21 +372,24 @@ describe('Gestenart und Texte', () => {
     expect(fmtPct(0.004)).toBe('0.00 %');
     expect(fmtPct(-1.2)).toBe('-1.20 %');
     expect(fmtPct(null)).toBe('–');
+    // symmetrisch: ±0.005 runden beide vom Nullpunkt weg
+    expect(fmtPct(0.005)).toBe('+0.01 %');
+    expect(fmtPct(-0.005)).toBe('-0.01 %');
+    expect(fmtPct(-0.004)).toBe('0.00 %');
     const sums = new BarSums();
     const t = measureText(
-      measureValues(
+      mv(
         { t: (B + 120) * 1000, p: 5_900_000 },
         { t: (B + 300) * 1000, p: 5_930_750 },
         'both',
         data(bars(10)),
-        sums,
       ),
       SYM,
     );
     expect(measureLabel(t)).toBe('+307.50 USDT (+0.52 %) · 4 Bars · 4 min');
     // ohne Bars (TPO): Zeitwerte „–" mit Hinweis
     const tpo = measureText(
-      measureValues({ t: 0, p: 5_900_000 }, { t: 1, p: 5_930_750 }, 'both', null, sums),
+      measureValues({ t: 0, p: 5_900_000 }, { t: 1, p: 5_930_750 }, 'both', null, sums, undefined),
       SYM,
       'nur im Chart',
     );

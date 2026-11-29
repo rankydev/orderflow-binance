@@ -79,7 +79,7 @@ import { DrawingAxisLabels, DrawingLayer, type LayerView } from './drawings/laye
 import type { DrawHost, DrawHostSource } from './drawings/host.ts';
 import { footprintSnap, type SnapBar } from './drawings/geometry.ts';
 import { axisMapOf, fracLogical, timeOfFracLogical } from './time-axis.ts';
-import type { MeasureData } from './drawings/measure.ts';
+import { spanOf, type MeasureData } from './drawings/measure.ts';
 import {
   computeStats,
   CVD_UNALIGNED_NOTE,
@@ -733,6 +733,11 @@ export class ChartController {
       // breiter (sonst verschöbe sich der sichtbare Bereich beim Zeichnen)
       fmtPrice: (u) => series.priceFormatter().format(u / scale),
       fmtTime: (t) => fmtShown(t),
+      spanOf: (a, b) => spanOf(items, a, b, tf),
+      edgeX: (t) => {
+        const L = fracLogical(items, t / 1000, tf);
+        return L === null ? null : map.x0 + (L - 0.5) * map.bs;
+      },
     };
     return host;
   }
@@ -750,7 +755,14 @@ export class ChartController {
     // letzten Bar (Live-Rand), nicht erst am Ende des Tages
     const last = this.items[this.items.length - 1]!.time + this.tfSec;
     const end = cover[1] >= dt ? Math.min(dt, Math.max(last, this.liveEdgeMs / 1000)) : dt;
-    return { items: this.items, tfSec: this.tfSec, rev: this.barsRev, cover, data: [df, end] };
+    return {
+      items: this.items,
+      tfSec: this.tfSec,
+      rev: this.barsRev,
+      cover,
+      data: [df, end],
+      cap: this.capChunks() * BAR_CHUNK_BARS,
+    };
   }
 
   /** Zeitrahmen (s) und Symbol der Ansicht (Messwerte, Bereichsprofil-Übergabe) */

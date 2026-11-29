@@ -31,6 +31,7 @@ const measure = (mode: 'both' | 'time' | 'price' = 'both') =>
     NOW,
     id(),
     mode,
+    { from: NOW - 3_600_000 - 40_000, to: NOW + 20_000, tf: 60 },
   );
 const hline = () =>
   makeDrawing('BTCUSDT', 'hline', [{ t: NOW, p: 5_900_000 }], defaultStyle('hline'), NOW, id());
@@ -55,6 +56,14 @@ describe('Modell: Fassungen', () => {
     void _v;
     expect(checkDrawing(v0)).toBeNull();
     expect(checkDrawing({ ...m, v: 3 })).toBeNull();
+    // Zeitmessung braucht eine feste, ausgerichtete Spanne bekannten Zeitrahmens (Preis-Messung nicht)
+    const { span: _s, ...noSpan } = m;
+    void _s;
+    expect(checkDrawing(noSpan)).toBeNull();
+    expect(checkDrawing({ ...noSpan, mode: 'price' })?.mode).toBe('price');
+    expect(checkDrawing({ ...m, span: { ...m.span, from: m.span!.from + 1 } })).toBeNull();
+    expect(checkDrawing({ ...m, span: { ...m.span, tf: 120 } })).toBeNull();
+    expect(checkDrawing({ ...m, span: { ...m.span, to: m.span!.from } })).toBeNull();
     // Messung braucht Zeit und Preis an beiden Punkten; Fremdfelder (z. B. gespeicherte Werte) fallen weg
     expect(checkDrawing({ ...m, pts: [{ t: NOW }, { t: NOW, p: 1 }] })).toBeNull();
     const extra = checkDrawing({ ...m, values: { delta: 1 } }) as unknown as Record<
@@ -80,7 +89,7 @@ describe('Dateiformat alt + neu', () => {
     expect(b.items.map((d) => d.v)).toEqual([1, 2]);
     // Werte einer Messung werden nie gespeichert/exportiert
     expect(Object.keys(b.items[1]!).sort()).toEqual(
-      ['created', 'id', 'kind', 'mode', 'pts', 'style', 'sym', 'updated', 'v'].sort(),
+      ['created', 'id', 'kind', 'mode', 'pts', 'span', 'style', 'sym', 'updated', 'v'].sort(),
     );
   });
   it('Import: alte Datei (v1, auch Einträge ohne v), neue Datei (v2) mit Messung; v1 mit Messung übersprungen', () => {
@@ -135,6 +144,15 @@ describe('Store: angeheftete Messung wie andere Zeichnungen', () => {
 
 const MIN = 60_000;
 const host = (approx = false): DrawHost => ({
+  // Spanne in ganzen Minuten (Bar unter dem Punkt: Rundung zur nächsten Minute wie die Klick-Rundung)
+  ...(approx
+    ? {}
+    : {
+        spanOf: (a: number, b: number) => {
+          const bar = (t: number) => Math.floor((t + 30_000) / MIN) * MIN;
+          return { from: bar(Math.min(a, b)), to: bar(Math.max(a, b)) + MIN, tf: 60 };
+        },
+      }),
   xOfTime: (t) => ((t - NOW) / MIN) * 10,
   timeOfX: (x) => NOW + (x / 10) * MIN,
   yOfPrice: (u) => 1000 - u / 10,
@@ -218,7 +236,7 @@ describe('Messwerkzeug: Bedienung', () => {
     expect(ia.measure?.mode).toBe('price');
     expect(ia.measure?.pts[1]!.t).toBe(NOW + 10 * MIN);
   });
-  it('flüchtig: Esc, Klick ins Leere, neue Messung entfernen sie; Klick in die Messung behält sie', () => {
+  it('flüchtig: Esc, Klick ins Leere (ohne Bewegung), neue Messung entfernen sie; Klick in die Messung behält sie', () => {
     const { ia, s } = make('measure');
     const draw = () => {
       s.tool = 'measure';
@@ -231,9 +249,11 @@ describe('Messwerkzeug: Bedienung', () => {
     expect(ia.measure).toBeNull();
     draw();
     const first = ia.measure;
-    ia.down(P(200, 400)); // in der Messung (Zeiger)
+    expect(ia.down(P(800, 900))).toBe(false); // Druck ins Leere gehört dem Chart (Pannen) …
+    expect(ia.measure).toBe(first); // … und entfernt die Messung noch nicht
+    ia.tapEmpty(P(200, 400)); // Klick in die Messung
     expect(ia.measure).toBe(first);
-    ia.down(P(800, 900)); // ins Leere
+    ia.tapEmpty(P(800, 900)); // Klick ohne Bewegung ins Leere
     expect(ia.measure).toBeNull();
     draw();
     const m1 = ia.measure;
@@ -267,7 +287,7 @@ describe('Messwerkzeug: Bedienung', () => {
     ia.move(P(300, 500), true);
     ia.up(P(300, 500));
     ia.pin();
-    ia.down(P(300, 500)); // Griff B
+    ia.down(P(310, 500)); // Griff B liegt an der Kante der Spanne (Ende des Bars unter B)
     ia.move(P(400, 350), true);
     ia.up(P(400, 350));
     expect(items()[0]!.pts[1]).toEqual({ t: NOW + 40 * MIN, p: 5000 });
@@ -355,9 +375,29 @@ describe('Zeit-/Preismessung: gezeichnete Fläche', () => {
     ia.move(P(300, 505), true);
     ia.up(P(300, 505));
     st.tool = 'select';
-    ia.down(P(200, 900)); // im Band, weit weg vom Pfeil: Messung bleibt
+    ia.tapEmpty(P(200, 900)); // im Band, weit weg vom Pfeil: Messung bleibt
     expect(ia.measure).not.toBeNull();
-    ia.down(P(600, 900)); // außerhalb: weg
+    ia.tapEmpty(P(600, 900)); // außerhalb: weg
     expect(ia.measure).toBeNull();
+  });
+});
+
+describe('Feste Spanne beim Messen und Verschieben', () => {
+  it('Entwurf/flüchtige Messung trägt die Spanne; Verschieben legt sie im aktuellen Zeitrahmen neu fest', () => {
+    const { ia, items } = make('measure');
+    ia.down(P(100, 500));
+    ia.move(P(300, 300), true);
+    ia.up(P(300, 300));
+    const bar = (t: number) => Math.floor((t + 30_000) / MIN) * MIN;
+    const sp = ia.measure!.span!;
+    expect(sp.tf).toBe(60);
+    expect(sp.from).toBe(bar(ia.measure!.pts[0]!.t!));
+    expect(sp.to).toBe(bar(ia.measure!.pts[1]!.t!) + MIN);
+    ia.pin();
+    // Körper um 50 px (5 min) ziehen
+    ia.down(P(200, 400));
+    ia.move(P(250, 400), true);
+    ia.up(P(250, 400));
+    expect(items()[0]!.span).toEqual({ from: sp.from + 5 * MIN, to: sp.to + 5 * MIN, tf: 60 });
   });
 });

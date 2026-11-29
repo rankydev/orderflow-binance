@@ -75,6 +75,18 @@ export function shapeOf(d: Drawing, h: DrawHost): ScreenShape | null {
     if (x === null || y === null || !Number.isFinite(x) || !Number.isFinite(y)) return null;
     pts.push({ x, y });
   }
+  // Messung mit fester Spanne: zeitlich als ganze Bars [Beginn Bar A, Ende Bar B) – Band, Kasten,
+  // Griffe und Zeitetiketten zeigen dieselben Zeiten wie die Karte
+  if (d.kind === 'measure' && d.span && d.mode !== 'price') {
+    const [pa, pb] = d.pts as [DrawPointT, DrawPointT];
+    const ex = (t: number) => (h.edgeX ? h.edgeX(t) : h.xOfTime(t));
+    const xf = ex(d.span.from);
+    const xt = ex(d.span.to);
+    if (xf === null || xt === null || !Number.isFinite(xf) || !Number.isFinite(xt)) return null;
+    const aFirst = pa.t <= pb.t;
+    pts[0]!.x = aFirst ? xf : xt;
+    pts[1]!.x = aFirst ? xt : xf;
+  }
   const s: ScreenShape = { id: d.id, kind: d.kind, pts, locked: !!d.locked };
   if (d.kind === 'measure' && (d.mode === 'time' || d.mode === 'price')) {
     const [a, b] = pts as [Pt, Pt];
@@ -519,7 +531,19 @@ export class DrawingAxisLabels implements ISeriesPrimitive<Time> {
       const sel = d.id === v.selected || d === v.draft || d === v.measure;
       if (d.kind === 'hline') addP(d.pts[0]!.p, d.style.color);
       else if (d.kind === 'vline') addT(d.pts[0]!.t, d.style.color);
-      else if (sel)
+      else if (sel && d.kind === 'measure') {
+        // Messung: Preise der Punkte, Zeiten der festen Spanne (an den Bar-Kanten)
+        if (d.mode !== 'time') for (const p of d.pts) addP(p.p, d.style.color);
+        else addP(d.pts[0]!.p, d.style.color);
+        if (d.span && d.mode !== 'price') {
+          const ex = (t: number) => (h.edgeX ? h.edgeX(t) : h.xOfTime(t));
+          for (const t of [d.span.from, d.span.to]) {
+            const x = ex(t);
+            if (x !== null && x >= 0 && x <= w)
+              this.times.push(new AxisLabel(x, h.fmtTime!(t), d.style.color));
+          }
+        }
+      } else if (sel)
         for (const p of d.pts) {
           addP(p.p, d.style.color);
           addT(p.t, d.style.color);

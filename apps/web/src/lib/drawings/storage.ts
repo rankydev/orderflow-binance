@@ -22,6 +22,11 @@ export interface DrawingBackend {
   /** Datensätze entfernen (Verdichten alter Löschmarken); nur genau diese Stände */
   remove?(items: readonly Drawing[]): Promise<void>;
   /**
+   * Rohdatensätze, die diese App nicht versteht (z. B. Fassung 3 einer neueren App), unverändert
+   * ablegen – nur, wenn es die id dort noch nicht gibt (Übernahme aus dem localStorage-Fallback).
+   */
+  putRaw?(rows: readonly RawRow[]): Promise<void>;
+  /**
    * Der Speicher wurde während der Sitzung neu angelegt (IndexedDB gelöscht, z. B. „Website-Daten
    * löschen" bei offener Seite): der Store schreibt dann seinen ganzen Stand neu (vom Store gesetzt).
    */
@@ -45,6 +50,12 @@ export class MemoryBackend implements DrawingBackend {
   async remove(items: readonly Drawing[]): Promise<void> {
     for (const d of items) if (this.rows.get(d.id)?.updated === d.updated) this.rows.delete(d.id);
   }
+  /** unbekannte Rohdatensätze (nur ablegen, nie lesen) */
+  readonly raw = new Map<string, RawRow>();
+  async putRaw(rows: readonly RawRow[]): Promise<void> {
+    for (const r of rows)
+      if (!this.rows.has(r.id) && !this.raw.has(r.id)) this.raw.set(r.id, structuredClone(r));
+  }
 }
 
 const clone = (d: Drawing): Drawing => structuredClone(d);
@@ -55,6 +66,9 @@ export const LS_PREFIX = 'ofb.drawings.v1.';
 
 type KV = Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'key' | 'length'>;
 
+/** Rohdatensatz, den diese Fassung nicht versteht (wird nur durchgereicht, nie gelöscht) */
+export type RawRow = Record<string, unknown> & { id: string };
+
 export class LocalStorageBackend implements DrawingBackend {
   readonly kind: BackendKind = 'localstorage';
   private readonly ls: KV;
@@ -62,16 +76,64 @@ export class LocalStorageBackend implements DrawingBackend {
     this.ls = ls;
   }
 
-  private read(sym: string): Drawing[] {
+  /**
+   * Schlüssel eines Symbols lesen: gültige Datensätze und – roh, unverändert – alle übrigen Einträge
+   * mit id (neuere Fassung, kaputt). Letztere werden beim Zurückschreiben immer mitgeschrieben.
+   */
+  private readBoth(sym: string): { known: Drawing[]; unknown: RawRow[] } {
     const raw = this.ls.getItem(LS_PREFIX + sym);
-    if (!raw) return [];
+    if (!raw) return { known: [], unknown: [] };
     try {
       const arr: unknown = JSON.parse(raw);
-      if (!Array.isArray(arr)) return [];
-      return arr.map(checkDrawing).filter((d): d is Drawing => d !== null && d.sym === sym);
+      if (!Array.isArray(arr)) return { known: [], unknown: [] };
+      const known: Drawing[] = [];
+      const unknown: RawRow[] = [];
+      for (const r of arr) {
+        const d = checkDrawing(r);
+        if (d && d.sym === sym) known.push(d);
+        else if (typeof r === 'object' && r !== null && typeof (r as RawRow).id === 'string')
+          unknown.push(r as RawRow);
+      }
+      return { known, unknown };
     } catch {
-      return [];
+      return { known: [], unknown: [] };
     }
+  }
+
+  private read(sym: string): Drawing[] {
+    return this.readBoth(sym).known;
+  }
+
+  /** Gültige und unbekannte Einträge zurückschreiben (unbekannte nie verlieren). */
+  private writeBoth(sym: string, known: readonly Drawing[], unknown: readonly RawRow[]): void {
+    const ids = new Set(known.map((d) => d.id));
+    const rows = [...known, ...unknown.filter((r) => !ids.has(r.id))];
+    if (rows.length) this.ls.setItem(LS_PREFIX + sym, JSON.stringify(rows));
+    else this.ls.removeItem(LS_PREFIX + sym);
+  }
+
+  /** alle unbekannten Rohdatensätze je Symbol-Schlüssel */
+  unknownAll(): { sym: string; rows: RawRow[] }[] {
+    const out: { sym: string; rows: RawRow[] }[] = [];
+    for (let i = 0; i < this.ls.length; i++) {
+      const k = this.ls.key(i);
+      if (!k?.startsWith(LS_PREFIX)) continue;
+      const sym = k.slice(LS_PREFIX.length);
+      const rows = this.readBoth(sym).unknown;
+      if (rows.length) out.push({ sym, rows });
+    }
+    return out;
+  }
+
+  /** genau diese unbekannten Rohdatensätze (gleicher Inhalt) entfernen – nach bestätigter Übernahme */
+  removeUnknown(sym: string, rows: readonly RawRow[]): void {
+    const gone = new Set(rows.map((r) => JSON.stringify(r)));
+    const { known, unknown } = this.readBoth(sym);
+    this.writeBoth(
+      sym,
+      known,
+      unknown.filter((r) => !gone.has(JSON.stringify(r))),
+    );
   }
   async load(sym: string): Promise<Drawing[]> {
     return this.read(sym);
@@ -92,11 +154,12 @@ export class LocalStorageBackend implements DrawingBackend {
       bySym.set(d.sym, l);
     }
     for (const [sym, list] of bySym) {
-      const m = new Map(this.read(sym).map((d) => [d.id, d]));
+      const { known, unknown } = this.readBoth(sym);
+      const m = new Map(known.map((d) => [d.id, d]));
       // nur Neueres schreiben (ein anderer Tab kann inzwischen einen neueren Stand gespeichert haben)
       for (const d of list) if (newer(m.get(d.id), d)) m.set(d.id, d);
-      // wirft bei vollem Speicher: der Store meldet es sichtbar
-      this.ls.setItem(LS_PREFIX + sym, JSON.stringify([...m.values()]));
+      // wirft bei vollem Speicher: der Store meldet es sichtbar; unbekannte Einträge bleiben
+      this.writeBoth(sym, [...m.values()], unknown);
     }
   }
   /** Nur genau diese Stände entfernen (ein inzwischen neuerer Stand bleibt); leere Schlüssel weg. */
@@ -108,9 +171,12 @@ export class LocalStorageBackend implements DrawingBackend {
       bySym.set(d.sym, m);
     }
     for (const [sym, gone] of bySym) {
-      const rest = this.read(sym).filter((d) => gone.get(d.id) !== d.updated);
-      if (rest.length) this.ls.setItem(LS_PREFIX + sym, JSON.stringify(rest));
-      else this.ls.removeItem(LS_PREFIX + sym);
+      const { known, unknown } = this.readBoth(sym);
+      this.writeBoth(
+        sym,
+        known.filter((d) => gone.get(d.id) !== d.updated),
+        unknown,
+      );
     }
   }
 }
@@ -249,6 +315,21 @@ export class IdbBackend implements DrawingBackend {
       }),
     );
   }
+  /** Unbekannte Rohdatensätze ablegen, nur wenn die id noch fehlt (nichts überschreiben). */
+  putRaw(rows: readonly RawRow[]): Promise<void> {
+    if (rows.length === 0) return Promise.resolve();
+    return this.run((db) =>
+      tx(db, (s) => {
+        for (const r of rows) {
+          const g = s.get(r.id);
+          g.onsuccess = () => {
+            if (g.result === undefined) s.put(structuredClone(r));
+          };
+        }
+      }),
+    );
+  }
+
   async remove(items: readonly Drawing[]): Promise<void> {
     if (items.length === 0) return;
     await this.run((db) =>
@@ -410,6 +491,13 @@ export async function adoptLocalStorage(ls: KV, db: DrawingBackend): Promise<num
     const items = await src.loadAll();
     await db.put(items);
     await src.remove(items);
+    // Einträge, die diese Fassung nicht versteht (z. B. einer neueren App): roh mitnehmen, erst nach
+    // bestätigter Übernahme aus dem localStorage entfernen; ohne putRaw bleiben sie im localStorage
+    if (db.putRaw)
+      for (const { sym, rows } of src.unknownAll()) {
+        await db.putRaw(rows);
+        src.removeUnknown(sym, rows);
+      }
     return items.length;
   } catch {
     return 0;

@@ -54,7 +54,6 @@
   import {
     BarSums,
     measureLabel,
-    measureSpan,
     measureText,
     measureValues,
     type MeasureText,
@@ -491,6 +490,16 @@
   /** Messung entsteht gerade (Entwurf): Karte ohne Zeigerereignisse */
   let measureDraft = $state(false);
   let measureProfile = $state<[number, number] | null>(null);
+  /** letzte Übergabe ans Bereichsprofil: Spanne der Messung → tatsächlich gesetzter (ggf. gekürzter) Bereich */
+  let handoff = $state<{ span: string; range: [number, number] } | null>(null);
+  const profileActive = $derived.by(() => {
+    const m = measureProfile;
+    const r = ps.prof.range;
+    if (!m || !r) return false;
+    if (r[0] === m[0] && r[1] === m[1]) return true;
+    const h = handoff;
+    return !!h && h.span === `${m[0]},${m[1]}` && h.range[0] === r[0] && h.range[1] === r[1];
+  });
   let measureEl: HTMLDivElement | null = $state(null);
   let measureKey = '';
   let cardH = 0;
@@ -509,6 +518,7 @@
   function measureInputKey(d: Drawing): string {
     const data = ps.view === 'chart' ? ctl?.measureData() : null;
     const pts = d.pts.map((q) => `${q.t},${q.p}`).join(';');
+    const span = d.span ? `${d.span.from},${d.span.to},${d.span.tf}` : '-';
     const dk = data
       ? `${data.tfSec}|${data.rev}|${data.cover.join(',')}|${data.data.join(',')}`
       : '-';
@@ -516,7 +526,7 @@
     const sk = si ? `${si.name},${si.priceDecimals},${si.qtyDecimals}` : '-';
     // flüchtig oder angeheftet (gleiche id und Punkte nach „anheften")
     const pin = drawings?.get(d.sym, d.id) ? 'P' : 'T';
-    return `${d.id}|${d.mode}|${pts}|${ps.view}|${dk}|${app.tz}|${ps.sym}|${sk}|${pin}`;
+    return `${d.id}|${d.mode}|${pts}|${span}|${ps.view}|${dk}|${app.tz}|${ps.sym}|${sk}|${pin}`;
   }
 
   function measureTextOf(d: Drawing): MeasureText | null {
@@ -526,7 +536,14 @@
     if (!info || a?.t === undefined || a.p === undefined || b?.t === undefined || b.p === undefined)
       return null;
     const data = ps.view === 'chart' ? (ctl?.measureData() ?? null) : null;
-    const r = measureValues({ t: a.t, p: a.p }, { t: b.t, p: b.p }, d.mode ?? 'both', data, sums);
+    const r = measureValues(
+      { t: a.t, p: a.p },
+      { t: b.t, p: b.p },
+      d.mode ?? 'both',
+      data,
+      sums,
+      d.span,
+    );
     return measureText(r, info, TIMELESS);
   }
 
@@ -561,12 +578,10 @@
       // ohne Ergebnis (Symbolangaben fehlen noch) beim nächsten Frame erneut versuchen
       measureKey = measureT ? key : '';
       measurePinned = !!drawings?.get(m.d.sym, m.d.id);
-      const data = ps.view === 'chart' ? ctl?.measureData() : null;
-      const a = m.d.pts[0];
-      const b = m.d.pts[1];
+      // „als Bereichsprofil anzeigen" nimmt genau die feste Spanne der Messung
       measureProfile =
-        data && m.d.mode !== 'price' && a?.t !== undefined && b?.t !== undefined
-          ? measureSpan(data.items, a.t, b.t, data.tfSec)
+        ps.view === 'chart' && m.d.mode !== 'price' && m.d.span
+          ? [m.d.span.from, m.d.span.to]
           : null;
     }
     const c = measureEl;
@@ -582,7 +597,7 @@
       y1 = Math.max(y1, q.y);
     }
     const avoid = propsBox && drawSel ? [...avoidBoxes, propsBox] : avoidBoxes;
-    const w = cardW || 292;
+    const w = cardW || (width < 520 ? 214 : 292);
     const { x, y } = placeCard({ x0, y0, x1, y1 }, w, cardH || 120, W, H, avoid);
     c.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
     c.style.visibility = 'visible';
@@ -635,7 +650,12 @@
     profile(): void {
       const span = measureProfile;
       if (!ctl || !span) return;
-      if (ctl.profile.setRange(span)) ps.summaryHidden = false;
+      if (ctl.profile.setRange(span)) {
+        ps.summaryHidden = false;
+        // gesetzter Bereich kann gekürzt sein (Datenende, Höchstdauer): merken, welcher Spanne er gehört
+        const r = ctl.profile.range;
+        handoff = r ? { span: `${span[0]},${span[1]}`, range: [r[0], r[1]] } : null;
+      }
       readProfile();
       onurl();
     },
@@ -1143,9 +1163,8 @@
         t={measureT}
         pinned={measurePinned}
         canProfile={ps.view === 'chart' && measureProfile !== null}
-        profileActive={!!measureProfile &&
-          ps.prof.range?.[0] === measureProfile[0] &&
-          ps.prof.range?.[1] === measureProfile[1]}
+        {profileActive}
+        compact={width < 520}
         drafting={measureDraft}
         bind:el={measureEl}
         onpin={measureActs.pin}

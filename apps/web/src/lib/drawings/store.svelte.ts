@@ -87,7 +87,8 @@ export class DrawingStore {
    * paralleles Laden, solange der Wiederholungs-Timer läuft)
    */
   private readonly loads = new Map<string, Promise<void>>();
-  private readonly retryTimers = new Set<ReturnType<typeof setTimeout>>();
+  /** laufende Wiederholungs-Timer und das Auflösen ihrer wartenden Promise (destroy löst sie auf) */
+  private readonly retryTimers = new Map<ReturnType<typeof setTimeout>, () => void>();
   private readonly histories = new Map<string, History>();
   private readonly listeners = new Set<(sym: string) => void>();
   private readonly tab = Math.random().toString(36).slice(2);
@@ -132,7 +133,10 @@ export class DrawingStore {
   destroy(): void {
     this.channel?.close();
     this.listeners.clear();
-    for (const t of this.retryTimers) clearTimeout(t);
+    for (const [t, done] of this.retryTimers) {
+      clearTimeout(t);
+      done(); // wer auf das Laden wartet, hängt nach destroy() nicht
+    }
     this.retryTimers.clear();
   }
 
@@ -184,7 +188,7 @@ export class DrawingStore {
                 this.loads.delete(sym);
                 void this.ensure(sym, attempt + 1).then(res);
               }, LOAD_RETRY_MS);
-              this.retryTimers.add(t);
+              this.retryTimers.set(t, res);
             });
             this.loads.set(sym, next);
           } else this.loads.delete(sym);

@@ -10,7 +10,7 @@
 
 //
 // Fassungen der Datensätze (Feld v): 0 = vor dem Feld v, 1 = Etappe 3 (Linien, Rechteck), 2 = Etappe 4
-// (zusätzlich die angeheftete Messung `measure` mit dem Feld `mode`). Jeder Datensatz trägt die
+// (zusätzlich die angeheftete Messung `measure` mit den Feldern `mode` und `span`). Jeder Datensatz trägt die
 // kleinste Fassung, die ihn beschreibt (versionFor): Linien/Rechtecke bleiben v1 – eine ältere App
 // liest sie weiter (aus dem Speicher und aus Export-Dateien) und überspringt nur die Messungen.
 
@@ -26,6 +26,16 @@ export const DRAW_KINDS: readonly DrawKind[] = [
 ];
 /** Arten der Fassung 1 (Etappe 3) */
 export const V1_KINDS: readonly DrawKind[] = ['hline', 'vline', 'trend', 'ray', 'rect'];
+
+/** Feste Zeitspanne einer Messung (ms, [from, to)) und Zeitrahmen ihrer Entstehung (s). */
+export interface MeasureSpan {
+  from: number;
+  to: number;
+  tf: number;
+}
+
+/** Zeitrahmen (s), in denen eine Spanne entstehen kann (wie die Bars der App). */
+export const SPAN_TFS: readonly number[] = [60, 180, 300, 900, 1800, 3600, 7200, 14_400, 86_400];
 
 /** Messung: Preis und Zeit, nur Zeit (fast waagrecht gezogen) oder nur Preis (fast senkrecht). */
 export type MeasureMode = 'both' | 'time' | 'price';
@@ -62,6 +72,12 @@ export interface Drawing {
   pts: DrawPoint[];
   /** nur measure: was gemessen wird (Werte selbst werden nie gespeichert, je Ansicht neu berechnet) */
   mode?: MeasureMode;
+  /**
+   * nur measure (Zeit/beides): feste Zeitspanne der Messung – ganze Bars des Zeitrahmens, in dem sie
+   * entstand bzw. zuletzt verschoben wurde: [Beginn Bar A, Ende Bar B) in ms, tf in s. Sie bleibt in
+   * jedem Zeitrahmen gleich (die Punkte A/B halten nur den Preis und die Lage der Griffe).
+   */
+  span?: MeasureSpan;
   style: DrawStyle;
   locked?: boolean;
   /** ms (Date.now) */
@@ -128,6 +144,7 @@ export function makeDrawing(
   now: number,
   id = newId(),
   mode?: MeasureMode,
+  span?: MeasureSpan,
 ): Drawing {
   const d: Drawing = {
     id,
@@ -139,7 +156,10 @@ export function makeDrawing(
     created: now,
     updated: now,
   };
-  if (kind === 'measure') d.mode = mode ?? 'both';
+  if (kind === 'measure') {
+    d.mode = mode ?? 'both';
+    if (span) d.span = { ...span };
+  }
   return d;
 }
 
@@ -180,6 +200,7 @@ export function canonical(d: Drawing): string {
     !!d.locked,
     d.created,
     d.mode ?? null,
+    d.span ? [d.span.from, d.span.to, d.span.tf] : null,
   ]);
 }
 
@@ -201,6 +222,17 @@ const isTime = (x: unknown): x is number =>
 export const P_MAX = 1e13;
 const isPrice = (x: unknown): x is number =>
   typeof x === 'number' && Number.isSafeInteger(x) && x > 0 && x <= P_MAX;
+
+/** Spanne prüfen: bekannter Zeitrahmen, auf ihn ausgerichtet, from < to, plausible Zeiten. */
+export function checkSpan(raw: unknown): MeasureSpan | null {
+  if (!isObj(raw)) return null;
+  const { from, to, tf } = raw;
+  if (typeof tf !== 'number' || !SPAN_TFS.includes(tf)) return null;
+  if (!isTime(from) || !isTime(to) || !(from < to)) return null;
+  const w = tf * 1000;
+  if (!Number.isInteger(from) || from % w !== 0 || to % w !== 0) return null;
+  return { from, to, tf };
+}
 
 /** Ein Punkt der Art kind: welche Felder Pflicht sind. */
 function checkPoint(kind: DrawKind, raw: unknown): DrawPoint | null {
@@ -275,6 +307,11 @@ export function checkDrawing(raw: unknown): Drawing | null {
     const m = raw.mode === undefined ? 'both' : raw.mode;
     if (typeof m !== 'string' || !(MEASURE_MODES as readonly string[]).includes(m)) return null;
     d.mode = m as MeasureMode;
+    if (raw.span !== undefined) {
+      const sp = checkSpan(raw.span);
+      if (!sp) return null;
+      d.span = sp;
+    } else if (d.mode !== 'price') return null; // Zeitmessung ohne feste Spanne: unbrauchbar
   }
   if (raw.locked !== undefined) {
     if (typeof raw.locked !== 'boolean') return null;

@@ -189,21 +189,14 @@ export class DrawInteraction {
       this.emit();
       return true;
     }
-    // Zeiger: Auswahl, Griff, Körper (ausgeblendet: nur die flüchtige Messung per Klick ins Leere weg)
-    if (!this.deps.visible()) {
-      if (this.measure && !this.insideMeasure(h, p)) {
-        this.measure = null;
-        this.emit();
-      }
-      return false;
-    }
+    // Zeiger: Auswahl, Griff, Körper
+    if (!this.deps.visible()) return false;
     const hit = this.hitAt(h, p);
     if (!hit) {
-      // Klick ins Leere: Auswahl und flüchtige Messung weg (ein Druck auf die Messung selbst behält sie)
-      const keep = this.measure !== null && this.insideMeasure(h, p);
-      if (this.selected || (this.measure && !keep)) {
+      // Druck ins Leere: Auswahl weg; die flüchtige Messung erst bei einem Klick ohne Bewegung
+      // (tapEmpty) – Pannen/Zoomen behält sie
+      if (this.selected) {
         this.selected = null;
-        if (!keep) this.measure = null;
         this.emit();
       }
       return false;
@@ -361,6 +354,19 @@ export class DrawInteraction {
     this.cancel();
     this.selected = null;
     this.hover = null;
+    this.measure = null;
+    this.emit();
+  }
+
+  /**
+   * Klick ohne Bewegung, den der Chart bekam (kein Treffer auf eine Zeichnung): ins Leere – die
+   * flüchtige Messung verschwindet (ein Klick in sie selbst behält sie).
+   */
+  tapEmpty(p: Pt): void {
+    if (!this.measure || this.busy) return;
+    const h = this.deps.source.frame();
+    if (!h || this.insideMeasure(h, p)) return;
+    if (this.deps.visible() && this.hitAt(h, p)) return;
     this.measure = null;
     this.emit();
   }
@@ -527,7 +533,8 @@ export class DrawInteraction {
     if (!a) return;
     if (d.kind === 'measure') {
       const mode = this.measureMode(h, first, c ?? p);
-      this.draft = { ...d, mode, pts: normalizeMeasure(first, a, mode) };
+      const pts = normalizeMeasure(first, a, mode);
+      this.draft = withSpan(h, { ...d, mode, pts });
       return;
     }
     this.draft = { ...d, pts: [first, a] };
@@ -624,7 +631,8 @@ export class DrawInteraction {
       pts.push(n);
     }
     // horizontale Linie: nur der Preis wandert sichtbar (die Zeit hält nur den Griff); vertikal umgekehrt
-    return revise(e.orig, { pts }, this.deps.now());
+    // Messung: Spanne im dann aktuellen Zeitrahmen neu festlegen
+    return withSpan(h, revise(e.orig, { pts }, this.deps.now()));
   }
 
   /** Griff ziehen: Punkt bzw. Ecke an den Zeiger (Magnet, Umschalt relativ zum Gegenpunkt). */
@@ -651,7 +659,7 @@ export class DrawInteraction {
       const mode = d.mode ?? 'both';
       // die Art bleibt: Zeitmessung waagrecht, Preismessung senkrecht (A bestimmt die feste Achse)
       const n = e.index === 0 ? normalizeMeasure(a, other, mode) : normalizeMeasure(other, a, mode);
-      return revise(d, { pts: n }, this.deps.now());
+      return withSpan(h, revise(d, { pts: n }, this.deps.now()));
     }
     if (d.kind === 'hline' || d.kind === 'vline') {
       const a = this.anchor(h, p, d.kind, null);
@@ -684,6 +692,18 @@ export class DrawInteraction {
     }
     return revise(d, { pts }, this.deps.now());
   }
+}
+
+/**
+ * Feste Spanne einer Messung (ganze Bars des aktuellen Zeitrahmens) aus ihren Punkten, wenn die Ansicht
+ * sie bestimmen kann (Chart); sonst bleibt die bisherige.
+ */
+function withSpan(h: DrawHost, d: Drawing): Drawing {
+  if (d.kind !== 'measure' || !h.spanOf) return d;
+  const [a, b] = d.pts;
+  if (a?.t === undefined || b?.t === undefined) return d;
+  const span = h.spanOf(a.t, b.t);
+  return span ? { ...d, span } : d;
 }
 
 /**
@@ -739,6 +759,8 @@ export class PointerRouter {
   /** übernommener Zeiger oder null */
   active: number | null = null;
   claimed = false;
+  /** nicht übernommener Druck des Hauptzeigers (Klick ins Leere, falls er sich nicht bewegt) */
+  private tap: { id: number; x: number; y: number; moved: boolean } | null = null;
   private readonly ia: DrawInteraction;
   private readonly o: BindOptions;
   private readonly origin: () => { left: number; top: number };
@@ -771,9 +793,11 @@ export class PointerRouter {
     // im Zeichnen), sonst gehört der Druck dem Chart
     if (!e.isPrimary || e.button !== 0) {
       this.claimed = this.active !== null;
+      if (this.tap) this.tap.moved = true; // zweiter Finger/andere Taste: kein Klick ins Leere
       return;
     }
     this.claimed = false;
+    this.tap = null;
     if (this.o.isControl(e.target) || this.o.blocked()) return;
     const p = this.local(e);
     if (!this.inPane(p)) return;
@@ -781,10 +805,15 @@ export class PointerRouter {
       this.claimed = true;
       this.active = e.pointerId;
       this.ia.held = true;
-    }
+    } else this.tap = { id: e.pointerId, x: p.x, y: p.y, moved: false };
   }
 
   move(e: PointerLike): void {
+    const t = this.tap;
+    if (t && e.pointerId === t.id && !t.moved) {
+      const q = this.local(e);
+      if (Math.hypot(q.x - t.x, q.y - t.y) >= DRAG_PX) t.moved = true;
+    }
     if (this.active !== null && e.pointerId !== this.active) return;
     const p = this.local(e);
     // Hover nur über der Pane; Ziehen/Zeichnen auch außerhalb weiter
@@ -793,6 +822,11 @@ export class PointerRouter {
   }
 
   up(e: PointerLike): void {
+    const t = this.tap;
+    if (t && e.pointerId === t.id) {
+      this.tap = null;
+      if (!t.moved) this.ia.tapEmpty(this.local(e));
+    }
     if (this.active === null || e.pointerId !== this.active) return;
     this.active = null;
     this.ia.up(this.local(e));
@@ -807,6 +841,7 @@ export class PointerRouter {
   cancel(): void {
     this.active = null;
     this.claimed = false;
+    this.tap = null;
     this.ia.cancel(true);
   }
 
