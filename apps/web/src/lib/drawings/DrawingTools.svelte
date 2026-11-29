@@ -2,7 +2,8 @@
   Werkzeugspalte der Zeichnungen (Etappe 3), links neben dem Chart (32 px, Raster-Bereich `tools` des
   Panels): Auswahl · horizontale Linie · Trendlinie/Strahl (Untermenü) · Rechteck · vertikale Linie ·
   Magnet · ein-/ausblenden · „⋯" (Werkzeug behalten, Export, Import, alle löschen).
-  Doppelklick auf ein Zeichenwerkzeug = „Werkzeug behalten" (bleibt nach dem Zeichnen aktiv).
+  Doppelklick auf ein Zeichenwerkzeug = „Werkzeug behalten" (bleibt nach dem Zeichnen aktiv; auch auf
+  ein schon aktives Werkzeug) – angezeigt durch ein kleines Schloss am aktiven Werkzeug.
   Schmal (collapsed): ein einzelner Knopf „✎ ▾" mit allem im Aufklappfeld. Die Spalte hat eine feste
   Breite und beeinflusst die Chart-Höhe nie (überlaufender Inhalt wird abgeschnitten/rollt).
 -->
@@ -11,8 +12,8 @@
 
   export interface DrawActions {
     setTool(t: Tool): void;
-    /** Doppelklick: Werkzeug wählen und behalten */
-    keep(t: DrawTool): void;
+    /** Klick auf ein Zeichenwerkzeug (detail = MouseEvent.detail; ≥ 2 = Doppelklick: behalten) */
+    press(t: DrawTool, detail: number): void;
     toggleKeep(): void;
     toggleMagnet(): void;
     toggleVisible(): void;
@@ -65,7 +66,7 @@
   const tip = (t: Tool) =>
     `${TOOL_NAMES[t]}${KEYS[t] ? ` (${KEYS[t]})` : ''}${
       isDrawTool(t)
-        ? ' – Klick-Klick oder Ziehen; Doppelklick: Werkzeug behalten (gelber Punkt); Umschalt: 0/45/90° bzw. Quadrat'
+        ? ' – Klick-Klick oder Ziehen; Doppelklick: Werkzeug behalten (Schloss am Werkzeug); Umschalt: 0/45/90° bzw. Quadrat'
         : ' – Zeichnungen auswählen, Griffe ziehen, verschieben; Entf löscht'
     }`;
   const active = (t: Tool) => (isPointerTool(t) ? isPointerTool(ps.tool) : ps.tool === t);
@@ -73,16 +74,15 @@
     da.setTool(t);
   }
   /**
-   * Klick auf ein Zeichenwerkzeug: einfach = wählen (bzw. abwählen); der zweite Klick eines
-   * Doppelklicks (detail 2) schaltet nicht wieder ab, sondern „behält" das Werkzeug – kein Flackern.
+   * Klick auf ein Zeichenwerkzeug: einfach = wählen (bzw. abwählen). Der zweite Klick eines Doppelklicks
+   * (detail ≥ 2) „behält" das Werkzeug immer – auch wenn es vorher schon aktiv war und der erste Klick
+   * es abgewählt hat (sonst schaltete ein Doppelklick auf das aktive Werkzeug es aus).
    */
   function press(t: DrawTool, e: MouseEvent): void {
-    if (e.detail >= 2) {
-      if (ps.tool === t) da.keep(t);
-      return;
-    }
-    da.setTool(t);
+    da.press(t, e.detail);
   }
+  /** Name für Screenreader: mit „bleibt aktiv", wenn das Werkzeug behalten wird */
+  const aria = (t: Tool) => `${TOOL_NAMES[t]}${active(t) && ps.keepTool ? ' (bleibt aktiv)' : ''}`;
   function pickClose(t: Tool): void {
     da.setTool(t);
     lineMenu = false;
@@ -98,6 +98,21 @@
   ];
   const compactIcon = $derived<IconName>(isDrawTool(ps.tool) ? (ps.tool as IconName) : 'pen');
 </script>
+
+{#snippet keepBadge()}
+  <!-- „bleibt aktiv": kleines Schloss oben rechts am Werkzeug -->
+  <svg
+    class="keep"
+    data-testid="draw-kept"
+    width="9"
+    height="9"
+    viewBox="0 0 9 9"
+    aria-hidden="true"
+  >
+    <rect x="1" y="4" width="7" height="4.5" rx="0.8" fill="#f2c94c" />
+    <path d="M2.6 4 V2.8 a1.9 1.9 0 0 1 3.8 0 V4" fill="none" stroke="#f2c94c" stroke-width="1.2" />
+  </svg>
+{/snippet}
 
 {#snippet moreItems()}
   <Toggle
@@ -222,13 +237,14 @@
         class:active={active(t)}
         class:kept={active(t) && ps.keepTool}
         aria-pressed={active(t)}
-        aria-label={TOOL_NAMES[t]}
+        aria-label={aria(t)}
         data-testid="draw-tool-{t}"
         title={tip(t)}
         disabled={!enabled}
         onclick={(e) => press(t, e)}
       >
         <ToolIcon name={t} />
+        {#if active(t) && ps.keepTool}{@render keepBadge()}{/if}
       </button>
     {/each}
     <div class="split">
@@ -237,13 +253,14 @@
         class:active={active(lineKind)}
         class:kept={active(lineKind) && ps.keepTool}
         aria-pressed={active(lineKind)}
-        aria-label={TOOL_NAMES[lineKind]}
+        aria-label={aria(lineKind)}
         data-testid="draw-tool-line"
         title={tip(lineKind)}
         disabled={!enabled}
         onclick={(e) => press(lineKind, e)}
       >
         <ToolIcon name={lineKind} />
+        {#if active(lineKind) && ps.keepTool}{@render keepBadge()}{/if}
       </button>
       <Popover
         label="Linie: Trendlinie oder Strahl"
@@ -277,13 +294,14 @@
         class:active={active(t)}
         class:kept={active(t) && ps.keepTool}
         aria-pressed={active(t)}
-        aria-label={TOOL_NAMES[t]}
+        aria-label={aria(t)}
         data-testid="draw-tool-{t}"
         title={tip(t)}
         disabled={!enabled}
         onclick={(e) => press(t, e)}
       >
         <ToolIcon name={t} />
+        {#if active(t) && ps.keepTool}{@render keepBadge()}{/if}
       </button>
     {/each}
     <span class="sep" aria-hidden="true"></span>
@@ -367,19 +385,15 @@
     color: #fff;
     box-shadow: inset 0 -2px 0 #79b8ff;
   }
-  /* „Werkzeug behalten": kleiner Punkt oben rechts */
+  /* „Werkzeug behalten": kleines Schloss oben rechts (unten rechts liegt beim Linien-Knopf das ▾) */
   .col .tb.kept {
     position: relative;
   }
-  .col .tb.kept::after {
-    content: '';
+  .keep {
     position: absolute;
-    top: 3px;
-    right: 3px;
-    width: 4px;
-    height: 4px;
-    border-radius: 50%;
-    background: #f2c94c;
+    top: 1px;
+    right: 1px;
+    pointer-events: none;
   }
   .col .tb.off {
     color: #8b949e;

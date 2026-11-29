@@ -82,7 +82,12 @@ export class DrawingStore {
   private readonly rows = new Map<string, Map<string, Drawing>>();
   /** sym → sichtbare Zeichnungen (ohne Löschmarken, nach created), bis zur nächsten Änderung */
   private readonly lists = new Map<string, Drawing[]>();
+  /**
+   * sym → laufendes Laden; nach einem Fehler bis zum Wiederholungsversuch der wartende Versuch (kein
+   * paralleles Laden, solange der Wiederholungs-Timer läuft)
+   */
   private readonly loads = new Map<string, Promise<void>>();
+  private readonly retryTimers = new Set<ReturnType<typeof setTimeout>>();
   private readonly histories = new Map<string, History>();
   private readonly listeners = new Set<(sym: string) => void>();
   private readonly tab = Math.random().toString(36).slice(2);
@@ -102,6 +107,8 @@ export class DrawingStore {
       (b) => {
         this.backend = b;
         this.backendKind = b.kind;
+        // Speicher während der Sitzung gelöscht und neu angelegt: ganzen Stand neu schreiben
+        b.onRecreated = () => this.rewriteAll();
       },
       (e: unknown) => {
         this.error = `Speicher nicht verfügbar: ${e instanceof Error ? e.message : String(e)}`;
@@ -125,7 +132,27 @@ export class DrawingStore {
   destroy(): void {
     this.channel?.close();
     this.listeners.clear();
+    for (const t of this.retryTimers) clearTimeout(t);
+    this.retryTimers.clear();
   }
+
+  /**
+   * Ganzen Stand im Speicher (alle Symbole, auch Löschmarken) erneut schreiben – nach dem Neuanlegen
+   * des dauerhaften Speichers (DB während der Sitzung gelöscht). Je id gilt dort weiter „neuer gewinnt".
+   */
+  private rewriteAll(): void {
+    const all: Drawing[] = [];
+    for (const rows of this.rows.values()) all.push(...rows.values());
+    if (all.length === 0) return;
+    this.rewrites++;
+    this.writeChain = this.writeChain
+      .then(() => this.backend?.put(all))
+      .catch((e: unknown) => {
+        this.error = `Speichern fehlgeschlagen: ${e instanceof Error ? e.message : String(e)}`;
+      });
+  }
+  /** Zahl der Neuschreibungen nach neu angelegtem Speicher (Messung/Tests) */
+  rewrites = 0;
 
   /** Rückruf je geändertem Symbol (Chart-Schicht: neu zeichnen). */
   onChange(fn: (sym: string) => void): () => void {
@@ -147,10 +174,20 @@ export class DrawingStore {
           if (this.error.startsWith('Laden')) this.error = '';
         } catch (e) {
           this.error = `Laden fehlgeschlagen: ${e instanceof Error ? e.message : String(e)}`;
-          // später erneut (ein vorübergehender Fehler soll das Symbol nicht bis zum Reload leer lassen)
-          this.loads.delete(sym);
-          if (attempt < LOAD_RETRIES)
-            setTimeout(() => void this.ensure(sym, attempt + 1), LOAD_RETRY_MS);
+          // später erneut (ein vorübergehender Fehler soll das Symbol nicht bis zum Reload leer lassen);
+          // bis dahin bleibt der wartende Versuch eingetragen: ein weiterer ensure() (z. B. Symbol hin
+          // und zurück) wartet auf ihn, statt parallel zu laden
+          if (attempt < LOAD_RETRIES) {
+            const next = new Promise<void>((res) => {
+              const t = setTimeout(() => {
+                this.retryTimers.delete(t);
+                this.loads.delete(sym);
+                void this.ensure(sym, attempt + 1).then(res);
+              }, LOAD_RETRY_MS);
+              this.retryTimers.add(t);
+            });
+            this.loads.set(sym, next);
+          } else this.loads.delete(sym);
         }
         this.changed(sym);
       });

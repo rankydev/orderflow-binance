@@ -50,7 +50,7 @@
   } from '../drawings/model.ts';
   import { importSummaryText } from '../drawings/store.svelte.ts';
   import { placeBar, type ScreenShape } from '../drawings/geometry.ts';
-  import { isDrawTool, TOOL_NAMES } from '../tools.ts';
+  import { isDrawTool, toolAfterPress, TOOL_NAMES } from '../tools.ts';
 
   interface Props {
     ps: PanelState;
@@ -154,7 +154,15 @@
       };
       const act = inChart ? chartKeyAction(keyIn) : null;
       // Zeichnungen: Alt+Buchstabe Werkzeug, Entf löschen, Strg/Cmd+Z (+Umschalt) – gleiche Fokusregel
-      const dk = inChart && !act && drawings ? drawKeyAction({ ...keyIn, code: e.code }) : null;
+      const dk =
+        inChart && !act && drawings
+          ? drawKeyAction({
+              ...keyIn,
+              code: e.code,
+              repeat: e.repeat,
+              capsLock: e.getModifierState?.('CapsLock') ?? false,
+            })
+          : null;
       if (dk) {
         e.preventDefault();
         runDrawKey(dk);
@@ -500,9 +508,10 @@
     setTool(t) {
       setTool(ps.tool === t && isDrawTool(t) ? 'select' : t);
     },
-    keep(t) {
-      ps.keepTool = true;
-      setTool(t);
+    press(t, detail) {
+      const r = toolAfterPress(ps.tool, t, detail);
+      if (r.keep) ps.keepTool = true;
+      setTool(r.tool);
     },
     toggleKeep() {
       ps.keepTool = !ps.keepTool;

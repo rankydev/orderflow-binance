@@ -29,3 +29,17 @@ export const TOOL_NAMES: Record<Tool, string> = {
   rect: 'Rechteck',
   range: 'Bereich messen',
 };
+
+/**
+ * Klick auf ein Zeichenwerkzeug der Werkzeugspalte (detail = MouseEvent.detail): einfacher Klick wählt
+ * bzw. wählt ab (zurück auf Auswahl); der zweite Klick eines Doppelklicks „behält" das Werkzeug immer –
+ * auch wenn es schon aktiv war und der erste Klick es abgewählt hat.
+ */
+export function toolAfterPress(
+  current: Tool,
+  t: DrawTool,
+  detail: number,
+): { tool: Tool; keep: boolean } {
+  if (detail >= 2) return { tool: t, keep: true };
+  return { tool: current === t ? 'select' : t, keep: false };
+}

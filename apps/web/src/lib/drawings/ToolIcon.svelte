@@ -3,7 +3,17 @@
 -->
 <script lang="ts" module>
   export type IconName =
-    'select' | 'hline' | 'vline' | 'trend' | 'ray' | 'rect' | 'magnet' | 'eye' | 'eye-off' | 'pen';
+    | 'select'
+    | 'hline'
+    | 'vline'
+    | 'trend'
+    | 'ray'
+    | 'rect'
+    | 'measure'
+    | 'magnet'
+    | 'eye'
+    | 'eye-off'
+    | 'pen';
 </script>
 
 <script lang="ts">
@@ -40,6 +50,10 @@
     <path d="M11.6 2.6 H15.4 V6.4" />
   {:else if name === 'rect'}
     <rect x="3" y="4.5" width="12" height="9" rx="0.5" />
+  {:else if name === 'measure'}
+    <!-- Lineal mit Teilstrichen -->
+    <path d="M2.5 12.5 L12.5 2.5 L15.5 5.5 L5.5 15.5 Z" />
+    <path d="M5.2 9.8 L6.8 11.4 M7.6 7.4 L9.2 9 M10 5 L11.6 6.6" />
   {:else if name === 'magnet'}
     <path d="M4.5 3 V9 a4.5 4.5 0 0 0 9 0 V3" />
     <path d="M4.5 5.5 H7 M11 5.5 H13.5" />

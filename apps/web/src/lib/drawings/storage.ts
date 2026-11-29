@@ -21,6 +21,11 @@ export interface DrawingBackend {
   put(items: readonly Drawing[]): Promise<void>;
   /** Datensätze entfernen (Verdichten alter Löschmarken); nur genau diese Stände */
   remove?(items: readonly Drawing[]): Promise<void>;
+  /**
+   * Der Speicher wurde während der Sitzung neu angelegt (IndexedDB gelöscht, z. B. „Website-Daten
+   * löschen" bei offener Seite): der Store schreibt dann seinen ganzen Stand neu (vom Store gesetzt).
+   */
+  onRecreated?: (() => void) | null;
 }
 
 // ------------------------------------------------------------------ reiner Speicher
@@ -55,6 +60,11 @@ export class LocalStorageBackend implements DrawingBackend {
   private readonly ls: KV;
   constructor(ls: KV) {
     this.ls = ls;
+  }
+
+  /** alle gültigen Datensätze unter dem Schlüssel des Symbols */
+  readAll(sym: string): Drawing[] {
+    return this.read(sym);
   }
 
   private read(sym: string): Drawing[] {
@@ -158,11 +168,15 @@ export class IdbBackend implements DrawingBackend {
   readonly kind: BackendKind = 'indexeddb';
   private db: IDBDatabase | null;
   private readonly factory: IDBFactory | null;
+  /** localStorage-Fallback (früherer Sitzungen): beim Verdichten mit bereinigt */
+  private readonly fallback: KV | null;
   /** Neuverbindungen (Messung/Tests) */
   reconnects = 0;
-  constructor(db: IDBDatabase, factory: IDBFactory | null = null) {
+  onRecreated: (() => void) | null = null;
+  constructor(db: IDBDatabase, factory: IDBFactory | null = null, fallback: KV | null = null) {
     this.db = db;
     this.factory = factory;
+    this.fallback = fallback;
     this.watch(db);
   }
 
@@ -177,18 +191,25 @@ export class IdbBackend implements DrawingBackend {
     };
   }
 
-  static async open(factory: IDBFactory, timeoutMs = 3000): Promise<IdbBackend> {
-    return new IdbBackend(await openDb(factory, timeoutMs), factory);
+  static async open(
+    factory: IDBFactory,
+    timeoutMs = 3000,
+    fallback: KV | null = null,
+  ): Promise<IdbBackend> {
+    return new IdbBackend((await openDb(factory, timeoutMs)).db, factory, fallback);
   }
 
   /** Verbindung (bei Bedarf einmal neu geöffnet) */
   private async conn(): Promise<IDBDatabase> {
     if (this.db) return this.db;
     if (!this.factory) throw new Error('IndexedDB-Verbindung geschlossen');
-    const db = await openDb(this.factory, 3000);
+    const { db, created } = await openDb(this.factory, 3000);
     this.reconnects++;
     this.db = db;
     this.watch(db);
+    // Datenbank inzwischen gelöscht (beim Neuöffnen frisch angelegt, oldVersion 0): der Store schreibt
+    // seinen ganzen Stand neu – sonst stünden nur noch die Änderungen ab jetzt darin
+    if (created) queueMicrotask(() => this.onRecreated?.());
     return db;
   }
 
@@ -233,9 +254,9 @@ export class IdbBackend implements DrawingBackend {
       }),
     );
   }
-  remove(items: readonly Drawing[]): Promise<void> {
-    if (items.length === 0) return Promise.resolve();
-    return this.run((db) =>
+  async remove(items: readonly Drawing[]): Promise<void> {
+    if (items.length === 0) return;
+    await this.run((db) =>
       tx(db, (s) => {
         for (const d of items) {
           const g = s.get(d.id);
@@ -245,6 +266,39 @@ export class IdbBackend implements DrawingBackend {
         }
       }),
     );
+    // ein älterer Stand derselben id im localStorage-Fallback würde beim nächsten Start übernommen
+    // (adoptLocalStorage) und die verdichtete – gelöschte – Zeichnung wiederbeleben
+    if (this.fallback) purgeOlder(this.fallback, items);
+  }
+}
+
+/**
+ * Aus dem localStorage-Fallback alle Stände dieser ids entfernen, die nicht neuer sind als der
+ * angegebene (verdichtete Löschmarken). Ein neuerer Stand (spätere Änderung in einem Tab ohne IndexedDB)
+ * bleibt. Fehler (Speicher gesperrt) werden ignoriert: dann bleibt es beim bisherigen Verhalten.
+ */
+export function purgeOlder(ls: KV, items: readonly Drawing[]): void {
+  try {
+    const bySym = new Map<string, Map<string, number>>();
+    for (const d of items) {
+      const m = bySym.get(d.sym) ?? new Map<string, number>();
+      m.set(d.id, d.updated);
+      bySym.set(d.sym, m);
+    }
+    const src = new LocalStorageBackend(ls);
+    for (const [sym, gone] of bySym) {
+      if (ls.getItem(LS_PREFIX + sym) === null) continue;
+      const all = src.readAll(sym);
+      const rest = all.filter((d) => {
+        const u = gone.get(d.id);
+        return u === undefined || d.updated > u;
+      });
+      if (rest.length === all.length) continue;
+      if (rest.length) ls.setItem(LS_PREFIX + sym, JSON.stringify(rest));
+      else ls.removeItem(LS_PREFIX + sym);
+    }
+  } catch {
+    // ohne Zugriff auf den localStorage nichts bereinigen
   }
 }
 
@@ -259,10 +313,14 @@ function tx(db: IDBDatabase, f: (s: IDBObjectStore) => void): Promise<void> {
   });
 }
 
-/** Datenbank öffnen (Migrationen im Upgrade), mit Frist. */
-function openDb(factory: IDBFactory, timeoutMs: number): Promise<IDBDatabase> {
+/** Datenbank öffnen (Migrationen im Upgrade), mit Frist; created = frisch angelegt (oldVersion 0). */
+function openDb(
+  factory: IDBFactory,
+  timeoutMs: number,
+): Promise<{ db: IDBDatabase; created: boolean }> {
   return new Promise((res, rej) => {
     let done = false;
+    let created = false;
     const timer = setTimeout(() => {
       done = true;
       rej(new Error('IndexedDB antwortet nicht'));
@@ -276,6 +334,7 @@ function openDb(factory: IDBFactory, timeoutMs: number): Promise<IDBDatabase> {
       return;
     }
     r.onupgradeneeded = (e) => {
+      if (e.oldVersion === 0) created = true;
       runMigrations(r.result as unknown as UpgradeDb, e.oldVersion, e.newVersion ?? IDB_VERSION);
     };
     r.onsuccess = () => {
@@ -284,7 +343,7 @@ function openDb(factory: IDBFactory, timeoutMs: number): Promise<IDBDatabase> {
         r.result.close();
         return;
       }
-      res(r.result);
+      res({ db: r.result, created });
     };
     r.onerror = () => {
       clearTimeout(timer);
@@ -324,7 +383,7 @@ export async function openBackend(
   if (idb) {
     let db: IdbBackend | null = null;
     try {
-      db = await IdbBackend.open(idb);
+      db = await IdbBackend.open(idb, 3000, ls);
     } catch {
       // weiter mit localStorage
     }

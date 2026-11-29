@@ -17,6 +17,22 @@ export type DrawKeyAction =
 export interface DrawKeyInput extends KeyInput {
   /** KeyboardEvent.code (Tastenlage, unabhängig von Belegung/Wahltaste) */
   code: string;
+  /** KeyboardEvent.repeat: gehaltene Taste (Autorepeat) */
+  repeat?: boolean;
+  /** Feststelltaste an (getModifierState('CapsLock')) */
+  capsLock?: boolean;
+}
+
+/**
+ * Buchstabe so, wie er ohne Feststelltaste käme: bei Caps Lock liefert der Browser „H" ohne Umschalt
+ * bzw. „h" mit Umschalt – beides umkehren, damit H weiter die Linie und Umschalt+T weiter der Strahl ist.
+ */
+function plainKey(e: DrawKeyInput): string {
+  if (!e.capsLock || e.key.length !== 1) return e.key;
+  const lo = e.key.toLowerCase();
+  const up = e.key.toUpperCase();
+  if (lo === up) return e.key; // kein Buchstabe
+  return e.key === lo ? up : lo;
 }
 
 /** Buchstabe (ohne Modifikator) → Werkzeug; Umschalt+T = Strahl, die Variante der Trendlinie */
@@ -33,17 +49,22 @@ export function drawKeyAction(e: DrawKeyInput): DrawKeyAction | null {
   if (!e.chartFocus) return null;
   const mod = e.ctrlKey || e.metaKey;
   if (mod && !e.altKey) {
+    // Rückgängig/Wiederholen dürfen beim Halten wiederholen (wie in Editoren üblich)
     if (e.code === 'KeyZ') return e.shiftKey ? { kind: 'redo' } : { kind: 'undo' };
     // Strg+Y (Windows-Gewohnheit) als Redo; Cmd+Y bleibt dem Browser (Verlauf)
     if (e.code === 'KeyY' && e.ctrlKey && !e.metaKey && !e.shiftKey) return { kind: 'redo' };
     return null;
   }
   if (mod || e.altKey) return null;
+  // gehaltene Taste: Werkzeug/Magnet nicht im Takt der Wiederholung an- und ausschalten, nicht mehrfach
+  // löschen
+  if (e.repeat) return null;
   if (e.key === 'Delete' || e.key === 'Backspace') return e.shiftKey ? null : { kind: 'delete' };
-  const t = TOOL_KEYS[e.key];
+  const k = plainKey(e);
+  const t = TOOL_KEYS[k];
   // Umschalt nur für T (Strahl); sonst kleine Buchstaben ohne Umschalt
-  if (t && (e.key === 'T' ? e.shiftKey : !e.shiftKey)) return { kind: 'tool', tool: t };
-  if (e.key === 'm' && !e.shiftKey) return { kind: 'magnet' };
+  if (t && (k === 'T' ? e.shiftKey : !e.shiftKey)) return { kind: 'tool', tool: t };
+  if (k === 'm' && !e.shiftKey) return { kind: 'magnet' };
   return null;
 }
 
