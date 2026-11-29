@@ -132,6 +132,7 @@ describe('Split-URL', () => {
 describe('aktives Panel und Tastatur', () => {
   const el = (slot: string | null, ctrl = false) => ({
     closest: (sel: string): { getAttribute: (n: string) => string | null } | null => {
+      if (sel === '[data-global]') return slot === 'g' ? { getAttribute: () => '' } : null;
       if (sel === '[data-panel-slot]') return slot === null ? null : { getAttribute: () => slot };
       if (sel === '[data-chart-control]') return ctrl ? { getAttribute: () => null } : null;
       return null;
@@ -144,6 +145,8 @@ describe('aktives Panel und Tastatur', () => {
     expect(panelSlotOf(el(null))).toBeNull();
     expect(panelSlotOf(null)).toBeNull();
     expect(panelSlotOf(el('x'))).toBeNull();
+    // app-weite Elemente (Split, Zeitzone, „⋯") aktivieren kein Panel
+    expect(panelSlotOf(el('g'))).toBeNull();
   });
 
   it('Tastenkürzel nur im aktiven Panel; ohne Fokus (body) wirkt das aktive', () => {

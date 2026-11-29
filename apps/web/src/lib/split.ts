@@ -144,10 +144,15 @@ export function panelKeyFocus(x: {
   return x.inOwnChart && !x.target.closest?.('[data-chart-control]');
 }
 
-/** Index des Panels, in dem ein Element liegt (Attribut data-panel-slot), sonst null. */
+/**
+ * Index des Panels, in dem ein Element liegt (Attribut data-panel-slot), sonst null. App-weite
+ * Elemente (data-global: Split-Knopf, Zeitzone, „⋯" samt ihrer Menüs) aktivieren kein Panel – sonst
+ * beendete „Split aus" immer das Panel, das zufällig die app-weiten Elemente trägt.
+ */
 export function panelSlotOf(
   t: { closest?: (sel: string) => { getAttribute(n: string): string | null } | null } | null,
 ): number | null {
+  if (t?.closest?.('[data-global]')) return null;
   const v = t?.closest?.('[data-panel-slot]')?.getAttribute('data-panel-slot');
   if (v === null || v === undefined || !/^\d$/.test(v)) return null;
   return Number(v);

@@ -1,7 +1,12 @@
 // Globaler Abfrage-Begrenzer (Etappe 6): Obergrenze, Vorrang (aktives Panel, sichtbar), kein Verhungern
 // (Alterung), Abbruch (wartend/laufend), Zusammenlegen gleicher Abfragen, Kapazität nach SSE-Zahl.
 import { describe, expect, it } from 'vitest';
-import { FetchLimiter, LIMITER_AGE_MS, limiterCapacity } from '../src/lib/fetch-limiter.ts';
+import {
+  ABORT_RELEASE_MS,
+  FetchLimiter,
+  LIMITER_AGE_MS,
+  limiterCapacity,
+} from '../src/lib/fetch-limiter.ts';
 import { RequestQueue } from '../src/lib/request-queue.ts';
 
 interface Pending {
@@ -137,6 +142,9 @@ describe('FetchLimiter', () => {
     acRun.abort();
     await expect(run).rejects.toMatchObject({ name: 'AbortError' });
     await flush();
+    // der Browser gibt die Verbindung erst kurz nach dem Abbruch frei: Platz erst nach ABORT_RELEASE_MS
+    expect(h.started).toEqual(['run']);
+    await new Promise((r) => setTimeout(r, ABORT_RELEASE_MS + 5));
     expect(h.started).toEqual(['run', 'next']);
     expect(h.lim.stats.aborted).toBe(2);
     // schon abgebrochenes Signal: gar nicht erst eingereiht

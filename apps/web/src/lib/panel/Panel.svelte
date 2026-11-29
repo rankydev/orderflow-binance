@@ -354,6 +354,12 @@
 
   onDestroy(() => {
     unregScope();
+    // Diagnose-Globale nicht auf ein zerstörtes Panel zeigen lassen (hielten es sonst im Speicher)
+    const w = window as unknown as Record<string, unknown>;
+    if (ctl && w.__of === ctl) delete w.__of;
+    if (tpoView && w.__tpo === tpoView) delete w.__tpo;
+    if (ctl && (w.__draw as { layer?: unknown } | undefined)?.layer === ctl.drawings)
+      delete w.__draw;
     removeDrawings?.();
     if (drawNoteTimer) clearTimeout(drawNoteTimer);
     tpoView?.destroy();

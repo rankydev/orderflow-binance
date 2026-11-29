@@ -18,6 +18,8 @@ import type { FetchFn } from './request-queue.ts';
 export const BROWSER_HOST_CONNECTIONS = 6;
 /** Freigehaltene Verbindung (z. B. Seitenressourcen, ein sich neu aufbauendes SSE). */
 export const LIMITER_RESERVE = 1;
+/** Platz einer abgebrochenen Abfrage erst nach so langer Zeit (ms) freigeben (siehe finish). */
+export const ABORT_RELEASE_MS = 10;
 /** Nach so langer Wartezeit (ms) steigt eine Abfrage um einen Rang (gegen Verhungern). */
 export const LIMITER_AGE_MS = 1_500;
 
@@ -46,6 +48,8 @@ export interface LimiterOptions {
   fetchFn?: (url: string, init: RequestInit) => Promise<Response>;
   now?: () => number;
   ageMs?: number;
+  /** verzögert ausführen (Freigabe nach Abbruch); Standard setTimeout */
+  later?: (f: () => void, ms: number) => void;
 }
 
 interface Consumer {
@@ -119,6 +123,7 @@ export class FetchLimiter {
       fetchFn: o.fetchFn ?? ((u, i) => fetch(u, i)),
       now: o.now ?? (() => performance.now()),
       ageMs: o.ageMs ?? LIMITER_AGE_MS,
+      later: o.later ?? ((f, ms) => void setTimeout(f, ms)),
       capacity: o.capacity,
       isActive: o.isActive,
     };
@@ -249,10 +254,16 @@ export class FetchLimiter {
 
   private finish(job: Job): void {
     if (this.flight.get(job.key) === job) this.flight.delete(job.key);
-    this.running--;
-    this.stats.inFlight = this.running;
-    // nächste Vergabe nach dem laufenden Rückruf (der Verbraucher setzt evtl. neuen Bedarf)
-    queueMicrotask(() => this.pump());
+    const release = () => {
+      this.running--;
+      this.stats.inFlight = this.running;
+      this.pump();
+    };
+    // Abgebrochen: fetch lehnt sofort ab, der Browser gibt die Verbindung aber erst Millisekunden
+    // später frei (gemessen ≈ 2 ms) – Platz kurz danach freigeben, sonst liefen kurz mehr als erlaubt
+    if (job.ac?.signal.aborted) this.o.later(release, ABORT_RELEASE_MS);
+    // sonst nach dem laufenden Rückruf (der Verbraucher setzt evtl. neuen Bedarf)
+    else queueMicrotask(release);
   }
 
   private unlisten(c: Consumer): void {

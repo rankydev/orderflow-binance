@@ -407,27 +407,29 @@
     <span class="spacer"></span>
     <!-- Platz für „Split" (Etappe 6): <span class="split-slot"></span> – bewusst noch nicht angezeigt -->
     {#if global && !zoneInMore}
-      <Popover
-        label="Zeitzone"
-        title={app.tz === 'local'
-          ? `Zeiten in Ortszeit (${browserZoneName()}, ${tzNow}). Der Sitzungsbeginn (Profil ▾) ist in UTC festgelegt und wird in der Anzeigezone gezeigt.`
-          : `Zeiten in UTC (Ortszeit: ${browserZoneName()})`}
-        testid="tz-toggle"
-        align="end"
-      >
-        {#snippet trigger()}🕐 {app.tz === 'local' ? tzNow : 'UTC'} ▾{/snippet}
-        <span class="sec">Zeitanzeige</span>
-        <Segmented
-          options={zoneOpts}
-          value={app.tz}
-          label="Zeitanzeige"
-          onchange={(v) => act.setZone(v)}
-        />
-        <span class="hint-small">
-          Nur die Anzeige; Daten, Tagesgrenzen und URL bleiben in UTC. Der Sitzungsbeginn ist in UTC
-          festgelegt (Profil ▾).
-        </span>
-      </Popover>
+      <span class="gwrap" data-global>
+        <Popover
+          label="Zeitzone"
+          title={app.tz === 'local'
+            ? `Zeiten in Ortszeit (${browserZoneName()}, ${tzNow}). Der Sitzungsbeginn (Profil ▾) ist in UTC festgelegt und wird in der Anzeigezone gezeigt.`
+            : `Zeiten in UTC (Ortszeit: ${browserZoneName()})`}
+          testid="tz-toggle"
+          align="end"
+        >
+          {#snippet trigger()}🕐 {app.tz === 'local' ? tzNow : 'UTC'} ▾{/snippet}
+          <span class="sec">Zeitanzeige</span>
+          <Segmented
+            options={zoneOpts}
+            value={app.tz}
+            label="Zeitanzeige"
+            onchange={(v) => act.setZone(v)}
+          />
+          <span class="hint-small">
+            Nur die Anzeige; Daten, Tagesgrenzen und URL bleiben in UTC. Der Sitzungsbeginn ist in
+            UTC festgelegt (Profil ▾).
+          </span>
+        </Popover>
+      </span>
     {/if}
     {#if !legendInMore}
       <Popover
@@ -464,7 +466,7 @@
   </div>
   {#if split && global}
     <!-- app-weite Elemente (gelten für beide Panels): Split, Umschalter im schmalen Fenster, „⋯" -->
-    <div class="global" data-testid="global-cluster" title="gilt für beide Panels">
+    <div class="global" data-global data-testid="global-cluster" title="gilt für beide Panels">
       {#if split.on && split.narrow}
         <Segmented
           options={split.labels.map((l, i) => ({
@@ -537,68 +539,70 @@
     </div>
   {/if}
   {#if global}
-    <Popover
-      label="Weitere Funktionen"
-      title="Weitere Funktionen"
-      testid="more-menu"
-      triggerClass="icon"
-      align="end"
-    >
-      {#snippet trigger()}⋯{/snippet}
-      <span class="sec">{APP_TITLE}</span>
-      {#if zoneInMore}
-        <span class="sec">Zeitanzeige</span>
-        <Segmented
-          options={zoneOpts}
-          value={app.tz}
-          label="Zeitanzeige"
-          testid="tz-more"
-          onchange={(v) => act.setZone(v)}
-        />
-      {/if}
-      {#if legendInMore}
-        <span class="sec">Legende · {ps.view === 'tpo' ? 'TPO' : 'Chart'}</span>
-        <div class="legend-pop" data-testid="legend-pop"><Legend {ps} /></div>
-        <Toggle
-          on={app.legendPinned}
-          label="Legende in der Fußzeile anheften"
-          title="Legende dauerhaft unter dem Chart zeigen (je Gerät gemerkt)"
-          testid="legend-pin"
-          onclick={() => act.toggleLegendPin()}
-        />
-        <span class="sec">Weitere</span>
-      {/if}
-      <Toggle
-        on={app.tipOn}
-        label="Tooltip am Zeiger"
-        title="Werte unter dem Zeiger zusätzlich als schwebenden Tooltip am Zeiger zeigen (je Gerät gemerkt)"
-        testid="tip-toggle"
-        onclick={() => act.toggleTip()}
-      />
-      <Toggle
-        on={app.diagOpen}
-        label="Diagnose"
-        title="Technische Details (Zeilengröße, Detailstufe, Anfragen) in der Fußzeile"
-        testid="diag-toggle"
-        onclick={() => act.toggleDiag()}
-      />
-      <button
-        data-testid="copy-link"
-        title="Link mit allen Einstellungen in die Zwischenablage kopieren"
-        onclick={copy}
+    <span class="gwrap" data-global>
+      <Popover
+        label="Weitere Funktionen"
+        title="Weitere Funktionen"
+        testid="more-menu"
+        triggerClass="icon"
+        align="end"
       >
-        {copied === 'ok'
-          ? '✓ Link kopiert'
-          : copied === 'fail'
-            ? 'Kopieren nicht möglich'
-            : 'Link kopieren'}
-      </button>
-      <span class="sec">Tastenkürzel (Fokus im Chart)</span>
-      <dl class="keys" data-testid="keys">
-        {#each KEYS as [k, d] (k)}<dt>{k}</dt>
-          <dd>{d}</dd>{/each}
-      </dl>
-    </Popover>
+        {#snippet trigger()}⋯{/snippet}
+        <span class="sec">{APP_TITLE}</span>
+        {#if zoneInMore}
+          <span class="sec">Zeitanzeige</span>
+          <Segmented
+            options={zoneOpts}
+            value={app.tz}
+            label="Zeitanzeige"
+            testid="tz-more"
+            onchange={(v) => act.setZone(v)}
+          />
+        {/if}
+        {#if legendInMore}
+          <span class="sec">Legende · {ps.view === 'tpo' ? 'TPO' : 'Chart'}</span>
+          <div class="legend-pop" data-testid="legend-pop"><Legend {ps} /></div>
+          <Toggle
+            on={app.legendPinned}
+            label="Legende in der Fußzeile anheften"
+            title="Legende dauerhaft unter dem Chart zeigen (je Gerät gemerkt)"
+            testid="legend-pin"
+            onclick={() => act.toggleLegendPin()}
+          />
+          <span class="sec">Weitere</span>
+        {/if}
+        <Toggle
+          on={app.tipOn}
+          label="Tooltip am Zeiger"
+          title="Werte unter dem Zeiger zusätzlich als schwebenden Tooltip am Zeiger zeigen (je Gerät gemerkt)"
+          testid="tip-toggle"
+          onclick={() => act.toggleTip()}
+        />
+        <Toggle
+          on={app.diagOpen}
+          label="Diagnose"
+          title="Technische Details (Zeilengröße, Detailstufe, Anfragen) in der Fußzeile"
+          testid="diag-toggle"
+          onclick={() => act.toggleDiag()}
+        />
+        <button
+          data-testid="copy-link"
+          title="Link mit allen Einstellungen in die Zwischenablage kopieren"
+          onclick={copy}
+        >
+          {copied === 'ok'
+            ? '✓ Link kopiert'
+            : copied === 'fail'
+              ? 'Kopieren nicht möglich'
+              : 'Link kopieren'}
+        </button>
+        <span class="sec">Tastenkürzel (Fokus im Chart)</span>
+        <dl class="keys" data-testid="keys">
+          {#each KEYS as [k, d] (k)}<dt>{k}</dt>
+            <dd>{d}</dd>{/each}
+        </dl>
+      </Popover>
+    </span>
   {/if}
 </div>
 
@@ -1163,6 +1167,11 @@
   }
   .panel-close {
     color: #8b949e;
+  }
+  .gwrap {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
   }
   .row2 {
     border-bottom: 1px solid #222934;
