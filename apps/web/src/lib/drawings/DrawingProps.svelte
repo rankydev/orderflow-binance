@@ -5,31 +5,42 @@
   der Zeichenbedienung noch dem Chart.
 -->
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { PALETTE, WIDTHS, type Drawing, type DrawStyle } from './model.ts';
 
   interface Props {
     d: Drawing;
     onstyle: (patch: Partial<DrawStyle>) => void;
+    /** Text einer bestimmten Zeichnung setzen (auch nachdem die Auswahl schon gewechselt hat) */
+    onlabel: (d: Drawing, text: string) => void;
     onlock: () => void;
     ondelete: () => void;
     el?: HTMLDivElement | null;
   }
-  let { d, onstyle, onlock, ondelete, el = $bindable(null) }: Props = $props();
+  let { d, onstyle, onlabel, onlock, ondelete, el = $bindable(null) }: Props = $props();
 
   const locked = $derived(!!d.locked);
   let label = $state('');
   let lastId = '';
+  /** getippter, noch nicht übernommener Text samt der Zeichnung, zu der er gehört */
+  let pending: { d: Drawing; text: string } | null = null;
   $effect(() => {
-    // neues Objekt ausgewählt: Text übernehmen (beim Tippen nicht überschreiben)
+    // neues Objekt ausgewählt: offenen Text der vorigen übernehmen, dann den neuen zeigen
     if (d.id !== lastId) {
+      flush();
       lastId = d.id;
       label = d.style.label ?? '';
     }
   });
-  function commitLabel(): void {
-    const v = label.trim().slice(0, 80);
-    if (v !== (d.style.label ?? '')) onstyle({ label: v });
+  function flush(): void {
+    const p = pending;
+    pending = null;
+    if (!p) return;
+    const v = p.text.trim().slice(0, 80);
+    if (v !== (p.d.style.label ?? '')) onlabel(p.d, v);
   }
+  // Auswahl aufgehoben (Klick in den Chart): Leiste verschwindet vor dem blur – Text trotzdem übernehmen
+  onDestroy(flush);
 </script>
 
 <div
@@ -105,14 +116,18 @@
     data-testid="draw-label"
     disabled={locked}
     bind:value={label}
+    oninput={() => (pending = { d, text: label })}
     onkeydown={(e) => {
-      if (e.key === 'Enter') commitLabel();
+      if (e.key === 'Enter') flush();
       if (e.key === 'Escape') {
+        // nur das Feld zurücksetzen; die Auswahl bleibt (kein Esc an den Chart)
+        e.stopPropagation();
+        pending = null;
         label = d.style.label ?? '';
         (e.currentTarget as HTMLInputElement).blur();
       }
     }}
-    onblur={commitLabel}
+    onblur={flush}
   />
   <span class="sep" aria-hidden="true"></span>
   <button

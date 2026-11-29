@@ -80,7 +80,8 @@
   let drawAwait = $state(false);
   let propsEl: HTMLDivElement | null = $state(null);
   let fileInput: HTMLInputElement | null = $state(null);
-  let drawNote = $state<{ text: string; undo: boolean } | null>(null);
+  /** Hinweis im Chart; undo = Symbol, dessen letzter Schritt per Knopf rückgängig gemacht wird */
+  let drawNote = $state<{ text: string; undo: string | null } | null>(null);
   let drawNoteTimer: ReturnType<typeof setTimeout> | null = null;
   /** Unter ~700 px klappt die Werkzeugspalte zu einem Knopf zusammen */
   const toolsCompact = $derived(width < 700);
@@ -367,7 +368,12 @@
         return { w: z.width, h: z.height };
       },
       blocked: chartClickBlocked,
-      isControl: (t) => !!(t as Element | null)?.closest?.(CHART_CONTROL),
+      // nur Drücke auf die Zeichenfläche der Bibliothek; Überlagerungen (Menüs, Hinweise, Legenden,
+      // Eigenschaften-Leiste) und Bedienelemente nie
+      isControl: (t) => {
+        const e = t as Element | null;
+        return !e?.closest?.('.tv-lightweight-charts') || !!e.closest(CHART_CONTROL);
+      },
     });
     c.drawClaimed = bind.claimed;
     const off = store.onChange((s) => {
@@ -393,6 +399,8 @@
     drawAwait = ia.awaiting;
   }
 
+  let propsSize: { key: string; w: number; h: number } | null = null;
+  const propsKey = $derived(drawSel ? `${drawSel.id}|${drawSel.kind}|${drawSel.updated}` : '');
   /** Eigenschaften-Leiste je Frame an die ausgewählte Zeichnung legen (transform, kein Layout). */
   function placeProps(sel: ScreenShape | null, W: number, H: number): void {
     const p = propsEl;
@@ -411,8 +419,12 @@
       y0 = Math.min(y0, q.y);
       y1 = Math.max(y1, q.y);
     }
-    const bw = p.offsetWidth;
-    const bh = p.offsetHeight;
+    // Größe nur bei neuer Auswahl/Änderung messen (nicht je Frame: erzwänge ein Layout)
+    if (!propsSize || propsSize.key !== propsKey) {
+      propsSize = { key: propsKey, w: p.offsetWidth, h: p.offsetHeight };
+    }
+    const bw = propsSize.w;
+    const bh = propsSize.h;
     const x = Math.max(4, Math.min(W - bw - 4, (Math.max(0, x0) + Math.min(W, x1)) / 2 - bw / 2));
     let y = y0 - bh - 14;
     if (y < 4) y = y1 + 14;
@@ -428,6 +440,8 @@
     untrack(() => {
       if (s && on && drawings) void drawings.ensure(s);
       ia?.reset();
+      // ein Hinweis mit „Rückgängig" gehört zum vorigen Symbol
+      if (drawNote?.undo && drawNote.undo !== s) drawNote = null;
     });
   });
   // Sichtbarkeit: ausgeblendet hebt die Auswahl auf
@@ -440,16 +454,16 @@
   });
 
   function note(text: string, undo = false): void {
-    drawNote = { text, undo };
+    drawNote = { text, undo: undo ? ps.sym : null };
     if (drawNoteTimer) clearTimeout(drawNoteTimer);
     drawNoteTimer = setTimeout(() => (drawNote = null), undo ? 8000 : 4000);
   }
 
-  function undoDraw(): void {
-    if (!drawings || !ps.sym) return;
+  function undoDraw(sym = ps.sym): void {
+    if (!drawings || !sym) return;
     ia?.cancel();
-    const lbl = drawings.history(ps.sym).undoLabel;
-    if (drawings.undo(ps.sym)) note(`Rückgängig: ${lbl}`);
+    const lbl = drawings.history(sym).undoLabel;
+    if (drawings.undo(sym) && sym === ps.sym) note(`Rückgängig: ${lbl}`);
   }
   function redoDraw(): void {
     if (!drawings || !ps.sym) return;
@@ -470,8 +484,10 @@
     }
   }
 
-  function setDrawStyle(d: Drawing, patch: Partial<DrawStyle>): void {
-    if (!drawings) return;
+  function setDrawStyle(d0: Drawing, patch: Partial<DrawStyle>): void {
+    // aktueller Stand (die Leiste kann einen älteren halten, z. B. nach Undo oder aus einem anderen Tab)
+    const d = drawings?.get(d0.sym, d0.id);
+    if (!drawings || !d) return;
     const st: DrawStyle = { ...d.style, ...patch };
     if (patch.label !== undefined && !patch.label) delete st.label;
     drawings.patch(d.sym, d.id, { style: st }, 'Stil');
@@ -879,6 +895,7 @@
         {d}
         bind:el={propsEl}
         onstyle={(patch) => setDrawStyle(d, patch)}
+        onlabel={(dd, text) => setDrawStyle(dd, { label: text })}
         onlock={() =>
           drawings?.patch(d.sym, d.id, { locked: !d.locked }, d.locked ? 'Entsperren' : 'Sperren')}
         ondelete={() => {
@@ -902,7 +919,7 @@
           <button
             data-testid="draw-note-undo"
             onclick={() => {
-              undoDraw();
+              undoDraw(drawNote?.undo ?? ps.sym);
               drawNote = null;
             }}
           >

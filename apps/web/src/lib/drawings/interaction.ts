@@ -96,6 +96,8 @@ export class DrawInteraction {
   private edit: Edit | null = null;
   private override: Drawing | null = null;
   private locked = false;
+  /** Zeigerdruck, den die Bedienung übernommen hat, ist noch unten (von bindPointer gesetzt) */
+  held = false;
 
   private readonly deps: InteractionDeps;
 
@@ -223,6 +225,13 @@ export class DrawInteraction {
 
   /** Loslassen. */
   up(p: PointerIn): void {
+    this.held = false;
+    this.upInner(p);
+    // eine während des Drucks zurückgehaltene Freigabe nachholen
+    if (this.locked && !this.busy) this.lock(false);
+  }
+
+  private upInner(p: PointerIn): void {
     if (this.phase && this.draft) {
       const h = this.deps.source.frame();
       if (this.phase === 'down') {
@@ -260,7 +269,8 @@ export class DrawInteraction {
   }
 
   /** Abbruch (pointercancel, Fensterwechsel, Werkzeug-/Symbolwechsel): nichts übernehmen. */
-  cancel(): void {
+  cancel(release = false): void {
+    if (release) this.held = false;
     const had = this.busy || this.override !== null;
     this.draft = null;
     this.phase = null;
@@ -350,6 +360,9 @@ export class DrawInteraction {
   private hoverPart = '';
 
   private lock(on: boolean): void {
+    // Abbruch (Esc, Alt+Werkzeug) mitten im Druck: Sperre bis zum Loslassen halten, sonst pannte der
+    // Rest dieses Drucks den Chart (die Bibliothek prüft handleScroll je Bewegung)
+    if (!on && this.held) return;
     if (on === this.locked) return;
     this.locked = on;
     this.deps.lockChart(on);
@@ -583,6 +596,7 @@ export function bindPointer(
     if (ia.down(p)) {
       claimed = true;
       active = e.pointerId;
+      ia.held = true;
     }
   };
   const onMove = (e: PointerEvent) => {
@@ -600,7 +614,11 @@ export function bindPointer(
   const onCancel = () => {
     active = null;
     claimed = false;
-    ia.cancel();
+    ia.cancel(true);
+  };
+  // nur der übernommene Zeiger (ein zweiter Finger bricht nichts ab)
+  const onPointerCancel = (e: PointerEvent) => {
+    if (active === null || e.pointerId === active) onCancel();
   };
   const onVis = () => {
     if (document.visibilityState !== 'visible') onCancel();
@@ -613,7 +631,7 @@ export function bindPointer(
   el.addEventListener('pointerleave', onLeave);
   window.addEventListener('pointermove', onMove, { passive: true });
   window.addEventListener('pointerup', onUp, true);
-  window.addEventListener('pointercancel', onCancel, true);
+  window.addEventListener('pointercancel', onPointerCancel, true);
   window.addEventListener('blur', onCancel);
   document.addEventListener('visibilitychange', onVis);
   return {
@@ -623,7 +641,7 @@ export function bindPointer(
       el.removeEventListener('pointerleave', onLeave);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp, true);
-      window.removeEventListener('pointercancel', onCancel, true);
+      window.removeEventListener('pointercancel', onPointerCancel, true);
       window.removeEventListener('blur', onCancel);
       document.removeEventListener('visibilitychange', onVis);
     },

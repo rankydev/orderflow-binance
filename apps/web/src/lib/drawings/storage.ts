@@ -7,7 +7,7 @@
 // Jeder gelesene Datensatz wird geprüft (checkDrawing); Löschmarken bleiben gespeichert (späterer
 // Server-Abgleich). Getestet in test/drawings-store.test.ts (Speicher-Schnittstelle, Migrationen,
 // localStorage-Fallback); IndexedDB selbst im Browser.
-import { checkDrawing, type Drawing } from './model.ts';
+import { checkDrawing, newer, type Drawing } from './model.ts';
 
 export type BackendKind = 'indexeddb' | 'localstorage' | 'memory';
 
@@ -83,7 +83,8 @@ export class LocalStorageBackend implements DrawingBackend {
     }
     for (const [sym, list] of bySym) {
       const m = new Map(this.read(sym).map((d) => [d.id, d]));
-      for (const d of list) m.set(d.id, d);
+      // nur Neueres schreiben (ein anderer Tab kann inzwischen einen neueren Stand gespeichert haben)
+      for (const d of list) if (newer(m.get(d.id), d)) m.set(d.id, d);
       // wirft bei vollem Speicher: der Store meldet es sichtbar
       this.ls.setItem(LS_PREFIX + sym, JSON.stringify([...m.values()]));
     }
@@ -196,7 +197,15 @@ export class IdbBackend implements DrawingBackend {
     return new Promise((res, rej) => {
       const tx = this.db.transaction(IDB_STORE, 'readwrite');
       const s = tx.objectStore(IDB_STORE);
-      for (const d of items) s.put(structuredClone(d));
+      // je id nur Neueres schreiben (lesen und schreiben in derselben Transaktion: kein anderer Tab
+      // dazwischen)
+      for (const d of items) {
+        const g = s.get(d.id);
+        g.onsuccess = () => {
+          const cur = g.result === undefined ? undefined : (checkDrawing(g.result) ?? undefined);
+          if (newer(cur, d)) s.put(structuredClone(d));
+        };
+      }
       tx.oncomplete = () => res();
       tx.onerror = () => rej(tx.error ?? new Error('Schreiben fehlgeschlagen'));
       tx.onabort = () => rej(tx.error ?? new Error('Schreiben abgebrochen'));
@@ -228,14 +237,41 @@ export async function openBackend(
       : typeof indexedDB === 'undefined'
         ? null
         : indexedDB;
+  const ls = env.localStorage !== undefined ? env.localStorage : usableLocalStorage();
   if (idb) {
+    let db: IdbBackend | null = null;
     try {
-      return await IdbBackend.open(idb);
+      db = await IdbBackend.open(idb);
     } catch {
       // weiter mit localStorage
     }
+    if (db) {
+      // Zeichnungen aus einer früheren Sitzung ohne IndexedDB (Fallback) übernehmen: je id das neuere
+      if (ls) await adoptLocalStorage(ls, db);
+      return db;
+    }
   }
-  const ls = env.localStorage !== undefined ? env.localStorage : usableLocalStorage();
   if (ls) return new LocalStorageBackend(ls);
   return new MemoryBackend();
+}
+
+/**
+ * localStorage-Bestand (Fallback einer früheren Sitzung) in IndexedDB übernehmen und danach dort
+ * entfernen; je id gewinnt das neuere `updated`. Fehler lassen den Bestand stehen (nächster Versuch).
+ */
+export async function adoptLocalStorage(ls: KV, db: DrawingBackend): Promise<number> {
+  const keys: string[] = [];
+  for (let i = 0; i < ls.length; i++) {
+    const k = ls.key(i);
+    if (k?.startsWith(LS_PREFIX)) keys.push(k);
+  }
+  if (keys.length === 0) return 0;
+  try {
+    const items = await new LocalStorageBackend(ls).loadAll();
+    await db.put(items);
+    for (const k of keys) ls.removeItem(k);
+    return items.length;
+  } catch {
+    return 0;
+  }
 }

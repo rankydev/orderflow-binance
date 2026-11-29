@@ -244,8 +244,6 @@ export class DrawingStore {
   async importText(text: string): Promise<ImportSummary | { error: string }> {
     const r = parseImport(text);
     if (!r.ok) return { error: r.error };
-    const bySym = new Map<string, Drawing[]>();
-    for (const d of r.items) bySym.set(d.sym, [...(bySym.get(d.sym) ?? []), d]);
     const sum: ImportSummary = {
       added: 0,
       updated: 0,
@@ -253,6 +251,18 @@ export class DrawingStore {
       skipped: r.skipped,
       symbols: [],
     };
+    // ids sind über alle Symbole eindeutig (IndexedDB-Schlüssel): eine id, die hier schon zu einem
+    // anderen Symbol gehört, wird nicht übernommen (sie ersetzte sonst jene Zeichnung)
+    const owner = await this.idOwners();
+    const bySym = new Map<string, Drawing[]>();
+    for (const d of r.items) {
+      const o = owner.get(d.id);
+      if (o !== undefined && o !== d.sym) {
+        sum.skipped++;
+        continue;
+      }
+      bySym.set(d.sym, [...(bySym.get(d.sym) ?? []), d]);
+    }
     for (const [sym, items] of bySym) {
       await this.ensure(sym);
       const ch: Change[] = [];
@@ -282,6 +292,19 @@ export class DrawingStore {
   }
 
   // ---------------------------------------------------------------- intern
+
+  /** id → Symbol aller bekannten Datensätze (Speicher und dauerhafter Speicher). */
+  private async idOwners(): Promise<Map<string, string>> {
+    const m = new Map<string, string>();
+    await this.ready;
+    try {
+      for (const d of (await this.backend?.loadAll()) ?? []) m.set(d.id, d.sym);
+    } catch {
+      // ohne Lesen: nur der Speicher
+    }
+    for (const [sym, rows] of this.rows) for (const id of rows.keys()) m.set(id, sym);
+    return m;
+  }
 
   private commit(sym: string, label: string, ch: Change[]): void {
     if (ch.length === 0) return;

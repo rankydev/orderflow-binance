@@ -15,6 +15,7 @@ import {
   LocalStorageBackend,
   LS_PREFIX,
   MemoryBackend,
+  adoptLocalStorage,
   openBackend,
   runMigrations,
   type DrawingBackend,
@@ -320,6 +321,59 @@ describe('Store: Import-Zusammenführung', () => {
     s.add(hline());
     expect(await s.importText('{"format":"x"}')).toHaveProperty('error');
     expect(s.list('BTCUSDT').length).toBe(1);
+  });
+});
+
+describe('Review-Nachträge: Import und Speicher', () => {
+  it('Löschmarken aus einer Datei werden nicht übernommen', () => {
+    const d = { ...trend(), deleted: true };
+    const r = parseImport(JSON.stringify({ format: 'ofb-drawings', v: 1, items: [d] }));
+    expect(r).toMatchObject({ ok: true, items: [], skipped: 1 });
+  });
+  it('eine id, die schon einem anderen Symbol gehört, wird nicht importiert', async () => {
+    const be = new MemoryBackend();
+    const s = await setup(be);
+    const a = trend('BTCUSDT');
+    s.add(a);
+    await s.flush();
+    const foreign = { ...a, sym: 'ETHUSDT', updated: a.updated + 10_000 };
+    const r = await s.importText(buildExport([foreign]));
+    expect(r).toMatchObject({ added: 0, skipped: 1 });
+    expect(s.get('BTCUSDT', a.id)).toBeDefined();
+  });
+  it('localStorage-Fallback einer früheren Sitzung wird in den Speicher übernommen (je id das neuere)', async () => {
+    const ls = new FakeLS();
+    const old = trend();
+    await new LocalStorageBackend(ls).put([old]);
+    const db = new MemoryBackend();
+    const newerCopy = {
+      ...old,
+      style: { ...old.style, color: '#ef5350' },
+      updated: old.updated + 5,
+    };
+    await db.put([newerCopy]);
+    const extra = hline();
+    await new LocalStorageBackend(ls).put([extra]);
+    expect(await adoptLocalStorage(ls, new LocalStorageBackend(new FakeLS()))).toBe(2);
+    // in einen echten Ziel-Speicher mit newer-Prüfung (localStorage-Backend prüft newer)
+    const ls2 = new FakeLS();
+    const target = new LocalStorageBackend(ls2);
+    await target.put([newerCopy]);
+    const src = new FakeLS();
+    await new LocalStorageBackend(src).put([old, extra]);
+    await adoptLocalStorage(src, target);
+    const got = await target.load('BTCUSDT');
+    expect(got.find((d) => d.id === old.id)?.style.color).toBe('#ef5350');
+    expect(got.some((d) => d.id === extra.id)).toBe(true);
+    expect(src.length).toBe(0);
+  });
+  it('localStorage schreibt nie einen älteren Stand über einen neueren', async () => {
+    const ls = new FakeLS();
+    const be = new LocalStorageBackend(ls);
+    const d = trend();
+    await be.put([{ ...d, updated: d.updated + 100, locked: true }]);
+    await be.put([d]);
+    expect((await be.load('BTCUSDT'))[0]?.locked).toBe(true);
   });
 });
 

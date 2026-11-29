@@ -143,6 +143,21 @@ describe('Zeichnen', () => {
     expect(ia.busy).toBe(false);
     expect(s.locked.at(-1)).toBe(false);
   });
+  it('Esc mitten im Druck: Sperre bis zum Loslassen (der Rest des Drucks pannt nicht)', () => {
+    const { ia, s } = make('trend');
+    ia.down(P(100, 500));
+    ia.held = true; // wie bindPointer
+    ia.move(P(200, 400), true);
+    ia.escape();
+    expect(ia.view().draft).toBeNull();
+    expect(s.locked.at(-1)).toBe(true);
+    ia.up(P(200, 400));
+    expect(s.locked.at(-1)).toBe(false);
+    ia.down(P(100, 500));
+    ia.held = true;
+    ia.cancel(true); // pointercancel/blur: sofort frei
+    expect(s.locked.at(-1)).toBe(false);
+  });
   it('„Bereich messen" aktiv: Zeichenbedienung ganz aus (nie zwei Modi)', () => {
     const { ia } = make('range');
     expect(ia.down(P(100, 500))).toBe(false);

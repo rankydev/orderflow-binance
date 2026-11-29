@@ -279,7 +279,9 @@ export function parseImport(text: string): ImportResult {
   let skipped = 0;
   for (const r of raw.items) {
     const d = checkDrawing(r);
-    if (!d || seen.has(d.id)) {
+    // Löschmarken stehen nie in einem Export dieser App: aus einer Datei nicht übernehmen (sie könnten
+    // sonst Zeichnungen löschen)
+    if (!d || d.deleted || seen.has(d.id)) {
       skipped++;
       continue;
     }
