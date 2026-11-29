@@ -3,7 +3,6 @@
 import { describe, expect, it } from 'vitest';
 import { PanelState } from '../src/lib/panel-state.svelte.ts';
 import {
-  hasPrefixed,
   loadPref,
   loadStoredB,
   panelKeyFocus,
@@ -20,7 +19,8 @@ import {
   storeB,
   storePref,
 } from '../src/lib/split.ts';
-import { buildSearch, parseAppUrl } from '../src/lib/url-state.ts';
+import { parseAppUrl } from '../src/lib/url-state.ts';
+import { SplitModel } from '../src/lib/split-model.svelte.ts';
 
 function mem(): Storage {
   const m = new Map<string, string>();
@@ -36,23 +36,10 @@ function mem(): Storage {
   };
 }
 
-/** Was die App schreibt (App.svelte syncUrl). */
+/** Was die App schreibt: echte Startlogik und URL der App (SplitModel, auch in App.svelte). */
 function appSearch(q: string): string {
   const p = new URLSearchParams(q);
-  const sv = parseSplitUrl(p);
-  const a = PanelState.fromSearch(p, '', mem());
-  const panels = [a];
-  if (sv.split) {
-    const b = hasPrefixed(p, 'b.')
-      ? PanelState.fromSearch(p, 'b.', mem())
-      : PanelState.fromSearch(new URLSearchParams(a.query('b.')), 'b.', mem());
-    panels.push(b);
-  }
-  return buildSearch(
-    panels.map((x, i) => x.query(i === 0 ? '' : 'b.')),
-    parseAppUrl(p),
-    splitQuery({ split: panels.length > 1, sp: sv.sp }),
-  );
+  return new SplitModel(p, mem(), mem()).search(parseAppUrl(p));
 }
 
 describe('Split-URL', () => {

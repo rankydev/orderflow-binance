@@ -51,10 +51,13 @@ export class AppServices {
   readonly limiter: FetchLimiter;
   readonly symbols: SymbolsHub;
   private activePanel: string | null = null;
+  private expectedLive = 0;
 
   constructor(base: string = import.meta.env.VITE_API_BASE ?? '') {
     this.limiter = new FetchLimiter({
-      capacity: () => limiterCapacity(this.live.openCount),
+      // offene, angeforderte (verbindend/Backoff) und gleich erwartete SSE-Verbindungen zählen
+      capacity: () =>
+        limiterCapacity(Math.max(this.live.openCount, this.live.symbols.length, this.expectedLive)),
       isActive: (p) => p === null || p === this.activePanel,
     });
     this.live = new LiveHub({ base, onCount: () => this.limiter.pump() });
@@ -66,6 +69,16 @@ export class AppServices {
       ),
     );
     this.symbols = new SymbolsHub(this.api);
+  }
+
+  /**
+   * Zahl der Live-Verbindungen, die die Panels gleich brauchen (verschiedene Symbole in Chart-Ansicht):
+   * der Begrenzer rechnet sie schon vor dem Öffnen ein (Start mit zwei Symbolen).
+   */
+  expectLive(n: number): void {
+    if (n === this.expectedLive) return;
+    this.expectedLive = n;
+    this.limiter.pump();
   }
 
   /** Aktives Panel (Vorrang seiner Abfragen). */

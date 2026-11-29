@@ -13,32 +13,27 @@
   import { onDestroy, onMount } from 'svelte';
   import { APP_TITLE } from './app-info.ts';
   import { AppState } from './lib/app-state.svelte.ts';
-  import { PanelState } from './lib/panel-state.svelte.ts';
-  import { buildSearch, PANEL_PREFIX, parseAppUrl } from './lib/url-state.ts';
+  import type { PanelState } from './lib/panel-state.svelte.ts';
+  import { parseAppUrl } from './lib/url-state.ts';
   import Panel from './lib/panel/Panel.svelte';
   import { DrawingStore } from './lib/drawings/store.svelte.ts';
   import { openBackend } from './lib/drawings/storage.ts';
   import { AppServices, type PanelServices } from './lib/services.ts';
   import { STATS_HEIGHT_KEY } from './lib/ui-state.ts';
   import {
-    hasPrefixed,
     loadPref,
-    loadStoredB,
     panelSlotOf,
-    parseSplitUrl,
     rangeSyncReason,
-    roundSp,
     SP_DEFAULT,
     SPLIT_NARROW_PX,
     SPLIT_RANGE_KEY,
     SPLIT_XHAIR_KEY,
     spFromKey,
     spFromPointer,
-    splitQuery,
-    storeB,
     storePref,
   } from './lib/split.ts';
   import { Coupler, mapSync, type SyncPoint } from './lib/coupling.ts';
+  import { SplitModel } from './lib/split-model.svelte.ts';
   import type { SplitUi } from './lib/panel/actions.ts';
 
   const storage = (k: 'localStorage' | 'sessionStorage'): Storage | null => {
@@ -53,28 +48,16 @@
 
   const params = new URLSearchParams(location.search);
   const app = new AppState(parseAppUrl(params), import.meta.env.DEV);
-  const sv = parseSplitUrl(params);
-  const first = PanelState.fromSearch(params, PANEL_PREFIX.a);
-  /** zweites Panel als Kopie (gleiches Symbol, gleiche Ansicht, gleicher Zeitrahmen, gleiche Ebenen) */
-  const copyOf = (ps: PanelState) =>
-    PanelState.fromSearch(new URLSearchParams(ps.query(PANEL_PREFIX.b)), PANEL_PREFIX.b);
-  let panels = $state.raw<PanelState[]>(
-    sv.split
-      ? [
-          first,
-          hasPrefixed(params, PANEL_PREFIX.b)
-            ? PanelState.fromSearch(params, PANEL_PREFIX.b)
-            : copyOf(first),
-        ]
-      : [first],
-  );
-  let sp = $state(sv.sp);
-  let active = $state(0);
+  // Panels, aktives Panel, Teiler: Logik in lib/split-model.svelte.ts (getestet)
+  const m = new SplitModel(params, session);
+  const panels = $derived(m.panels);
+  const active = $derived(m.active);
+  const sp = $derived(m.sp);
   let winW = $state(typeof window === 'undefined' ? 1600 : window.innerWidth);
   let dragging = $state(false);
   let xhair = $state(loadPref(local, SPLIT_XHAIR_KEY, true));
   let rangeOn = $state(loadPref(local, SPLIT_RANGE_KEY, false));
-  const isSplit = $derived(panels.length > 1);
+  const isSplit = $derived(m.isSplit);
   const narrow = $derived(isSplit && winW < SPLIT_NARROW_PX);
   const rangeReason = $derived(
     panels.length > 1 ? rangeSyncReason(panels[0]!, panels[1]!) : 'nur mit zwei Panels',
@@ -85,18 +68,21 @@
   const drawings = DrawingStore.forBrowser(openBackend());
   // geteilte Dienste: eine SSE-Verbindung je Symbol, globaler Abfrage-Begrenzer, /symbols einmal
   const services = new AppServices();
-  // Dienste je Panel (fest ab dem ersten Aufbau; die Stats-Höhe merkt sich das zweite Panel getrennt)
+  // Dienste je Panel (die Stats-Höhe gehört der Seite, siehe Panel `slot`)
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
   const svcs = new Map<string, PanelServices>();
   function svcOf(ps: PanelState): PanelServices {
     let s = svcs.get(ps.id);
     if (!s) {
-      s = services.forPanel(ps.id, ps.prefix === '' ? STATS_HEIGHT_KEY : `${STATS_HEIGHT_KEY}.b`);
+      s = services.forPanel(ps.id, STATS_HEIGHT_KEY);
       svcs.set(ps.id, s);
     }
     return s;
   }
   $effect(() => services.setActive(panels[active]?.id ?? null));
+  // Live-Verbindungen, die gleich gebraucht werden (Chart-Panels, verschiedene Symbole): zählen für die
+  // Kapazität des Begrenzers schon vor dem Öffnen (nie 4 Abfragen + 2 SSE ohne Reserve)
+  $effect(() => services.expectLive(m.liveSymbols().length));
 
   /** Panel-Komponenten (Kopplung: showSync/syncRange) je Kennung */
   const refs: Record<string, ReturnType<typeof Panel> | undefined> = $state({});
@@ -104,15 +90,7 @@
   // ---------------------------------------------------------------- URL und Titel
 
   function syncUrl(): void {
-    history.replaceState(
-      null,
-      '',
-      buildSearch(
-        panels.map((p, i) => p.query(i === 0 ? PANEL_PREFIX.a : PANEL_PREFIX.b)),
-        app.url(),
-        splitQuery({ split: panels.length > 1, sp }),
-      ),
-    );
+    history.replaceState(null, '', m.search(app.url()));
     syncTitle();
   }
   function syncTitle(): void {
@@ -122,60 +100,36 @@
 
   // ---------------------------------------------------------------- Split an/aus, schließen, tauschen
 
-  function assignPrefixes(): void {
-    panels.forEach((p, i) => (p.prefix = i === 0 ? PANEL_PREFIX.a : PANEL_PREFIX.b));
-  }
-
-  function enableSplit(): void {
-    if (panels.length > 1) return;
-    const st = loadStoredB(session);
-    const b = st
-      ? PanelState.fromSearch(new URLSearchParams(st.q), PANEL_PREFIX.b)
-      : copyOf(panels[0]!);
-    if (st) sp = st.sp;
-    panels = [panels[0]!, b];
-    assignPrefixes();
-    active = 1; // die neue Seite ist bereit für die Änderung
-    syncUrl();
-  }
-
-  /** Panel i schließen: das andere bleibt (wird Panel 0); das geschlossene wird für dieses Tab gemerkt. */
-  function closePanel(i: number): void {
-    if (panels.length < 2) return;
-    const closed = panels[i]!;
-    const keep = panels[1 - i]!;
+  /** Anzeigen der Kopplung entfernen und Ausstehendes verwerfen (Panels ändern sich). */
+  function resetCoupling(): void {
     xc.clear();
     xc.reset();
     rc.reset();
-    svcs.delete(closed.id);
-    storeB(session, { q: closed.query(PANEL_PREFIX.b), sp });
-    panels = [keep];
-    assignPrefixes();
-    active = 0;
+  }
+
+  /** Panel i ausdrücklich schließen (sein ✕): das andere bleibt (wird Panel 0). */
+  function closePanel(i: number): void {
+    resetCoupling();
+    const closed = m.close(i);
+    if (closed) svcs.delete(closed.id);
     syncUrl();
   }
 
+  /** Split-Knopf: an (aktives Panel bleibt) bzw. aus (Panel A bleibt immer). */
   function toggleSplit(): void {
-    if (panels.length > 1)
-      closePanel(1 - active); // Split beenden: das aktive Panel bleibt
-    else enableSplit();
+    resetCoupling();
+    const closed = m.toggle();
+    if (closed) svcs.delete(closed.id);
+    syncUrl();
   }
 
   function swap(): void {
-    if (panels.length < 2) return;
-    xc.clear();
-    xc.reset();
-    rc.reset();
-    panels = [panels[1]!, panels[0]!];
-    assignPrefixes();
-    active = 1 - active;
-    syncUrl();
+    resetCoupling();
+    if (m.swap()) syncUrl();
   }
 
   function setActive(i: number): void {
-    if (i === active || i < 0 || i >= panels.length) return;
-    active = i;
-    syncTitle();
+    if (m.setActive(i)) syncTitle();
   }
 
   // ---------------------------------------------------------------- Kopplung
@@ -219,7 +173,7 @@
   function onDividerMove(e: PointerEvent): void {
     if (!dragging) return;
     const r = mainEl.getBoundingClientRect();
-    sp = roundSp(spFromPointer(e.clientX - r.left, r.width));
+    m.setSp(spFromPointer(e.clientX - r.left, r.width));
   }
   function onDividerUp(): void {
     if (!dragging) return;
@@ -230,11 +184,11 @@
     const n = spFromKey(sp, e.key);
     if (n === null) return;
     e.preventDefault();
-    sp = n;
+    m.setSp(n);
     syncUrl();
   }
   function resetSp(): void {
-    sp = SP_DEFAULT;
+    m.setSp(SP_DEFAULT);
     syncUrl();
   }
 

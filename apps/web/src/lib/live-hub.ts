@@ -114,6 +114,7 @@ export class LiveSub {
   private sym: string | null = null;
   private client: LiveClient | null = null;
   private closed = false;
+  private detached = false;
 
   constructor(hub: LiveHub, listener: LiveListener) {
     this.hub = hub;
@@ -148,14 +149,40 @@ export class LiveSub {
     return this.client?.uiState() ?? 'disconnected';
   }
 
-  /** Symbol wechseln: altes freigeben, dann das neue holen (siehe Kopf). */
+  /**
+   * Symbol wechseln: altes freigeben, dann das neue holen (siehe Kopf). Ruhend (detach) wird es nur
+   * vorgemerkt und bei attach() verbunden.
+   */
   setSymbol(sym: string): void {
     if (this.closed || sym === this.sym) return;
     const old = this.sym;
     this.sym = sym;
+    if (this.detached) return;
     this.client = null;
     if (old !== null) this.hub.release(old, this);
     this.client = this.hub.acquire(sym, this);
+  }
+
+  /** ruht (z. B. Panel zeigt TPO): Verbindung freigegeben, Symbol vorgemerkt */
+  get isDetached(): boolean {
+    return this.detached;
+  }
+
+  /** Verbindung freigeben, solange das Panel sie nicht braucht (TPO-Ansicht, Etappe 6). */
+  detach(): void {
+    if (this.closed || this.detached) return;
+    this.detached = true;
+    const s = this.sym;
+    this.client = null;
+    if (s !== null) this.hub.release(s, this);
+    this.listener?.('conn');
+  }
+
+  /** Wieder verbinden (bzw. die geteilte Verbindung des Symbols mitnutzen). */
+  attach(): void {
+    if (this.closed || !this.detached) return;
+    this.detached = false;
+    if (this.sym !== null) this.client = this.hub.acquire(this.sym, this);
   }
 
   close(): void {
@@ -165,7 +192,7 @@ export class LiveSub {
     this.sym = null;
     this.client = null;
     this.listener = null;
-    if (s !== null) this.hub.release(s, this);
+    if (s !== null && !this.detached) this.hub.release(s, this);
   }
 
   /** @internal */

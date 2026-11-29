@@ -65,8 +65,8 @@
   const tiny = $derived(width < 600);
   const splitTitle = $derived(
     split?.on
-      ? 'Split beenden (das aktive Panel bleibt; das andere wird für dieses Tab gemerkt)'
-      : 'Split View: zweites Panel daneben – startet als Kopie dieses Panels (bzw. wie zuletzt in diesem Tab)',
+      ? 'Split beenden: das linke Panel (A) bleibt, das rechte wird für dieses Tab gemerkt (einzeln schließen: ✕ am Panel)'
+      : 'Split View: zweites Panel rechts – startet als Kopie des linken (bzw. wie zuletzt in diesem Tab)',
   );
   /** offene Menüs dieses Panels (Etappe 6: je Panel, ein Menü im anderen sperrt hier nichts) */
   const popovers = popoverScope();
@@ -342,6 +342,7 @@
       'Klick / Tab in ein Panel',
       'Split: macht es aktiv – Tastenkürzel wirken nur im aktiven Panel',
     ],
+    ['Strg/Cmd + Z', 'Split: Rückgängig gilt je Symbol über beide Panels'],
     ['Teiler: ← / →, Pos1 / Ende', 'Split: Breite ändern; Doppelklick oder Enter = 50 %'],
   ];
   let copied = $state<'' | 'ok' | 'fail'>('');
@@ -459,7 +460,7 @@
         />
       </Popover>
     {/if}
-    {#if split?.on && !split.narrow}
+    {#if split?.on && (!split.narrow || !tiny)}
       <button
         class="icon panel-close"
         data-testid="panel-close"
@@ -790,6 +791,15 @@
       Zeitbereich: {split.rangeReason}
     </span>
   {/if}
+  {#if split.on && split.narrow}
+    <button
+      data-testid="split-close-shown"
+      title="Das angezeigte Panel schließen – das andere bleibt"
+      onclick={() => split.close()}
+    >
+      ✕ Angezeigtes Panel schließen
+    </button>
+  {/if}
   <button
     data-testid="split-swap"
     disabled={!split.on}
@@ -807,8 +817,8 @@
     Teiler 50 %
   </button>
   <span class="hint-small">
-    Klick oder Tab in ein Panel macht es aktiv; Tastenkürzel wirken nur dort. Zeichnungen gelten je
-    Symbol in beiden Panels.
+    Klick oder Tab in ein Panel macht es aktiv; Tastenkürzel wirken nur dort. Zeichnungen und
+    Rückgängig gelten je Symbol in beiden Panels. „Split" aus behält das linke Panel.
   </span>
 {/snippet}
 

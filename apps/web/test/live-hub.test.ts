@@ -272,4 +272,29 @@ describe('LiveHub', () => {
     h.advance(0);
     expect(h.openES()).toHaveLength(1);
   });
+
+  it('detach (TPO-Ansicht): Verbindung frei, Symbolwechsel nur vorgemerkt; attach verbindet das neue', () => {
+    const h = harness();
+    const kinds: string[] = [];
+    const a = h.hub.subscribe((k) => kinds.push(k));
+    const b = h.hub.subscribe(() => {});
+    a.setSymbol('BTCUSDT');
+    b.setSymbol('ETHUSDT');
+    a.detach();
+    expect(h.hub.openCount).toBe(1);
+    expect(a.isDetached).toBe(true);
+    expect(a.uiState()).toBe('disconnected');
+    a.setSymbol('ETHUSDT'); // im TPO gewechselt: keine Verbindung, nur vorgemerkt
+    expect(h.es.filter((e) => e.url.endsWith('BTCUSDT') && !e.closed)).toHaveLength(0);
+    expect(h.hub.refCount('ETHUSDT')).toBe(1);
+    const before = h.es.length;
+    a.attach(); // teilt die Verbindung von B
+    expect(h.es.length).toBe(before);
+    expect(h.hub.refCount('ETHUSDT')).toBe(2);
+    expect(kinds.at(-1)).toBe('conn');
+    a.detach();
+    a.close();
+    expect(h.hub.refCount('ETHUSDT')).toBe(1);
+    expect(h.maxOpen()).toBe(2);
+  });
 });

@@ -93,6 +93,7 @@ import { loadStatsHeight, storeStatsHeight } from './ui-state.ts';
 import { RequestQueue, type FetchFn, type Want } from './request-queue.ts';
 import { panelFetch, queueFetch, standaloneServices, type PanelServices } from './services.ts';
 import type { LiveSub } from './live-hub.ts';
+import { crossPlan, rangeTimes, syncRangePlan } from './sync-geometry.ts';
 import { BAR_CHUNK_BARS, chunkIndexAt, chunkSpanSec, wantedTiles, windowChunks } from './tiles.ts';
 import type { BarItem, ColorMode, ColorScope, FootprintType, Lod, SymbolInfo } from './types.ts';
 import {
@@ -283,6 +284,8 @@ export class ChartController {
     },
     onEnd: () => {
       this.counters.gestureEnds++;
+      // Kopplung: den Endstand einer Nutzergeste noch einmal senden (das Ziel landet sicher deckungsgleich)
+      this.emitUserRange();
       this.evaluate();
     },
     onResize: () => {
@@ -393,6 +396,7 @@ export class ChartController {
   constructor(container: HTMLElement, api = new ApiClient(), svc?: PanelServices) {
     this.api = api;
     this.svc = svc ?? standaloneServices(api);
+    this.statsKey = this.svc.statsKey;
     this.live = this.svc.live.subscribe((k, m) => this.onLive(k, m));
     this.chart = createChart(container, {
       autoSize: true,
@@ -584,6 +588,7 @@ export class ChartController {
     };
     // Gesten (N1/K3/W7): Regeln in gesture.ts
     const g = this.gesture;
+    const onWheel = () => g.wheel();
     on(container, 'pointerdown', () => {
       // von der Zeichenbedienung übernommen (Zeichnen, Griff ziehen): kein Pannen, keine Geste
       if (this.drawClaimed?.()) return;
@@ -608,7 +613,13 @@ export class ChartController {
     });
     on(container, 'contextmenu', () => g.pointerUp());
     on(container, 'lostpointercapture', () => g.pointerUp());
-    on(container, 'wheel', () => g.wheel());
+    // Erfassungsphase: die Bibliothek zoomt im eigenen Rad-Handler und meldet den neuen Bereich sofort –
+    // die Geste muss davor beginnen (sonst gälte ein Rad-Zoom nicht als Nutzergeste, z. B. für die
+    // Kopplung des Zeitbereichs)
+    container.addEventListener('wheel', onWheel, { passive: true, capture: true });
+    this.listeners.push(() =>
+      container.removeEventListener('wheel', onWheel, { capture: true } as EventListenerOptions),
+    );
     const onVis = () => {
       if (document.visibilityState !== 'visible') g.pointerUp();
     };
@@ -888,7 +899,24 @@ export class ChartController {
     this.cancelSymbolsRefresh?.();
     if (this.frameReq) cancelAnimationFrame(this.frameReq);
     this.chart.remove();
+    // große Daten sofort freigeben (falls noch irgendwo ein Verweis auf den Controller hängt)
+    this.items = [];
+    this.symbols = [];
+    this.wantedFp.clear();
+    this.requestCfg.clear();
+    this.deferredTiles.clear();
+    this.statsCtx.reset();
+    this.rc.store = null;
+    this.rc.prev = null;
+    const self = this as unknown as { bars: unknown; fpStore: unknown };
+    self.bars = null;
+    self.fpStore = null;
+    this.scratch = new Float64Array(0);
+    this.scratch2 = new Float64Array(0);
   }
+
+  /** localStorage-Schlüssel der Stats-Höhe (Etappe 6: je Seite A/B, vom Panel gesetzt) */
+  statsKey: string;
 
   /**
    * Start: /symbols laden, Symbol/tf wählen (tf nur aus dem Angebot des Servers), optional Ansicht um
@@ -1037,6 +1065,10 @@ export class ChartController {
     this.profile.frame();
     this.bigTrades.suspended = true;
     this.bigTrades.frame();
+    // Etappe 6: die Live-Verbindung freigeben, solange das Panel TPO zeigt (spart eine Verbindung zum
+    // Host und einen Platz im Begrenzer); das Symbol bleibt vorgemerkt
+    this.live.detach();
+    this.updatePriceLine();
   }
 
   resume(): void {
@@ -1052,6 +1084,8 @@ export class ChartController {
       else if (p.tf !== this.tf) this.setTimeframe(p.tf);
       else this.ensureWindow();
     } else this.ensureWindow();
+    // erst nach einem vorgemerkten Symbolwechsel verbinden (nie kurz das alte Symbol)
+    this.live.attach();
     this.evaluate();
     this.scheduleFrame();
   }
@@ -1170,7 +1204,7 @@ export class ChartController {
         created,
         rows: rows.length,
         prevRows: this.statsRowCount,
-        stored: loadStatsHeight(undefined, this.svc.statsKey),
+        stored: loadStatsHeight(undefined, this.statsKey),
         current: pane.getHeight(),
       });
       if (h !== null) this.applyStatsHeight(h);
@@ -1233,7 +1267,7 @@ export class ChartController {
       const total = this.chart.panes().reduce((a, q) => a + q.getHeight(), 0);
       const r = statsDragResult(from, h, this.statsCtx.rows.length, total);
       if (r === null) return;
-      storeStatsHeight(r.keep, undefined, this.svc.statsKey);
+      storeStatsHeight(r.keep, undefined, this.statsKey);
       // sofort begrenzen (nicht erst bei der nächsten Größenänderung): über Zeilen × 40 + 8 hinaus
       // gezogen bzw. so weit, dass die Hauptpane unter max(200 px, 40 %) fiele → zurück auf die Grenze
       if (r.apply !== null) this.applyStatsHeight(r.keep);
@@ -1736,11 +1770,16 @@ export class ChartController {
     this.gesture.rangeChange();
     this.scheduleFrame();
     // Etappe 6: nur Nutzergesten (Ziehen, Rad, Tasten) an das andere Panel weitergeben
-    if (this.onUserRange && this.gesture.active && !this.applyingSync) {
-      const v = this.visibleTimeRange();
-      if (v) this.onUserRange(v[0], v[1]);
-    }
+    if (this.gesture.active) this.emitUserRange();
   };
+
+  /** Sichtbaren Bereich (Zeiten mit Bruchteil im Bar) an das andere Panel melden. */
+  private emitUserRange(): void {
+    if (!this.onUserRange || this.applyingSync || this.destroyed || this.suspended) return;
+    const lr = this.logicalRange();
+    const v = lr ? rangeTimes(this.items, lr, this.tfSec) : null;
+    if (v) this.onUserRange(v[0], v[1]);
+  }
 
   // ---------------------------------------------------------------- Kopplung (Etappe 6, Split)
 
@@ -1771,28 +1810,21 @@ export class ChartController {
     this.applyingSync = true;
     try {
       const series = this.mode === 'footprint' ? this.fp : this.candle;
-      const items = this.items;
-      let crossAt: number | null = null;
-      if (s?.tMs != null && items.length > 0 && this.sym) {
-        const tSec = s.tMs / 1000;
-        const i = indexAtOrBefore(items, tSec);
-        const it = items[i];
-        if (it && tSec < it.time + this.tfSec) crossAt = i;
-      }
-      if (crossAt !== null) {
-        const it = items[crossAt]!;
-        const hidePrice = s!.pUnits === null;
-        if (hidePrice !== this.syncHorzHidden) {
-          this.syncHorzHidden = hidePrice;
+      const cp =
+        s && this.sym
+          ? crossPlan(this.items, this.tfSec, s.tMs, s.pUnits, this.rc.priceScale)
+          : null;
+      if (cp) {
+        if (cp.hidePrice !== this.syncHorzHidden) {
+          this.syncHorzHidden = cp.hidePrice;
           this.chart.applyOptions({
-            crosshair: { horzLine: { visible: !hidePrice, labelVisible: !hidePrice } },
+            crosshair: { horzLine: { visible: !cp.hidePrice, labelVisible: !cp.hidePrice } },
           });
         }
-        const price = s!.pUnits !== null ? s!.pUnits / this.rc.priceScale : it.close;
-        this.chart.setCrosshairPosition(price, it.time, series);
+        this.chart.setCrosshairPosition(cp.price, cp.time as Time, series);
       } else this.chart.clearCrosshairPosition();
       // nur Preis (z. B. aus der TPO-Ansicht desselben Symbols): Preislinie
-      const priceOnly = crossAt === null && s?.pUnits != null ? s.pUnits : null;
+      const priceOnly = cp === null && s?.pUnits != null ? s.pUnits : null;
       if (priceOnly !== null || this.syncPriceLines) {
         const pl = (this.syncPriceLines ??= {
           candle: this.candle.createPriceLine(SYNC_LINE),
@@ -1828,23 +1860,17 @@ export class ChartController {
       this.initialView = false;
       this.edge.cancel();
       if (this.anchor?.live) this.anchor = null;
-      const items = this.items;
-      const first = items[0]!.time;
-      const last = items[items.length - 1]!.time;
       const w = this.chart.timeScale().width() || this.chart.paneSize(0).width || 1200;
-      const bars = (toSec - fromSec) / this.tfSec;
-      if (fromSec >= first && toSec <= last + 2 * this.tfSec) {
-        const a = logicalIndexOfTime(items, fromSec, this.tfSec);
-        const b = a + bars;
-        this.setRange({ from: a, to: b }, Math.max(0.1, w / Math.max(1, bars)));
-      } else {
+      const plan = syncRangePlan(this.items, this.tfSec, fromSec, toSec, w);
+      if (plan?.kind === 'set') this.setRange({ from: plan.from, to: plan.to }, plan.spacing);
+      else if (plan) {
         // außerhalb des Fensters: Neuaufbau höchstens alle CHUNK_REQUEST_THROTTLE_MS (schnelles Ziehen
         // im anderen Panel baute sonst je Frame neu); der letzte Stand folgt mit dem Nachlauf unten
         const now = performance.now();
         if (now - this.lastSyncRebuild >= CHUNK_REQUEST_THROTTLE_MS) {
           this.lastSyncRebuild = now;
           this.syncTrailing = null;
-          this.anchor = { centerSec: (fromSec + toSec) / 2, logicalWidth: bars };
+          this.anchor = { centerSec: plan.centerSec, logicalWidth: plan.logicalWidth };
           this.ensureWindow(true);
         } else this.syncTrailing = [fromSec, toSec];
       }
@@ -2716,7 +2742,8 @@ export class ChartController {
 
   /** Zustand der Live-Anzeige (Statuszeile; ≤ 4 Hz abgefragt). */
   liveInfo(): LiveInfo | null {
-    if (!this.sym) return null;
+    // ruhend (TPO-Ansicht): keine Live-Anzeige statt „getrennt"
+    if (!this.sym || this.live.isDetached) return null;
     const book = this.live.book;
     const state = this.live.uiState();
     const st = book?.status;

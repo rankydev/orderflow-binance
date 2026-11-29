@@ -242,4 +242,38 @@ describe('FetchLimiter', () => {
     expect(h.pending[0]!.init).not.toHaveProperty('priority');
     await h.finish('z');
   });
+
+  it('Platz bleibt belegt, bis der Inhalt gelesen ist; Abbruch beim Lesen gibt ihn nach ABORT_RELEASE_MS frei', async () => {
+    const started: string[] = [];
+    let ctrl: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const lim = new FetchLimiter({
+      capacity: () => 1,
+      isActive: () => true,
+      fetchFn: (url, init) => {
+        started.push(url);
+        if (url !== 'slow') return Promise.resolve(new Response('x'));
+        const body = new ReadableStream<Uint8Array>({ start: (c) => void (ctrl = c) });
+        init.signal?.addEventListener('abort', () =>
+          ctrl?.error(new DOMException('Aborted', 'AbortError')),
+        );
+        return Promise.resolve(new Response(body));
+      },
+    });
+    const ac = new AbortController();
+    const slow = lim.fetch('slow', { signal: ac.signal }, { panel: 'A', urgent: true });
+    const next = lim.fetch('next', {}, { panel: 'A', urgent: true });
+    await flush();
+    // Kopfzeilen sind da, der Inhalt noch nicht: der Platz ist weiter belegt
+    ctrl!.enqueue(new Uint8Array([1, 2]));
+    await flush();
+    expect(started).toEqual(['slow']);
+    expect(lim.stats.inFlight).toBe(1);
+    ac.abort();
+    await expect(slow).rejects.toMatchObject({ name: 'AbortError' });
+    await flush();
+    expect(started).toEqual(['slow']);
+    await new Promise((r) => setTimeout(r, ABORT_RELEASE_MS + 5));
+    expect(started).toEqual(['slow', 'next']);
+    expect(await (await next).text()).toBe('x');
+  });
 });

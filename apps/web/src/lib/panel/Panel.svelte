@@ -36,6 +36,7 @@
   import type { PanelActions, SplitUi } from './actions.ts';
   import type { SyncPoint, SyncShow } from '../coupling.ts';
   import { panelKeyFocus } from '../split.ts';
+  import { STATS_HEIGHT_KEY } from '../ui-state.ts';
   import { columnX, dayOf, tpoPriceOfY, tpoTimeOfX, tpoYOfPrice } from '../drawings/tpo-host.ts';
   import { LIVE_HIDDEN_APPLY_MS, LIVE_INACTIVE_APPLY_MS } from '../controller.ts';
   import type { PanelServices } from '../services.ts';
@@ -171,6 +172,8 @@
   onMount(() => {
     const c = new ChartController(el, undefined, svc ?? undefined);
     ctl = c;
+    // Start in der TPO-Ansicht: Chart ruht von Anfang an (keine Bars, keine Live-Verbindung)
+    if (ps.view === 'tpo') c.suspend();
     // Entwicklung/Diagnose: Zugriff je Panel am Wurzelelement (Split: beide Panels), nicht global
     if (import.meta.env.DEV || app.debug)
       (root as unknown as { __panel: unknown }).__panel = {
@@ -1028,6 +1031,12 @@
   export function syncRange(fromSec: number, toSec: number): void {
     if (ps.view === 'chart' && ps.ready) ctl?.syncRange(fromSec, toSec);
   }
+
+  // Stats-Höhe gehört der Seite (A/B), nicht dem Panel: nach dem Tauschen bleibt sie an der Seite
+  $effect(() => {
+    const k = slot === 0 ? STATS_HEIGHT_KEY : `${STATS_HEIGHT_KEY}.b`;
+    if (ctl) ctl.statsKey = k;
+  });
 
   // Live-Einarbeitung drosseln: nicht aktives Panel seltener, unsichtbares (schmales Fenster) selten
   $effect(() => {
