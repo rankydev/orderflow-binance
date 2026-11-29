@@ -262,8 +262,9 @@ export class FetchLimiter {
     // Abgebrochen: fetch lehnt sofort ab, der Browser gibt die Verbindung aber erst Millisekunden
     // später frei (gemessen ≈ 2 ms) – Platz kurz danach freigeben, sonst liefen kurz mehr als erlaubt
     if (job.ac?.signal.aborted) this.o.later(release, ABORT_RELEASE_MS);
-    // sonst nach dem laufenden Rückruf (der Verbraucher setzt evtl. neuen Bedarf)
-    else queueMicrotask(release);
+    // sonst nach den Rückrufen der Abnehmer (die setzen evtl. neuen Bedarf): zwei Mikroschritte, weil
+    // resolve() erst nach finish() aufgerufen wird
+    else queueMicrotask(() => queueMicrotask(release));
   }
 
   private unlisten(c: Consumer): void {

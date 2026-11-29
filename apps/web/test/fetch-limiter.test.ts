@@ -236,7 +236,10 @@ describe('FetchLimiter', () => {
     while (h.pending.length > 0) await h.finish(h.pending[0]!.url);
     expect(loaded.sort()).toEqual(['a0', 'a1', 'a2', 'a3', 'b0', 'b1', 'b2', 'b3']);
     expect(h.max()).toBe(3);
-    // RequestQueue gibt dem Begrenzer keine fremden Felder an fetch weiter
     expect(h.pending).toHaveLength(0);
+    // an fetch geht keine Priorität (RequestInit.priority ist im Browser ein anderes Feld)
+    void qa.setWanted([{ key: 'z', url: 'z', priority: 0 }], new Set(['z']));
+    expect(h.pending[0]!.init).not.toHaveProperty('priority');
+    await h.finish('z');
   });
 });

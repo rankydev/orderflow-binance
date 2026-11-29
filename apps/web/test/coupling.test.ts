@@ -95,6 +95,27 @@ describe('Coupler', () => {
     expect(h.c.stats.applied).toBe(1);
   });
 
+  it('zwei Quellen im selben Frame: beide Ziele bekommen ihre Meldung (z. B. „weg" aus B)', () => {
+    const h = harness();
+    h.c.send(1, { tMs: 1, pUnits: 5 });
+    h.frame();
+    h.c.send(1, null);
+    h.c.send(0, { tMs: 2, pUnits: null });
+    h.frame();
+    expect(h.shown.slice(1)).toEqual([
+      [0, null],
+      [1, { tMs: 2, pUnits: null }],
+    ]);
+  });
+
+  it('reset verwirft Ausstehendes (Seiten getauscht): nichts geht an die Quelle zurück', () => {
+    const h = harness();
+    h.c.send(0, { tMs: 1, pUnits: null });
+    h.c.reset();
+    h.frame();
+    expect(h.shown).toEqual([]);
+  });
+
   it('abgeschaltet: nichts weiter; clear entfernt die Anzeige im Ziel', () => {
     const h = harness();
     h.c.send(0, { tMs: 1, pUnits: null });

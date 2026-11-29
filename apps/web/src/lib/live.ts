@@ -466,6 +466,11 @@ export class LiveClient {
     }
     this.es = es;
     this.stats.connects++;
+    // offene Verbindung sofort melden (auch beim geplanten Neuverbinden): der Abfrage-Begrenzer
+    // rechnet mit der Zahl offener SSE-Verbindungen (Etappe 6)
+    queueMicrotask(() => {
+      if (this.es === es) this.o.onChange('conn');
+    });
     this.book = new LiveBook(sym);
     this.health.reset();
     this.lastMsgAt = this.o.now();

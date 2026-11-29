@@ -1753,6 +1753,8 @@ export class ChartController {
   private syncHorzHidden = false;
   private syncPriceLines: { candle: IPriceLine; fp: IPriceLine } | null = null;
   private syncEvalTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastSyncRebuild = 0;
+  private syncTrailing: [number, number] | null = null;
 
   private restoreCrosshairLines(): void {
     this.syncHorzHidden = false;
@@ -1836,8 +1838,15 @@ export class ChartController {
         const b = a + bars;
         this.setRange({ from: a, to: b }, Math.max(0.1, w / Math.max(1, bars)));
       } else {
-        this.anchor = { centerSec: (fromSec + toSec) / 2, logicalWidth: bars };
-        this.ensureWindow(true);
+        // außerhalb des Fensters: Neuaufbau höchstens alle CHUNK_REQUEST_THROTTLE_MS (schnelles Ziehen
+        // im anderen Panel baute sonst je Frame neu); der letzte Stand folgt mit dem Nachlauf unten
+        const now = performance.now();
+        if (now - this.lastSyncRebuild >= CHUNK_REQUEST_THROTTLE_MS) {
+          this.lastSyncRebuild = now;
+          this.syncTrailing = null;
+          this.anchor = { centerSec: (fromSec + toSec) / 2, logicalWidth: bars };
+          this.ensureWindow(true);
+        } else this.syncTrailing = [fromSec, toSec];
       }
     } finally {
       this.applyingSync = false;
@@ -1846,7 +1855,13 @@ export class ChartController {
     if (this.syncEvalTimer) clearTimeout(this.syncEvalTimer);
     this.syncEvalTimer = setTimeout(() => {
       this.syncEvalTimer = null;
-      if (!this.destroyed) this.evaluate();
+      if (this.destroyed) return;
+      const t = this.syncTrailing;
+      this.syncTrailing = null;
+      if (t) {
+        this.lastSyncRebuild = 0;
+        this.syncRange(t[0], t[1]);
+      } else this.evaluate();
     }, 150);
   }
 
@@ -1888,7 +1903,21 @@ export class ChartController {
 
   /** Gestenende: Zeilengröße, Modus, Fenster, Farbreferenz (KONZEPT §7.2). */
   private evaluate(): void {
-    if (this.suspended || !this.sym || this.items.length === 0) return;
+    if (this.suspended || !this.sym) return;
+    // Noch kein Fenster: kamen die Abschnitte während einer Geste an (onBarChunk baut dann nicht), wird
+    // es hier am Gestenende aus dem Cache gebaut – sonst bliebe die Serie leer (z. B. Zeitrahmenwechsel
+    // direkt nach einem Klick in den Chart, Etappe 6 Browser-Prüfung)
+    if (this.items.length === 0) {
+      this.noFootprint = noFootprintReason({
+        footprintOff: this.footprintOff,
+        rs: this.availableR(),
+        tf: this.tf,
+        scaleMode: this.chart.priceScale('right').options().mode,
+        blocked: this.blocked,
+      });
+      this.ensureWindow();
+      return;
+    }
     this.evaluateProfile();
     const rs = this.availableR();
     // Gründe, warum kein Footprint möglich ist (nicht zoombedingt) – sichtbar in der Anzeige (A)

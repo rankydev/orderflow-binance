@@ -145,6 +145,9 @@
     const closed = panels[i]!;
     const keep = panels[1 - i]!;
     xc.clear();
+    xc.reset();
+    rc.reset();
+    svcs.delete(closed.id);
     storeB(session, { q: closed.query(PANEL_PREFIX.b), sp });
     panels = [keep];
     assignPrefixes();
@@ -161,6 +164,8 @@
   function swap(): void {
     if (panels.length < 2) return;
     xc.clear();
+    xc.reset();
+    rc.reset();
     panels = [panels[1]!, panels[0]!];
     assignPrefixes();
     active = 1 - active;

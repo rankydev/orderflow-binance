@@ -95,12 +95,8 @@ export class LiveHub {
 
   /** Alles schließen (Tests, Abbau der App). */
   closeAll(): void {
-    for (const [sym, e] of [...this.entries]) {
-      for (const s of [...e.subs]) s.close();
-      this.entries.delete(sym);
-      e.client.close();
-    }
-    this.countChanged();
+    // jedes Abonnement gibt frei; die letzte Freigabe je Symbol schließt die Verbindung
+    for (const e of [...this.entries.values()]) for (const s of [...e.subs]) s.close();
   }
 
   private countChanged(): void {
