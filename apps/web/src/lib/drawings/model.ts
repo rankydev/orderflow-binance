@@ -1,5 +1,5 @@
 // Zeichnungen (Etappe 3): Datenmodell, Prüfung (Speicher/Import), Datei-Format. Reine Logik ohne DOM,
-// getestet in test/drawings-model.test.ts.
+// getestet in test/drawings-store.test.ts.
 //
 // Verankerung nie in Pixeln oder Bar-Indizes, sondern in
 //  - Zeit: ms UTC (beliebige Zeit, auch innerhalb eines Bars; der Magnet rastet auf Bar-Beginne),
@@ -129,7 +129,25 @@ export function revise(d: Drawing, patch: Partial<Drawing>, now: number): Drawin
 export function newer(a: Drawing | undefined, b: Drawing): boolean {
   if (!a) return true;
   if (b.updated !== a.updated) return b.updated > a.updated;
-  return !!b.deleted && !a.deleted;
+  if (!!b.deleted !== !!a.deleted) return !!b.deleted;
+  // gleicher Stand (gleiche ms, z. B. zwei Tabs): deterministisch über den Inhalt, in jedem Tab gleich
+  return canonical(b) > canonical(a);
+}
+
+/** Inhalt in fester Feldreihenfolge (Gleichstand-Entscheidung, unabhängig von der Objekt-Reihenfolge). */
+export function canonical(d: Drawing): string {
+  const s = d.style;
+  return JSON.stringify([
+    d.kind,
+    d.pts.map((p) => [p.t ?? null, p.p ?? null]),
+    s.color,
+    s.width,
+    s.dash,
+    s.fill ?? null,
+    s.label ?? null,
+    !!d.locked,
+    d.created,
+  ]);
 }
 
 // ------------------------------------------------------------------ Prüfung
@@ -137,8 +155,8 @@ export function newer(a: Drawing | undefined, b: Drawing): boolean {
 const ID_RE = /^[A-Za-z0-9-]{8,64}$/;
 const SYM_RE = /^[A-Z0-9]{2,30}$/;
 const COLOR_RE = /^#[0-9a-f]{6}$/;
-/** Plausible Zeiten: 2000 … 2100 */
-const T_MIN = 946_684_800_000;
+/** Plausible Zeiten: 2015 … 2100 (Binance-Futures-Daten beginnen 2019) */
+const T_MIN = 1_420_070_400_000;
 const T_MAX = 4_102_444_800_000;
 const LABEL_MAX = 80;
 
@@ -146,8 +164,10 @@ const isObj = (x: unknown): x is Record<string, unknown> =>
   typeof x === 'object' && x !== null && !Array.isArray(x);
 const isTime = (x: unknown): x is number =>
   typeof x === 'number' && Number.isFinite(x) && x >= T_MIN && x <= T_MAX;
+/** Größter Preis in Einheiten (harte Grenze; z. B. 10^11 USDT bei 2 Nachkommastellen) */
+export const P_MAX = 1e13;
 const isPrice = (x: unknown): x is number =>
-  typeof x === 'number' && Number.isSafeInteger(x) && x > 0;
+  typeof x === 'number' && Number.isSafeInteger(x) && x > 0 && x <= P_MAX;
 
 /** Ein Punkt der Art kind: welche Felder Pflicht sind. */
 function checkPoint(kind: DrawKind, raw: unknown): DrawPoint | null {
@@ -251,15 +271,27 @@ export function buildExport(items: readonly Drawing[], now = Date.now()): string
   return JSON.stringify(f, null, 1);
 }
 
+/** Gründe übersprungener Einträge eines Imports */
+export interface ImportSkips {
+  /** unbrauchbar (Form, Grenzen von Zeit/Preis, Löschmarke) */
+  invalid: number;
+  /** doppelte id in der Datei */
+  duplicate: number;
+  /** Symbol, das der Server nicht anbietet */
+  unknownSymbol: number;
+}
+
 export type ImportResult =
-  { ok: true; items: Drawing[]; skipped: number } | { ok: false; error: string };
+  | { ok: true; items: Drawing[]; skipped: number; skips: ImportSkips }
+  | { ok: false; error: string };
 
 /**
  * Importdatei lesen: reiner Text, nur JSON.parse (kein eval, keine Funktionen, keine Prototypen –
- * Datensätze werden feldweise neu aufgebaut). Fremde Formate, falsche Fassung oder kaputtes JSON →
- * Fehler; einzelne unbrauchbare Einträge werden übersprungen und gezählt.
+ * Datensätze werden feldweise neu aufgebaut). Fremde Formate, falsche Fassung, kaputtes JSON oder zu
+ * große Dateien → Fehler; einzelne unbrauchbare Einträge (auch Löschmarken und, wenn `known` gegeben,
+ * unbekannte Symbole) werden übersprungen und nach Grund gezählt.
  */
-export function parseImport(text: string): ImportResult {
+export function parseImport(text: string, known?: ReadonlySet<string>): ImportResult {
   if (typeof text !== 'string' || text.length === 0) return { ok: false, error: 'leere Datei' };
   if (text.length > IMPORT_MAX_CHARS) return { ok: false, error: 'Datei zu groß' };
   let raw: unknown;
@@ -273,22 +305,29 @@ export function parseImport(text: string): ImportResult {
   if (raw.v !== FILE_VERSION)
     return { ok: false, error: `unbekannte Dateifassung ${String(raw.v)}` };
   if (!Array.isArray(raw.items)) return { ok: false, error: 'items fehlt' };
-  if (raw.items.length > IMPORT_MAX_ITEMS) return { ok: false, error: 'zu viele Einträge' };
+  if (raw.items.length > IMPORT_MAX_ITEMS)
+    return { ok: false, error: `zu viele Einträge (höchstens ${IMPORT_MAX_ITEMS})` };
   const items: Drawing[] = [];
   const seen = new Set<string>();
-  let skipped = 0;
+  const skips: ImportSkips = { invalid: 0, duplicate: 0, unknownSymbol: 0 };
   for (const r of raw.items) {
     const d = checkDrawing(r);
     // Löschmarken stehen nie in einem Export dieser App: aus einer Datei nicht übernehmen (sie könnten
     // sonst Zeichnungen löschen)
-    if (!d || d.deleted || seen.has(d.id)) {
-      skipped++;
-      continue;
+    if (!d || d.deleted) skips.invalid++;
+    else if (seen.has(d.id)) skips.duplicate++;
+    else if (known && known.size > 0 && !known.has(d.sym)) skips.unknownSymbol++;
+    else {
+      seen.add(d.id);
+      items.push(d);
     }
-    seen.add(d.id);
-    items.push(d);
   }
-  return { ok: true, items, skipped };
+  return {
+    ok: true,
+    items,
+    skipped: skips.invalid + skips.duplicate + skips.unknownSymbol,
+    skips,
+  };
 }
 
 /** Dateiname des Exports, z. B. ofb-drawings-2026-11-29.json */

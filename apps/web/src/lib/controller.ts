@@ -77,7 +77,7 @@ import { ProfileLayer } from './profile/layer.ts';
 import { BigTradesLayer } from './bigtrades/layer.ts';
 import { DrawingAxisLabels, DrawingLayer, type LayerView } from './drawings/layer.ts';
 import type { DrawHost, DrawHostSource } from './drawings/host.ts';
-import type { SnapBar } from './drawings/geometry.ts';
+import { footprintSnap, type SnapBar } from './drawings/geometry.ts';
 import { axisMapOf, fracLogical, timeOfFracLogical } from './time-axis.ts';
 import {
   computeStats,
@@ -713,14 +713,16 @@ export class ChartController {
         const it = items[i];
         if (!it || t / 1000 >= it.time + tf) return null;
         const bar: SnapBar = { t: it.time * 1000, o: it.o, h: it.h, l: it.l, c: it.c };
-        // Footprint: zusätzlich POC und die Mitte der Zeile unter dem Zeiger (aus der Kachel, O(1))
+        // Footprint: zusätzlich POC und die Mitte der Zeile unter dem Zeiger (aus der Kachel, O(1));
+        // die Zeilenmitte rastet nur bei ausreichend hohen Zeilen und nah an der Mitte (geometry.snap)
         const hit = footprint ? this.lookupBar(it.time) : null;
         if (hit) {
           const [tile, bi, w] = hit;
-          const extra = [Math.round((tile.poc[bi]! + 0.5) * w)];
           const u = host.priceOfY(y);
-          if (u !== null) extra.push(Math.round((Math.floor(u / w) + 0.5) * w));
-          bar.extra = extra;
+          const ya = host.yOfPrice(it.c);
+          const yb = host.yOfPrice(it.c + w);
+          const pxPerUnit = ya === null || yb === null ? 0 : Math.abs(yb - ya) / w;
+          Object.assign(bar, footprintSnap(tile.poc[bi]!, w, u, pxPerUnit));
         }
         return bar;
       },

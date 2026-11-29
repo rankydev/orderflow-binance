@@ -55,21 +55,32 @@
   let compactMenu = $state(false);
 
   const KEYS: Partial<Record<Tool, string>> = {
-    hline: 'Alt+H',
-    vline: 'Alt+V',
-    trend: 'Alt+T',
-    ray: 'Umschalt+Alt+T',
-    rect: 'Alt+R',
+    hline: 'H',
+    vline: 'V',
+    trend: 'T',
+    ray: 'Umschalt+T',
+    rect: 'R',
     select: 'Esc',
   };
   const tip = (t: Tool) =>
     `${TOOL_NAMES[t]}${KEYS[t] ? ` (${KEYS[t]})` : ''}${
       isDrawTool(t)
-        ? ' – Klick-Klick oder Ziehen; Doppelklick: Werkzeug behalten; Umschalt: 0/45/90° bzw. Quadrat'
+        ? ' – Klick-Klick oder Ziehen; Doppelklick: Werkzeug behalten (gelber Punkt); Umschalt: 0/45/90° bzw. Quadrat'
         : ' – Zeichnungen auswählen, Griffe ziehen, verschieben; Entf löscht'
     }`;
   const active = (t: Tool) => (isPointerTool(t) ? isPointerTool(ps.tool) : ps.tool === t);
   function pick(t: Tool): void {
+    da.setTool(t);
+  }
+  /**
+   * Klick auf ein Zeichenwerkzeug: einfach = wählen (bzw. abwählen); der zweite Klick eines
+   * Doppelklicks (detail 2) schaltet nicht wieder ab, sondern „behält" das Werkzeug – kein Flackern.
+   */
+  function press(t: DrawTool, e: MouseEvent): void {
+    if (e.detail >= 2) {
+      if (ps.tool === t) da.keep(t);
+      return;
+    }
     da.setTool(t);
   }
   function pickClose(t: Tool): void {
@@ -177,7 +188,7 @@
       <Toggle
         on={app.drawMagnet}
         label="Magnet"
-        title="Magnet: Zeit rastet auf Bar-Beginne, Preis auf O/H/L/C (Footprint: POC, Zeilenmitte); Strg/Cmd halten: kurz aus (Alt+M)"
+        title="Magnet: Zeit rastet auf Bar-Beginne, Preis auf O/H/L/C (Footprint: POC; Zeilenmitte nur nah an der Mitte); Strg/Cmd/Alt halten: kurz aus (M)"
         testid="draw-magnet"
         onclick={() => da.toggleMagnet()}
       />
@@ -215,8 +226,7 @@
         data-testid="draw-tool-{t}"
         title={tip(t)}
         disabled={!enabled}
-        onclick={() => pick(t)}
-        ondblclick={() => da.keep(t)}
+        onclick={(e) => press(t, e)}
       >
         <ToolIcon name={t} />
       </button>
@@ -231,8 +241,7 @@
         data-testid="draw-tool-line"
         title={tip(lineKind)}
         disabled={!enabled}
-        onclick={() => pick(lineKind)}
-        ondblclick={() => da.keep(lineKind)}
+        onclick={(e) => press(lineKind, e)}
       >
         <ToolIcon name={lineKind} />
       </button>
@@ -272,8 +281,7 @@
         data-testid="draw-tool-{t}"
         title={tip(t)}
         disabled={!enabled}
-        onclick={() => pick(t)}
-        ondblclick={() => da.keep(t)}
+        onclick={(e) => press(t, e)}
       >
         <ToolIcon name={t} />
       </button>
@@ -287,7 +295,7 @@
       data-testid="draw-magnet"
       title="Magnet {app.drawMagnet
         ? 'an'
-        : 'aus'} (Alt+M): Zeit rastet auf Bar-Beginne, Preis auf O/H/L/C (Footprint: POC, Zeilenmitte) im Umkreis von 8 px; Strg/Cmd halten: kurz aus"
+        : 'aus'} (M): Zeit rastet auf Bar-Beginne, Preis auf O/H/L/C (Footprint: POC; Zeilenmitte nur nah an der Mitte) im Umkreis von 8 px; Strg/Cmd/Alt halten: kurz aus"
       disabled={!enabled}
       onclick={() => da.toggleMagnet()}
     >

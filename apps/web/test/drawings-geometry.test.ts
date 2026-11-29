@@ -1,6 +1,8 @@
 // Etappe 3: Geometrie der Zeichnungen (Treffertest, Winkel, Magnet).
 import { describe, expect, it } from 'vitest';
 import {
+  footprintSnap,
+  placeBar,
   constrainAngle,
   constrainSquare,
   hitTest,
@@ -164,18 +166,75 @@ describe('Magnet', () => {
       p: null,
     });
   });
-  it('Footprint-Extras (POC, Zeilenmitte) rasten mit', () => {
+  it('Footprint: POC rastet wie O/H/L/C', () => {
     expect(
-      snap({ x: 40, y: yOf(134), bar: { ...bar, extra: [135] }, xOfBar: 40, yOfPrice: yOf }),
+      snap({ x: 40, y: yOf(133), bar: { ...bar, poc: 135 }, xOfBar: 40, yOfPrice: yOf }),
     ).toEqual({
       t: 1_000_000,
       p: 135,
     });
+  });
+  it('Footprint: Zeilenmitte nur ohne OHLC-Treffer, nur bei Zeilen ≥ 12 px und nur ±4 px – sonst frei', () => {
+    const fb = { ...bar, rowMid: 135, rowPx: 20 };
+    // 3 px neben der Zeilenmitte: rastet (Zeit nur, wenn nah am Bar)
+    expect(snap({ x: 70, y: yOf(133.5), bar: fb, xOfBar: 40, yOfPrice: yOf })).toEqual({
+      t: null,
+      p: 135,
+    });
+    // 6 px daneben: frei setzbar ohne Zusatztaste
+    expect(snap({ x: 70, y: yOf(132), bar: fb, xOfBar: 40, yOfPrice: yOf })).toEqual({
+      t: null,
+      p: null,
+    });
+    // niedrige Zeilen: nie
+    expect(
+      snap({ x: 70, y: yOf(135), bar: { ...fb, rowPx: 8 }, xOfBar: 40, yOfPrice: yOf }),
+    ).toEqual({
+      t: null,
+      p: null,
+    });
+    // OHLC in Reichweite gewinnt immer
+    expect(
+      snap({ x: 70, y: yOf(147), bar: { ...fb, rowMid: 146 }, xOfBar: 40, yOfPrice: yOf }).p,
+    ).toBe(150);
+  });
+  it('footprintSnap: POC- und Zeilenmitte aus der Kachel, Zeilenhöhe in px', () => {
+    expect(footprintSnap(12, 50, 637, 0.4)).toEqual({ poc: 625, rowMid: 625, rowPx: 20 });
+    expect(footprintSnap(-1, 50, null, 0.4)).toEqual({});
+    expect(footprintSnap(3, 5, 17.9, 2)).toEqual({ poc: 18, rowMid: 18, rowPx: 10 });
   });
   it('ohne Bar: nichts', () => {
     expect(snap({ x: 0, y: 0, bar: null, xOfBar: null, yOfPrice: yOf })).toEqual({
       t: null,
       p: null,
     });
+  });
+});
+
+describe('Eigenschaften-Leiste: Lage neben der Zeichnung', () => {
+  const W = 1000;
+  const H = 600;
+  const over = (
+    p: { x: number; y: number },
+    b: { x0: number; y0: number; x1: number; y1: number },
+  ) => p.x < b.x1 && p.x + 200 > b.x0 && p.y < b.y1 && p.y + 30 > b.y0;
+  it('oberhalb, sonst unterhalb, sonst seitlich – nie über dem Rahmen, immer im Chart', () => {
+    const mid = { x0: 400, y0: 200, x1: 600, y1: 300 };
+    expect(placeBar(mid, 'rect', 200, 30, W, H)).toEqual({ x: 400, y: 158 });
+    const top = { x0: 400, y0: 10, x1: 600, y1: 300 };
+    expect(placeBar(top, 'trend', 200, 30, W, H)).toEqual({ x: 400, y: 312 });
+    const tall = { x0: 300, y0: 5, x1: 500, y1: 595 };
+    const p = placeBar(tall, 'rect', 200, 30, W, H);
+    expect(p.x).toBe(512);
+    expect(over(p, tall)).toBe(false);
+  });
+  it('horizontale Linie: über der Linie; vertikale Linie: daneben', () => {
+    const h = { x0: 500, y0: 300, x1: 500, y1: 300 };
+    expect(over(placeBar(h, 'hline', 200, 30, W, H), h)).toBe(false);
+    const v = { x0: 500, y0: 300, x1: 500, y1: 300 };
+    const pv = placeBar(v, 'vline', 200, 30, W, H);
+    expect(pv.x).toBe(512);
+    const vr = { x0: 950, y0: 300, x1: 950, y1: 300 };
+    expect(placeBar(vr, 'vline', 200, 30, W, H).x).toBe(738);
   });
 });

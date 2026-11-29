@@ -1,11 +1,12 @@
 // Etappe 3: Datenmodell, Datei, Speicher (Schnittstelle, Migration, Fallback), Store, Befehlsstapel,
 // Abgleich anderer Tabs.
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   buildExport,
   checkDrawing,
   defaultStyle,
   makeDrawing,
+  newer,
   parseImport,
   type Drawing,
 } from '../src/lib/drawings/model.ts';
@@ -21,7 +22,13 @@ import {
   type DrawingBackend,
   type UpgradeDb,
 } from '../src/lib/drawings/storage.ts';
-import { DrawingStore, type ChannelLike } from '../src/lib/drawings/store.svelte.ts';
+import {
+  DrawingStore,
+  importSummaryText,
+  LOAD_RETRY_MS,
+  type ChannelLike,
+  type ImportSummary,
+} from '../src/lib/drawings/store.svelte.ts';
 import { HISTORY_LIMIT, History } from '../src/lib/drawings/commands.ts';
 
 const NOW = 1_795_000_000_000;
@@ -131,7 +138,7 @@ describe('Datei: Export/Import', () => {
     const a = trend();
     const b = { ...hline(), deleted: true as const };
     const r = parseImport(buildExport([a, b], NOW));
-    expect(r).toEqual({ ok: true, items: [a], skipped: 0 });
+    expect(r).toMatchObject({ ok: true, items: [a], skipped: 0 });
   });
   it('fremde/kaputte Dateien robust abgelehnt', () => {
     expect(parseImport('')).toMatchObject({ ok: false });
@@ -328,7 +335,7 @@ describe('Review-Nachträge: Import und Speicher', () => {
   it('Löschmarken aus einer Datei werden nicht übernommen', () => {
     const d = { ...trend(), deleted: true };
     const r = parseImport(JSON.stringify({ format: 'ofb-drawings', v: 1, items: [d] }));
-    expect(r).toMatchObject({ ok: true, items: [], skipped: 1 });
+    expect(r).toMatchObject({ ok: true, items: [], skipped: 1, skips: { invalid: 1 } });
   });
   it('eine id, die schon einem anderen Symbol gehört, wird nicht importiert', async () => {
     const be = new MemoryBackend();
@@ -374,6 +381,109 @@ describe('Review-Nachträge: Import und Speicher', () => {
     await be.put([{ ...d, updated: d.updated + 100, locked: true }]);
     await be.put([d]);
     expect((await be.load('BTCUSDT'))[0]?.locked).toBe(true);
+  });
+});
+
+describe('Import-Grenzen und Gründe', () => {
+  const file = (items: unknown[]) => JSON.stringify({ format: 'ofb-drawings', v: 1, items });
+  it('Preis- und Zeitgrenzen', () => {
+    const a = trend();
+    const bad = [
+      { ...a, id: id(), pts: [{ t: NOW, p: 0 }, a.pts[1]] },
+      { ...a, id: id(), pts: [{ t: NOW, p: 1e13 + 1 }, a.pts[1]] },
+      { ...a, id: id(), pts: [{ t: Date.UTC(2014, 11, 31), p: 1 }, a.pts[1]] },
+      { ...a, id: id(), pts: [{ t: Date.UTC(2101, 0, 2), p: 1 }, a.pts[1]] },
+      { ...a, id: id(), created: Date.UTC(2010, 0, 1) },
+    ];
+    const ok = { ...a, id: id(), pts: [{ t: Date.UTC(2015, 0, 1), p: 1e13 }, a.pts[1]] };
+    const r = parseImport(file([...bad, ok]));
+    expect(r).toMatchObject({ ok: true, skipped: 5, skips: { invalid: 5 } });
+    expect(r.ok && r.items.map((d) => d.id)).toEqual([ok.id]);
+  });
+  it('nur bekannte Symbole; Gründe im Ergebnis', async () => {
+    const s = await setup();
+    const doge = { ...hline('DOGEUSDT'), id: id() };
+    const a = trend();
+    const res = await s.importText(
+      file([a, a, doge, { id: 'x' }]),
+      new Set(['BTCUSDT', 'ETHUSDT']),
+    );
+    expect(res).toMatchObject({
+      added: 1,
+      skipped: 3,
+      skips: { invalid: 1, duplicate: 1, unknownSymbol: 1 },
+    });
+    expect(importSummaryText(res as ImportSummary)).toBe(
+      'Import: 1 übernommen (1 neu, 0 aktualisiert), 3 übersprungen (1 unbrauchbar, 1 unbekanntes Symbol, 1 doppelt) · BTCUSDT',
+    );
+  });
+  it('Limits konsistent: zu viele Einträge, zu groß', () => {
+    expect(parseImport(file(new Array(50_001).fill(0)))).toMatchObject({ ok: false });
+    expect(parseImport(' '.repeat(8_000_001))).toMatchObject({ ok: false, error: 'Datei zu groß' });
+  });
+});
+
+describe('Speicher: Verdichten, Wiederholen, Gleichstand', () => {
+  it('Löschmarken älter als 30 Tage werden beim Laden entfernt (auch dauerhaft)', async () => {
+    const be = new MemoryBackend();
+    const old = { ...trend(), deleted: true as const, updated: NOW - 31 * 86_400_000 };
+    const young = { ...hline(), deleted: true as const, updated: NOW - 86_400_000 };
+    await be.put([old, young]);
+    const s = await setup(be);
+    await s.flush();
+    await new Promise((r) => setTimeout(r, 0));
+    expect((await be.loadAll()).map((d) => d.id)).toEqual([young.id]);
+    expect(s.list('BTCUSDT')).toEqual([]);
+  });
+  it('fehlgeschlagenes Laden wird wiederholt', async () => {
+    vi.useFakeTimers();
+    try {
+      let fail = true;
+      const be = new MemoryBackend();
+      await be.put([trend()]);
+      const flaky: DrawingBackend = {
+        kind: 'memory',
+        load: (sym) => (fail ? Promise.reject(new Error('busy')) : be.load(sym)),
+        loadAll: () => be.loadAll(),
+        put: (x) => be.put(x),
+      };
+      const s = new DrawingStore(flaky, null, clock());
+      await s.ensure('BTCUSDT');
+      expect(s.error).toMatch(/Laden fehlgeschlagen/);
+      expect(s.list('BTCUSDT')).toEqual([]);
+      fail = false;
+      await vi.advanceTimersByTimeAsync(LOAD_RETRY_MS + 10);
+      expect(s.list('BTCUSDT')).toHaveLength(1);
+      expect(s.error).toBe('');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it('Gleichstand von updated: deterministisch, in beiden Richtungen gleich', () => {
+    const a = trend();
+    const b = { ...a, style: { ...a.style, color: '#ef5350' } };
+    expect(newer(a, b)).not.toBe(newer(b, a));
+    expect(newer(a, { ...a })).toBe(false);
+  });
+  it('adoptLocalStorage entfernt nur übernommene Stände (zweiter Tab schreibt dazwischen)', async () => {
+    const ls = new FakeLS();
+    const src = new LocalStorageBackend(ls);
+    const a = trend();
+    await src.put([a]);
+    const b = hline();
+    const target: DrawingBackend = {
+      kind: 'memory',
+      load: async () => [],
+      loadAll: async () => [],
+      // während des Schreibens legt ein anderer Tab im localStorage einen neueren Stand ab
+      put: async () => {
+        await src.put([b, { ...a, updated: a.updated + 50, locked: true }]);
+      },
+    };
+    await adoptLocalStorage(ls, target);
+    const rest = await src.load('BTCUSDT');
+    expect(rest.map((d) => d.id).sort()).toEqual([a.id, b.id].sort());
+    expect(rest.find((d) => d.id === a.id)?.locked).toBe(true);
   });
 });
 

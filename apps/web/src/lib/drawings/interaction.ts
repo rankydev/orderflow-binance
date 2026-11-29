@@ -38,7 +38,7 @@ export interface PointerIn {
   x: number;
   y: number;
   shift: boolean;
-  /** Strg/Cmd gedrückt: Magnet kurz aus */
+  /** Strg, Cmd oder Alt gedrückt: Magnet kurz aus */
   mod: boolean;
   pointerType?: string;
 }
@@ -550,95 +550,165 @@ export class DrawInteraction {
   }
 }
 
-// ------------------------------------------------------------------ DOM
+// ------------------------------------------------------------------ Zeiger-Weiche
 
 export interface BindOptions {
   /** Pane-Bereich (CSS-px relativ zum Element), in dem gezeichnet wird */
   pane(): { w: number; h: number };
   /** Klick hat nur ein Menü geschlossen (Touch) */
   blocked(): boolean;
-  /** Ziel ist ein Bedienelement im Chart (Knopf, Eigenschaften-Leiste): nicht übernehmen */
+  /** Ziel ist ein Bedienelement/Überlagerung im Chart (nicht die Zeichenfläche): nicht übernehmen */
   isControl(t: EventTarget | null): boolean;
+}
+
+/** Was die Weiche von einem PointerEvent braucht (in Tests ersetzbar). */
+export interface PointerLike {
+  pointerId: number;
+  isPrimary: boolean;
+  button: number;
+  buttons: number;
+  pointerType: string;
+  target: EventTarget | null;
+  clientX: number;
+  clientY: number;
+  shiftKey: boolean;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  altKey: boolean;
+}
+
+/**
+ * Zeigerereignisse → Bedienung, ohne DOM (getestet): übernimmt nur Drücke der Haupttaste/des ersten
+ * Fingers auf der Zeichenfläche; ein weiterer Finger, eine andere Taste oder ein Abbruch eines anderen
+ * Zeigers ändern an einem laufenden Druck nichts. `claimed` sagt der Gestenerkennung des Charts, ob der
+ * gerade laufende Druck der Bedienung gehört.
+ */
+export class PointerRouter {
+  /** übernommener Zeiger oder null */
+  active: number | null = null;
+  claimed = false;
+  private readonly ia: DrawInteraction;
+  private readonly o: BindOptions;
+  private readonly origin: () => { left: number; top: number };
+
+  constructor(ia: DrawInteraction, o: BindOptions, origin: () => { left: number; top: number }) {
+    this.ia = ia;
+    this.o = o;
+    this.origin = origin;
+  }
+
+  local(e: PointerLike): PointerIn {
+    const r = this.origin();
+    return {
+      x: e.clientX - r.left,
+      y: e.clientY - r.top,
+      shift: e.shiftKey,
+      // Magnet kurz aus: Strg, Cmd oder Alt (macOS: Strg+Klick ist ein Rechtsklick)
+      mod: e.ctrlKey || e.metaKey || e.altKey,
+      pointerType: e.pointerType,
+    };
+  }
+
+  private inPane(p: PointerIn): boolean {
+    const s = this.o.pane();
+    return p.x >= 0 && p.y >= 0 && p.x < s.w && p.y < s.h;
+  }
+
+  down(e: PointerLike): void {
+    // weiterer Finger / andere Taste: ein laufender Druck bleibt übernommen (keine Chart-Geste mitten
+    // im Zeichnen), sonst gehört der Druck dem Chart
+    if (!e.isPrimary || e.button !== 0) {
+      this.claimed = this.active !== null;
+      return;
+    }
+    this.claimed = false;
+    if (this.o.isControl(e.target) || this.o.blocked()) return;
+    const p = this.local(e);
+    if (!this.inPane(p)) return;
+    if (this.ia.down(p)) {
+      this.claimed = true;
+      this.active = e.pointerId;
+      this.ia.held = true;
+    }
+  }
+
+  move(e: PointerLike): void {
+    if (this.active !== null && e.pointerId !== this.active) return;
+    const p = this.local(e);
+    // Hover nur über der Pane; Ziehen/Zeichnen auch außerhalb weiter
+    if (this.active === null && !this.ia.awaiting && !this.inPane(p)) return;
+    this.ia.move(p, e.buttons !== 0 || (e.pointerType !== 'mouse' && this.active !== null));
+  }
+
+  up(e: PointerLike): void {
+    if (this.active === null || e.pointerId !== this.active) return;
+    this.active = null;
+    this.ia.up(this.local(e));
+  }
+
+  /** pointercancel: nur der übernommene Zeiger (ein zweiter Finger bricht nichts ab) */
+  cancelPointer(e: Pick<PointerLike, 'pointerId'>): void {
+    if (this.active === null || e.pointerId === this.active) this.cancel();
+  }
+
+  /** Fensterwechsel, verborgene Seite: immer abbrechen und freigeben */
+  cancel(): void {
+    this.active = null;
+    this.claimed = false;
+    this.ia.cancel(true);
+  }
+
+  leave(): void {
+    if (this.active === null && !this.ia.awaiting)
+      this.ia.move({ x: -1e6, y: -1e6, shift: false, mod: false }, false);
+  }
+
+  /** Touch: solange ein Druck übernommen ist, darf der Browser nicht scrollen (sonst pointercancel) */
+  get holdsTouch(): boolean {
+    return this.active !== null;
+  }
 }
 
 /**
  * Zeigerereignisse des Chart-Elements an die Bedienung: Druck in der Erfassungsphase (vor der
  * Bibliothek und der Gestenerkennung), Bewegen/Loslassen am Fenster (auch außerhalb weiterziehen),
- * Abbruch bei pointercancel, Fensterwechsel und verborgener Seite. Liefert claimed() für die
- * Gestenerkennung und eine Abmeldefunktion.
+ * Abbruch bei pointercancel (nur des eigenen Zeigers), Fensterwechsel und verborgener Seite.
+ * Touch: lightweight-charts behandelt Ziehen bei gesperrtem Scrollen als Seiten-Scroll und ruft kein
+ * preventDefault – der Browser bräche den Druck dann nach wenigen ms mit pointercancel ab. Darum hier
+ * touchmove (nicht passiv, Erfassungsphase) während eines übernommenen Drucks verhindern.
  */
 export function bindPointer(
   el: HTMLElement,
   ia: DrawInteraction,
   o: BindOptions,
 ): { claimed: () => boolean; dispose: () => void } {
-  let claimed = false;
-  let active: number | null = null;
-  const local = (e: PointerEvent): PointerIn => {
-    const r = el.getBoundingClientRect();
-    return {
-      x: e.clientX - r.left,
-      y: e.clientY - r.top,
-      shift: e.shiftKey,
-      mod: e.ctrlKey || e.metaKey,
-      pointerType: e.pointerType,
-    };
-  };
-  const inPane = (p: PointerIn) => {
-    const s = o.pane();
-    return p.x >= 0 && p.y >= 0 && p.x < s.w && p.y < s.h;
-  };
-  const onDown = (e: PointerEvent) => {
-    claimed = false;
-    if (e.button !== 0 || !e.isPrimary || o.isControl(e.target) || o.blocked()) return;
-    const p = local(e);
-    if (!inPane(p)) return;
-    if (ia.down(p)) {
-      claimed = true;
-      active = e.pointerId;
-      ia.held = true;
-    }
-  };
-  const onMove = (e: PointerEvent) => {
-    if (active !== null && e.pointerId !== active) return;
-    const p = local(e);
-    // Hover nur über der Pane; Ziehen/Zeichnen auch außerhalb weiter
-    if (active === null && !ia.awaiting && !inPane(p)) return;
-    ia.move(p, e.buttons !== 0 || (e.pointerType !== 'mouse' && active !== null));
-  };
-  const onUp = (e: PointerEvent) => {
-    if (active === null || e.pointerId !== active) return;
-    active = null;
-    ia.up(local(e));
-  };
-  const onCancel = () => {
-    active = null;
-    claimed = false;
-    ia.cancel(true);
-  };
-  // nur der übernommene Zeiger (ein zweiter Finger bricht nichts ab)
-  const onPointerCancel = (e: PointerEvent) => {
-    if (active === null || e.pointerId === active) onCancel();
-  };
+  const r = new PointerRouter(ia, o, () => el.getBoundingClientRect());
+  const onDown = (e: PointerEvent) => r.down(e);
+  const onMove = (e: PointerEvent) => r.move(e);
+  const onUp = (e: PointerEvent) => r.up(e);
+  const onPointerCancel = (e: PointerEvent) => r.cancelPointer(e);
+  const onCancel = () => r.cancel();
   const onVis = () => {
-    if (document.visibilityState !== 'visible') onCancel();
+    if (document.visibilityState !== 'visible') r.cancel();
   };
-  const onLeave = () => {
-    if (active === null && !ia.awaiting)
-      ia.move({ x: -1e6, y: -1e6, shift: false, mod: false }, false);
+  const onLeave = () => r.leave();
+  const onTouchMove = (e: TouchEvent) => {
+    if (r.holdsTouch && e.cancelable) e.preventDefault();
   };
   el.addEventListener('pointerdown', onDown, true);
   el.addEventListener('pointerleave', onLeave);
+  el.addEventListener('touchmove', onTouchMove, { capture: true, passive: false });
   window.addEventListener('pointermove', onMove, { passive: true });
   window.addEventListener('pointerup', onUp, true);
   window.addEventListener('pointercancel', onPointerCancel, true);
   window.addEventListener('blur', onCancel);
   document.addEventListener('visibilitychange', onVis);
   return {
-    claimed: () => claimed,
+    claimed: () => r.claimed,
     dispose: () => {
       el.removeEventListener('pointerdown', onDown, true);
       el.removeEventListener('pointerleave', onLeave);
+      el.removeEventListener('touchmove', onTouchMove, true);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp, true);
       window.removeEventListener('pointercancel', onPointerCancel, true);

@@ -10,7 +10,15 @@
 // über `rev` ab) – daher hier ohne SvelteMap/SvelteSet.
 /* eslint-disable svelte/prefer-svelte-reactivity */
 import { History, statesFor, type Change } from './commands.ts';
-import { buildExport, checkDrawing, newer, parseImport, revise, type Drawing } from './model.ts';
+import {
+  buildExport,
+  checkDrawing,
+  newer,
+  parseImport,
+  revise,
+  type Drawing,
+  type ImportSkips,
+} from './model.ts';
 import type { BackendKind, DrawingBackend } from './storage.ts';
 
 export const CHANNEL_NAME = 'ofb-drawings';
@@ -33,8 +41,33 @@ export interface ImportSummary {
   updated: number;
   unchanged: number;
   skipped: number;
+  /** übersprungen nach Grund (unbrauchbar, doppelt, unbekanntes Symbol, id gehört anderem Symbol) */
+  skips: ImportSkips & { foreignId: number };
   symbols: string[];
 }
+
+/** Ergebnis eines Imports als ein Satz: „n übernommen, m übersprungen (Grund)". */
+export function importSummaryText(r: ImportSummary): string {
+  const n = r.added + r.updated;
+  const why = [
+    r.skips.invalid ? `${r.skips.invalid} unbrauchbar` : '',
+    r.skips.unknownSymbol ? `${r.skips.unknownSymbol} unbekanntes Symbol` : '',
+    r.skips.duplicate ? `${r.skips.duplicate} doppelt` : '',
+    r.skips.foreignId ? `${r.skips.foreignId} id eines anderen Symbols` : '',
+  ].filter(Boolean);
+  return (
+    `Import: ${n} übernommen (${r.added} neu, ${r.updated} aktualisiert)` +
+    (r.unchanged ? `, ${r.unchanged} unverändert` : '') +
+    (r.skipped ? `, ${r.skipped} übersprungen (${why.join(', ')})` : '') +
+    (r.symbols.length ? ` · ${r.symbols.join(', ')}` : '')
+  );
+}
+
+/** Löschmarken älter als diese Frist werden beim Laden verdichtet (entfernt). */
+export const TOMBSTONE_TTL_MS = 30 * 86_400_000;
+/** Laden fehlgeschlagen: so oft im Abstand von LOAD_RETRY_MS erneut versuchen */
+export const LOAD_RETRIES = 3;
+export const LOAD_RETRY_MS = 3000;
 
 export class DrawingStore {
   /** Änderungszähler (reaktiv): Komponenten lesen ihn, um bei Änderungen neu abzuleiten */
@@ -103,22 +136,40 @@ export class DrawingStore {
   // ---------------------------------------------------------------- Lesen
 
   /** Zeichnungen eines Symbols laden (einmal; später nur noch Abgleich). */
-  ensure(sym: string): Promise<void> {
+  ensure(sym: string, attempt = 0): Promise<void> {
     let p = this.loads.get(sym);
     if (!p) {
       p = this.ready.then(async () => {
         if (!this.backend) return;
         try {
           const rows = await this.backend.load(sym);
-          this.merge(rows, false);
+          this.merge(this.compact(rows), false);
+          if (this.error.startsWith('Laden')) this.error = '';
         } catch (e) {
           this.error = `Laden fehlgeschlagen: ${e instanceof Error ? e.message : String(e)}`;
+          // später erneut (ein vorübergehender Fehler soll das Symbol nicht bis zum Reload leer lassen)
+          this.loads.delete(sym);
+          if (attempt < LOAD_RETRIES)
+            setTimeout(() => void this.ensure(sym, attempt + 1), LOAD_RETRY_MS);
         }
         this.changed(sym);
       });
       this.loads.set(sym, p);
     }
     return p;
+  }
+
+  /**
+   * Löschmarken älter als TOMBSTONE_TTL_MS aus dem Speicher entfernen (dauerhaft, falls der Speicher
+   * es kann) und nicht übernehmen; alle anderen Datensätze unverändert.
+   */
+  private compact(rows: Drawing[]): Drawing[] {
+    const limit = this.now() - TOMBSTONE_TTL_MS;
+    const old = rows.filter((d) => d.deleted && d.updated < limit);
+    if (old.length === 0) return rows;
+    const ids = new Set(old.map((d) => d.id));
+    void this.backend?.remove?.(old).catch(() => {});
+    return rows.filter((d) => !ids.has(d.id));
   }
 
   /** Sichtbare Zeichnungen des Symbols (ohne Löschmarken), in Zeichenreihenfolge. */
@@ -238,17 +289,21 @@ export class DrawingStore {
 
   /**
    * Datei-Text importieren: je id gewinnt das neuere `updated` (hier Gelöschtes wird wiederhergestellt);
-   * je Symbol ein Undo-Schritt. Kaputte oder
-   * fremde Dateien → Fehlertext, nichts geändert.
+   * je Symbol ein Undo-Schritt; nur Symbole aus `known` (falls gegeben). Kaputte oder fremde Dateien →
+   * Fehlertext, nichts geändert.
    */
-  async importText(text: string): Promise<ImportSummary | { error: string }> {
-    const r = parseImport(text);
+  async importText(
+    text: string,
+    known?: ReadonlySet<string>,
+  ): Promise<ImportSummary | { error: string }> {
+    const r = parseImport(text, known);
     if (!r.ok) return { error: r.error };
     const sum: ImportSummary = {
       added: 0,
       updated: 0,
       unchanged: 0,
       skipped: r.skipped,
+      skips: { ...r.skips, foreignId: 0 },
       symbols: [],
     };
     // ids sind über alle Symbole eindeutig (IndexedDB-Schlüssel): eine id, die hier schon zu einem
@@ -259,6 +314,7 @@ export class DrawingStore {
       const o = owner.get(d.id);
       if (o !== undefined && o !== d.sym) {
         sum.skipped++;
+        sum.skips.foreignId++;
         continue;
       }
       bySym.set(d.sym, [...(bySym.get(d.sym) ?? []), d]);

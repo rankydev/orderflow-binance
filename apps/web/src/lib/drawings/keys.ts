@@ -1,8 +1,9 @@
-// Tastatur der Zeichenwerkzeuge (Etappe 3): reine Zuordnung, getestet in test/drawings-keys.test.ts.
+// Tastatur der Zeichenwerkzeuge (Etappe 3): reine Zuordnung, getestet in test/drawings-interaction.test.ts.
 // Gleiche Fokusregel wie die Chart-Kürzel (chart-keys.ts): nie beim Tippen in Feldern/Auswahllisten,
-// nie in offenen Menüs, nur mit Fokus im Chart (oder ohne Fokus). Werkzeuge über Alt + Buchstabe nach
-// e.code (auf macOS liefert Wahl+Buchstabe in e.key Sonderzeichen); Alt+D/F/E (Adressleiste/Menüs der
-// Browser unter Windows) sind bewusst nicht belegt.
+// nie in offenen Menüs, nur mit Fokus im Chart (oder ohne Fokus). Werkzeuge über einzelne Buchstaben
+// ohne Modifikator (H, V, T, Umschalt+T, R, M – wie in Charting-Werkzeugen üblich; nach e.key, also nach
+// Tastaturbelegung). Die Chart-Kürzel belegen keine Buchstaben; Alt-Kombinationen bleiben frei (unter
+// Windows öffnen z. B. Alt+H/Alt+D Menü bzw. Adressleiste des Browsers).
 import type { KeyInput } from '../chart-keys.ts';
 import type { DrawTool } from '../tools.ts';
 
@@ -18,12 +19,13 @@ export interface DrawKeyInput extends KeyInput {
   code: string;
 }
 
-/** Alt + Taste → Werkzeug (Umschalt+Alt+T = Strahl, die Variante der Trendlinie) */
+/** Buchstabe (ohne Modifikator) → Werkzeug; Umschalt+T = Strahl, die Variante der Trendlinie */
 const TOOL_KEYS: Record<string, DrawTool> = {
-  KeyH: 'hline',
-  KeyV: 'vline',
-  KeyT: 'trend',
-  KeyR: 'rect',
+  h: 'hline',
+  v: 'vline',
+  t: 'trend',
+  T: 'ray',
+  r: 'rect',
 };
 
 export function drawKeyAction(e: DrawKeyInput): DrawKeyAction | null {
@@ -36,25 +38,21 @@ export function drawKeyAction(e: DrawKeyInput): DrawKeyAction | null {
     if (e.code === 'KeyY' && e.ctrlKey && !e.metaKey && !e.shiftKey) return { kind: 'redo' };
     return null;
   }
-  if (e.altKey && !mod) {
-    if (e.code === 'KeyT' && e.shiftKey) return { kind: 'tool', tool: 'ray' };
-    if (e.shiftKey) return null;
-    const t = TOOL_KEYS[e.code];
-    if (t) return { kind: 'tool', tool: t };
-    if (e.code === 'KeyM') return { kind: 'magnet' };
-    return null;
-  }
-  if (!mod && !e.altKey && !e.shiftKey && (e.key === 'Delete' || e.key === 'Backspace'))
-    return { kind: 'delete' };
+  if (mod || e.altKey) return null;
+  if (e.key === 'Delete' || e.key === 'Backspace') return e.shiftKey ? null : { kind: 'delete' };
+  const t = TOOL_KEYS[e.key];
+  // Umschalt nur für T (Strahl); sonst kleine Buchstaben ohne Umschalt
+  if (t && (e.key === 'T' ? e.shiftKey : !e.shiftKey)) return { kind: 'tool', tool: t };
+  if (e.key === 'm' && !e.shiftKey) return { kind: 'magnet' };
   return null;
 }
 
 /** Einträge für die Tastenkürzel-Übersicht („⋯") */
 export const DRAW_KEYS: [string, string][] = [
-  ['Alt+H · Alt+V', 'horizontale · vertikale Linie'],
-  ['Alt+T · Umschalt+Alt+T', 'Trendlinie · Strahl'],
-  ['Alt+R', 'Rechteck'],
-  ['Alt+M', 'Magnet an/aus (Strg/Cmd halten: kurz aus)'],
+  ['H · V', 'horizontale · vertikale Linie'],
+  ['T · Umschalt+T', 'Trendlinie · Strahl'],
+  ['R', 'Rechteck'],
+  ['M', 'Magnet an/aus (Strg/Cmd/Alt halten: kurz aus)'],
   ['Umschalt beim Zeichnen', 'Linie 0/45/90°, Rechteck als Quadrat'],
   ['Entf / Rücktaste', 'ausgewählte Zeichnung löschen'],
   ['Strg/Cmd+Z · +Umschalt', 'rückgängig · wiederholen'],

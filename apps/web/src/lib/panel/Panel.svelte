@@ -42,8 +42,14 @@
   import DrawingProps from '../drawings/DrawingProps.svelte';
   import type { DrawingStore } from '../drawings/store.svelte.ts';
   import { drawKeyAction, type DrawKeyAction } from '../drawings/keys.ts';
-  import { exportFileName, type Drawing, type DrawStyle } from '../drawings/model.ts';
-  import type { ScreenShape } from '../drawings/geometry.ts';
+  import {
+    exportFileName,
+    IMPORT_MAX_CHARS,
+    type Drawing,
+    type DrawStyle,
+  } from '../drawings/model.ts';
+  import { importSummaryText } from '../drawings/store.svelte.ts';
+  import { placeBar, type ScreenShape } from '../drawings/geometry.ts';
   import { isDrawTool, TOOL_NAMES } from '../tools.ts';
 
   interface Props {
@@ -423,12 +429,8 @@
     if (!propsSize || propsSize.key !== propsKey) {
       propsSize = { key: propsKey, w: p.offsetWidth, h: p.offsetHeight };
     }
-    const bw = propsSize.w;
-    const bh = propsSize.h;
-    const x = Math.max(4, Math.min(W - bw - 4, (Math.max(0, x0) + Math.min(W, x1)) / 2 - bw / 2));
-    let y = y0 - bh - 14;
-    if (y < 4) y = y1 + 14;
-    y = Math.max(4, Math.min(H - bh - 4, y));
+    // neben die Zeichnung, nicht darüber (oberhalb, unterhalb, rechts, links; immer im Chart)
+    const { x, y } = placeBar({ x0, y0, x1, y1 }, sel.kind, propsSize.w, propsSize.h, W, H);
     p.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
     p.style.visibility = 'visible';
   }
@@ -539,19 +541,14 @@
     input.value = '';
     if (!f || !drawings) return;
     // reiner Text: nur gelesen und als JSON geprüft (nichts wird ausgeführt)
-    if (f.size > 16_000_000) {
+    // gleiche Grenze wie die Prüfung des Texts (UTF-8: Bytes ≥ Zeichen)
+    if (f.size > IMPORT_MAX_CHARS) {
       note('Import abgelehnt: Datei zu groß');
       return;
     }
-    const r = await drawings.importText(await f.text());
+    const r = await drawings.importText(await f.text(), new Set(ps.symbols));
     if ('error' in r) note(`Import abgelehnt: ${r.error}`);
-    else
-      note(
-        `Import: ${r.added} neu, ${r.updated} aktualisiert, ${r.unchanged} unverändert${
-          r.skipped ? `, ${r.skipped} unbrauchbar übersprungen` : ''
-        }${r.symbols.length ? ` (${r.symbols.join(', ')})` : ''}`,
-        r.symbols.includes(ps.sym),
-      );
+    else note(importSummaryText(r), r.symbols.includes(ps.sym));
   }
 
   // ---------------------------------------------------------------- Profil
@@ -880,6 +877,7 @@
   <div
     class="chart"
     class:selecting={ps.tool === 'range'}
+    class:drawing={isDrawTool(ps.tool)}
     data-cursor={drawCursor || undefined}
     bind:this={el}
     tabindex="0"
@@ -1187,6 +1185,10 @@
   }
   .file-in {
     display: none;
+  }
+  /* Touch: mit Zeichenwerkzeug gehört ein Finger-Ziehen der Zeichnung, nicht dem Seiten-Scroll */
+  .chart.drawing :global(canvas) {
+    touch-action: none;
   }
   .chart[data-cursor='crosshair'] :global(canvas) {
     cursor: crosshair !important;

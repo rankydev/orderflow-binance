@@ -200,6 +200,10 @@ export function constrainSquare(a: Pt, b: Pt): Pt {
 
 // ------------------------------------------------------------------ Magnet
 
+/** Magnet: Zeilenmitte nur innerhalb dieses Abstands (CSS-px) und nur bei Zeilen ab ROW_SNAP_MIN_PX. */
+export const ROW_SNAP_PX = 4;
+export const ROW_SNAP_MIN_PX = 12;
+
 /** Bar unter dem Zeiger für den Magneten (Preise in Ganzzahl-Einheiten). */
 export interface SnapBar {
   /** Beginn (ms) */
@@ -208,8 +212,11 @@ export interface SnapBar {
   h: number;
   l: number;
   c: number;
-  /** Footprint: weitere Rastpreise (POC-Mitte, Mitte der Zeile unter dem Zeiger) */
-  extra?: number[];
+  /** Footprint: POC-Mitte der Bar (rastet wie O/H/L/C) */
+  poc?: number;
+  /** Footprint: Mitte der Zeile unter dem Zeiger und Zeilenhöhe (CSS-px) */
+  rowMid?: number;
+  rowPx?: number;
 }
 
 export interface SnapInput {
@@ -230,15 +237,18 @@ export interface SnapResult {
 }
 
 /**
- * Magnet: Zeit rastet auf den Beginn des Bars unter dem Zeiger (Bar-Grenze des aktuellen Zeitrahmens,
- * gezeichnet auf der Bar-Mitte), wenn der Zeiger höchstens SNAP_PX davon entfernt ist oder ein Preis
- * rastet; der Preis rastet auf den nächsten von O/H/L/C (und Footprint-Extras) innerhalb SNAP_PX.
+ * Magnet: Preis rastet auf den nächsten von O/H/L/C (und POC) innerhalb SNAP_PX. Greift keiner, rastet
+ * er im Footprint auf die Mitte der Zeile unter dem Zeiger – nur bei Zeilen ab ROW_SNAP_MIN_PX Höhe und
+ * nur innerhalb ROW_SNAP_PX um die Mitte (dazwischen bleibt freies Setzen ohne Zusatztaste möglich).
+ * Zeit rastet auf den Bar-Beginn (gezeichnet auf der Bar-Mitte), wenn der Zeiger höchstens SNAP_PX
+ * davon entfernt ist oder ein O/H/L/C-Preis rastet.
  */
 export function snap(s: SnapInput): SnapResult {
   if (!s.bar) return { t: null, p: null };
   let p: number | null = null;
   let bd = SNAP_PX + 0.001;
-  const cands = [s.bar.o, s.bar.h, s.bar.l, s.bar.c, ...(s.bar.extra ?? [])];
+  const b = s.bar;
+  const cands = b.poc === undefined ? [b.o, b.h, b.l, b.c] : [b.o, b.h, b.l, b.c, b.poc];
   for (const u of cands) {
     const y = s.yOfPrice(u);
     if (y === null) continue;
@@ -248,6 +258,75 @@ export function snap(s: SnapInput): SnapResult {
       p = u;
     }
   }
+  const ohlc = p !== null;
+  if (!ohlc && b.rowMid !== undefined && (b.rowPx ?? 0) >= ROW_SNAP_MIN_PX) {
+    const y = s.yOfPrice(b.rowMid);
+    if (y !== null && Math.abs(y - s.y) <= ROW_SNAP_PX) p = b.rowMid;
+  }
   const nearX = s.xOfBar !== null && Math.abs(s.xOfBar - s.x) <= SNAP_PX;
-  return { t: p !== null || nearX ? s.bar.t : null, p };
+  return { t: ohlc || nearX ? b.t : null, p };
+}
+
+/**
+ * Footprint-Rastpreise eines Bars aus der Kachel: POC-Mitte (pocRow) und Mitte der Zeile, die den Preis
+ * u (Einheiten, unter dem Zeiger) enthält; Zeilenbreite w (Einheiten), Pixel je Einheit pxPerUnit.
+ */
+export function footprintSnap(
+  pocRow: number,
+  w: number,
+  u: number | null,
+  pxPerUnit: number,
+): Pick<SnapBar, 'poc' | 'rowMid' | 'rowPx'> {
+  const out: Pick<SnapBar, 'poc' | 'rowMid' | 'rowPx'> = {};
+  if (pocRow >= 0) out.poc = Math.round((pocRow + 0.5) * w);
+  if (u !== null && Number.isFinite(u)) {
+    out.rowMid = Math.round((Math.floor(u / w) + 0.5) * w);
+    out.rowPx = Math.abs(w * pxPerUnit);
+  }
+  return out;
+}
+
+// ------------------------------------------------------------------ Eigenschaften-Leiste
+
+export interface Box {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+/**
+ * Lage der Eigenschaften-Leiste (bw × bh) zur ausgewählten Zeichnung mit Pixel-Rahmen box, ganz in der
+ * Fläche W × H und möglichst ohne die Zeichnung zu verdecken: oberhalb, unterhalb, rechts, links des
+ * Rahmens (Abstand gap); vertikale Linie: neben der Linie. Passt nichts, die Ecke oben links.
+ */
+export function placeBar(
+  box: Box,
+  kind: DrawKind,
+  bw: number,
+  bh: number,
+  W: number,
+  H: number,
+  gap = 12,
+): Pt {
+  const m = 4;
+  const clampX = (x: number) => Math.max(m, Math.min(W - bw - m, x));
+  const clampY = (y: number) => Math.max(m, Math.min(H - bh - m, y));
+  const fits = (x: number, y: number) => x >= m && y >= m && x + bw <= W - m && y + bh <= H - m;
+  const cx = clampX((Math.max(0, box.x0) + Math.min(W, box.x1)) / 2 - bw / 2);
+  const cy = clampY((Math.max(0, box.y0) + Math.min(H, box.y1)) / 2 - bh / 2);
+  const cands: Pt[] =
+    kind === 'vline'
+      ? [
+          { x: box.x1 + gap, y: clampY(box.y0 - bh / 2) },
+          { x: box.x0 - gap - bw, y: clampY(box.y0 - bh / 2) },
+        ]
+      : [
+          { x: cx, y: box.y0 - gap - bh },
+          { x: cx, y: box.y1 + gap },
+          { x: box.x1 + gap, y: cy },
+          { x: box.x0 - gap - bw, y: cy },
+        ];
+  for (const c of cands) if (fits(c.x, c.y)) return c;
+  return { x: m, y: m };
 }

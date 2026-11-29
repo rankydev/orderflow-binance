@@ -2,8 +2,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   DrawInteraction,
+  PointerRouter,
   type InteractionDeps,
   type PointerIn,
+  type PointerLike,
 } from '../src/lib/drawings/interaction.ts';
 import type { DrawHost } from '../src/lib/drawings/host.ts';
 import { defaultStyle, type Drawing } from '../src/lib/drawings/model.ts';
@@ -263,7 +265,7 @@ describe('Tastatur der Zeichnungen', () => {
     chartFocus: true,
     ...o,
   });
-  it('Undo/Redo, Löschen, Alt-Werkzeuge, Magnet', () => {
+  it('Undo/Redo, Löschen, Buchstaben-Werkzeuge, Magnet', () => {
     expect(drawKeyAction(k('z', 'KeyZ', { metaKey: true }))).toEqual({ kind: 'undo' });
     expect(drawKeyAction(k('Z', 'KeyZ', { ctrlKey: true, shiftKey: true }))).toEqual({
       kind: 'redo',
@@ -272,29 +274,27 @@ describe('Tastatur der Zeichnungen', () => {
     expect(drawKeyAction(k('y', 'KeyY', { metaKey: true }))).toBeNull();
     expect(drawKeyAction(k('Delete', 'Delete'))).toEqual({ kind: 'delete' });
     expect(drawKeyAction(k('Backspace', 'Backspace'))).toEqual({ kind: 'delete' });
-    // macOS: Wahl+H liefert „˙" in key – maßgeblich ist code
-    expect(drawKeyAction(k('˙', 'KeyH', { altKey: true }))).toEqual({
-      kind: 'tool',
-      tool: 'hline',
-    });
-    expect(drawKeyAction(k('√', 'KeyV', { altKey: true }))).toEqual({
-      kind: 'tool',
-      tool: 'vline',
-    });
-    expect(drawKeyAction(k('†', 'KeyT', { altKey: true }))).toEqual({
-      kind: 'tool',
-      tool: 'trend',
-    });
-    expect(drawKeyAction(k('T', 'KeyT', { altKey: true, shiftKey: true }))).toEqual({
+    expect(drawKeyAction(k('h', 'KeyH'))).toEqual({ kind: 'tool', tool: 'hline' });
+    expect(drawKeyAction(k('v', 'KeyV'))).toEqual({ kind: 'tool', tool: 'vline' });
+    expect(drawKeyAction(k('t', 'KeyT'))).toEqual({ kind: 'tool', tool: 'trend' });
+    expect(drawKeyAction(k('T', 'KeyT', { shiftKey: true }))).toEqual({
       kind: 'tool',
       tool: 'ray',
     });
-    expect(drawKeyAction(k('®', 'KeyR', { altKey: true }))).toEqual({ kind: 'tool', tool: 'rect' });
-    expect(drawKeyAction(k('µ', 'KeyM', { altKey: true }))).toEqual({ kind: 'magnet' });
-    // Alt+D/F/E (Browser) bleiben frei
-    for (const c of ['KeyD', 'KeyF', 'KeyE'])
-      expect(drawKeyAction(k('x', c, { altKey: true }))).toBeNull();
-    expect(drawKeyAction(k('h', 'KeyH'))).toBeNull();
+    expect(drawKeyAction(k('r', 'KeyR'))).toEqual({ kind: 'tool', tool: 'rect' });
+    expect(drawKeyAction(k('m', 'KeyM'))).toEqual({ kind: 'magnet' });
+    // Alt-Kombinationen (Browser-Menüs unter Windows) und Umschalt+H usw. bleiben frei
+    for (const [key, code] of [
+      ['h', 'KeyH'],
+      ['d', 'KeyD'],
+      ['t', 'KeyT'],
+    ])
+      expect(drawKeyAction(k(key!, code!, { altKey: true }))).toBeNull();
+    expect(drawKeyAction(k('H', 'KeyH', { shiftKey: true }))).toBeNull();
+    expect(drawKeyAction(k('h', 'KeyH', { metaKey: true }))).toBeNull();
+    // keine Überschneidung mit den Chart-Kürzeln (Pfeile, +/−, Pos1/Ende)
+    for (const key of ['ArrowLeft', '+', '-', 'Home', 'End'])
+      expect(drawKeyAction(k(key, key))).toBeNull();
   });
   it('gleiche Fokusregel wie die Chart-Kürzel', () => {
     expect(drawKeyAction(k('Backspace', 'Backspace', { targetTag: 'INPUT' }))).toBeNull();
@@ -341,5 +341,110 @@ describe('Werkzeugzustand (PanelState)', () => {
     const q = p.query();
     p.setTool('rect');
     expect(p.query()).toBe(q);
+  });
+});
+
+describe('Zeiger-Weiche (pointercancel, zweiter Finger, andere Taste)', () => {
+  const ev = (o: Partial<PointerLike> = {}): PointerLike => ({
+    pointerId: 1,
+    isPrimary: true,
+    button: 0,
+    buttons: 1,
+    pointerType: 'touch',
+    target: null,
+    clientX: 100,
+    clientY: 500,
+    shiftKey: false,
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    ...o,
+  });
+  const setup = (tool: Tool = 'trend') => {
+    const m = make(tool);
+    const r = new PointerRouter(
+      m.ia,
+      { pane: () => ({ w: 1000, h: 1000 }), blocked: () => false, isControl: () => false },
+      () => ({ left: 0, top: 0 }),
+    );
+    return { ...m, r };
+  };
+  it('Ziehen per Finger zeichnet; Druck gehört der Bedienung (keine Chart-Geste)', () => {
+    const { r, items, s } = setup('rect');
+    r.down(ev());
+    expect(r.claimed).toBe(true);
+    expect(r.holdsTouch).toBe(true); // touchmove wird verhindert (kein Seiten-Scroll/pointercancel)
+    r.move(ev({ clientX: 200, clientY: 400 }));
+    r.up(ev({ clientX: 200, clientY: 400, buttons: 0 }));
+    expect(items()).toHaveLength(1);
+    expect(r.holdsTouch).toBe(false);
+    expect(s.locked.at(-1)).toBe(false);
+  });
+  it('zweiter Finger während des Zeichnens: Druck bleibt übernommen, sein Abbruch ändert nichts', () => {
+    const { r, ia, s } = setup('trend');
+    r.down(ev());
+    r.move(ev({ clientX: 150, clientY: 450 }));
+    r.down(ev({ pointerId: 2, isPrimary: false }));
+    expect(r.claimed).toBe(true); // GestureTracker startet nicht mitten im Zeichnen
+    r.cancelPointer({ pointerId: 2 });
+    expect(ia.busy).toBe(true);
+    expect(s.locked.at(-1)).toBe(true);
+    // Bewegungen des zweiten Fingers werden ignoriert
+    r.move(ev({ pointerId: 2, isPrimary: false, clientX: 900 }));
+    expect(ia.view().draft?.pts[1]?.t).toBe(T0 + 15 * MIN);
+  });
+  it('Rechtsklick während eines Drucks: übernommen bleibt übernommen; sonst gehört er dem Chart', () => {
+    const { r } = setup('trend');
+    r.down(ev({ button: 2, pointerType: 'mouse' }));
+    expect(r.claimed).toBe(false);
+    r.down(ev({ pointerType: 'mouse' }));
+    r.down(ev({ button: 2, pointerType: 'mouse' }));
+    expect(r.claimed).toBe(true);
+  });
+  it('pointercancel des eigenen Zeigers: abbrechen und Chart freigeben (Freigabe-Pfade)', () => {
+    const { r, ia, s } = setup('trend');
+    r.down(ev());
+    r.move(ev({ clientX: 200 }));
+    r.cancelPointer({ pointerId: 1 });
+    expect(ia.busy).toBe(false);
+    expect(s.locked.at(-1)).toBe(false);
+    expect(r.claimed).toBe(false);
+    // Fensterwechsel/verborgene Seite
+    r.down(ev());
+    r.cancel();
+    expect(s.locked.at(-1)).toBe(false);
+    // Griff ziehen, dann Esc mitten im Druck: Sperre bis zum Loslassen, dann frei
+    r.down(ev());
+    r.up(ev({ buttons: 0 })); // Klick → wartet auf zweiten Punkt
+    r.down(ev({ clientX: 300, clientY: 300 }));
+    r.up(ev({ clientX: 300, clientY: 300, buttons: 0 }));
+    ia.select(ia.view().items[0]!.id);
+    r.down(ev({ clientX: 300, clientY: 300 }));
+    ia.escape();
+    expect(s.locked.at(-1)).toBe(true);
+    r.up(ev({ clientX: 300, clientY: 300, buttons: 0 }));
+    expect(s.locked.at(-1)).toBe(false);
+  });
+  it('Klick auf eine Überlagerung (kein Canvas) wird nicht übernommen', () => {
+    const m = make('hline');
+    const r = new PointerRouter(
+      m.ia,
+      { pane: () => ({ w: 1000, h: 1000 }), blocked: () => false, isControl: () => true },
+      () => ({ left: 0, top: 0 }),
+    );
+    r.down(ev());
+    expect(r.claimed).toBe(false);
+    expect(m.items()).toHaveLength(0);
+  });
+  it('Alt hält den Magneten an (wie Strg/Cmd)', () => {
+    const m = make('hline', true);
+    const r = new PointerRouter(
+      m.ia,
+      { pane: () => ({ w: 1000, h: 1000 }), blocked: () => false, isControl: () => false },
+      () => ({ left: 0, top: 0 }),
+    );
+    r.down(ev({ clientX: 57, clientY: 1000 - 597, altKey: true, pointerType: 'mouse' }));
+    r.up(ev({ clientX: 57, clientY: 1000 - 597, altKey: true, pointerType: 'mouse', buttons: 0 }));
+    expect(m.items()[0]!.pts[0]!.p).toBe(5970);
   });
 });

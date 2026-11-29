@@ -17,8 +17,10 @@ export interface DrawingBackend {
   load(sym: string): Promise<Drawing[]>;
   /** alle Datensätze aller Symbole */
   loadAll(): Promise<Drawing[]>;
-  /** Datensätze schreiben (ersetzen je id) */
+  /** Datensätze schreiben (je id nur, wenn neuer als der gespeicherte) */
   put(items: readonly Drawing[]): Promise<void>;
+  /** Datensätze entfernen (Verdichten alter Löschmarken); nur genau diese Stände */
+  remove?(items: readonly Drawing[]): Promise<void>;
 }
 
 // ------------------------------------------------------------------ reiner Speicher
@@ -33,7 +35,10 @@ export class MemoryBackend implements DrawingBackend {
     return [...this.rows.values()].map(clone);
   }
   async put(items: readonly Drawing[]): Promise<void> {
-    for (const d of items) this.rows.set(d.id, clone(d));
+    for (const d of items) if (newer(this.rows.get(d.id), d)) this.rows.set(d.id, clone(d));
+  }
+  async remove(items: readonly Drawing[]): Promise<void> {
+    for (const d of items) if (this.rows.get(d.id)?.updated === d.updated) this.rows.delete(d.id);
   }
 }
 
@@ -89,6 +94,20 @@ export class LocalStorageBackend implements DrawingBackend {
       this.ls.setItem(LS_PREFIX + sym, JSON.stringify([...m.values()]));
     }
   }
+  /** Nur genau diese Stände entfernen (ein inzwischen neuerer Stand bleibt); leere Schlüssel weg. */
+  async remove(items: readonly Drawing[]): Promise<void> {
+    const bySym = new Map<string, Map<string, number>>();
+    for (const d of items) {
+      const m = bySym.get(d.sym) ?? new Map<string, number>();
+      m.set(d.id, d.updated);
+      bySym.set(d.sym, m);
+    }
+    for (const [sym, gone] of bySym) {
+      const rest = this.read(sym).filter((d) => gone.get(d.id) !== d.updated);
+      if (rest.length) this.ls.setItem(LS_PREFIX + sym, JSON.stringify(rest));
+      else this.ls.removeItem(LS_PREFIX + sym);
+    }
+  }
 }
 
 // ------------------------------------------------------------------ IndexedDB
@@ -137,80 +156,144 @@ const req = <T>(r: IDBRequest<T>): Promise<T> =>
 
 export class IdbBackend implements DrawingBackend {
   readonly kind: BackendKind = 'indexeddb';
-  private readonly db: IDBDatabase;
-  constructor(db: IDBDatabase) {
+  private db: IDBDatabase | null;
+  private readonly factory: IDBFactory | null;
+  /** Neuverbindungen (Messung/Tests) */
+  reconnects = 0;
+  constructor(db: IDBDatabase, factory: IDBFactory | null = null) {
     this.db = db;
+    this.factory = factory;
+    this.watch(db);
   }
 
-  static open(factory: IDBFactory, timeoutMs = 3000): Promise<IdbBackend> {
-    return new Promise((res, rej) => {
-      let done = false;
-      const timer = setTimeout(() => {
-        done = true;
-        rej(new Error('IndexedDB antwortet nicht'));
-      }, timeoutMs);
-      let r: IDBOpenDBRequest;
-      try {
-        r = factory.open(IDB_NAME, IDB_VERSION);
-      } catch (e) {
-        clearTimeout(timer);
-        rej(e instanceof Error ? e : new Error(String(e)));
-        return;
-      }
-      r.onupgradeneeded = (e) => {
-        runMigrations(r.result as unknown as UpgradeDb, e.oldVersion, e.newVersion ?? IDB_VERSION);
-      };
-      r.onsuccess = () => {
-        clearTimeout(timer);
-        const db = r.result;
-        if (done) {
-          db.close();
-          return;
-        }
-        // eine neuere Fassung der App in einem anderen Tab will das Schema heben: Platz machen
-        db.onversionchange = () => db.close();
-        res(new IdbBackend(db));
-      };
-      r.onerror = () => {
-        clearTimeout(timer);
-        rej(r.error ?? new Error('IndexedDB nicht verfügbar'));
-      };
-      r.onblocked = () => {
-        // wartet auf andere Tabs; die Frist oben greift
-      };
-    });
+  /** Verbindung schließt (neuere App-Fassung hebt das Schema, DB gelöscht): beim nächsten Zugriff neu */
+  private watch(db: IDBDatabase): void {
+    db.onversionchange = () => {
+      db.close();
+      if (this.db === db) this.db = null;
+    };
+    db.onclose = () => {
+      if (this.db === db) this.db = null;
+    };
   }
 
-  private store(mode: IDBTransactionMode): IDBObjectStore {
-    return this.db.transaction(IDB_STORE, mode).objectStore(IDB_STORE);
+  static async open(factory: IDBFactory, timeoutMs = 3000): Promise<IdbBackend> {
+    return new IdbBackend(await openDb(factory, timeoutMs), factory);
   }
+
+  /** Verbindung (bei Bedarf einmal neu geöffnet) */
+  private async conn(): Promise<IDBDatabase> {
+    if (this.db) return this.db;
+    if (!this.factory) throw new Error('IndexedDB-Verbindung geschlossen');
+    const db = await openDb(this.factory, 3000);
+    this.reconnects++;
+    this.db = db;
+    this.watch(db);
+    return db;
+  }
+
+  /** Vorgang ausführen; schlägt er an einer geschlossenen Verbindung fehl, einmal neu verbinden. */
+  private async run<T>(f: (db: IDBDatabase) => Promise<T>): Promise<T> {
+    const db = await this.conn();
+    try {
+      return await f(db);
+    } catch (e) {
+      const closed = e instanceof DOMException && e.name === 'InvalidStateError';
+      if (!closed || !this.factory) throw e;
+      if (this.db === db) this.db = null;
+      return f(await this.conn());
+    }
+  }
+
   async load(sym: string): Promise<Drawing[]> {
-    const rows = await req(this.store('readonly').index('sym').getAll(sym));
+    const rows = await this.run((db) =>
+      req(db.transaction(IDB_STORE, 'readonly').objectStore(IDB_STORE).index('sym').getAll(sym)),
+    );
     return rows.map(checkDrawing).filter((d): d is Drawing => d !== null && d.sym === sym);
   }
   async loadAll(): Promise<Drawing[]> {
-    const rows = await req(this.store('readonly').getAll());
+    const rows = await this.run((db) =>
+      req(db.transaction(IDB_STORE, 'readonly').objectStore(IDB_STORE).getAll()),
+    );
     return rows.map(checkDrawing).filter((d): d is Drawing => d !== null);
   }
   put(items: readonly Drawing[]): Promise<void> {
     if (items.length === 0) return Promise.resolve();
-    return new Promise((res, rej) => {
-      const tx = this.db.transaction(IDB_STORE, 'readwrite');
-      const s = tx.objectStore(IDB_STORE);
-      // je id nur Neueres schreiben (lesen und schreiben in derselben Transaktion: kein anderer Tab
-      // dazwischen)
-      for (const d of items) {
-        const g = s.get(d.id);
-        g.onsuccess = () => {
-          const cur = g.result === undefined ? undefined : (checkDrawing(g.result) ?? undefined);
-          if (newer(cur, d)) s.put(structuredClone(d));
-        };
-      }
-      tx.oncomplete = () => res();
-      tx.onerror = () => rej(tx.error ?? new Error('Schreiben fehlgeschlagen'));
-      tx.onabort = () => rej(tx.error ?? new Error('Schreiben abgebrochen'));
-    });
+    // je id nur Neueres schreiben (lesen und schreiben in derselben Transaktion: kein anderer Tab
+    // dazwischen)
+    return this.run((db) =>
+      tx(db, (s) => {
+        for (const d of items) {
+          const g = s.get(d.id);
+          g.onsuccess = () => {
+            const cur = g.result === undefined ? undefined : (checkDrawing(g.result) ?? undefined);
+            if (newer(cur, d)) s.put(structuredClone(d));
+          };
+        }
+      }),
+    );
   }
+  remove(items: readonly Drawing[]): Promise<void> {
+    if (items.length === 0) return Promise.resolve();
+    return this.run((db) =>
+      tx(db, (s) => {
+        for (const d of items) {
+          const g = s.get(d.id);
+          g.onsuccess = () => {
+            if ((g.result as Drawing | undefined)?.updated === d.updated) s.delete(d.id);
+          };
+        }
+      }),
+    );
+  }
+}
+
+/** Schreib-Transaktion; erfüllt sich erst, wenn sie bestätigt ist (oncomplete). */
+function tx(db: IDBDatabase, f: (s: IDBObjectStore) => void): Promise<void> {
+  return new Promise((res, rej) => {
+    const t = db.transaction(IDB_STORE, 'readwrite');
+    f(t.objectStore(IDB_STORE));
+    t.oncomplete = () => res();
+    t.onerror = () => rej(t.error ?? new Error('Schreiben fehlgeschlagen'));
+    t.onabort = () => rej(t.error ?? new Error('Schreiben abgebrochen'));
+  });
+}
+
+/** Datenbank öffnen (Migrationen im Upgrade), mit Frist. */
+function openDb(factory: IDBFactory, timeoutMs: number): Promise<IDBDatabase> {
+  return new Promise((res, rej) => {
+    let done = false;
+    const timer = setTimeout(() => {
+      done = true;
+      rej(new Error('IndexedDB antwortet nicht'));
+    }, timeoutMs);
+    let r: IDBOpenDBRequest;
+    try {
+      r = factory.open(IDB_NAME, IDB_VERSION);
+    } catch (e) {
+      clearTimeout(timer);
+      rej(e instanceof Error ? e : new Error(String(e)));
+      return;
+    }
+    r.onupgradeneeded = (e) => {
+      runMigrations(r.result as unknown as UpgradeDb, e.oldVersion, e.newVersion ?? IDB_VERSION);
+    };
+    r.onsuccess = () => {
+      clearTimeout(timer);
+      if (done) {
+        r.result.close();
+        return;
+      }
+      res(r.result);
+    };
+    r.onerror = () => {
+      clearTimeout(timer);
+      rej(r.error ?? new Error('IndexedDB nicht verfügbar'));
+    };
+    r.onblocked = () => {
+      // wartet auf andere Tabs; die Frist oben greift
+    };
+  });
 }
 
 // ------------------------------------------------------------------ Auswahl
@@ -256,20 +339,20 @@ export async function openBackend(
 }
 
 /**
- * localStorage-Bestand (Fallback einer früheren Sitzung) in IndexedDB übernehmen und danach dort
- * entfernen; je id gewinnt das neuere `updated`. Fehler lassen den Bestand stehen (nächster Versuch).
+ * localStorage-Bestand (Fallback einer früheren Sitzung) in IndexedDB übernehmen; je id gewinnt das
+ * neuere `updated`. Erst nach bestätigtem Schreiben werden genau die übernommenen Stände aus dem
+ * localStorage entfernt (schreibt ein anderer Tab inzwischen dorthin, bleibt dessen Stand erhalten).
+ * Fehler lassen den Bestand stehen (nächster Versuch beim nächsten Start).
  */
 export async function adoptLocalStorage(ls: KV, db: DrawingBackend): Promise<number> {
-  const keys: string[] = [];
-  for (let i = 0; i < ls.length; i++) {
-    const k = ls.key(i);
-    if (k?.startsWith(LS_PREFIX)) keys.push(k);
-  }
-  if (keys.length === 0) return 0;
+  let found = false;
+  for (let i = 0; i < ls.length; i++) if (ls.key(i)?.startsWith(LS_PREFIX)) found = true;
+  if (!found) return 0;
+  const src = new LocalStorageBackend(ls);
   try {
-    const items = await new LocalStorageBackend(ls).loadAll();
+    const items = await src.loadAll();
     await db.put(items);
-    for (const k of keys) ls.removeItem(k);
+    await src.remove(items);
     return items.length;
   } catch {
     return 0;
