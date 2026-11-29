@@ -10,6 +10,7 @@
     "typecheck": "tsc -p tsconfig.json"
   },
   "devDependencies": {
+    "@orderflow/importer": "0.0.0",
     "@types/node": "24.19.2",
     "fast-check": "4.11.0"
   },

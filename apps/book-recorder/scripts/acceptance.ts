@@ -15,6 +15,8 @@
 //   der Grenze, Schreibrückstand begrenzt (Warteschlange nie über 50 % der Grenze, keine Verluste).
 import { getSymbol, MinuteAggregator, parseConfig, type BookMsg } from '@orderflow/core';
 import { connect } from '@orderflow/db';
+// --compress wandelt Chunks um: nur auf einer Test-/Probe-DB (Muster *_test*, *_probe*)
+import { assertTestDatabase } from '@orderflow/importer';
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -203,6 +205,7 @@ async function report(): Promise<number> {
     const [mk] =
       await sql`SELECT coalesce(shobj_description(oid, 'pg_database') LIKE '%orderflow:production%', false) AS prod FROM pg_database WHERE datname = current_database()`;
     if (v.compress && mk!.prod) throw new Error('--compress verweigert: Produktionsdatenbank');
+    if (v.compress) await assertTestDatabase(sql);
     if (!v.compress) await sql`SET default_transaction_read_only = on`;
     const rowTicks = Number(v['row-ticks']);
     const syms: Record<string, unknown> = {};
