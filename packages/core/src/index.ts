@@ -13,3 +13,4 @@ export * from './bigtrades/codec.ts';
 export * from './profile/index.ts';
 export * from './live/live-day.ts';
 export * from './live/wire.ts';
+export * from './book/index.ts';
