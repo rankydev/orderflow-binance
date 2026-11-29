@@ -1,4 +1,4 @@
-// Schnittstelle zwischen Zeichnungen und einer Ansicht (Etappe 3: Chart; später TPO, Etappe 5).
+// Schnittstelle zwischen Zeichnungen und einer Ansicht (Etappe 3: Chart; Etappe 5: TPO, tpo-host.ts).
 // Alles in CSS-px der Zeichenfläche (Pane), Zeit in ms UTC, Preis in Ganzzahl-Einheiten.
 import type { SnapBar } from './geometry.ts';
 
@@ -18,6 +18,17 @@ export interface DrawHost {
   /** Etikett eines Preises bzw. einer Zeit (Achsen) */
   fmtPrice?(u: number): string;
   fmtTime?(tMs: number): string;
+  /**
+   * Zeitlage nur angenähert (TPO: Tag → Spalte, Anteil des Tages → Lage in der Spalte). Dann gilt:
+   * Preis exakt, Zeit gestrichelt gezeichnet, nie in der Zeit verschieben (keine falsche Präzision).
+   */
+  approx?: boolean;
+  /** TPO: x-Bereich der Spalten, die die Zeitspanne [t0, t1) überstreicht (Rechteck als Preisband) */
+  bandOf?(t0: number, t1: number): [number, number] | null;
+  /** TPO: Zeitanker eines dort gezeichneten Rechtecks (Tagesgrenzen der überstrichenen Spalten) */
+  bandAnchors?(tA: number, tB: number): [number, number];
+  /** Oberkante der Zeichenfläche (TPO: unter dem Spaltenkopf; Chart 0) */
+  top?: number;
 }
 
 /** Liefert je Frame bzw. je Zeigerereignis einen gültigen Host (Achsen dieses Moments). */

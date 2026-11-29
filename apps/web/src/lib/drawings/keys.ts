@@ -1,7 +1,7 @@
 // Tastatur der Zeichenwerkzeuge (Etappe 3): reine Zuordnung, getestet in test/drawings-interaction.test.ts.
 // Gleiche Fokusregel wie die Chart-Kürzel (chart-keys.ts): nie beim Tippen in Feldern/Auswahllisten,
 // nie in offenen Menüs, nur mit Fokus im Chart (oder ohne Fokus). Werkzeuge über einzelne Buchstaben
-// ohne Modifikator (H, V, T, Umschalt+T, R, M – wie in Charting-Werkzeugen üblich; nach e.key, also nach
+// ohne Modifikator (H, V, T, Umschalt+T, R, D = Messen/Distanz, M – wie in Charting-Werkzeugen üblich; nach e.key, also nach
 // Tastaturbelegung). Die Chart-Kürzel belegen keine Buchstaben; Alt-Kombinationen bleiben frei (unter
 // Windows öffnen z. B. Alt+H/Alt+D Menü bzw. Adressleiste des Browsers).
 import type { KeyInput } from '../chart-keys.ts';
@@ -42,6 +42,8 @@ const TOOL_KEYS: Record<string, DrawTool> = {
   t: 'trend',
   T: 'ray',
   r: 'rect',
+  // D wie Distanz (in keinem anderen Kürzel belegt; Alt+D bleibt der Adressleiste des Browsers)
+  d: 'measure',
 };
 
 export function drawKeyAction(e: DrawKeyInput): DrawKeyAction | null {
@@ -73,8 +75,9 @@ export const DRAW_KEYS: [string, string][] = [
   ['H · V', 'horizontale · vertikale Linie'],
   ['T · Umschalt+T', 'Trendlinie · Strahl'],
   ['R', 'Rechteck'],
+  ['D', 'Messen: Preis/Zeit/Volumen von A nach B (waagrecht = Zeit, senkrecht = Preis)'],
   ['M', 'Magnet an/aus (Strg/Cmd/Alt halten: kurz aus)'],
-  ['Umschalt beim Zeichnen', 'Linie 0/45/90°, Rechteck als Quadrat'],
+  ['Umschalt beim Zeichnen', 'Linie/Messen 0/45/90°, Rechteck als Quadrat'],
   ['Entf / Rücktaste', 'ausgewählte Zeichnung löschen'],
   ['Strg/Cmd+Z · +Umschalt', 'rückgängig · wiederholen'],
 ];

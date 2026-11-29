@@ -1,7 +1,9 @@
 <!--
-  Werkzeugspalte der Zeichnungen (Etappe 3), links neben dem Chart (32 px, Raster-Bereich `tools` des
+  Werkzeugspalte der Zeichnungen (Etappe 3/4), links neben dem Chart (32 px, Raster-Bereich `tools` des
   Panels): Auswahl · horizontale Linie · Trendlinie/Strahl (Untermenü) · Rechteck · vertikale Linie ·
-  Magnet · ein-/ausblenden · „⋯" (Werkzeug behalten, Export, Import, alle löschen).
+  Messen · Magnet · ein-/ausblenden · „⋯" (Werkzeug behalten, Export, Import, alle löschen).
+  TPO-Ansicht (Etappe 5): Auswahl, horizontale Linie, Rechteck (Preisband) und Messen (Preis) aktiv, die
+  übrigen aus – mit erklärendem Tooltip.
   Doppelklick auf ein Zeichenwerkzeug = „Werkzeug behalten" (bleibt nach dem Zeichnen aktiv; auch auf
   ein schon aktives Werkzeug) – angezeigt durch ein kleines Schloss am aktiven Werkzeug.
   Schmal (collapsed): ein einzelner Knopf „✎ ▾" mit allem im Aufklappfeld. Die Spalte hat eine feste
@@ -30,7 +32,7 @@
   import ToolIcon, { type IconName } from './ToolIcon.svelte';
   import type { PanelState } from '../panel-state.svelte.ts';
   import type { AppState } from '../app-state.svelte.ts';
-  import { isDrawTool, isPointerTool, TOOL_NAMES } from '../tools.ts';
+  import { isDrawTool, isPointerTool, toolInTpo, TOOL_NAMES, TPO_TOOL_OFF } from '../tools.ts';
 
   interface Props {
     ps: PanelState;
@@ -44,7 +46,14 @@
   }
   let { ps, app, da, collapsed, count, storeNote }: Props = $props();
 
-  const enabled = $derived(ps.view === 'chart' && ps.ready);
+  const enabled = $derived(ps.ready);
+  const tpo = $derived(ps.view === 'tpo');
+  /**
+   * Werkzeug in dieser Ansicht nicht verfügbar (TPO: keine lineare Zeitachse). Als aria-disabled statt
+   * disabled, damit der Tooltip mit der Begründung in allen Browsern erscheint; Klicks bleiben wirkungslos.
+   */
+  const na = (t: Tool) => tpo && !toolInTpo(t);
+  const off = (t: Tool) => !enabled || na(t);
   /** zuletzt gewählte Variante der Linie (Trendlinie/Strahl) für den Hauptknopf */
   let lineKind = $state<'trend' | 'ray'>('trend');
   $effect(() => {
@@ -61,14 +70,21 @@
     trend: 'T',
     ray: 'Umschalt+T',
     rect: 'R',
+    measure: 'D',
     select: 'Esc',
   };
   const tip = (t: Tool) =>
-    `${TOOL_NAMES[t]}${KEYS[t] ? ` (${KEYS[t]})` : ''}${
-      isDrawTool(t)
-        ? ' – Klick-Klick oder Ziehen; Doppelklick: Werkzeug behalten (Schloss am Werkzeug); Umschalt: 0/45/90° bzw. Quadrat'
-        : ' – Zeichnungen auswählen, Griffe ziehen, verschieben; Entf löscht'
-    }`;
+    tpo && !toolInTpo(t)
+      ? `${TOOL_NAMES[t]} – ${TPO_TOOL_OFF}`
+      : `${TOOL_NAMES[t]}${KEYS[t] ? ` (${KEYS[t]})` : ''}${
+          t === 'measure'
+            ? tpo
+              ? ' – Preisdifferenz messen (exakt; Zeitwerte nur im Chart). Ziehen oder Klick-Klick; Karte: anheften'
+              : ' – Preis, Zeit, Bars, Volumen und Delta von A nach B: ziehen oder Klick-Klick; fast waagrecht = Zeit, fast senkrecht = Preis (Umschalt rastet 0/45/90°). Karte: anheften, als Bereichsprofil anzeigen; Esc entfernt'
+            : isDrawTool(t)
+              ? `${tpo && t === 'rect' ? ' – im TPO als Preisband über ganze Tage' : ''} – Klick-Klick oder Ziehen; Doppelklick: Werkzeug behalten (Schloss am Werkzeug); Umschalt: 0/45/90° bzw. Quadrat`
+              : ' – Zeichnungen auswählen, Griffe ziehen, verschieben; Entf löscht'
+        }`;
   const active = (t: Tool) => (isPointerTool(t) ? isPointerTool(ps.tool) : ps.tool === t);
   function pick(t: Tool): void {
     da.setTool(t);
@@ -79,11 +95,13 @@
    * es abgewählt hat (sonst schaltete ein Doppelklick auf das aktive Werkzeug es aus).
    */
   function press(t: DrawTool, e: MouseEvent): void {
+    if (na(t)) return;
     da.press(t, e.detail);
   }
   /** Name für Screenreader: mit „bleibt aktiv", wenn das Werkzeug behalten wird */
   const aria = (t: Tool) => `${TOOL_NAMES[t]}${active(t) && ps.keepTool ? ' (bleibt aktiv)' : ''}`;
   function pickClose(t: Tool): void {
+    if (na(t)) return;
     da.setTool(t);
     lineMenu = false;
     compactMenu = false;
@@ -95,6 +113,7 @@
     { t: 'ray', icon: 'ray' },
     { t: 'rect', icon: 'rect' },
     { t: 'vline', icon: 'vline' },
+    { t: 'measure', icon: 'measure' },
   ];
   const compactIcon = $derived<IconName>(isDrawTool(ps.tool) ? (ps.tool as IconName) : 'pen');
 </script>
@@ -193,6 +212,8 @@
             aria-pressed={active(it.t)}
             data-testid="draw-tool-{it.t}"
             title={tip(it.t)}
+            class:na={na(it.t)}
+            aria-disabled={na(it.t)}
             onclick={() => pickClose(it.t)}
           >
             <ToolIcon name={it.icon} />
@@ -241,6 +262,8 @@
         data-testid="draw-tool-{t}"
         title={tip(t)}
         disabled={!enabled}
+        class:na={na(t)}
+        aria-disabled={na(t)}
         onclick={(e) => press(t, e)}
       >
         <ToolIcon name={t} />
@@ -257,6 +280,8 @@
         data-testid="draw-tool-line"
         title={tip(lineKind)}
         disabled={!enabled}
+        class:na={na(lineKind)}
+        aria-disabled={na(lineKind)}
         onclick={(e) => press(lineKind, e)}
       >
         <ToolIcon name={lineKind} />
@@ -267,7 +292,7 @@
         title="Trendlinie oder Strahl wählen"
         testid="draw-line-menu"
         triggerClass="caret"
-        disabled={!enabled}
+        disabled={off('trend')}
         bind:open={lineMenu}
       >
         {#snippet trigger()}<span class="caret-in" aria-hidden="true"></span>{/snippet}
@@ -288,7 +313,7 @@
         {/each}
       </Popover>
     </div>
-    {#each ['rect', 'vline'] as const as t (t)}
+    {#each ['rect', 'vline', 'measure'] as const as t (t)}
       <button
         class="tb"
         class:active={active(t)}
@@ -298,6 +323,8 @@
         data-testid="draw-tool-{t}"
         title={tip(t)}
         disabled={!enabled}
+        class:na={na(t)}
+        aria-disabled={na(t)}
         onclick={(e) => press(t, e)}
       >
         <ToolIcon name={t} />
@@ -397,6 +424,12 @@
   }
   .col .tb.off {
     color: #8b949e;
+  }
+  /* in dieser Ansicht nicht verfügbar (TPO): blass, Tooltip erklärt warum */
+  .col .tb.na,
+  .item.na {
+    opacity: 0.35;
+    cursor: not-allowed;
   }
   .sep {
     flex: none;

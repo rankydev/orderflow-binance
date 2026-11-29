@@ -1,13 +1,35 @@
-// Werkzeugzustand eines Panels (Etappe 3). Immer genau ein Werkzeug: nie zwei Modi, die gleichzeitig
+// Werkzeugzustand eines Panels (Etappe 3/4). Immer genau ein Werkzeug: nie zwei Modi, die gleichzeitig
 // Klicks verbrauchen. 'none' und 'select' sind beide der Zeiger (Auswahl/Verschieben von Zeichnungen,
 // Pannen des Charts); 'select' setzt die Werkzeugspalte, 'none' ist der Ausgangszustand (und das Ende
-// von „Bereich messen"). 'range' = Bereich messen (zwei Klicks), die übrigen zeichnen.
-// Später (Etappe 4) kommt das Messwerkzeug als weiteres Werkzeug hinzu.
+// des Bereichsprofils). 'range' = Bereichsprofil (Volumenprofil über einen per zwei Klicks gewählten
+// Zeitraum; URL pf/pt), 'measure' = Messen (Preis/Zeit/Volumen von A nach B, flüchtig oder
+// angeheftet), die übrigen zeichnen.
 
-export type DrawTool = 'hline' | 'vline' | 'trend' | 'ray' | 'rect';
+export type DrawTool = 'hline' | 'vline' | 'trend' | 'ray' | 'rect' | 'measure';
 export type Tool = 'none' | 'select' | DrawTool | 'range';
 
-export const DRAW_TOOLS: readonly DrawTool[] = ['hline', 'vline', 'trend', 'ray', 'rect'];
+export const DRAW_TOOLS: readonly DrawTool[] = [
+  'hline',
+  'vline',
+  'trend',
+  'ray',
+  'rect',
+  'measure',
+];
+
+/**
+ * Werkzeuge, die in der TPO-Ansicht zeichnen (Etappe 5): nur, was dort exakt über den Preis darstellbar
+ * ist – horizontale Linie, Rechteck als Preisband (Zeit = Tagesgrenzen) und die Preis-Messung.
+ */
+export const TPO_TOOLS: readonly Tool[] = ['none', 'select', 'hline', 'rect', 'measure'];
+
+export function toolInTpo(t: Tool): boolean {
+  return TPO_TOOLS.includes(t);
+}
+
+/** Grund, warum ein Werkzeug in der TPO-Ansicht aus ist (Tooltip) */
+export const TPO_TOOL_OFF =
+  'In der TPO-Ansicht nicht verfügbar: die Spalten haben keine lineare Zeitachse (Breite = TPO-Anzahl), Zeitpunkte wären nur angenähert. Im Chart zeichnen – die Zeichnung erscheint hier angenähert (gestrichelt).';
 
 export function isDrawTool(t: Tool): t is DrawTool {
   return (DRAW_TOOLS as readonly string[]).includes(t);
@@ -27,7 +49,8 @@ export const TOOL_NAMES: Record<Tool, string> = {
   trend: 'Trendlinie',
   ray: 'Strahl',
   rect: 'Rechteck',
-  range: 'Bereich messen',
+  measure: 'Messen',
+  range: 'Bereichsprofil',
 };
 
 /**

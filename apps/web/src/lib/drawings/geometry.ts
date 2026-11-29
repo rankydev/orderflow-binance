@@ -65,11 +65,14 @@ export function rectCorners(a: Pt, b: Pt): [Pt, Pt, Pt, Pt] {
   return [a, b, { x: a.x, y: b.y }, { x: b.x, y: a.y }];
 }
 
-/** Griffe einer Zeichnung (Pixel). */
+/** Griffe einer Zeichnung (Pixel); die Messung hat zwei (A und B). */
 export function handlesOf(s: ScreenShape): Pt[] {
   if (s.kind === 'rect') return rectCorners(s.pts[0]!, s.pts[1]!);
   return s.pts;
 }
+
+/** Rechteckige Fläche (Rechteck, Messung): Treffer auch innen. */
+const hasArea = (k: DrawKind) => k === 'rect' || k === 'measure';
 
 export type Hit = { id: string; part: 'handle'; index: number } | { id: string; part: 'body' };
 
@@ -104,7 +107,7 @@ export function hitTest(
   }
   for (let i = shapes.length - 1; i >= 0; i--) {
     const s = shapes[i]!;
-    if (s.kind !== 'rect') continue;
+    if (!hasArea(s.kind)) continue;
     const [a, b] = s.pts as [Pt, Pt];
     if (
       p.x >= Math.min(a.x, b.x) &&
@@ -128,7 +131,8 @@ export function edgeDistance(s: ScreenShape, p: Pt): number {
       return distToSegment(p, s.pts[0]!, s.pts[1]!);
     case 'ray':
       return distToRay(p, s.pts[0]!, s.pts[1]!);
-    case 'rect': {
+    case 'rect':
+    case 'measure': {
       const [a, b, c, d] = rectCorners(s.pts[0]!, s.pts[1]!);
       return Math.min(
         distToSegment(p, a, d),
@@ -150,7 +154,8 @@ export function shapeVisible(s: ScreenShape, W: number, H: number, m = 8): boole
     case 'vline':
       return inX(s.pts[0]!.x);
     case 'trend':
-    case 'rect': {
+    case 'rect':
+    case 'measure': {
       const [a, b] = s.pts as [Pt, Pt];
       return (
         Math.max(a.x, b.x) >= -m &&
@@ -329,4 +334,66 @@ export function placeBar(
         ];
   for (const c of cands) if (fits(c.x, c.y)) return c;
   return { x: m, y: m };
+}
+
+/** Überlappungsfläche zweier Rahmen (px²). */
+export function overlapArea(a: Box, b: Box): number {
+  const w = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0);
+  const h = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0);
+  return w > 0 && h > 0 ? w * h : 0;
+}
+
+/**
+ * Lage der Messkarte (bw × bh) am gemessenen Bereich box, ganz in der Fläche W × H: rechts, links,
+ * unterhalb, oberhalb des Bereichs, sonst in einer Ecke der Fläche – jeweils die erste Lage, die keine
+ * der anderen Überlagerungen (avoid: Bereichskarte, Legende, Eigenschaften-Leiste, …) schneidet; passt
+ * keine frei, die mit der kleinsten Überdeckung. Ändert nie das Layout (nur die Lage).
+ */
+export function placeCard(
+  box: Box,
+  bw: number,
+  bh: number,
+  W: number,
+  H: number,
+  avoid: readonly Box[] = [],
+  gap = 10,
+): Pt {
+  const m = 4;
+  const clampX = (x: number) => Math.max(m, Math.min(W - bw - m, x));
+  const clampY = (y: number) => Math.max(m, Math.min(H - bh - m, y));
+  const x0 = Math.max(0, box.x0);
+  const x1 = Math.min(W, box.x1);
+  const y0 = Math.max(0, box.y0);
+  const y1 = Math.min(H, box.y1);
+  const cx = clampX((x0 + x1) / 2 - bw / 2);
+  const cy = clampY((y0 + y1) / 2 - bh / 2);
+  const inside = (x: number, y: number) => x >= m && y >= m && x + bw <= W - m && y + bh <= H - m;
+  const cands: Pt[] = [
+    { x: box.x1 + gap, y: cy },
+    { x: box.x0 - gap - bw, y: cy },
+    { x: cx, y: box.y1 + gap },
+    { x: cx, y: box.y0 - gap - bh },
+    { x: W - bw - m, y: m },
+    { x: W - bw - m, y: H - bh - m },
+    { x: m, y: H - bh - m },
+    { x: m, y: m },
+  ].filter((c) => inside(c.x, c.y));
+  const self: Box = { x0: box.x0, y0: box.y0, x1: box.x1, y1: box.y1 };
+  const cost = (c: Pt) => {
+    const r: Box = { x0: c.x, y0: c.y, x1: c.x + bw, y1: c.y + bh };
+    let o = 0;
+    for (const a of avoid) o += overlapArea(r, a) * 4;
+    return o + overlapArea(r, self);
+  };
+  let best: Pt | null = null;
+  let bc = Infinity;
+  for (const c of cands) {
+    const k = cost(c);
+    if (k === 0) return c;
+    if (k < bc) {
+      bc = k;
+      best = c;
+    }
+  }
+  return best ?? { x: clampX(box.x1 + gap), y: clampY(box.y0) };
 }

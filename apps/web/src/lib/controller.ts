@@ -79,6 +79,7 @@ import { DrawingAxisLabels, DrawingLayer, type LayerView } from './drawings/laye
 import type { DrawHost, DrawHostSource } from './drawings/host.ts';
 import { footprintSnap, type SnapBar } from './drawings/geometry.ts';
 import { axisMapOf, fracLogical, timeOfFracLogical } from './time-axis.ts';
+import type { MeasureData } from './drawings/measure.ts';
 import {
   computeStats,
   CVD_UNALIGNED_NOTE,
@@ -251,6 +252,8 @@ export class ChartController {
   private rowClass: RowClass | null = null;
   private mode: Mode = 'candle';
   private items: BarItem[] = [];
+  /** Datenstand der Bars: +1 bei jedem neuen Fenster und jeder Änderung einzelner Bars (Live) */
+  private barsRev = 0;
   private win: [number, number] | null = null;
   private anchor: Anchor | null = null;
   private bars!: BarStore;
@@ -732,6 +735,27 @@ export class ChartController {
       fmtTime: (t) => fmtShown(t),
     };
     return host;
+  }
+
+  /**
+   * Bars der Ansicht für das Messwerkzeug (drawings/measure.ts): Fenster, Zeitrahmen, Datenstand,
+   * abgedeckte Zeit der geladenen Abschnitte und Datenbereich (Ende = Live-Rand); null ohne Bars.
+   */
+  measureData(): MeasureData | null {
+    if (this.suspended || !this.sym || !this.win || this.items.length === 0) return null;
+    const span = chunkSpanSec(this.tfSec);
+    const cover: [number, number] = [this.win[0] * span, (this.win[1] + 1) * span];
+    const [df, dt] = this.dataRangeSec();
+    // dataTo aus /symbols ist tagesgenau: reicht das Fenster bis ans Datenende, endet die Datenlage am
+    // letzten Bar (Live-Rand), nicht erst am Ende des Tages
+    const last = this.items[this.items.length - 1]!.time + this.tfSec;
+    const end = cover[1] >= dt ? Math.min(dt, Math.max(last, this.liveEdgeMs / 1000)) : dt;
+    return { items: this.items, tfSec: this.tfSec, rev: this.barsRev, cover, data: [df, end] };
+  }
+
+  /** Zeitrahmen (s) und Symbol der Ansicht (Messwerte, Bereichsprofil-Übergabe) */
+  get timeframeSec(): number {
+    return this.tfSec;
   }
 
   private savedHandles: {
@@ -1327,6 +1351,7 @@ export class ChartController {
     this.candle.applyOptions({ priceFormat });
     this.fp.applyOptions({ priceFormat });
     this.items = [];
+    this.barsRev++;
     this.win = null;
     this.rInit = false;
     this.rowClass = null;
@@ -1457,6 +1482,7 @@ export class ChartController {
     }
     const idx = Math.round((range.from + range.to) / 2);
     this.items = items;
+    this.barsRev++;
     this.win = run;
     this.candle.setData(items);
     if (this.statsSeries) {
@@ -2255,6 +2281,7 @@ export class ChartController {
             this.candle.update(u.item, u.historical);
             if (this.mode === 'footprint') this.fp.update(u.item, u.historical);
           }
+          if (res.updates.length > 0) this.barsRev++;
           this.liveStats.updates += res.updates.length;
         }
       }
@@ -2439,6 +2466,7 @@ export class ChartController {
       this.candle.update(u.item, u.historical);
       if (this.mode === 'footprint') this.fp.update(u.item, u.historical);
     }
+    if (res.updates.length > 0) this.barsRev++;
     this.liveStats.updates += res.updates.length;
   }
 

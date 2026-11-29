@@ -18,7 +18,7 @@ import { MAX_MIN_USDT } from './bigtrades/model.ts';
 import type { TpoReadout } from './tpo/view.ts';
 import { loadProfileLastMode, storeProfileLastMode, type DataStand } from './ui-state.ts';
 import { parsePanelUrl, panelQuery, type PanelUrl, type PanelViewKind } from './url-state.ts';
-import { isDrawTool, type Tool } from './tools.ts';
+import { isDrawTool, toolInTpo, type Tool } from './tools.ts';
 
 export type { Tool } from './tools.ts';
 export class PanelState {
@@ -176,7 +176,7 @@ export class PanelState {
     this.tpo = { ...this.tpo, ...patch };
   }
 
-  /** Ansicht wechseln; ein laufendes Werkzeug endet (TPO hat keine Bereichsauswahl). */
+  /** Ansicht wechseln; ein laufendes Werkzeug endet (TPO hat kein Bereichsprofil). */
   setView(v: PanelViewKind): boolean {
     if (v === this.view) return false;
     this.view = v;
@@ -187,12 +187,15 @@ export class PanelState {
   // ---------------------------------------------------------------- Werkzeug
 
   /**
-   * Werkzeug wählen. 'range' und die Zeichenwerkzeuge nur in der Chart-Ansicht mit gestartetem
-   * Controller (sonst Zeiger 'none'); ein neues Werkzeug ersetzt das alte (nie zwei zugleich).
+   * Werkzeug wählen. 'range' (Bereichsprofil) und die Zeichenwerkzeuge nur mit gestartetem Controller;
+   * in der TPO-Ansicht nur Auswahl, horizontale Linie, Rechteck (Preisband) und Messen (Preis) – sonst
+   * Zeiger 'none'. Ein neues Werkzeug ersetzt das alte (nie zwei zugleich, auch nicht Bereichsprofil
+   * und Messen).
    */
   setTool(t: Tool): Tool {
-    const needsChart = t === 'range' || isDrawTool(t);
-    this.tool = needsChart && (this.view !== 'chart' || !this.ready) ? 'none' : t;
+    const needsData = t === 'range' || isDrawTool(t);
+    const ok = !needsData || (this.ready && (this.view === 'chart' || toolInTpo(t)));
+    this.tool = ok ? t : 'none';
     return this.tool;
   }
 

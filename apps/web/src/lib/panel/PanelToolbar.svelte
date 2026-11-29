@@ -2,7 +2,7 @@
   Werkzeugleiste eines Panels (Etappe 2, UX-Review „Vorschlag neue Menüstruktur", P1-3, P2-2):
   Zeile 1: Symbol · Live-Preis · Zeitrahmen · Ansicht [Chart | TPO] · rechts Zeitzone ▾, „?", „⋯".
   Zeile 2 (Chart): DARSTELLUNG [Kerzen | Delta | Bid×Ask | Volumen | Δ+Vol] · Zeile ▾ · ⚙ Footprint-Marken ·
-  EBENEN [Imbalance ▾] [Profil ▾] [Big Trades ▾] [Stats ▾] · WERKZEUG ⟷ Bereich messen.
+  EBENEN [Imbalance ▾] [Profil ▾] [Big Trades ▾] [Stats ▾] · WERKZEUG ⟷ Bereichsprofil.
   Zeile 2 (TPO): DARSTELLUNG [Buchstaben | Blöcke] [Split] · EBENEN [Volumen] · TPO ▾.
   Beide Zeilen haben eine feste Höhe (kein Umbruch): die Chart-Höhe hängt nie vom Inhalt ab. Unter
   ~1100 px Panelbreite klappt EBENEN in „Ebenen ▾", unter ~700 px auch DARSTELLUNG.
@@ -205,7 +205,7 @@
     {
       value: 'range',
       label: 'nur Bereich',
-      title: 'Nur das Bereichsprofil („Bereich messen")',
+      title: 'Nur das Bereichsprofil (Werkzeug „Bereichsprofil")',
     },
     { value: 'both', label: 'Tage + Bereich', title: 'Tagesprofile und Bereichsprofil' },
   ];
@@ -318,7 +318,10 @@
     ['+ / − bzw. ↑ / ↓', 'zoomen'],
     ['Pos1', 'zum Datenanfang'],
     ['Ende', 'zum aktuellen Stand'],
-    ['Esc', 'Menü schließen, Zeichnen/Bereich messen abbrechen, Auswahl aufheben'],
+    [
+      'Esc',
+      'Menü schließen, Zeichnen/Messen/Bereichsprofil abbrechen, Messung entfernen, Auswahl aufheben',
+    ],
     ['Tab / Pfeile', 'Menüs bedienen (Enter/Leertaste öffnen)'],
     ...DRAW_KEYS,
   ];
@@ -556,17 +559,17 @@
       aria-pressed={ps.tool === 'range'}
       data-testid="tool-range"
       disabled={!ps.ready}
-      title={`Bereich messen: zwei Klicks in den Chart, Anfang und Ende (Bar-genau); Esc bricht ab. ${
+      title={`Bereichsprofil: Volumenprofil über einen gewählten Zeitraum – zwei Klicks in den Chart, Anfang und Ende (Bar-genau); Esc bricht ab. Zum Messen von Preis/Zeit/Volumen: Werkzeug „Messen“ (D) links. ${
         prof.mode === 'off'
           ? 'Das Profil zeigt danach nur den Bereich.'
           : prof.mode === 'daily'
             ? 'Das Profil zeigt danach Tage + Bereich.'
             : ''
       }`}
-      aria-label="Bereich messen"
+      aria-label="Bereichsprofil"
       onclick={() => act.toggleRange()}
     >
-      {toolCompact ? '⟷' : '⟷ Bereich messen'}
+      {toolCompact ? '⟷' : '⟷ Bereichsprofil'}
     </button>
     {#if prof.range}
       <button

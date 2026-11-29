@@ -317,7 +317,11 @@ describe('Werkzeugzustand (PanelState)', () => {
     expect(p.setTool('trend')).toBe('trend');
     p.setView('tpo');
     expect(p.tool).toBe('none');
-    expect(p.setTool('rect')).toBe('none');
+    // Etappe 5: im TPO nur horizontale Linie, Rechteck (Preisband) und Messen
+    expect(p.setTool('rect')).toBe('rect');
+    expect(p.setTool('vline')).toBe('none');
+    expect(p.setTool('trend')).toBe('none');
+    expect(p.setTool('range')).toBe('none');
   });
   it('genau ein Werkzeug: Bereich messen ersetzt das Zeichenwerkzeug und umgekehrt', () => {
     const p = ready();

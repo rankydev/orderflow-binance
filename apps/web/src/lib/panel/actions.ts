@@ -20,7 +20,7 @@ export interface PanelActions {
   setColorScope(s: ColorScope): void;
   setProf(patch: Partial<ProfileParams>): void;
   toggleProfile(): void;
-  /** Werkzeug „Bereich messen" an/aus */
+  /** Werkzeug „Bereichsprofil" an/aus */
   toggleRange(): void;
   clearRange(): void;
   toggleBt(): void;

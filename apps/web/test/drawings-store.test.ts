@@ -98,7 +98,9 @@ describe('Modell: Prüfung', () => {
     const { v: _v, ...v0 } = d;
     void _v;
     expect(checkDrawing(v0)?.v).toBe(1);
-    expect(checkDrawing({ ...d, v: 2 })).toBeNull();
+    // v2 (Etappe 4) liest diese App; eine Linie bleibt dabei v1, spätere Fassungen nicht
+    expect(checkDrawing({ ...d, v: 2 })?.v).toBe(1);
+    expect(checkDrawing({ ...d, v: 3 })).toBeNull();
   });
   it('kaputte Datensätze werden abgelehnt', () => {
     const d = trend();

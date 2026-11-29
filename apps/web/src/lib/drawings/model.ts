@@ -8,9 +8,28 @@
 //    O/H/L/C exakt, und Verschieben/Undo erzeugt keine Gleitkomma-Drift. Die Auflösung (1 Einheit, z. B.
 //    0,01 USDT bei BTCUSDT) liegt weit unter einem Pixel.
 
+//
+// Fassungen der Datensätze (Feld v): 0 = vor dem Feld v, 1 = Etappe 3 (Linien, Rechteck), 2 = Etappe 4
+// (zusätzlich die angeheftete Messung `measure` mit dem Feld `mode`). Jeder Datensatz trägt die
+// kleinste Fassung, die ihn beschreibt (versionFor): Linien/Rechtecke bleiben v1 – eine ältere App
+// liest sie weiter (aus dem Speicher und aus Export-Dateien) und überspringt nur die Messungen.
+
 /** Art einer Zeichnung. */
-export type DrawKind = 'hline' | 'vline' | 'trend' | 'ray' | 'rect';
-export const DRAW_KINDS: readonly DrawKind[] = ['hline', 'vline', 'trend', 'ray', 'rect'];
+export type DrawKind = 'hline' | 'vline' | 'trend' | 'ray' | 'rect' | 'measure';
+export const DRAW_KINDS: readonly DrawKind[] = [
+  'hline',
+  'vline',
+  'trend',
+  'ray',
+  'rect',
+  'measure',
+];
+/** Arten der Fassung 1 (Etappe 3) */
+export const V1_KINDS: readonly DrawKind[] = ['hline', 'vline', 'trend', 'ray', 'rect'];
+
+/** Messung: Preis und Zeit, nur Zeit (fast waagrecht gezogen) oder nur Preis (fast senkrecht). */
+export type MeasureMode = 'both' | 'time' | 'price';
+export const MEASURE_MODES: readonly MeasureMode[] = ['both', 'time', 'price'];
 
 /** Ankerpunkt: Zeit (ms UTC) und/oder Preis (Ganzzahl-Einheiten). */
 export interface DrawPoint {
@@ -32,14 +51,17 @@ export interface DrawStyle {
 
 export interface Drawing {
   id: string;
-  v: 1;
+  /** Fassung des Datensatzes (versionFor): 1 bzw. 2 für `measure` */
+  v: 1 | 2;
   sym: string;
   kind: DrawKind;
   /**
    * hline: [{t, p}] (p = Preis, t = Lage des Griffs); vline: [{t, p}] (t = Zeit, p = Lage des Griffs);
-   * trend/ray: [Anfang, Punkt auf der Linie]; rect: zwei gegenüberliegende Ecken.
+   * trend/ray: [Anfang, Punkt auf der Linie]; rect: zwei gegenüberliegende Ecken; measure: [A, B].
    */
   pts: DrawPoint[];
+  /** nur measure: was gemessen wird (Werte selbst werden nie gespeichert, je Ansicht neu berechnet) */
+  mode?: MeasureMode;
   style: DrawStyle;
   locked?: boolean;
   /** ms (Date.now) */
@@ -49,7 +71,13 @@ export interface Drawing {
   deleted?: boolean;
 }
 
-export const DRAWING_VERSION = 1;
+/** höchste Fassung, die diese App liest und schreibt */
+export const DRAWING_VERSION = 2;
+
+/** Kleinste Fassung, die eine Zeichnung dieser Art beschreibt. */
+export function versionFor(kind: DrawKind): 1 | 2 {
+  return kind === 'measure' ? 2 : 1;
+}
 
 /** Kleine Palette (gut lesbar auf dunklem Grund; eigene Auswahl). */
 export const PALETTE: readonly string[] = [
@@ -64,6 +92,7 @@ export const PALETTE: readonly string[] = [
 export const WIDTHS: readonly number[] = [1, 2, 3];
 
 export function defaultStyle(kind: DrawKind): DrawStyle {
+  if (kind === 'measure') return { color: PALETTE[0]!, width: 1, dash: false };
   return kind === 'rect'
     ? { color: PALETTE[0]!, width: 1, dash: false, fill: true }
     : {
@@ -98,10 +127,11 @@ export function makeDrawing(
   style: DrawStyle,
   now: number,
   id = newId(),
+  mode?: MeasureMode,
 ): Drawing {
-  return {
+  const d: Drawing = {
     id,
-    v: 1,
+    v: versionFor(kind),
     sym,
     kind,
     pts: pts.map((p) => ({ ...p })),
@@ -109,6 +139,8 @@ export function makeDrawing(
     created: now,
     updated: now,
   };
+  if (kind === 'measure') d.mode = mode ?? 'both';
+  return d;
 }
 
 /** Kopie mit neuem Stand (updated = now); Felder aus patch überschreiben. */
@@ -147,6 +179,7 @@ export function canonical(d: Drawing): string {
     s.label ?? null,
     !!d.locked,
     d.created,
+    d.mode ?? null,
   ]);
 }
 
@@ -184,7 +217,7 @@ function checkPoint(kind: DrawKind, raw: unknown): DrawPoint | null {
   if (kind === 'hline' && out.p === undefined) return null;
   if (kind === 'vline' && out.t === undefined) return null;
   if (
-    (kind === 'trend' || kind === 'ray' || kind === 'rect') &&
+    (kind === 'trend' || kind === 'ray' || kind === 'rect' || kind === 'measure') &&
     (out.t === undefined || out.p === undefined)
   )
     return null;
@@ -192,19 +225,22 @@ function checkPoint(kind: DrawKind, raw: unknown): DrawPoint | null {
 }
 
 /**
- * Datensatz aus Speicher oder Datei prüfen und (ältere Fassungen) auf v1 heben; null = unbrauchbar.
- * Nur bekannte Felder werden übernommen (nichts Fremdes, nichts wird ausgeführt).
+ * Datensatz aus Speicher oder Datei prüfen und auf die Fassung seiner Art heben (v0/v1 → v1, Messung
+ * v2); null = unbrauchbar. Nur bekannte Felder werden übernommen (nichts Fremdes, nichts wird
+ * ausgeführt). Eine Art, die es in der angegebenen Fassung noch nicht gab (measure in v0/v1), ist
+ * unbrauchbar; spätere Fassungen kennt diese App nicht.
  */
 export function checkDrawing(raw: unknown): Drawing | null {
   if (!isObj(raw)) return null;
   const v = raw.v === undefined ? 0 : raw.v;
-  // v0 (vor dem Feld v) ist Form-gleich; spätere Fassungen kennt diese App nicht
-  if (v !== 0 && v !== 1) return null;
+  if (v !== 0 && v !== 1 && v !== 2) return null;
   const { id, sym, kind } = raw;
   if (typeof id !== 'string' || !ID_RE.test(id)) return null;
   if (typeof sym !== 'string' || !SYM_RE.test(sym)) return null;
   if (typeof kind !== 'string' || !(DRAW_KINDS as readonly string[]).includes(kind)) return null;
   const k = kind as DrawKind;
+  // v0 (vor dem Feld v) ist Form-gleich mit v1
+  if (versionFor(k) > Math.max(1, v as number)) return null;
   if (!Array.isArray(raw.pts) || raw.pts.length !== pointCount(k)) return null;
   const pts: DrawPoint[] = [];
   for (const r of raw.pts) {
@@ -234,7 +270,12 @@ export function checkDrawing(raw: unknown): Drawing | null {
   const created = raw.created;
   const updated = raw.updated;
   if (!isTime(created) || !isTime(updated)) return null;
-  const d: Drawing = { id, v: 1, sym, kind: k, pts, style, created, updated };
+  const d: Drawing = { id, v: versionFor(k), sym, kind: k, pts, style, created, updated };
+  if (k === 'measure') {
+    const m = raw.mode === undefined ? 'both' : raw.mode;
+    if (typeof m !== 'string' || !(MEASURE_MODES as readonly string[]).includes(m)) return null;
+    d.mode = m as MeasureMode;
+  }
   if (raw.locked !== undefined) {
     if (typeof raw.locked !== 'boolean') return null;
     if (raw.locked) d.locked = true;
@@ -249,24 +290,31 @@ export function checkDrawing(raw: unknown): Drawing | null {
 // ------------------------------------------------------------------ Datei (Export/Import)
 
 export const FILE_FORMAT = 'ofb-drawings';
-export const FILE_VERSION = 1;
+/**
+ * Dateifassung: 1 (Etappe 3) bzw. 2 (mit Messungen). Ein Export ohne Messungen bleibt Fassung 1 und
+ * lässt sich so auch in eine ältere App importieren; gelesen werden beide.
+ */
+export const FILE_VERSION = 2;
+export const FILE_VERSIONS: readonly number[] = [1, 2];
 /** Größte Importdatei (Zeichen) und höchste Zahl an Einträgen */
 export const IMPORT_MAX_CHARS = 8_000_000;
 export const IMPORT_MAX_ITEMS = 50_000;
 
 export interface DrawingFile {
   format: typeof FILE_FORMAT;
-  v: typeof FILE_VERSION;
+  v: 1 | 2;
   exported: string;
   items: Drawing[];
 }
 
 export function buildExport(items: readonly Drawing[], now = Date.now()): string {
+  const out = items.filter((d) => !d.deleted).map((d) => ({ ...d, v: versionFor(d.kind) }));
   const f: DrawingFile = {
     format: FILE_FORMAT,
-    v: FILE_VERSION,
+    // kleinste Fassung, die den Inhalt beschreibt (ältere Apps lesen Dateien ohne Messungen weiter)
+    v: out.some((d) => d.v === 2) ? 2 : 1,
     exported: new Date(now).toISOString(),
-    items: items.filter((d) => !d.deleted).map((d) => ({ ...d })),
+    items: out,
   };
   return JSON.stringify(f, null, 1);
 }
@@ -302,8 +350,9 @@ export function parseImport(text: string, known?: ReadonlySet<string>): ImportRe
   }
   if (!isObj(raw) || raw.format !== FILE_FORMAT)
     return { ok: false, error: 'keine Zeichnungsdatei dieser App (format ≠ ofb-drawings)' };
-  if (raw.v !== FILE_VERSION)
+  if (typeof raw.v !== 'number' || !FILE_VERSIONS.includes(raw.v))
     return { ok: false, error: `unbekannte Dateifassung ${String(raw.v)}` };
+  const fileV = raw.v;
   if (!Array.isArray(raw.items)) return { ok: false, error: 'items fehlt' };
   if (raw.items.length > IMPORT_MAX_ITEMS)
     return { ok: false, error: `zu viele Einträge (höchstens ${IMPORT_MAX_ITEMS})` };
@@ -313,8 +362,8 @@ export function parseImport(text: string, known?: ReadonlySet<string>): ImportRe
   for (const r of raw.items) {
     const d = checkDrawing(r);
     // Löschmarken stehen nie in einem Export dieser App: aus einer Datei nicht übernehmen (sie könnten
-    // sonst Zeichnungen löschen)
-    if (!d || d.deleted) skips.invalid++;
+    // sonst Zeichnungen löschen); eine Datei der Fassung 1 enthält keine Messungen
+    if (!d || d.deleted || d.v > fileV) skips.invalid++;
     else if (seen.has(d.id)) skips.duplicate++;
     else if (known && known.size > 0 && !known.has(d.sym)) skips.unknownSymbol++;
     else {

@@ -5,12 +5,18 @@
 //
 // Regeln:
 //  - Welches Werkzeug gilt, entscheidet allein der Werkzeugzustand des Panels (deps.tool()); nie zwei
-//    Modi, die gleichzeitig Klicks verbrauchen. Mit „Bereich messen" (range) ist die Zeichenbedienung
+//    Modi, die gleichzeitig Klicks verbrauchen. Mit „Bereichsprofil" (range) ist die Zeichenbedienung
 //    ganz aus.
 //  - Ein Druck, den die Bedienung übernimmt (Zeichnen, Griff/Körper ziehen), sperrt Scrollen/Zoomen des
 //    Charts (deps.lockChart) bis zum Loslassen bzw. Abbruch (pointercancel, Fensterwechsel, Esc); er
 //    zählt nicht als Chart-Geste (claimed).
 //  - Ein Druck ohne Treffer gehört dem Chart (Pannen) und hebt die Auswahl auf.
+//  - Messen (Etappe 4) nutzt dieselbe Zeichenbedienung (Klick-Klick/Ziehen, Magnet, Umschalt = 0/45/90°);
+//    das Ergebnis ist flüchtig (`measure`, nicht im Store): es verschwindet mit Esc, dem nächsten Klick
+//    ins Leere oder einer neuen Messung/Zeichnung; pin() heftet es als Zeichnung (kind 'measure') an.
+//  - Angenäherte Ansicht (host.approx, TPO): nur hline/rect/measure zeichnen; hline und Rechteck nur im
+//    Preis verschieben/ändern (die Zeit bleibt); angenäherte Objekte (vline, Linien, Messung) nur
+//    auswählen, löschen, Stil – nie in der Zeit verschieben (keine falsche Präzision).
 import {
   constrainAngle,
   constrainSquare,
@@ -21,7 +27,7 @@ import {
   type ScreenShape,
 } from './geometry.ts';
 import type { DrawHost, DrawHostSource } from './host.ts';
-import { shapeOf, type LayerView } from './layer.ts';
+import { approxKind, shapeOf, type LayerView } from './layer.ts';
 import {
   makeDrawing,
   pointCount,
@@ -30,8 +36,10 @@ import {
   type DrawPoint,
   type DrawStyle,
   type Drawing,
+  type MeasureMode,
 } from './model.ts';
-import { isDrawTool, type Tool } from '../tools.ts';
+import { classifyGesture } from './measure.ts';
+import { isDrawTool, toolInTpo, type Tool } from '../tools.ts';
 
 /** Zeigereingabe in CSS-px der Pane. */
 export interface PointerIn {
@@ -95,6 +103,8 @@ export class DrawInteraction {
   private downAt: Pt | null = null;
   private edit: Edit | null = null;
   private override: Drawing | null = null;
+  /** flüchtige Messung (Ergebnis des Messwerkzeugs, nicht gespeichert) */
+  measure: Drawing | null = null;
   private locked = false;
   /** Zeigerdruck, den die Bedienung übernommen hat, ist noch unten (von bindPointer gesetzt) */
   held = false;
@@ -115,6 +125,7 @@ export class DrawInteraction {
       selected: this.selected,
       hover: this.hover,
       visible: this.deps.visible(),
+      measure: this.measure && this.measure.sym === sym ? this.measure : null,
     };
   }
 
@@ -147,6 +158,8 @@ export class DrawInteraction {
     const h = this.deps.source.frame();
     if (!h) return false;
     if (isDrawTool(tool)) {
+      // TPO: nur die dort exakt darstellbaren Werkzeuge
+      if (h.approx && !toolInTpo(tool)) return false;
       if (this.phase === 'await' && this.draft) {
         this.phase = 'second';
         this.lock(true);
@@ -158,7 +171,17 @@ export class DrawInteraction {
       const a = this.anchor(h, p, kind, null);
       if (!a) return false;
       const pts: DrawPoint[] = pointCount(kind) === 1 ? [a] : [a, { ...a }];
-      this.draft = makeDrawing(sym, kind, pts, this.deps.style(kind), this.deps.now());
+      this.draft = makeDrawing(
+        sym,
+        kind,
+        pts,
+        this.deps.style(kind),
+        this.deps.now(),
+        undefined,
+        kind === 'measure' ? (h.approx ? 'price' : 'both') : undefined,
+      );
+      // eine neue Messung oder Zeichnung ersetzt die flüchtige Messung
+      this.measure = null;
       this.phase = 'down';
       this.downAt = { x: p.x, y: p.y };
       this.selected = null;
@@ -170,17 +193,21 @@ export class DrawInteraction {
     if (!this.deps.visible()) return false;
     const hit = this.hitAt(h, p);
     if (!hit) {
-      if (this.selected) {
+      // Klick ins Leere: Auswahl und flüchtige Messung weg (ein Druck auf die Messung selbst behält sie)
+      const keep = this.measure !== null && this.insideMeasure(h, p);
+      if (this.selected || (this.measure && !keep)) {
         this.selected = null;
+        if (!keep) this.measure = null;
         this.emit();
       }
       return false;
     }
     this.selected = hit.id;
     const d = this.deps.list(sym).find((x) => x.id === hit.id);
-    if (!d || d.locked) {
+    // gesperrt bzw. im TPO nur angenähert darstellbar: nur auswählen, die Ansicht pannt weiter
+    if (!d || d.locked || (h.approx && approxKind(d))) {
       this.emit();
-      return false; // gesperrt: nur auswählen, der Chart pannt weiter
+      return false;
     }
     this.edit = {
       mode: hit.part === 'handle' ? 'handle' : 'body',
@@ -284,12 +311,16 @@ export class DrawInteraction {
     }
   }
 
-  /** Esc: laufendes Zeichnen/Ziehen abbrechen, sonst Auswahl aufheben. true = verbraucht. */
+  /**
+   * Esc: laufendes Zeichnen/Ziehen abbrechen, sonst die flüchtige Messung entfernen, sonst Auswahl
+   * aufheben. true = verbraucht.
+   */
   escape(): boolean {
     if (this.busy) {
       this.cancel();
       return true;
     }
+    if (this.clearMeasure()) return true;
     if (this.selected) {
       this.selected = null;
       this.emit();
@@ -324,7 +355,40 @@ export class DrawInteraction {
     this.cancel();
     this.selected = null;
     this.hover = null;
+    this.measure = null;
     this.emit();
+  }
+
+  /** Flüchtige Messung entfernen; true = es gab eine. */
+  clearMeasure(): boolean {
+    if (!this.measure) return false;
+    this.measure = null;
+    this.emit();
+    return true;
+  }
+
+  /**
+   * Flüchtige Messung anheften: als Zeichnung (kind 'measure') in den Store, ausgewählt (verschiebbar,
+   * Stil, Undo wie andere Zeichnungen). Liefert die id oder null.
+   */
+  pin(): string | null {
+    const m = this.measure;
+    const sym = this.deps.sym();
+    if (!m || !sym || m.sym !== sym) return null;
+    const now = this.deps.now();
+    const d = { ...m, pts: m.pts.map((q) => ({ ...q })), created: now, updated: now };
+    this.measure = null;
+    this.deps.add(d);
+    this.selected = d.id;
+    this.emit();
+    return d.id;
+  }
+
+  /** Liegt p im Rahmen der flüchtigen Messung (Pixel, mit Treffer-Rand)? */
+  private insideMeasure(h: DrawHost, p: Pt): boolean {
+    const s = this.measure ? shapeOf(this.measure, h) : null;
+    if (!s) return false;
+    return hitTest([s], p, null) !== null;
   }
 
   /** Entf/Rücktaste: ausgewählte (nicht gesperrte) Zeichnung löschen. */
@@ -396,7 +460,8 @@ export class DrawInteraction {
     const sym = this.deps.sym();
     const d = hit && sym ? this.deps.list(sym).find((x) => x.id === hit.id) : undefined;
     const id = hit?.id ?? null;
-    const part = !hit ? '' : d?.locked ? 'pointer' : hit.part === 'handle' ? 'move' : 'grab';
+    const fixed = d?.locked || (h.approx && d && approxKind(d));
+    const part = !hit ? '' : fixed ? 'pointer' : hit.part === 'handle' ? 'move' : 'grab';
     if (id === this.hover && part === this.hoverPart) return;
     this.hover = id;
     this.hoverPart = part;
@@ -450,7 +515,22 @@ export class DrawInteraction {
     const first = d.pts[0]!;
     const c = this.constrain(h, d.kind, first, p);
     const a = this.anchor(h, p, d.kind, c);
-    if (a) this.draft = { ...d, pts: [first, a] };
+    if (!a) return;
+    if (d.kind === 'measure') {
+      const mode = this.measureMode(h, first, c ?? p);
+      this.draft = { ...d, mode, pts: normalizeMeasure(first, a, mode) };
+      return;
+    }
+    this.draft = { ...d, pts: [first, a] };
+  }
+
+  /** Art der Messung aus der Geste (Pixel von A zum Zeiger); im TPO immer Preis. */
+  private measureMode(h: DrawHost, first: DrawPoint, to: Pt): MeasureMode {
+    if (h.approx) return 'price';
+    const x = first.t === undefined ? null : h.xOfTime(first.t);
+    const y = first.p === undefined ? null : h.yOfPrice(first.p);
+    if (x === null || y === null) return 'both';
+    return classifyGesture(to.x - x, to.y - y);
   }
 
   /** Umschalt: Pixel des beschränkten Punkts relativ zum festen Punkt fixed, sonst null. */
@@ -459,7 +539,8 @@ export class DrawInteraction {
     const x = h.xOfTime(fixed.t);
     const y = h.yOfPrice(fixed.p);
     if (x === null || y === null) return null;
-    if (kind === 'trend' || kind === 'ray') return constrainAngle({ x, y }, p);
+    if (kind === 'trend' || kind === 'ray' || kind === 'measure')
+      return constrainAngle({ x, y }, p);
     if (kind === 'rect') return constrainSquare({ x, y }, p);
     return null;
   }
@@ -481,8 +562,30 @@ export class DrawInteraction {
     if (d) {
       const now = this.deps.now();
       const done = { ...d, created: now, updated: now };
-      this.deps.add(done);
-      this.selected = done.id;
+      // TPO: Rechteck als Preisband – Zeitanker auf die Tagesgrenzen der überstrichenen Spalten
+      const h = d.kind === 'rect' ? this.deps.source.frame() : null;
+      if (h?.bandAnchors) {
+        const [a, b] = d.pts as [Required<DrawPoint>, Required<DrawPoint>];
+        const [t0, t1] = h.bandAnchors(a.t, b.t);
+        done.pts =
+          a.t <= b.t
+            ? [
+                { ...a, t: t0 },
+                { ...b, t: t1 },
+              ]
+            : [
+                { ...a, t: t1 },
+                { ...b, t: t0 },
+              ];
+      }
+      if (d.kind === 'measure') {
+        // Messung: flüchtig (Karte im Chart); erst „anheften" legt sie als Zeichnung an
+        this.measure = done;
+        this.selected = null;
+      } else {
+        this.deps.add(done);
+        this.selected = done.id;
+      }
     }
     this.deps.finished();
     this.emit();
@@ -490,12 +593,14 @@ export class DrawInteraction {
 
   /** Körper verschieben: alle Punkte um den Zeigerweg (Pixel) versetzt, zurück in Zeit/Preis. */
   private moved(h: DrawHost, e: Edit, p: PointerIn): Drawing | null {
-    const dx = p.x - e.start.x;
+    // angenähert (TPO): nur im Preis verschieben, die Zeit bleibt
+    const dx = h.approx ? 0 : p.x - e.start.x;
     const dy = p.y - e.start.y;
     const pts: DrawPoint[] = [];
     for (const q of e.orig.pts) {
       const n: DrawPoint = {};
-      if (q.t !== undefined) {
+      if (q.t !== undefined && dx === 0) n.t = q.t;
+      else if (q.t !== undefined) {
         const x = h.xOfTime(q.t);
         const t = x === null ? null : h.timeOfX(x + dx);
         if (t === null) return null;
@@ -517,6 +622,28 @@ export class DrawInteraction {
   private reshaped(h: DrawHost, e: Edit, p: PointerIn): Drawing | null {
     const d = e.orig;
     const pts = d.pts.map((q) => ({ ...q }));
+    if (h.approx) {
+      // TPO: nur der Preis des Griffs (horizontale Linie, Rechteckkante); die Zeit bleibt
+      const a = this.anchor(h, p, d.kind, null);
+      if (!a || a.p === undefined) return null;
+      if (d.kind === 'hline') pts[0] = { ...pts[0]!, p: a.p };
+      else if (d.kind === 'rect') {
+        // Ecken 0 = pts0, 1 = pts1, 2 = (t0, p1), 3 = (t1, p0)
+        const which = e.index === 0 || e.index === 3 ? 0 : 1;
+        pts[which] = { ...pts[which]!, p: a.p };
+      } else return null;
+      return revise(d, { pts }, this.deps.now());
+    }
+    if (d.kind === 'measure') {
+      const other = pts[e.index === 0 ? 1 : 0]!;
+      const c = this.constrain(h, d.kind, other, p);
+      const a = this.anchor(h, p, d.kind, c);
+      if (!a) return null;
+      const mode = d.mode ?? 'both';
+      // die Art bleibt: Zeitmessung waagrecht, Preismessung senkrecht (A bestimmt die feste Achse)
+      const n = e.index === 0 ? normalizeMeasure(a, other, mode) : normalizeMeasure(other, a, mode);
+      return revise(d, { pts: n }, this.deps.now());
+    }
     if (d.kind === 'hline' || d.kind === 'vline') {
       const a = this.anchor(h, p, d.kind, null);
       if (!a) return null;
@@ -548,6 +675,22 @@ export class DrawInteraction {
     }
     return revise(d, { pts }, this.deps.now());
   }
+}
+
+/**
+ * Punkte einer Messung nach ihrer Art: Zeitmessung waagrecht (B im Preis von A), Preismessung senkrecht
+ * (B in der Zeit von A), sonst unverändert.
+ */
+export function normalizeMeasure(a: DrawPoint, b: DrawPoint, mode: MeasureMode): DrawPoint[] {
+  const pt = (t: number | undefined, p: number | undefined): DrawPoint => {
+    const o: DrawPoint = {};
+    if (t !== undefined) o.t = t;
+    if (p !== undefined) o.p = p;
+    return o;
+  };
+  if (mode === 'time') return [{ ...a }, pt(b.t, a.p)];
+  if (mode === 'price') return [{ ...a }, pt(a.t, b.p)];
+  return [{ ...a }, { ...b }];
 }
 
 // ------------------------------------------------------------------ Zeiger-Weiche

@@ -49,8 +49,20 @@
     type DrawStyle,
   } from '../drawings/model.ts';
   import { importSummaryText } from '../drawings/store.svelte.ts';
-  import { placeBar, type ScreenShape } from '../drawings/geometry.ts';
-  import { isDrawTool, toolAfterPress, TOOL_NAMES } from '../tools.ts';
+  import { placeBar, placeCard, type Box, type ScreenShape } from '../drawings/geometry.ts';
+  import MeasureCard from '../drawings/MeasureCard.svelte';
+  import {
+    BarSums,
+    measureLabel,
+    measureSpan,
+    measureText,
+    measureValues,
+    type MeasureText,
+  } from '../drawings/measure.ts';
+  import { paintTpoDrawings } from '../drawings/tpo-layer.ts';
+  import type { DrawHost } from '../drawings/host.ts';
+  import { approxKind } from '../drawings/layer.ts';
+  import { isDrawTool, toolAfterPress, toolInTpo, TOOL_NAMES } from '../tools.ts';
 
   interface Props {
     ps: PanelState;
@@ -153,9 +165,11 @@
           !t || t === document.body || (el.contains(t) && !t.closest?.('[data-chart-control]')),
       };
       const act = inChart ? chartKeyAction(keyIn) : null;
-      // Zeichnungen: Alt+Buchstabe Werkzeug, Entf löschen, Strg/Cmd+Z (+Umschalt) – gleiche Fokusregel
+      // Zeichnungen: Buchstabe Werkzeug, Entf löschen, Strg/Cmd+Z (+Umschalt) – gleiche Fokusregel; auch
+      // in der TPO-Ansicht (dort nur die TPO-Werkzeuge)
+      const inView = ps.ready && !e.defaultPrevented;
       const dk =
-        inChart && !act && drawings
+        inView && !act && drawings
           ? drawKeyAction({
               ...keyIn,
               code: e.code,
@@ -175,7 +189,7 @@
         else goLive();
       }
       // Esc (ein offenes Menü hat das erste Esc schon verbraucht: defaultPrevented): laufendes Zeichnen/
-      // Ziehen abbrechen → Zeichenwerkzeug beenden (zurück auf Auswahl) → „Bereich messen" beenden →
+      // Ziehen abbrechen → Zeichenwerkzeug beenden (zurück auf Auswahl) → „Bereichsprofil" beenden →
       // Auswahl einer Zeichnung aufheben – je Druck ein Schritt
       if (e.key === 'Escape' && !e.defaultPrevented) escapeStep();
     };
@@ -248,6 +262,7 @@
       ps.ro = ro;
       ps.live = c.liveInfo();
       if (tpoView) ps.tro = tpoView.readout();
+      readAvoidBoxes();
       ps.pro = c.profile.readout();
       ps.bro = c.bigTrades.readout();
       ps.atLiveEdge = c.liveEdgeVisible();
@@ -307,7 +322,7 @@
     ps.btMaxMin = ctl.bigTradesMaxMin ?? MAX_MIN_USDT;
   }
 
-  // ---------------------------------------------------------------- Werkzeug (Bereich messen)
+  // ---------------------------------------------------------------- Werkzeug (Bereichsprofil, Zeichnen, Messen)
 
   // Eine Quelle der Wahrheit: ps.tool. Die Bereichsauswahl der Profilschicht (profile.selecting) wird
   // daraus abgeleitet – bei jeder Änderung von ps.tool, gleich wer sie schreibt.
@@ -336,9 +351,10 @@
     if (ps.tool === 'range' && ctl && !ctl.profile.selecting) ps.tool = 'none';
   }
 
-  /** Esc: ein Schritt je Druck (siehe onKey). */
+  /** Esc: ein Schritt je Druck (siehe onKey); eine flüchtige Messung verschwindet vor dem Werkzeug. */
   function escapeStep(): void {
     if (ia?.busy) ia.cancel();
+    else if (ia?.clearMeasure()) return;
     else if (isDrawTool(ps.tool)) setTool('select');
     else if (ps.tool === 'range') setTool('none');
     else ia?.escape();
@@ -348,11 +364,20 @@
 
   let removeDrawings: (() => void) | null = null;
 
+  /** Zeichenbedienung: hat sie den laufenden Druck übernommen (auch für die TPO-Ansicht) */
+  let drawClaimed: () => boolean = () => false;
+
+  /** Host der gerade sichtbaren Ansicht: Chart bzw. TPO (Etappe 5) */
+  function viewHost(c: ChartController): DrawHost | null {
+    if (ps.view === 'tpo') return tpoView?.drawHost() ?? null;
+    return c.drawSource.frame();
+  }
+
   /** Bedienung, Schicht und Store verbinden (einmal je Controller). */
   function setupDrawings(c: ChartController, store: DrawingStore): void {
     const x = new DrawInteraction({
-      source: c.drawSource,
-      sym: () => (ps.ready && ps.view === 'chart' ? ps.sym : null),
+      source: { frame: () => viewHost(c) },
+      sym: () => (ps.ready ? ps.sym : null),
       list: (s) => store.list(s),
       add: (d) => store.add(d),
       replace: (s, next, label) => store.replace(s, next, label),
@@ -369,32 +394,46 @@
       now: () => Date.now(),
       changed: () => {
         c.drawings.redraw();
+        tpoView?.schedule();
         syncDraw();
       },
-      lockChart: (on) => c.lockInteraction(on),
+      lockChart: (on) => {
+        if (ps.view === 'chart') c.lockInteraction(on);
+        else if (!on) c.lockInteraction(false);
+      },
     });
     ia = x;
-    c.drawView = () => x.view();
-    c.drawings.onDrawn = placeProps;
+    c.drawView = () => ({ ...x.view(), label: pinnedLabel });
+    c.drawings.onDrawn = (sel, W, H, m) => {
+      // in der TPO-Ansicht legt die TPO-Ansicht Leiste und Karte (der verdeckte Chart zeichnet leer)
+      if (ps.view !== 'chart') return;
+      placeProps(sel, W, H);
+      placeMeasure(m, W, H);
+    };
     const bind = bindPointer(el, x, {
       pane: () => {
+        if (ps.view === 'tpo') return tpoView?.drawPane() ?? { w: 0, h: 0 };
         const z = c.chart.paneSize(0);
         return { w: z.width, h: z.height };
       },
       blocked: chartClickBlocked,
-      // nur Drücke auf die Zeichenfläche der Bibliothek; Überlagerungen (Menüs, Hinweise, Legenden,
-      // Eigenschaften-Leiste) und Bedienelemente nie
+      // nur Drücke auf die Zeichenfläche der Bibliothek bzw. das TPO-Canvas; Überlagerungen (Menüs,
+      // Hinweise, Legenden, Eigenschaften-Leiste, Messkarte) und Bedienelemente nie
       isControl: (t) => {
         const e = t as Element | null;
-        return !e?.closest?.('.tv-lightweight-charts') || !!e.closest(CHART_CONTROL);
+        if (e?.closest?.(CHART_CONTROL)) return true;
+        if (ps.view === 'tpo') return !e?.classList?.contains('tpo-canvas');
+        return !e?.closest?.('.tv-lightweight-charts');
       },
     });
     c.drawClaimed = bind.claimed;
+    drawClaimed = bind.claimed;
     const off = store.onChange((s) => {
       if (s !== ps.sym) return;
       // ausgewählte Zeichnung anderswo gelöscht (Undo, anderer Tab): Auswahl aufheben
       if (x.selected && !store.get(s, x.selected)) x.select(null);
       c.drawings.redraw();
+      tpoView?.schedule();
       syncDraw();
     });
     if (debugGlobals())
@@ -441,12 +480,166 @@
     const { x, y } = placeBar({ x0, y0, x1, y1 }, sel.kind, propsSize.w, propsSize.h, W, H);
     p.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
     p.style.visibility = 'visible';
+    propsBox = { x0: x, y0: y, x1: x + propsSize.w, y1: y + propsSize.h };
   }
+
+  // ---------------------------------------------------------------- Messen (Etappe 4)
+
+  /** Karte der Messung: Texte (nur bei geänderten Werten neu), angeheftet?, Bereichsprofil möglich? */
+  let measureT = $state.raw<MeasureText | null>(null);
+  let measurePinned = $state(false);
+  /** Messung entsteht gerade (Entwurf): Karte ohne Zeigerereignisse */
+  let measureDraft = $state(false);
+  let measureProfile = $state<[number, number] | null>(null);
+  let measureEl: HTMLDivElement | null = $state(null);
+  let measureKey = '';
+  let cardH = 0;
+  /** Lage der Eigenschaften-Leiste im letzten Frame (die Messkarte weicht ihr aus) */
+  let propsBox: Box | null = null;
+  /** andere Überlagerungen im Chart (Bereichskarte, Legende, …), höchstens 4×/s neu gelesen */
+  let avoidBoxes: Box[] = [];
+  const sums = new BarSums();
+  // reiner Zwischenspeicher (nicht reaktiv; gelesen im Zeichenzyklus)
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const labelCache = new Map<string, { key: string; text: string }>();
+  const TIMELESS = 'Zeitwerte nur im Chart (TPO-Spalten haben keine lineare Zeitachse)';
+
+  /** Schlüssel aller Eingaben einer Messung in dieser Ansicht (Werte nur bei Änderung neu) */
+  function measureInputKey(d: Drawing): string {
+    const data = ps.view === 'chart' ? ctl?.measureData() : null;
+    const pts = d.pts.map((q) => `${q.t},${q.p}`).join(';');
+    return `${d.id}|${d.mode}|${pts}|${ps.view}|${data ? `${data.tfSec}|${data.rev}` : '-'}|${app.tz}|${ps.sym}`;
+  }
+
+  function measureTextOf(d: Drawing): MeasureText | null {
+    const info = ps.symInfo;
+    const a = d.pts[0];
+    const b = d.pts[1];
+    if (!info || a?.t === undefined || a.p === undefined || b?.t === undefined || b.p === undefined)
+      return null;
+    const data = ps.view === 'chart' ? (ctl?.measureData() ?? null) : null;
+    const r = measureValues({ t: a.t, p: a.p }, { t: b.t, p: b.p }, d.mode ?? 'both', data, sums);
+    return measureText(r, info, TIMELESS);
+  }
+
+  /** Etikett einer angehefteten Messung im Chart/TPO (je Ansicht neu, zwischengespeichert). */
+  function pinnedLabel(d: Drawing): string {
+    if (d.id === ia?.selected) return ''; // ausgewählt: die Karte zeigt die Werte
+    const key = measureInputKey(d);
+    const c = labelCache.get(d.id);
+    if (c && c.key === key) return c.text;
+    const t = measureTextOf(d);
+    const text = t ? measureLabel(t) : '';
+    if (labelCache.size > 500) labelCache.clear();
+    labelCache.set(d.id, { key, text });
+    return text;
+  }
+
+  /** Messkarte je Frame an die Messung legen (transform, kein Layout); Werte nur bei Änderung neu. */
+  function placeMeasure(m: { s: ScreenShape; d: Drawing } | null, W: number, H: number): void {
+    if (!m) {
+      if (measureT) {
+        measureT = null;
+        measureKey = '';
+      }
+      return;
+    }
+    const key = measureInputKey(m.d);
+    const draft = !!ia?.drawing;
+    if (draft !== measureDraft) measureDraft = draft;
+    if (key !== measureKey) {
+      measureKey = key;
+      measureT = measureTextOf(m.d);
+      measurePinned = !!drawings?.get(m.d.sym, m.d.id);
+      const data = ps.view === 'chart' ? ctl?.measureData() : null;
+      const a = m.d.pts[0];
+      const b = m.d.pts[1];
+      measureProfile =
+        data && m.d.mode !== 'price' && a?.t !== undefined && b?.t !== undefined
+          ? measureSpan(data.items, a.t, b.t, data.tfSec)
+          : null;
+    }
+    const c = measureEl;
+    if (!c) return;
+    let x0 = Infinity;
+    let x1 = -Infinity;
+    let y0 = Infinity;
+    let y1 = -Infinity;
+    for (const q of m.s.pts) {
+      x0 = Math.min(x0, q.x);
+      x1 = Math.max(x1, q.x);
+      y0 = Math.min(y0, q.y);
+      y1 = Math.max(y1, q.y);
+    }
+    const avoid = propsBox && drawSel ? [...avoidBoxes, propsBox] : avoidBoxes;
+    const w = c.offsetWidth || 292;
+    const { x, y } = placeCard({ x0, y0, x1, y1 }, w, cardH || 120, W, H, avoid);
+    c.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+    c.style.visibility = 'visible';
+  }
+  // Höhe der Karte ohne Messen je Frame (ResizeObserver statt offsetHeight im Zeichenzyklus)
+  $effect(() => {
+    const c = measureEl;
+    if (!c) return;
+    const ro = new ResizeObserver(() => {
+      cardH = c.offsetHeight;
+      ctl?.drawings.redraw();
+      tpoView?.schedule();
+    });
+    ro.observe(c);
+    return () => ro.disconnect();
+  });
+
+  /** Rahmen der anderen Überlagerungen im Chart (relativ zum Chart), die die Messkarte meidet */
+  function readAvoidBoxes(): void {
+    if (!el || !measureT) return;
+    const r = el.getBoundingClientRect();
+    const out: Box[] = [];
+    for (const sel of [
+      '[data-testid="range-summary"]',
+      '[data-testid="bt-legend"]',
+      '[data-testid="draw-compact"]',
+      '[data-testid="live-warn"]',
+      '[data-testid="go-live"]',
+      '[data-testid="draw-note"]',
+    ]) {
+      const e = el.querySelector<HTMLElement>(sel);
+      if (!e) continue;
+      const b = e.getBoundingClientRect();
+      if (b.width === 0) continue;
+      out.push({
+        x0: b.left - r.left,
+        y0: b.top - r.top,
+        x1: b.right - r.left,
+        y1: b.bottom - r.top,
+      });
+    }
+    avoidBoxes = out;
+  }
+
+  const measureActs = {
+    pin(): void {
+      if (ia?.pin()) note('Messung angeheftet', true);
+    },
+    profile(): void {
+      const span = measureProfile;
+      if (!ctl || !span) return;
+      if (ctl.profile.setRange(span)) ps.summaryHidden = false;
+      readProfile();
+      onurl();
+    },
+    close(): void {
+      if (!ia) return;
+      if (ia.measure) ia.clearMeasure();
+      else ia.select(null);
+    },
+  };
 
   // Symbol oder Ansicht gewechselt: Zeichnungen des Symbols laden, Bedienung zurücksetzen
   $effect(() => {
     const s = ps.sym;
-    const on = ps.ready && ps.view === 'chart';
+    void ps.view;
+    const on = ps.ready;
     untrack(() => {
       if (s && on && drawings) void drawings.ensure(s);
       ia?.reset();
@@ -487,8 +680,13 @@
     else if (k.kind === 'redo') redoDraw();
     else if (k.kind === 'delete') {
       if (ia?.deleteSelected()) note('Zeichnung gelöscht', true);
-    } else if (k.kind === 'tool') setTool(ps.tool === k.tool ? 'select' : k.tool);
-    else {
+    } else if (k.kind === 'tool') {
+      if (ps.view === 'tpo' && !toolInTpo(k.tool)) {
+        note(`${TOOL_NAMES[k.tool]}: in der TPO-Ansicht nicht verfügbar (nur H, R, D)`);
+        return;
+      }
+      setTool(ps.tool === k.tool ? 'select' : k.tool);
+    } else {
       app.toggleDrawMagnet();
       note(`Magnet ${app.drawMagnet ? 'an' : 'aus'}`);
     }
@@ -625,6 +823,22 @@
       tpoView.onHover = (t) => ps.setHover(t);
       tpoView.onChange = () => {
         if (tpoView) ps.tro = tpoView.readout();
+      };
+      // Zeichnungen in der TPO-Ansicht (Etappe 5): gleiche Bedienung und Daten, eigener Host
+      const tv = tpoView;
+      tv.drawClaimed = () => drawClaimed();
+      tv.overlay = (ctx, dpr) => {
+        const g = tv.drawGeom();
+        const host = g ? tv.drawHost() : null;
+        if (!ia || !g || !host) {
+          placeProps(null, 0, 0);
+          placeMeasure(null, 0, 0);
+          return;
+        }
+        const v = { ...ia.view(), label: pinnedLabel };
+        const r = paintTpoDrawings(ctx, dpr, host, v, g, tv.axisW);
+        placeProps(r.sel, g.pw, g.headerH + g.ph);
+        placeMeasure(r.measure, g.pw, g.headerH + g.ph);
       };
       if (debugGlobals()) (window as unknown as { __tpo: TpoView }).__tpo = tpoView;
       if (ps.init.at !== null) tpoView.centerOn(ps.init.at * 1000);
@@ -893,13 +1107,16 @@
     role="application"
     aria-label="Chart – Pfeiltasten verschieben, Plus/Minus zoomen, Pos1/Ende springen, Esc bricht ab"
   >
-    {#if drawings && toolsCompact && ps.view === 'chart'}
+    {#if drawings && toolsCompact}
       <DrawingTools {ps} {app} {da} collapsed={true} count={drawCount} {storeNote} />
     {/if}
-    {#if drawSel && ps.view === 'chart'}
+    {#if drawSel}
       {@const d = drawSel}
       <DrawingProps
         {d}
+        approx={ps.view === 'tpo' && approxKind(d)
+          ? 'Zeitlage im TPO angenähert (Spalten ohne lineare Zeitachse): hier nur auswählen, Stil, löschen – verschieben im Chart'
+          : ''}
         bind:el={propsEl}
         onstyle={(patch) => setDrawStyle(d, patch)}
         onlabel={(dd, text) => setDrawStyle(dd, { label: text })}
@@ -910,13 +1127,33 @@
         }}
       />
     {/if}
-    {#if isDrawTool(ps.tool) && ps.view === 'chart'}
+    {#if measureT}
+      <MeasureCard
+        t={measureT}
+        pinned={measurePinned}
+        canProfile={ps.view === 'chart' && measureProfile !== null}
+        profileActive={!!measureProfile &&
+          ps.prof.range?.[0] === measureProfile[0] &&
+          ps.prof.range?.[1] === measureProfile[1]}
+        drafting={measureDraft}
+        bind:el={measureEl}
+        onpin={measureActs.pin}
+        onprofile={measureActs.profile}
+        onclose={measureActs.close}
+      />
+    {/if}
+    {#if isDrawTool(ps.tool)}
       <div class="select-hint" role="status" data-testid="draw-hint">
-        {TOOL_NAMES[ps.tool]}: {drawAwait
+        {ps.tool === 'measure' && ps.view === 'tpo' ? 'Messen (Preis)' : TOOL_NAMES[ps.tool]}: {drawAwait
           ? 'Endpunkt anklicken'
           : ps.tool === 'hline' || ps.tool === 'vline'
             ? 'Stelle anklicken'
-            : 'Anfang anklicken oder ziehen'}{ps.keepTool ? ' · Werkzeug bleibt' : ''} · Esc bricht ab
+            : ps.tool === 'measure' && ps.view === 'chart'
+              ? 'Anfang anklicken oder ziehen (waagrecht = Zeit, senkrecht = Preis; Umschalt rastet)'
+              : ps.tool === 'rect' && ps.view === 'tpo'
+                ? 'Preisband ziehen (ganze Tage)'
+                : 'Anfang anklicken oder ziehen'}{ps.keepTool ? ' · Werkzeug bleibt' : ''} · Esc bricht
+        ab
       </div>
     {/if}
     {#if drawNote}
@@ -977,9 +1214,9 @@
       </div>
     {/if}
     {#if ps.tool === 'range'}
-      <!-- Werkzeug „Bereich messen": Hinweis im Chart, Fadenkreuz-Cursor (P3-5) -->
+      <!-- Werkzeug „Bereichsprofil": Hinweis im Chart, Fadenkreuz-Cursor (P3-5) -->
       <div class="select-hint" role="status" data-testid="select-hint">
-        Bereich messen: {ps.pro?.selectAnchored ? 'Ende' : 'Anfang'} anklicken · Esc bricht ab
+        Bereichsprofil: {ps.pro?.selectAnchored ? 'Ende' : 'Anfang'} anklicken · Esc bricht ab
       </div>
     {/if}
     {#if ps.summary && !ps.summaryHidden}
@@ -989,7 +1226,7 @@
           {ps.summary.range}
           <button
             class="dismiss"
-            title="Karte schließen (das Bereichsprofil bleibt; entfernen mit ✕ neben „Bereich messen“)"
+            title="Karte schließen (das Bereichsprofil bleibt; entfernen mit ✕ neben „Bereichsprofil“)"
             aria-label="Zusammenfassung schließen"
             onclick={() => (ps.summaryHidden = true)}
           >

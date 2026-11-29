@@ -15,9 +15,19 @@
     onlabel: (d: Drawing, text: string) => void;
     onlock: () => void;
     ondelete: () => void;
+    /** Hinweis, wenn die Zeichnung in dieser Ansicht nur angenähert liegt (TPO), sonst '' */
+    approx?: string;
     el?: HTMLDivElement | null;
   }
-  let { d, onstyle, onlabel, onlock, ondelete, el = $bindable(null) }: Props = $props();
+  let {
+    d,
+    onstyle,
+    onlabel,
+    onlock,
+    ondelete,
+    approx = '',
+    el = $bindable(null),
+  }: Props = $props();
 
   const locked = $derived(!!d.locked);
   let label = $state('');
@@ -130,6 +140,11 @@
     onblur={flush}
   />
   <span class="sep" aria-hidden="true"></span>
+  {#if approx}
+    <span class="approx" data-testid="draw-approx" title={approx} aria-label={approx} role="note">
+      ≈
+    </span>
+  {/if}
   <button
     class="ib"
     class:active={locked}
@@ -167,6 +182,11 @@
 </div>
 
 <style>
+  .approx {
+    padding: 0 4px;
+    color: #f2c94c;
+    cursor: help;
+  }
   .dprops {
     position: absolute;
     z-index: 7;

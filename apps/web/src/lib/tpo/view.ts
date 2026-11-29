@@ -37,6 +37,8 @@ import { clampBatch, PROFILE_COLORS, vwapProblem } from '../profile/layer.ts';
 import { RequestQueue, type Want } from '../request-queue.ts';
 import type { SymbolInfo } from '../types.ts';
 import { GestureTracker } from '../gesture.ts';
+import type { DrawHost } from '../drawings/host.ts';
+import { tpoDrawHost, type TpoGeom } from '../drawings/tpo-host.ts';
 import {
   clampScroll,
   fitPriceRange,
@@ -192,6 +194,13 @@ export class TpoView {
   private readonly headCache = new Map<string, { forms: string[]; widths: number[] }>();
   onHover: ((text: string) => void) | null = null;
   onChange: (() => void) | null = null;
+  /**
+   * Zeichnungen (Etappe 5): hat die Zeichenbedienung den laufenden Druck übernommen? Dann verschiebt
+   * die TPO-Ansicht nicht. overlay zeichnet nach jedem Frame über die Tage (CSS-px, Verhältnis dpr).
+   */
+  drawClaimed: (() => boolean) | null = null;
+  overlay: ((ctx: CanvasRenderingContext2D, dpr: number, W: number, H: number) => void) | null =
+    null;
   readonly stats = { frames: 0, lastMs: 0, maxMs: 0, drawMs: new Float64Array(512), cells: 0 };
 
   constructor(container: HTMLElement, host: TpoHost) {
@@ -265,6 +274,8 @@ export class TpoView {
       this.listeners.push(() => this.canvas.removeEventListener(ev, f as EventListener));
     };
     on('pointerdown', (e) => {
+      // von der Zeichenbedienung übernommen (Zeichnen, Griff ziehen): kein Verschieben, kein Pinch
+      if (this.drawClaimed?.()) return;
       const r = this.canvas.getBoundingClientRect();
       const pos = { x: e.clientX - r.left, y: e.clientY - r.top };
       try {
@@ -478,6 +489,41 @@ export class TpoView {
     const d1 = Math.min(b[1], b[1] - Math.floor(this.scrollPx / this.colW));
     const d0 = Math.max(b[0], b[1] - Math.ceil((pw + this.scrollPx) / this.colW) + 1);
     return d0 <= d1 ? [d0, d1] : null;
+  }
+
+  /** Geometrie dieses Moments für Zeichnungen (null, solange nicht eingepasst). */
+  drawGeom(): TpoGeom | null {
+    const s = this.host.sym();
+    const b = this.dayBounds();
+    if (!s || !b || !this.fitted || !(this.pTop > this.pBot)) return null;
+    return {
+      pw: this.plotW(),
+      ph: this.plotH(),
+      headerH: HEADER_H,
+      colW: this.colW,
+      scrollPx: this.scrollPx,
+      dLast: b[1],
+      offsetH: this.host.offsetH(),
+      pTop: this.pTop,
+      pBot: this.pBot,
+      priceDecimals: s.priceDecimals,
+    };
+  }
+
+  /** DrawHost der TPO-Ansicht (drawings/tpo-host.ts) oder null. */
+  drawHost(): DrawHost | null {
+    const g = this.drawGeom();
+    return g ? tpoDrawHost(g) : null;
+  }
+
+  /** Fläche, in der gezeichnet wird (Preisfläche samt Kopf, ohne Preisachse/Fuß) */
+  drawPane(): { w: number; h: number } {
+    return { w: this.plotW(), h: HEADER_H + this.plotH() };
+  }
+
+  /** Breite der Preisachse rechts (Etiketten der horizontalen Linien) */
+  get axisW(): number {
+    return AXIS_W;
   }
 
   private dayX(d: number): number {
@@ -909,6 +955,11 @@ export class TpoView {
       this.drawDay(ctx, s, day, x0, rowH);
     }
     ctx.restore();
+    if (this.overlay) {
+      ctx.save();
+      this.overlay(ctx, dpr, this.W, this.H);
+      ctx.restore();
+    }
   }
 
   private drawAxis(ctx: CanvasRenderingContext2D, s: SymbolInfo, pw: number, ph: number): void {
