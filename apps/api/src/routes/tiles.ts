@@ -47,6 +47,7 @@ import {
   LIQ_MAX_SPAN_DAYS,
 } from './liquidations.ts';
 import { versionOf } from '../versions.ts';
+import { liqZonesInfo, liqZonesLimits } from './liqzones.ts';
 
 export const SYMBOLS_SCHEMA = 2;
 export { MAX_BARS_PER_REQUEST };
@@ -86,6 +87,7 @@ export function apiLimits(cfg: Deps['cfg']) {
       maxSpanDays: LIQ_MAX_SPAN_DAYS,
       maxMinUsdt: LIQ_MAX_MIN_USDT,
     },
+    liqzones: liqZonesLimits(),
   };
 }
 
@@ -129,6 +131,8 @@ export function symbolsBody(
         available: s.book?.recordingSince != null,
         recordingSince: s.book?.recordingSince ?? null,
       },
+      // Eingaben der geschätzten Liquidationszonen (docs/LIQZONES-API.md)
+      liqZones: liqZonesInfo(s),
     })),
   });
 }

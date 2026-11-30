@@ -6,6 +6,7 @@ import { newCtx, type Deps } from './context.ts';
 import { HttpError } from './errors.ts';
 import { registerBigTradesRoutes } from './routes/bigtrades.ts';
 import { registerLiquidationRoutes } from './routes/liquidations.ts';
+import { registerLiqZoneRoutes } from './routes/liqzones.ts';
 import { registerLiveRoutes } from './routes/live.ts';
 import { registerProfileRoutes } from './routes/profile.ts';
 import { healthDetail, registerStatusRoutes } from './routes/status.ts';
@@ -138,6 +139,7 @@ export function buildApp(deps: Deps, opt: AppOptions = {}): FastifyInstance {
   registerProfileRoutes(app, deps);
   registerBigTradesRoutes(app, deps);
   registerLiquidationRoutes(app, deps);
+  registerLiqZoneRoutes(app, deps);
   registerStatusRoutes(app, deps);
   registerLiveRoutes(app, deps);
   // Live-Clients (SSE, gekapert) vor dem Schließen beenden – app.close wartete sonst auf sie
