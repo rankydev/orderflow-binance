@@ -1475,3 +1475,157 @@ Compose-Netz):
   wiederverwenden.
 - Die API hat noch keinen `book_1m`-Endpunkt. `of_api` liest die Tabelle bereits.
 - Zeilenhöhe `h` steht je Zeile, Vollständigkeit in `complete`.
+
+### 13.12 Etappe B2a: Open-Interest-Daten (2026-11-30)
+
+Datenbasis für die geschätzten Liquidationszonen (B2b/B2c: Modell aus OI-Zuwachs × Hebelstufen, im
+Browser aus `bar_1m` + OI gerechnet). B2a liefert nur die Daten: OI-Historie aus dem Binance-Archiv und
+die laufende Fortschreibung per REST. API, Modell und Web folgen.
+
+**Datenmodell (Migration 0020)** – bewusst **keine Hypertables** (≈ 0,4 Mio. Zeilen bis Ende 2026,
+B-Baum auf `(sym_id, ts)`; gemessen 56 MB inkl. Index für 401 956 Zeilen):
+
+| Tabelle | Inhalt |
+|---|---|
+| `oi_5m` | je Symbol und 5-Minuten-Slot: `ts` (Stand-Zeitpunkt, CHECK auf das Raster), `oi` (Lots, exakt nach `qty_decimals`), `oi_val` (USDT, numeric exakt), `top_acc_ratio`, `top_pos_ratio`, `acc_ratio`, `taker_ratio` (numeric, REST-Zeilen NULL), `src` (1 Archiv, 2 REST), `inserted_at`; PK `(sym_id, ts)` |
+| `oi_day` | Manifest/Lückenprotokoll des Archivimports je Symbol und Tag: `status` (ok / missing = 404 / rejected), Pfad, SHA256, Zeilen, Duplikate, ungültige Zeilen, fehlende Slots, `time_ref` (`at`/`shifted`), erste/letzte Zeit, ersetzte REST-Zeilen (`rest_diff`, `rest_filled`), Notiz, Importer-Version |
+
+- Rolle `of_oi` (oi-recorder): `SELECT, INSERT` auf `oi_5m`, `SELECT` auf `oi_day` und `symbol`, sonst
+  nichts; CONNECTION LIMIT 2, `statement_timeout` 30 s, `lock_timeout` 5 s. Kein UPDATE/DELETE: REST-
+  Punkte werden nur eingefügt (`ON CONFLICT DO NOTHING`); das Ersetzen übernimmt der Archivimport als
+  `of_admin` (ops-Profil). `of_api` liest beide Tabellen.
+- Unberührt (belegt): `DATA_HYPERTABLES` (= Digest-Tabellen ohne `order_day`, `packages/core/src/digest.ts`)
+  steuert Trade-Recorder-Chunk-Überwachung (`livewriter.ts`), `repair-open-chunks`/Importer-Wartung und
+  `hot-chunks.sql` prüft nur Chunks aus `timescaledb_information.chunks` – normale Tabellen haben keine.
+  `schema.int.test.ts` prüft die Menge der Hypertables unverändert; `oi.int.test.ts` prüft 0 Hypertables
+  `oi_%` und `down`/`up` von 0020.
+
+**Archivformat** (`futures/um/daily/metrics/<S>/<S>-metrics-<D>.zip`, geprüft an **allen** 1 396
+Dateien BTCUSDT/ETHUSDT 2025-01-01 … 2026-11-29):
+
+- Kopf in allen Dateien identisch: `create_time,symbol,sum_open_interest,sum_open_interest_value,
+  count_toptrader_long_short_ratio,sum_toptrader_long_short_ratio,count_long_short_ratio,
+  sum_taker_long_short_vol_ratio`. Zeit `YYYY-MM-DD HH:MM:SS` UTC, immer auf dem 5-Minuten-Raster.
+- Zeilen oft **unsortiert** (309 bzw. 310 Dateien; 00:00 steht meist am Ende). Duplikate: 0 (Parser
+  verwirft identische, löst widersprüchliche nach Dateireihenfolge auf und zählt beides).
+- Mengen mit 16 Nachkommastellen, nie mehr als 3 von null verschieden (Skala `qty_decimals` = 3).
+- **„0E-16"** (Java-BigDecimal-Null) bei OI und/oder Wert: BTC 39, ETH 43 Zeilen an 8 bzw. 7 Tagen, z. T.
+  in Blöcken (2025-07-21 16:20–17:05). OI = 0 ist kein Marktzustand → Zeile ungültig, Slot fehlt
+  (`oi_day.invalid_rows`). Exponentenschreibweise wird nur für Null angenommen.
+- Gültige Zeilen mit leeren Verhältnisfeldern: BTC 42, ETH 43 (2025-01-23, 02-03, 07-21/22; ETH auch
+  04-15) → NULL.
+- Eine Datei mit 285 Zeilen (2025-08-29, 06:20–06:30 fehlen, beide Symbole). Keine fehlende Tagesdatei.
+- Zuordnung der Verhältnisse, gegen die REST-Endpunkte geprüft (BTCUSDT 2026-11-28 12:00/12:05, REST auf
+  4 Stellen gerundet): `count_toptrader_long_short_ratio` = topLongShortAccountRatio → `top_acc_ratio`;
+  `sum_toptrader_long_short_ratio` = topLongShortPositionRatio → `top_pos_ratio`; `count_long_short_ratio`
+  = globalLongShortAccountRatio → `acc_ratio` (REST = gerundetes longAccount/shortAccount);
+  `sum_taker_long_short_vol_ratio` = takerlongshortRatio.buySellRatio → `taker_ratio`, **aber** der
+  Archivwert bei T entspricht REST-`timestamp` T − 5 min (Archiv beschriftet das Periodenende).
+
+**Zeitbezug von `create_time` (Messung 5b).** `sum_open_interest_value` ist exakt `sum_open_interest` ×
+Mark-Preis (auf den Cent; früheste Dateien ≈ 1e-8 relativ). Verglichen wurde je Zeile mit den
+1m-Schlusskursen der Mark-Preis-Klines (Archiv `markPriceKlines`, alle Tage, beide Symbole) bei
+Minute ts + k, k ∈ {−10 … +9}:
+
+| Zeitraum (Stand 2026-11-30) | beste Minute | Bedeutung | Median der Tagesmediane bei bester Minute | … bei der anderen Konvention |
+|---|---|---|---|---|
+| 2025-01-01 … 03-14, 2025-04-01 … 06-12, 2026-11-16 … (160 Tage) | k = −1 | **Stand bei ts** (`at`) | 0,00 bp (max 0,01) | BTC 7,1 bp (min 2,8), ETH 10,9 bp (min 5,3) |
+| 2025-03-15 … 03-31, 2025-06-13 … 2026-11-15 (538 Tage) | k = +4 | Stand bei **ts + 5 min** (`shifted`) | 0,00 bp | BTC 5,8 bp (min 1,0), ETH 8,3 bp (min 1,7) |
+
+- Beide Symbole identisch; an Tagen mit großer Spanne (BTC 2026-02-06 19 %, 2025-10-10 17 %, ETH
+  2025-02-03 33 %) ist die Trennung am deutlichsten (bis 25 bp). Je Zeile ist in 96–98 % der Fälle genau
+  die erwartete Minute die beste.
+- **REST** `openInterestHist`: 500/500 Punkte je Symbol (2026-11-29 00:50 … 11-30 18:25) exakt bei k = −1
+  → `timestamp` ist der Stand-Zeitpunkt.
+- Alle 146 `at`-Dateien vor 2026-11-16 tragen ZIP-Einträge vom 26.–30.11.2026 (einige vom Messtag),
+  die 538 `shifted`-Dateien ältere Erzeugungsdaten (Juli–November 2026; BTCUSDT geprüft): **Binance
+  erzeugt das Archiv offenbar gerade mit dem neuen Zeitbezug neu.** Dateien (und SHA256) ändern sich
+  also noch.
+- Folge im Importer: Zeitbezug je Datei aus den Mark-Klines desselben Tages bestimmen (`classifyTimeRef`:
+  ≥ 50 % der Zeilen passen auf 0,01 bp zur einen Minute, höchstens ¼ davon zur anderen); `shifted` um
+  +5 min verschieben (der letzte Slot gehört zum Folgetag 00:00 und wird von dort übernommen); unklar
+  oder Mark-Klines fehlen → Datei verworfen. `oi_5m.ts` ist damit überall der Stand-Zeitpunkt wie bei
+  REST. Am Übergang `at` → `shifted` (2025-03-15, 2025-06-13) liefert keine Datei 00:00 (je 1 Slot
+  fehlt); am Übergang `shifted` → `at` liefern beide Dateien 00:00 – gemessen gleich
+  (`carryConflict` 0 an allen Übergängen).
+- Ein erneuter Import nach der Neuerzeugung durch Binance ist idempotent (gleiche Werte → keine
+  Änderung in `oi_5m`, nur `oi_day.sha256`/`time_ref` neu). Dafür müssen die lokal vorhandenen Dateien
+  vorher gelöscht werden (`raw/binance-vision/futures/um/daily/{metrics,markPriceKlines}`): der
+  Download-Weg lädt eine vorhandene, gegen ihre .CHECKSUM geprüfte Datei nie neu.
+- Ein späteres „fehlt"/„verworfen" für einen schon erfolgreich importierten Tag überschreibt dessen
+  Manifest nicht (nur Notiz „letzter Versuch …"); `oi_5m` behält die Zeilen.
+
+**Archivimport (Messung 5a, Wegwerf-DB, Mac, 2026-11-30):** `importer oi --symbol S --from 2025-01-01
+--to 2026-11-29 --db`
+
+| | BTCUSDT (frisch, mit Download) | ETHUSDT (Dateien vorhanden) |
+|---|---|---|
+| Wandzeit | 525 s (Download-gebunden, 4 parallel) | 6 s |
+| Download | 698 metrics (7,9 MB) + 698 Mark-Klines (24,1 MB) + Vortag, je mit .CHECKSUM | – |
+| Zeilen `oi_5m` | 200 980 | 200 976 |
+| Duplikate / Konflikte | 0 / 0 | 0 / 0 |
+| ungültig („0E-16") | 39 | 43 |
+| Tage `at` / `shifted` / verworfen / fehlend (404) | 160 / 538 / 0 / 0 | 160 / 538 / 0 / 0 |
+| fehlende Slots | 44 | 48 |
+| Spitzen-RSS | 171 MB | 200 MB |
+
+Lücken (fehlende Slots, Stand-Zeit UTC): BTC 2025-01-08 (4: 17:20–17:30, 17:45, 18:15), 01-28 (12:15),
+03-06 (18:40), 03-15 (00:00, Konventionswechsel), 04-11 (13:00–13:15), 04-15 (07:55–08:10, 08:40),
+06-13 (00:00, Wechsel), 07-21 (16:25–17:10), 08-29 (06:25–06:35), 2026-10-15 (13:45–14:50); ETH dieselben
+Tage ohne 2025-01-28, dafür 2026-10-15 mit 19 Slots (12:45–14:50 mit Unterbrechungen). Wiederholung
+desselben Imports: 0 eingefügt, 0 geändert, 0 gelöscht, 200 980 unverändert (6,4 s).
+
+**REST gegen Archiv (Messung 5c):** alle 29 überlappenden Tage (2026-11-01 … 11-29), beide Symbole, je
+288 Punkte: ab 2026-11-16 **identisch** (288/288, `oi` und `oi_val` bitgleich); bis 2026-11-15 ist das
+Archiv um genau einen Slot verschoben (287/288 gleich REST bei ts + 5 min) – nach der Korrektur des
+Zeitbezugs also ebenfalls identisch. Keine fehlenden Punkte in REST. **Empfehlung: kein nächtlicher
+Archiv-Ersatz per Timer** (nicht gebaut). Das Archiv bringt nur die Verhältnisse und füllt seltene
+REST-Löcher; bei Bedarf `deploy/book.sh oi-import FROM TO` von Hand (idempotent, REST-Zeilen nur bei
+abweichenden Werten ersetzt und gezählt).
+
+**Verspätung des neuesten REST-Punkts (Messung 5d):** 8 Grenzen (18:10 … 18:45 UTC), Abfrage alle 2 s.
+Der Punkt mit `timestamp` = Grenze erscheint ETH nach 16 / 76 / 135 s, BTC nach 48 / 110 / 169 s –
+streng periodisch mit 15 min (jeweils ≈ 33 s nach ETH). Kein Wert änderte sich nach dem Erscheinen
+(615 Anfragen). Im Probelauf (5e) kamen die Punkte dagegen gleichmäßig zwischen 60 und 105 s – die
+Verteilung schwankt. Festgelegt: Abruf **60 s** nach der Grenze, bis 3 Wiederholungen im Abstand **45 s**
+(letzte bei 195 s ≥ 169 s); was danach fehlt, holt der nächste Durchgang (er beginnt immer hinter dem
+jüngsten gespeicherten Punkt).
+
+**REST-Eigenheiten** (Doku und Messung): Gewicht 0, eigenes Limit 1 000 Anfragen / 5 min je IP; kein
+`X-MBX-USED-WEIGHT-1M` in der Antwort; `limit` laut Doku ≤ 500; **nur `startTime` liefert die neuesten
+Punkte, nicht ab `startTime`** – Seiten deshalb immer mit `startTime` und `endTime` (beide
+einschließlich); `startTime` älter als 30 Tage → HTTP 400; Zeiträume ohne Handel fehlen und werden nicht
+nachgeliefert.
+
+**oi-recorder** (`apps/book-recorder/src/oi/`, `node apps/book-recorder/src/main.ts oi-run`, eigener
+Container `orderflow-oi-recorder`, Profil `oi`): je Grenze + 60 s alle Slots hinter dem jüngsten Punkt bis
+zur Grenze in Seiten ≤ 500, nur einfügen; innere Löcher werden gezählt und gemeldet (das Archiv ersetzt
+sie); Rückstand älter als der REST-Horizont (29,5 Tage) → `archiveNeeded` in Health und Log („Archivimport
+nötig"), Nachholen ab dem Horizont. Eigenes Anfrage-Budget 20/min (BookWeightBudget mit Gewicht 1),
+Sperre bei 429/418 bis `Retry-After` (sonst 60 s bzw. 5 min). Punkte mit OI = 0 bzw. Wert = 0
+verwirft er wie der Archivimport (`zeroDropped`). Löcher gelten erst als bestätigt, wenn ein späterer
+Punkt kam; ein Bereich ohne spätere Punkte (auch eine leere Seite) wird beim nächsten Versuch erneut
+geholt. Der Archivimport sperrt `oi_5m` je Tag kurz (`SHARE ROW EXCLUSIVE`, Leser unberührt), damit
+ein gleichzeitiger REST-Einfügevorgang den Tag nicht mit einem Schlüsselkonflikt abbricht; der
+oi-recorder wartet höchstens 5 s und wiederholt. Advisory-Lock 7042028 (Doppelstart; neu verbinden und
+neu sperren nach Verbindungsverlust, Lock-Prüfung und Einfügen in einer Transaktion), Health `127.0.0.1:7703/health` nur im Container
+(ungesund, wenn der jüngste Punkt eines Symbols älter als 15 min ist), `OF_OI=0` = untätig, SIGTERM
+beendet den laufenden Abruf und gibt den Lock frei. Der Book-Recorder-Prozess ist unverändert (`run`).
+
+**Probelauf oi-recorder (Messung 5e, 2026-11-30, Wegwerf-DB mit dem Archivimport bis 2026-11-29):**
+Lauf 1 18:45–19:06 UTC (21 min), Pause 7 min (Grenzen 19:05 und 19:10 verpasst), Lauf 2 19:13–19:34
+(21 min, Code nach dem Review). Gleichzeitig mit Lauf 2 lief ein `importer oi --db` über 29 Tage
+(ohne Fehler, Tabellensperre je Tag).
+
+| | Ergebnis |
+|---|---|
+| Naht Archiv → REST | letzter Archivpunkt 2026-11-29 23:55 (src 1), erster REST-Punkt 2026-11-30 00:00 (src 2), bis 19:30 je Symbol 235 REST-Zeilen; 0 doppelte Schlüssel |
+| Lücken | 2025-01-01 … 2026-11-30 19:30: fehlend BTC 44, ETH 48 – genau die Archivlücken, 0 seit dem Archivende |
+| Neustart | 19:05 und 19:10 beim Start von Lauf 2 nachgeholt (eine Seite je Symbol) |
+| Anfragen | 20 + 18 in 42 min (≈ 1 je Symbol und 5 min plus Wiederholungen), 0 Fehler, 0 × 429/418, kein Gewichts-Header |
+| Verspätung | der Punkt der Grenze kam fast immer erst bei der 1. Wiederholung (+105 s; in Lauf 2 alle 4 Grenzen), nie später – also anders verteilt als in 5d; Datenverzug damit ≤ ≈ 2 min |
+| Speicher | macOS RSS 75–83 MB (zu Beginn von Lauf 2 kurz 124 MB), heapUsed 15–17 MB; im Release-Image (amd64 unter Emulation, `--memory 192m --cpus 0.1`) 113–130 MB cgroup einschließlich Seiten-Cache, kein OOM |
+
+Entscheidung daraus: `mem_limit` **192 MB** statt 128 MB (ein `docker exec … node` für die Detail-Health
+scheiterte unter 128 MB). Der Docker-Healthcheck prüft deshalb eine Herzschlag-Datei (`OF_OI_HEALTH_FILE`,
+alle 30 s, nur solange gesund) statt je Prüfung einen zweiten Node-Prozess zu starten.
