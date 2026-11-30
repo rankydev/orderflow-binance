@@ -71,6 +71,7 @@ case "$cmd" in
   report)
     psql_admin <<'SQL'
 SELECT 'status|' || s.name || '|since=' || coalesce(b.recording_since::text, '-') || '|last_written=' || coalesce(b.last_written::text, '-')
+       || '|liq_written=' || coalesce(to_jsonb(b) ->> 'liq_written', '-')
        || '|synced=' || b.synced || '|diff=' || coalesce(b.diff_enabled::text, '-') || '|updated=' || b.updated_at
   FROM book_status b JOIN symbol s USING (sym_id) ORDER BY s.name;
 SELECT 'gap_open|' || s.name || '|' || g.stream || '|' || g.from_ts || '|' || g.reason
