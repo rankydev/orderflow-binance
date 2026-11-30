@@ -9,11 +9,15 @@ import {
   LZ_NL,
   LzColumnRecorder,
   LzEngine,
+  LzInputChangedError,
+  LzInputError,
+  LzReadError,
   liqFactor,
   liqPrice,
   oiWindowKind,
   weightLevels,
   weightSum,
+  type LzClearEvents,
   type LzParams,
   type LzSide,
 } from '../src/index.ts';
@@ -646,5 +650,216 @@ describe('Auslesen', () => {
     const lw = e.weighted(1, LZ_DEFAULT_WEIGHTS, c.t[last]!, 9000, 11000);
     expect([...c.rows.subarray(c.off[2 * last + 1], c.off[2 * last + 2])]).toEqual([...lw.rows]);
     expect(c.rows.every((r) => r >= 9000 && r <= 11000)).toBe(true);
+  });
+});
+
+/** Markt mit allen Lückenarten: einzelne fehlende Slots, an ungeraden Tagen 03:00–03:50 (oi_gap), jede
+ * Mitternacht 23:55/00:00/00:05 fehlend (oi_interp über die Tagesgrenze, mit Zuwachs). */
+function market2(days: number, seed: number) {
+  const mk = market(days, seed);
+  const r = rng(seed + 1);
+  const oiT: number[] = [];
+  const oiV: number[] = [];
+  let oi = 8_000_000;
+  for (let t = 0; t <= mk.n * MIN; t += 5 * MIN) {
+    const tod = t % DAY;
+    oi = Math.max(1_000_000, oi + Math.round((r() - 0.5) * 60_000));
+    if (tod === 10 * MIN && t > DAY) oi += 300_000; // Zuwachs im Fenster 23:50 → 00:10
+    if (tod >= DAY - 5 * MIN || tod <= 5 * MIN) continue;
+    if (Math.floor(t / DAY) % 2 === 1 && tod >= 3 * 3_600_000 && tod <= 3 * 3_600_000 + 50 * MIN)
+      continue;
+    if (r() < 0.01) continue;
+    oiT.push(T0 + t);
+    oiV.push(oi);
+  }
+  return { ...mk, oiT, oiV };
+}
+
+/** Rechnet ab startMs (minutengenau) und hält je Abtastung beide Seiten als Bytes fest. */
+function runFrom(mk: Market, p: LzParams, startMs: number, step: number) {
+  const snaps = new Map<number, Buffer>();
+  const e: LzEngine = new LzEngine(p, {
+    sampleStepMs: step,
+    onSample: (t) => {
+      const a = e.levels(0, t);
+      const b = e.levels(1, t);
+      snaps.set(
+        t,
+        Buffer.concat([
+          Buffer.from(a.rows.buffer),
+          Buffer.from(a.q.buffer),
+          Buffer.from(b.rows.buffer),
+          Buffer.from(b.q.buffer),
+          Buffer.from(e.openByLevel(0, t).buffer),
+        ]),
+      );
+    },
+  });
+  const i0 = (startMs - T0) / MIN;
+  e.pushMinutes(
+    startMs,
+    mk.lo.subarray(i0),
+    mk.hi.subarray(i0),
+    mk.b.subarray(i0),
+    mk.s.subarray(i0),
+  );
+  const ps = mk.oiT.map((t, i) => [t, mk.oiV[i]!] as const).filter(([t]) => t >= startMs);
+  e.pushOi(
+    ps.map((x) => x[0]),
+    ps.map((x) => x[1]),
+  );
+  e.process();
+  return { snaps, events: e.takeEvents() };
+}
+
+describe('Unabhängigkeit vom Rechenbeginn: Lückenarten, W, Halbwertszeit, Kern', () => {
+  for (const W of [1, 3, 7])
+    for (const hl of [0, 1, 7])
+      for (const sharp of [true, false])
+        it(`W ${W}, Halbwertszeit ${hl}, ${sharp ? 'scharf' : 'Kern'}`, () => {
+          const mk = market2(W + 4, 100 + W);
+          const p = params({ lookbackDays: W, halfLifeDays: hl, sharp });
+          const A = runFrom(mk, p, T0, 2 * 3_600_000);
+          // Beginn 30 min vor Tag 2: das oi_interp-Fenster über Mitternacht ist ganz bekannt
+          const B = runFrom(mk, p, T0 + 2 * DAY - 30 * MIN, 2 * 3_600_000);
+          const limit = T0 + (2 + W) * DAY;
+          let n = 0;
+          for (const [t, a] of A.snaps) {
+            if (t < limit) continue;
+            expect(B.snaps.get(t)!.equals(a), `t = ${(t - T0) / 3_600_000} h`).toBe(true);
+            n++;
+          }
+          expect(n).toBeGreaterThan(10);
+          const pick = (ev: LzClearEvents) => {
+            const out: number[] = [];
+            for (let i = 0; i < ev.t.length; i++)
+              if (ev.t[i]! >= limit)
+                out.push(
+                  ev.t[i]!,
+                  ev.side[i]!,
+                  ev.row[i]!,
+                  ...ev.q.subarray(i * LZ_NL, (i + 1) * LZ_NL),
+                );
+            return out;
+          };
+          expect(pick(B.events)).toEqual(pick(A.events));
+        });
+
+  it('Gegenprobe: Beginn genau um Mitternacht ohne den OI-Punkt 00:00 weicht im Tag 2 + W ab', () => {
+    const W = 3;
+    const mk = market2(W + 4, 103);
+    const p = params({ lookbackDays: W, sharp: false });
+    const A = runFrom(mk, p, T0, 3_600_000);
+    const C = runFrom(mk, p, T0 + 2 * DAY, 3_600_000);
+    let diff = 0;
+    for (const [t, a] of A.snaps)
+      if (t >= T0 + (2 + W) * DAY && t < T0 + (3 + W) * DAY && !C.snaps.get(t)!.equals(a)) diff++;
+    expect(diff).toBeGreaterThan(0);
+  });
+});
+
+describe('Lesen ohne Seiteneffekt, Eingabeprüfung, Prüfpunkte', () => {
+  const mk = market(3, 21);
+  const p = params({ lookbackDays: 1, sharp: false, halfLifeDays: 1 });
+  const feedUpTo = (e: LzEngine, minuteTo: number, oiTo: number, from = 0, oiFrom = from) => {
+    const a = from;
+    e.pushMinutes(
+      T0 + a * MIN,
+      mk.lo.subarray(a, minuteTo),
+      mk.hi.subarray(a, minuteTo),
+      mk.b.subarray(a, minuteTo),
+      mk.s.subarray(a, minuteTo),
+    );
+    const ps = mk.oiT
+      .map((t, i) => [t, mk.oiV[i]!] as const)
+      .filter(([t]) => t <= T0 + oiTo * MIN && t > T0 + oiFrom * MIN - (oiFrom === 0 ? 1 : 0));
+    e.pushOi(
+      ps.map((x) => x[0]),
+      ps.map((x) => x[1]),
+    );
+    e.process();
+  };
+  const bytes = (e: LzEngine) =>
+    Buffer.concat(
+      [0, 1].flatMap((s) => {
+        const x = e.levels(s as LzSide);
+        return [
+          Buffer.from(x.rows.buffer),
+          Buffer.from(x.q.buffer),
+          Buffer.from(e.openByLevel(s as LzSide).buffer),
+        ];
+      }),
+    );
+
+  it('Live: Abtastung 00:02 bei processedTo 23:55 (Halbwertszeit an) wird abgelehnt, Zustand bleibt', () => {
+    const day2 = 2 * 1440;
+    const ref = new LzEngine(p);
+    feedUpTo(ref, day2 + 2, day2 - 5);
+    const e = new LzEngine(p);
+    feedUpTo(e, day2 + 2, day2 - 5);
+    expect(e.processedTo).toBe(T0 + 2 * DAY - 5 * MIN);
+    expect(e.stateTime).toBe(e.processedTo);
+    const before = bytes(e);
+    expect(() => e.levels(0, T0 + 2 * DAY + 2 * MIN)).toThrow(LzReadError);
+    expect(() => e.weighted(1, LZ_DEFAULT_WEIGHTS, T0 + 2 * DAY + 2 * MIN)).toThrow(LzReadError);
+    expect(() => e.openByLevel(0, T0 + 2 * DAY + 2 * MIN)).toThrow(LzReadError);
+    expect(() => e.levels(0, T0 + DAY)).toThrow(LzReadError); // früherer Tag: nie still der aktuelle Stand
+    expect(bytes(e).equals(before)).toBe(true);
+    // weiter wie die Referenz: bitgleich
+    for (const x of [e, ref]) feedUpTo(x, 3 * 1440, 3 * 1440, day2 + 2, day2 - 5);
+    expect(bytes(e).equals(bytes(ref))).toBe(true);
+  });
+
+  it('Eingabeprüfung: klare Fehler, pushOi ändert bei Fehler nichts', () => {
+    const e = new LzEngine(p);
+    expect(() => e.pushMinutes(T0 + 1, [1], [1], [1], [1])).toThrow(LzInputError);
+    expect(() => e.pushMinutes(T0, [1], [1], [Number.NaN], [1])).toThrow(/Volumen/);
+    expect(() => e.pushMinutes(T0, [1.5], [2], [1], [1])).toThrow(/Low\/High/);
+    expect(() => e.pushMinutes(T0, [5], [4], [1], [1])).toThrow(/Low\/High/);
+    expect(() => e.pushMinutes(T0, [1], [1], [Infinity], [1])).toThrow(LzInputError);
+    expect(() => e.pushOi([T0 + 60_000], [1])).toThrow(/Raster/);
+    expect(() => e.pushOi([T0], [Number.NaN])).toThrow(LzInputError);
+    expect(() => e.pushOi([T0, T0 + 5 * MIN, T0], [1, 2, 3])).toThrow(/aufsteigend/);
+    e.pushOi([T0, T0 + 5 * MIN], [100, 110]);
+    expect(() => e.pushOi([T0 + 5 * MIN, T0 + 10 * MIN, T0 + 12 * MIN], [110, 120, 1])).toThrow(
+      /Raster/,
+    );
+    // atomar: T0 + 10 min ist nicht übernommen
+    e.pushOi([T0 + 10 * MIN], [120]);
+  });
+
+  it('widersprüchlicher Randpunkt: LzInputChangedError mit Zeitpunkt', () => {
+    const e = new LzEngine(p);
+    feedUpTo(e, 1440, 1440);
+    e.pushOi([T0 + DAY], [mk.oiV[mk.oiT.indexOf(T0 + DAY)]!]); // gleicher Wert: übergangen
+    try {
+      e.pushOi([T0 + DAY], [1]);
+      expect.unreachable();
+    } catch (x) {
+      expect(x).toBeInstanceOf(LzInputChangedError);
+      expect((x as LzInputChangedError).t).toBe(T0 + DAY);
+    }
+  });
+
+  it('Prüfpunkt: strukturiert geklont wiederhergestellt rechnet bitgleich weiter', () => {
+    const ref = new LzEngine(p);
+    feedUpTo(ref, 3 * 1440, 3 * 1440);
+    const refEv = ref.takeEvents();
+    const e = new LzEngine(p);
+    feedUpTo(e, 1440 + 777, 1440 + 600); // Minuten und OI unterschiedlich weit
+    const ev1 = e.takeEvents();
+    const r = LzEngine.restore(structuredClone(e.checkpoint()));
+    expect(r.processedTo).toBe(e.processedTo);
+    expect(bytes(r).equals(bytes(e))).toBe(true);
+    feedUpTo(r, 3 * 1440, 3 * 1440, 1440 + 777, 1440 + 600);
+    expect(bytes(r).equals(bytes(ref))).toBe(true);
+    const ev2 = r.takeEvents();
+    expect([...ev1.t, ...ev2.t]).toEqual([...refEv.t]);
+    expect(
+      Buffer.concat([Buffer.from(ev1.q.buffer), Buffer.from(ev2.q.buffer)]).equals(
+        Buffer.from(refEv.q.buffer),
+      ),
+    ).toBe(true);
+    expect(r.stats).toEqual(ref.stats);
   });
 });

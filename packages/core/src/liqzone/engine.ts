@@ -25,6 +25,7 @@ import {
   LZ_LEVELS,
   LZ_MINUTE_MS,
   LZ_NL,
+  LZ_OI_STEP_MS,
   LZ_KERNEL_FRACTION,
   liqFactor,
   oiWindowKind,
@@ -67,6 +68,35 @@ export interface LzStats {
   expired: number;
   /** Abräum-Ereignisse */
   clearEvents: number;
+}
+
+/** Ungültige Eingabe (Raster, Werte, Reihenfolge). */
+export class LzInputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'LzInputError';
+  }
+}
+
+/**
+ * Eine schon bekannte Eingabe kommt mit anderem Wert (z. B. derselbe OI-Punkt am Blockrand). Der Client
+ * muss den Kern ab einem Prüfpunkt vor `t` (bzw. ganz) neu rechnen; der Zustand ist unverändert.
+ */
+export class LzInputChangedError extends LzInputError {
+  readonly t: number;
+  constructor(message: string, t: number) {
+    super(message);
+    this.name = 'LzInputChangedError';
+    this.t = t;
+  }
+}
+
+/** Auslesen zu einem Zeitpunkt, zu dem der Kern keinen Zustand hat. */
+export class LzReadError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'LzReadError';
+  }
 }
 
 class Field {
@@ -177,6 +207,8 @@ export class LzEngine {
   private lastOiV = Number.NaN;
   /** alle Minuten < cursor sind verarbeitet (NaN = noch kein Fenster begonnen) */
   private cursor = Number.NaN;
+  /** Zeitpunkt, den der Zustand darstellt (Minutenende bzw. Fensterende); NaN vor dem ersten Fenster. */
+  private stateT = Number.NaN;
   private curDay = Number.NEGATIVE_INFINITY;
   private oiNow: number | null = null;
   private readonly log: EventLog | null;
@@ -221,6 +253,14 @@ export class LzEngine {
     return this.mStart + this.mLen * LZ_MINUTE_MS;
   }
 
+  /**
+   * Zeitpunkt des Zustands: außerhalb von onSample = processedTo, in onSample der Abtastzeitpunkt. Nur
+   * zu diesem Zeitpunkt lässt sich lesen (levels, weighted, openByLevel).
+   */
+  get stateTime(): number {
+    return this.stateT;
+  }
+
   /** Zuletzt verarbeiteter OI-Stand (Lots) oder null. */
   get oi(): number | null {
     return this.oiNow;
@@ -251,11 +291,25 @@ export class LzEngine {
   ): void {
     const n = lo.length;
     if (hi.length !== n || buyQ.length !== n || sellQ.length !== n)
-      throw new Error('Minutenspalten unterschiedlich lang');
-    if (t0 % LZ_MINUTE_MS !== 0) throw new Error('t0 nicht minutengenau');
+      throw new LzInputError('Minutenspalten unterschiedlich lang');
+    if (!Number.isSafeInteger(t0) || t0 % LZ_MINUTE_MS !== 0)
+      throw new LzInputError(`t0 ${t0} nicht minutengenau`);
+    if (!Number.isNaN(this.mStart) && t0 !== this.minutesTo)
+      throw new LzInputError(`Minuten nicht fortlaufend (${t0} ≠ ${this.minutesTo})`);
+    for (let i = 0; i < n; i++) {
+      const b = buyQ[i]!;
+      const s = sellQ[i]!;
+      const t = t0 + i * LZ_MINUTE_MS;
+      if (!Number.isFinite(b) || !Number.isFinite(s) || b < 0 || s < 0)
+        throw new LzInputError(`Minute ${t}: Volumen ungültig`);
+      if (b + s > 0) {
+        const l = lo[i]!;
+        const h = hi[i]!;
+        if (!Number.isSafeInteger(l) || !Number.isSafeInteger(h) || l <= 0 || h < l)
+          throw new LzInputError(`Minute ${t}: Low/High ungültig`);
+      }
+    }
     if (Number.isNaN(this.mStart)) this.mStart = t0;
-    else if (t0 !== this.minutesTo)
-      throw new Error(`Minuten nicht fortlaufend (${t0} ≠ ${this.minutesTo})`);
     this.compact();
     const need = this.mLen + n;
     if (need > this.lo.length) {
@@ -273,32 +327,43 @@ export class LzEngine {
     for (let i = 0; i < n; i++) {
       const b = buyQ[i]!;
       const s = sellQ[i]!;
-      if (!(b >= 0) || !(s >= 0)) throw new Error('Minutenvolumen ungültig');
-      if (b + s > 0 && !(lo[i]! > 0 && hi[i]! >= lo[i]!)) throw new Error('Low/High ungültig');
-      this.lo[this.mLen + i] = lo[i]!;
-      this.hi[this.mLen + i] = hi[i]!;
+      this.lo[this.mLen + i] = b + s > 0 ? lo[i]! : 0;
+      this.hi[this.mLen + i] = b + s > 0 ? hi[i]! : 0;
       this.buy[this.mLen + i] = b;
       this.sell[this.mLen + i] = s;
     }
     this.mLen = need;
   }
 
-  /** Hängt OI-Punkte an (aufsteigend; ein schon bekannter Punkt mit gleichem Wert wird übergangen). */
+  /**
+   * Hängt OI-Punkte an (streng aufsteigend, 5-Minuten-Raster). Der zuletzt bekannte Punkt darf mit
+   * gleichem Wert wiederkommen (gemeinsamer Blockrand); mit anderem Wert: LzInputChangedError. Alle
+   * Punkte werden vorab geprüft; bei einem Fehler bleibt der Kern unverändert.
+   */
   pushOi(ts: ArrayLike<number>, oi: ArrayLike<number>): void {
-    if (ts.length !== oi.length) throw new Error('OI-Spalten unterschiedlich lang');
+    if (ts.length !== oi.length) throw new LzInputError('OI-Spalten unterschiedlich lang');
+    let last = this.oiT.length ? this.oiT[this.oiT.length - 1]! : this.lastOiT;
+    let lastV = this.oiT.length ? this.oiV[this.oiV.length - 1]! : this.lastOiV;
+    const add: number[] = [];
     for (let i = 0; i < ts.length; i++) {
       const t = ts[i]!;
       const v = oi[i]!;
-      if (!(v > 0) || !Number.isFinite(v)) throw new Error(`OI ungültig bei ${t}`);
-      const last = this.oiT.length ? this.oiT[this.oiT.length - 1]! : this.lastOiT;
+      if (!Number.isSafeInteger(t) || t % LZ_OI_STEP_MS !== 0)
+        throw new LzInputError(`OI-Zeit ${t} nicht im 5-Minuten-Raster`);
+      if (!Number.isFinite(v) || !(v > 0)) throw new LzInputError(`OI ungültig bei ${t}`);
       if (t === last) {
-        const lv = this.oiT.length ? this.oiV[this.oiV.length - 1]! : this.lastOiV;
-        if (lv !== v) throw new Error(`OI-Punkt ${t} widersprüchlich`);
+        if (lastV !== v) throw new LzInputChangedError(`OI-Punkt ${t} hat sich geändert`, t);
         continue;
       }
-      if (!(t > last) && !Number.isNaN(last)) throw new Error(`OI nicht aufsteigend bei ${t}`);
-      this.oiT.push(t);
-      this.oiV.push(v);
+      if (!Number.isNaN(last) && !(t > last))
+        throw new LzInputError(`OI nicht aufsteigend bei ${t} (zuletzt ${last})`);
+      add.push(i);
+      last = t;
+      lastV = v;
+    }
+    for (const i of add) {
+      this.oiT.push(ts[i]!);
+      this.oiV.push(oi[i]!);
     }
   }
   /** Rechnet so weit wie möglich; liefert processedTo. */
@@ -312,6 +377,7 @@ export class LzEngine {
       this.oiV.splice(0, i);
       if (this.oiT.length === 0) return this.cursor;
       this.cursor = this.oiT[0]!;
+      this.stateT = this.cursor;
       this.oiNow = this.oiV[0]!;
     }
     let i = 0;
@@ -374,7 +440,12 @@ export class LzEngine {
         }
       } else this.stats.idleMinutes++;
       const end = m + LZ_MINUTE_MS;
-      if (end < b && this.onSample && end % this.sampleStep === 0) this.sample(end);
+      if (end < b) {
+        // Tageswechsel am Minutenende (vor einem Rückgang am Fensterende): Lesen ohne Seiteneffekt
+        this.stateT = end;
+        if (end % LZ_DAY_MS === 0) this.beginDay(end / LZ_DAY_MS);
+        if (this.onSample && end % this.sampleStep === 0) this.onSample(end);
+      }
     }
     if (d < 0) {
       const f = ob / oa;
@@ -382,12 +453,18 @@ export class LzEngine {
       this.gC *= f;
     }
     this.oiNow = ob;
-    if (this.onSample && b % this.sampleStep === 0) this.sample(b);
+    this.stateT = b;
+    if (b % LZ_DAY_MS === 0) this.beginDay(b / LZ_DAY_MS);
+    if (this.onSample && b % this.sampleStep === 0) this.onSample(b);
   }
 
-  private sample(t: number): void {
-    this.beginDay(Math.floor(t / LZ_DAY_MS));
-    this.onSample!(t);
+  /** Lesen nur zum Zeitpunkt des Zustands (sonst wären Alterskappe und Tagessumme falsch). */
+  private readAt(t: number): void {
+    if (Number.isNaN(t) && Number.isNaN(this.stateT)) return;
+    if (t !== this.stateT)
+      throw new LzReadError(
+        `Lesen nur zum Stand des Kerns (${this.stateT}), nicht zu ${t}; spätere Zeitpunkte erst nach process()`,
+      );
   }
 
   /** Alterskappe: Felder mit Entstehungstag < day − W verwerfen. */
@@ -421,10 +498,16 @@ export class LzEngine {
         const db = agg.base[k]!;
         const src = f.arr[k]!;
         const sb = f.base[k]!;
+        let tot = 0;
         for (let r = lo; r <= hi; r++) {
           const v = src[r - sb]!;
-          if (v !== 0) dst[r - db] = dst[r - db]! + v * sc;
+          if (v !== 0) {
+            dst[r - db] = dst[r - db]! + v * sc;
+            tot += v;
+          }
         }
+        // Summe je Tag neu (keine Drift durch Abziehen beim Abräumen)
+        f.tot[k] = tot;
         if (lo < agg.lo[k]!) agg.lo[k] = lo;
         if (hi > agg.hi[k]!) agg.hi[k] = hi;
       }
@@ -653,6 +736,64 @@ export class LzEngine {
     if (b > g.hi[k]!) g.hi[k] = b;
   }
 
+  /**
+   * Prüfpunkt des Zustands (Kopie, strukturiert klonbar: postMessage/IndexedDB, nicht JSON). Enthält
+   * Felder, Tagessumme, Zähler und die noch nicht verarbeiteten Minuten und OI-Punkte, nicht die
+   * Abräum-Ereignisse (vorher takeEvents()). LzEngine.restore() rechnet bitgleich weiter.
+   */
+  checkpoint(): LzCheckpoint {
+    const from = Number.isNaN(this.cursor)
+      ? 0
+      : Math.max(0, Math.min(this.mLen, (this.cursor - this.mStart) / LZ_MINUTE_MS));
+    return {
+      v: LZ_CHECKPOINT_VERSION,
+      params: { ...this.p },
+      fields: this.fields.map(fieldState),
+      agg: fieldState(this.agg),
+      gC: this.gC,
+      curDay: this.curDay,
+      cursor: this.cursor,
+      stateT: this.stateT,
+      oiNow: this.oiNow,
+      lastOiT: this.lastOiT,
+      lastOiV: this.lastOiV,
+      oiT: [...this.oiT],
+      oiV: [...this.oiV],
+      mStart: Number.isNaN(this.mStart) ? this.mStart : this.mStart + from * LZ_MINUTE_MS,
+      lo: this.lo.slice(from, this.mLen),
+      hi: this.hi.slice(from, this.mLen),
+      buy: this.buy.slice(from, this.mLen),
+      sell: this.sell.slice(from, this.mLen),
+      stats: { ...this.stats, windows: { ...this.stats.windows } },
+    };
+  }
+
+  /** Kern aus einem Prüfpunkt (Optionen wie beim Konstruktor; die Parameter kommen aus dem Prüfpunkt). */
+  static restore(cp: LzCheckpoint, opt: LzEngineOptions = {}): LzEngine {
+    if (cp.v !== LZ_CHECKPOINT_VERSION)
+      throw new LzInputError(`Prüfpunkt-Version ${cp.v} unbekannt`);
+    const e = new LzEngine(cp.params, opt);
+    for (const f of cp.fields) e.fields.push(fieldFrom(f));
+    e.agg = fieldFrom(cp.agg);
+    e.gC = cp.gC;
+    e.curDay = cp.curDay;
+    e.cursor = cp.cursor;
+    e.stateT = cp.stateT;
+    e.oiNow = cp.oiNow;
+    e.lastOiT = cp.lastOiT;
+    e.lastOiV = cp.lastOiV;
+    e.oiT = [...cp.oiT];
+    e.oiV = [...cp.oiV];
+    e.mStart = cp.mStart;
+    e.mLen = cp.lo.length;
+    e.lo = cp.lo.slice();
+    e.hi = cp.hi.slice();
+    e.buy = cp.buy.slice();
+    e.sell = cp.sell.slice();
+    Object.assign(e.stats, { ...cp.stats, windows: { ...cp.stats.windows } });
+    return e;
+  }
+
   /** Abräum-Ereignisse seit dem letzten Aufruf (und leert den Puffer). */
   takeEvents(): LzClearEvents {
     if (!this.log) throw new Error('Ereignisse abgeschaltet');
@@ -665,11 +806,11 @@ export class LzEngine {
    */
   levels(
     side: LzSide,
-    t: number = this.cursor,
+    t: number = this.stateT,
     rowMin = EMPTY_HI,
     rowMax = EMPTY_LO,
   ): LzSideLevels {
-    this.beginDay(Math.floor(t / LZ_DAY_MS));
+    this.readAt(t);
     const g = this.agg;
     const sc = this.aggScale(t);
     let a = EMPTY_LO;
@@ -723,12 +864,12 @@ export class LzEngine {
   weighted(
     side: LzSide,
     weights: ArrayLike<number>,
-    t: number = this.cursor,
+    t: number = this.stateT,
     rowMin = EMPTY_HI,
     rowMax = EMPTY_LO,
   ): LzSideWeighted {
     if (weights.length !== LZ_NL) throw new Error('8 Gewichte erwartet');
-    this.beginDay(Math.floor(t / LZ_DAY_MS));
+    this.readAt(t);
     const g = this.agg;
     const sc = this.aggScale(t);
     let a = EMPTY_LO;
@@ -772,8 +913,8 @@ export class LzEngine {
   }
 
   /** Offene Menge je Stufe einer Seite (Lots) zum Zeitpunkt t, Felder aufsteigend summiert. */
-  openByLevel(side: LzSide, t: number = this.cursor): Float64Array {
-    this.beginDay(Math.floor(t / LZ_DAY_MS));
+  openByLevel(side: LzSide, t: number = this.stateT): Float64Array {
+    this.readAt(t);
     const out = new Float64Array(LZ_NL);
     for (const f of this.fields) {
       const sc = this.scaleOf(f, t);
@@ -784,6 +925,69 @@ export class LzEngine {
     }
     return out;
   }
+}
+
+export const LZ_CHECKPOINT_VERSION = 1;
+
+export interface LzFieldState {
+  day: number;
+  P: number;
+  tL: number;
+  bS: number;
+  base: Int32Array;
+  lo: Int32Array;
+  hi: Int32Array;
+  tot: Float64Array;
+  arr: (Float64Array | null)[];
+}
+
+export interface LzCheckpoint {
+  v: number;
+  params: LzParams;
+  fields: LzFieldState[];
+  agg: LzFieldState;
+  gC: number;
+  curDay: number;
+  cursor: number;
+  stateT: number;
+  oiNow: number | null;
+  lastOiT: number;
+  lastOiV: number;
+  oiT: number[];
+  oiV: number[];
+  mStart: number;
+  lo: Int32Array;
+  hi: Int32Array;
+  buy: Float64Array;
+  sell: Float64Array;
+  stats: LzStats;
+}
+
+function fieldState(f: Field): LzFieldState {
+  return {
+    day: f.day,
+    P: f.P,
+    tL: f.tL,
+    bS: f.bS,
+    base: f.base.slice(),
+    lo: f.lo.slice(),
+    hi: f.hi.slice(),
+    tot: f.tot.slice(),
+    arr: f.arr.map((a) => (a ? a.slice() : null)),
+  };
+}
+
+function fieldFrom(x: LzFieldState): Field {
+  const f = new Field(x.day);
+  f.P = x.P;
+  f.tL = x.tL;
+  f.bS = x.bS;
+  f.base.set(x.base);
+  f.lo.set(x.lo);
+  f.hi.set(x.hi);
+  f.tot.set(x.tot);
+  x.arr.forEach((a, k) => (f.arr[k] = a ? a.slice() : null));
+  return f;
 }
 
 /** Gewichtete Summe je Zeile: w_i = Σ_l g_l · q[i·8 + l] (Reihenfolge fest: bitgleich bei gleicher Eingabe). */
