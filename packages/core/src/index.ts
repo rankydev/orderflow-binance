@@ -16,3 +16,4 @@ export * from './live/wire.ts';
 export * from './live/book-wire.ts';
 export * from './liq/codec.ts';
 export * from './book/index.ts';
+export * from './oi/metrics.ts';
