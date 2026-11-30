@@ -122,7 +122,8 @@ beforeAll(async () => {
   const chunks = await admin<{ c: string }[]>`
     SELECT format('%I.%I', chunk_schema, chunk_name) AS c FROM timescaledb_information.chunks
      WHERE hypertable_name = 'bar_1m'`;
-  for (const { c } of chunks) await admin.unsafe(`CALL convert_to_columnstore('${c}'::regclass)`);
+  for (const { c } of chunks)
+    await admin.unsafe(`CALL convert_to_columnstore('${c}'::regclass, if_not_columnstore => true)`);
   api = await startApi(apiCfg(), { logger: false });
 }, 180_000);
 
