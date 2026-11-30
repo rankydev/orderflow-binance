@@ -772,6 +772,16 @@ Rollback:
 
 - Migration 0019 bleibt bei einem Rollback stehen: Die Spalte stört das alte Image nicht, der alte
   Book-Recorder schreibt sie nur nicht mehr fort.
+- **Erneutes Vorwärtsrollen nach einem Rollback:** Während des Rollbacks bleibt `liq_written` auf dem
+  alten Stand stehen.
+  - Startet der neue Book-Recorder ohne weitere Schritte, beginnt seine Absturzlücke der Liquidationen
+    an diesem alten Wasserstand. Die ganze Rollback-Zeit erscheint dann als Lücke – konservativ und
+    ohne Datenverlust, aber unnötig.
+  - Abhilfe: vor dem Start des neuen Book-Recorders, also vor `release.sh` bzw. `deploy/book.sh start`,
+    den Wasserstand zurücksetzen:
+    `docker exec orderflow-db psql -X -v ON_ERROR_STOP=1 -U of_admin -d orderflow -c "UPDATE book_status SET liq_written = NULL"`
+  - Danach nimmt der Recorder `last_written` (diesen schrieb der alte Book-Recorder weiter), und der
+    Wasserstand beginnt beim ersten Schreiben neu.
 - `deploy/release.sh --rollback` (voriges Image). Die alte API kennt `ch` nicht und lehnt es mit 400
   ab. Schon geladene Browser bekommen beim nächsten `/symbols` kein `live.channels` mehr. Sie fragen
   dann ohne `ch` an; Trades-Live geht weiter, die neuen Ebenen zeigen „Server ohne Live-Buch".
