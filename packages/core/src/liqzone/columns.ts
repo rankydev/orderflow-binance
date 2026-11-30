@@ -21,10 +21,13 @@ export interface LzColumns {
 export class LzColumnRecorder {
   private readonly weights: ArrayLike<number>;
   private readonly window: ((t: number) => readonly [number, number] | null) | null;
-  private t: number[] = [];
-  private off: number[] = [0];
-  private rows: number[] = [];
-  private w: number[] = [];
+  // wachsende typisierte Puffer (Zahlen-Arrays kosteten im Probelauf ein Vielfaches an Speicher)
+  private t = new Float64Array(256);
+  private off = new Int32Array(513);
+  private rows = new Int32Array(1 << 16);
+  private w = new Float32Array(1 << 16);
+  private nc = 0;
+  private nr = 0;
 
   /** window(t): Zeilen [min, max] der Spalte t, null = alle. */
   constructor(
@@ -38,35 +41,48 @@ export class LzColumnRecorder {
   /** Spalte zum Zeitpunkt t (im onSample des Kerns aufrufen). */
   sample(e: LzEngine, t: number): void {
     const win = this.window?.(t) ?? null;
+    if (this.nc + 1 > this.t.length) {
+      this.t = grow(this.t, new Float64Array(this.t.length * 2));
+      this.off = grow(this.off, new Int32Array(this.t.length * 2 + 1));
+    }
     for (const side of [0, 1] as LzSide[]) {
       const x = win
         ? e.weighted(side, this.weights, t, win[0], win[1])
         : e.weighted(side, this.weights, t);
-      for (let i = 0; i < x.rows.length; i++) {
-        this.rows.push(x.rows[i]!);
-        this.w.push(x.w[i]!);
+      const n = x.rows.length;
+      if (this.nr + n > this.rows.length) {
+        const c = Math.max(this.nr + n, this.rows.length * 2);
+        this.rows = grow(this.rows, new Int32Array(c));
+        this.w = grow(this.w, new Float32Array(c));
       }
-      this.off.push(this.rows.length);
+      this.rows.set(x.rows, this.nr);
+      this.w.set(x.w, this.nr);
+      this.nr += n;
+      this.off[2 * this.nc + 1 + side] = this.nr;
     }
-    this.t.push(t);
+    this.t[this.nc++] = t;
   }
 
   get columns(): number {
-    return this.t.length;
+    return this.nc;
   }
 
   /** Bisherige Spalten (und leert den Rekorder). */
   take(): LzColumns {
     const out: LzColumns = {
-      t: Float64Array.from(this.t),
-      off: Int32Array.from(this.off),
-      rows: Int32Array.from(this.rows),
-      w: Float32Array.from(this.w),
+      t: this.t.slice(0, this.nc),
+      off: this.off.slice(0, 2 * this.nc + 1),
+      rows: this.rows.slice(0, this.nr),
+      w: this.w.slice(0, this.nr),
     };
-    this.t = [];
-    this.off = [0];
-    this.rows = [];
-    this.w = [];
+    this.nc = 0;
+    this.nr = 0;
+    this.off[0] = 0;
     return out;
   }
+}
+
+function grow<T extends Int32Array | Float32Array | Float64Array>(a: T, b: T): T {
+  b.set(a as never);
+  return b;
 }
