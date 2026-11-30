@@ -72,6 +72,8 @@ export const LIQ_NONFINAL_TTL_MS = 60_000;
 export const LIQ_REJECT_TTL_MS = 5 * 60_000;
 export const LIQ_MAX_CHUNKS = 24;
 export const LIQ_MAX_PIECES = 16;
+/** Zusätzliche Zeitzellen je Seite des sichtbaren Bereichs für die Bündelung (Stabilität am Rand). */
+export const LIQ_CLUSTER_MARGIN = 16;
 /** Nach einer neuen Live-Verbindung den Live-Rand so viel später neu laden (Rand der API ≤ jetzt − 13 s). */
 export const LIQ_SEAM_RELOAD_MS = 15_000;
 const LIQ_CACHE_ENTRIES = 48;
@@ -604,9 +606,12 @@ export class LiqLayer implements IPanePrimitive<Time> {
     if (cell) this.cellPrev = cell;
     this.cellRaw = yA !== null && yB !== null ? clusterCell(bs, yB - yA) : null;
     // ganze Zeitzellen um den sichtbaren Bereich: ein Bündel am Rand bleibt beim Scrollen gleich
+    // plus LIQ_CLUSTER_MARGIN Zellen je Seite: Nachbarzellen werden verbunden (Union-Find), ein Bündel
+    // über den Rand hinaus muss beim Scrollen dieselben Mitglieder behalten
     const span = (cell?.kT ?? 1) * tfSec;
-    const fromMs = vis ? Math.floor(vis[0] / span) * span * 1000 : -Infinity;
-    const toMs = vis ? (Math.floor((vis[1] + tfSec) / span) + 1) * span * 1000 : Infinity;
+    const margin = cell ? LIQ_CLUSTER_MARGIN : 0;
+    const fromMs = vis ? (Math.floor(vis[0] / span) - margin) * span * 1000 : -Infinity;
+    const toMs = vis ? (Math.floor((vis[1] + tfSec) / span) + 1 + margin) * span * 1000 : Infinity;
     const cand: LiqMark[] = [];
     if (this.enabled)
       for (let i = lowerBound(st.markT, fromMs); i < st.marks.length; i++) {
