@@ -40,6 +40,12 @@ export const TILE_LADDER: readonly number[] = ladder(TILE_MAX_R);
 export const TILE_BUILD_VERSION = 2;
 export const TIMEFRAME_LIST = Object.keys(TIMEFRAMES) as Timeframe[];
 
+/**
+ * OI-Punkte je Tag werden bei jeder Aktualisierung ab so vielen Tagen vor dem bisher jüngsten Punkt neu
+ * gezählt (Nachfüllen von REST-Löchern bis ≈ 6 h nach der Entdeckung; reichlich Abstand, ≈ 900 Zeilen).
+ */
+export const OI_RECOUNT_DAYS = 2;
+
 /** Höchstzahl Tage je Statistik-Abfrage (zusammenhängender Lauf). */
 export const STATS_RUN_DAYS = 366;
 
@@ -490,9 +496,10 @@ export class Catalog extends EventEmitter {
 
   /**
    * Open Interest (Migration 0020): erster/jüngster Punkt (Index), Manifest oi_day und Punkte je Tag.
-   * Die Tageszählung wird fortgeschrieben: neu gezählt ab dem Tag des bisher jüngsten Punkts (der
-   * oi-recorder hängt nur dahinter an) und ab dem frühesten Tag, dessen Manifest sich geändert hat
-   * (Archivimport); beim ersten Laden alles (gemessen ≈ 0,4 Mio. Zeilen, einmalig).
+   * Die Tageszählung wird fortgeschrieben: neu gezählt ab OI_RECOUNT_DAYS Tage vor dem bisher jüngsten
+   * Punkt (der oi-recorder hängt dahinter an und füllt bestätigte Löcher höchstens ≈ 6 h nach ihrer
+   * Entdeckung nach, §13.12) und ab dem frühesten Tag, dessen Manifest sich geändert hat (Archivimport);
+   * beim ersten Laden alles (≈ 0,4 Mio. Zeilen, einmalig).
    */
   private async loadOi(tx: ReadTx, out: Map<string, SymbolState>): Promise<void> {
     const ms = (c: string) => `(extract(epoch FROM ${c}) * 1000)::int8`;
@@ -528,7 +535,7 @@ export class Catalog extends EventEmitter {
       const old = this.syms.get(s.name)?.oi;
       let from = Math.floor(oi.since / DAY_MS);
       if (old && old.last !== null && old.since === oi.since) {
-        from = Math.floor(old.last / DAY_MS);
+        from = Math.floor(old.last / DAY_MS) - OI_RECOUNT_DAYS;
         for (const [d, v] of oi.days) if (old.days.get(d)?.fp !== v.fp) from = Math.min(from, d);
         for (const d of old.days.keys()) if (!oi.days.has(d)) from = Math.min(from, d);
         for (const [d, c] of old.counts) if (d < from) oi.counts.set(d, c);

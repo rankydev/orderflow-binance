@@ -1850,7 +1850,9 @@ Worker in B2c). Keine Web-UI in dieser Etappe.
   deshalb die Menge vor dem Rückgang.
 - `final` vertraut darauf, dass vorhandene OI-Zeilen sich nicht ändern. Ein Archivimport von Hand mit
   abweichenden Werten (gemessen nie) ändert die Version, eine im Browser gecachte finale Antwort aber erst
-  nach max-age.
+  nach max-age. REST-Löcher, die der oi-recorder nachfüllt (≈ 6 h nach der Entdeckung, B2a), sind bis zur
+  Bestätigung durch das Archiv nie final. Der Katalog zählt die Punkte je Tag deshalb ab 2 Tagen vor dem
+  jüngsten Punkt neu.
 - Live: Neue OI-Punkte kommen nur durch erneutes Laden des offenen Blocks (≤ 5 min Takt, Verzug 1–3 min).
   Einen OI-Kanal im Live-Strom gibt es nicht.
 - B2c: Worker-Anbindung, Zeichnen (Bänder halbtransparent unter den gemeldeten Liquidationen, §13.11),

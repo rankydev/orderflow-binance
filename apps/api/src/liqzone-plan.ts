@@ -18,8 +18,9 @@
 //   - jeder Tag d0 … d1 hat einen unveränderlichen Tagesstand (data_day.immutable, wie /bars);
 //   - jeder OI-Slot in [from, to] ist vorhanden oder als fehlend bestätigt (oi_day des Slot-Tages mit
 //     Status ok = Archiv ohne diesen Slot bzw. missing = Archiv 404). Vorhandene Zeilen ändern sich nicht:
-//     der oi-recorder fügt nur hinter dem jüngsten Punkt an; nur ein Archivimport von Hand ersetzt
-//     REST-Zeilen bei abweichenden Werten (gemessen nie, §13.12) – er ändert oi_day und damit die Version;
+//     der oi-recorder fügt hinter dem jüngsten Punkt an und füllt nur unbestätigte Löcher (bis ≈ 6 h nach
+//     der Entdeckung) nach; nur ein Archivimport von Hand ersetzt REST-Zeilen bei abweichenden Werten
+//     (gemessen nie, §13.12) – er ändert oi_day und damit die Version;
 //   - kein pending (dann ist auch das letzte Fenster bis zum Punkt nach `to` bestimmt).
 import { createHash } from 'node:crypto';
 import {

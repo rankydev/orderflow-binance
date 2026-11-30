@@ -86,7 +86,9 @@ Warum sich eine finale Antwort nicht mehr ändert:
 
 - Unveränderliche Tage ändern sich nur durch einen Neuimport. Der erhöht `data_day.version` und damit
   die Version.
-- Vorhandene OI-Zeilen ändern sich nicht: Der oi-recorder fügt nur hinter dem jüngsten Punkt an.
+- Vorhandene OI-Zeilen ändern sich nicht: Der oi-recorder fügt hinter dem jüngsten Punkt an. Löcher
+  füllt er höchstens ≈ 6 h nach ihrer Entdeckung nach (KONZEPT §13.12); solche Slots sind bis zur
+  Bestätigung durch das Archiv nie final.
 - Ein Archivimport von Hand ersetzt REST-Zeilen nur bei abweichenden Werten (gemessen nie, KONZEPT §13.12).
   Er schreibt `oi_day` neu, und dessen Fingerabdruck geht in die Version ein.
 - **Restrisiko:** Ein solcher Ersatz ändert den Inhalt unter einer finalen Antwort, die ein Browser bis zu
@@ -98,7 +100,7 @@ Nicht finale Antworten hashen zusätzlich die Minute „jetzt" und den jüngsten
 neue Punkte geben so innerhalb einer Minute eine neue Version.
 
 Die Version vorab (für `304` ohne Datenbankabfrage) kommt aus dem Katalog: Der hält je Symbol den ersten und
-jüngsten Punkt, `oi_day` und die Punkte je Tag (fortgeschrieben ab dem Tag des bisher jüngsten Punkts bzw.
+jüngsten Punkt, `oi_day` und die Punkte je Tag (fortgeschrieben ab 2 Tagen vor dem bisher jüngsten Punkt bzw.
 eines geänderten Manifests).
 
 | Fall | `Cache-Control` | Server-Cache |
