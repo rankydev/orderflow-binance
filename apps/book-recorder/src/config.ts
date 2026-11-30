@@ -16,7 +16,15 @@
 //   OF_BOOK_WEIGHT_PER_MIN       eigenes REST-Budget (Standard 120 = 5 % von 2 400)
 //   OF_BOOK_IP_WEIGHT_MAX        warten, solange die IP (beide Prozesse) mehr als das verbraucht hat
 //                                (Standard 1 200 = 50 %)
-//   OF_BOOK_HTTP_PORT / _HOST    Health (Standard 7702, 127.0.0.1; 0 = aus)
+//   OF_BOOK_HTTP_PORT / _HOST    Health und Live-Tap (Standard 7702, 127.0.0.1; 0 = aus). Im Container
+//                                0.0.0.0 ohne veröffentlichten Port: nur das Compose-Netz (API) erreicht ihn
+//   OF_BOOK_LIVE                 Live-Tap GET /live (Etappe B: Liquidationen, Tiefe; Standard 1, 0 = aus)
+//   OF_BOOK_LIVE_HZ              Tiefen-Takt je Symbol (Standard 2, 1…10; adaptive Drossel bis 1 Hz)
+//   OF_BOOK_LIVE_BP              Tiefe höchstens ±bp um die Mitte (Standard 100 = ±1 %; zusätzlich nur
+//                                im vollständig bekannten Bereich)
+//   OF_BOOK_LIVE_KBPS            Bandbreitenbudget der Tiefe je Symbol in kB/s (Standard 8)
+//   OF_BOOK_LIVE_ROW_TICKS       Zeilenraster der Tiefe in Ticks, global oder je Symbol wie
+//                                OF_BOOK_ROW_TICKS (Standard = OF_BOOK_ROW_TICKS)
 //   OF_BOOK_DISK_PATH            Pfad für den freien Plattenplatz (Standard /; im Container das
 //                                Overlay-Dateisystem = Docker-Platte, auf der auch das DB-Volume liegt)
 //   OF_BOOK_DIFF_MIN_FREE_GB     darunter Rohdaten anhalten (Standard 20)
@@ -45,6 +53,11 @@ export interface BookConfig {
   ipWeightMax: number;
   httpPort: number;
   httpHost: string;
+  live: boolean;
+  liveHz: number;
+  liveBp: number;
+  liveKbps: number;
+  liveRowTicks: Record<string, number>;
   diskPath: string;
   diffMinFreeBytes: number;
   minuteMinFreeBytes: number;
@@ -87,19 +100,25 @@ export function bookConfig(env: Env): BookConfig {
     .filter(Boolean)
     .map(getSymbol);
   if (!symbols.length) throw new Error('OF_BOOK_SYMBOLS leer');
-  const rowTicks: Record<string, number> = {};
-  const rt = (env.OF_BOOK_ROW_TICKS ?? '10').trim();
-  for (const s of symbols) rowTicks[s.name] = 10;
-  if (/^\d+$/.test(rt)) for (const s of symbols) rowTicks[s.name] = Number(rt);
-  else
-    for (const part of rt.split(',')) {
-      const m = /^([A-Z0-9]+):(\d+)$/.exec(part.trim());
-      if (!m) throw new Error(`OF_BOOK_ROW_TICKS ungültig: "${rt}"`);
-      rowTicks[m[1]!] = Number(m[2]);
-    }
-  for (const [k, v] of Object.entries(rowTicks))
-    if (!Number.isSafeInteger(v) || v < 1 || v > 100_000)
-      throw new Error(`OF_BOOK_ROW_TICKS ${k}: ${v}`);
+  const ticksPer = (key: string, def: Record<string, number>): Record<string, number> => {
+    const out: Record<string, number> = { ...def };
+    const rt = env[key]?.trim();
+    if (rt === undefined || rt === '') return out;
+    if (/^\d+$/.test(rt)) for (const s of symbols) out[s.name] = Number(rt);
+    else
+      for (const part of rt.split(',')) {
+        const m = /^([A-Z0-9]+):(\d+)$/.exec(part.trim());
+        if (!m) throw new Error(`${key} ungültig: "${rt}"`);
+        out[m[1]!] = Number(m[2]);
+      }
+    for (const [k, v] of Object.entries(out))
+      if (!Number.isSafeInteger(v) || v < 1 || v > 100_000) throw new Error(`${key} ${k}: ${v}`);
+    return out;
+  };
+  const rowTicks = ticksPer(
+    'OF_BOOK_ROW_TICKS',
+    Object.fromEntries(symbols.map((s) => [s.name, 10])),
+  );
   const windowBp = num('OF_BOOK_WINDOW_BP', 100, 1, 1000);
   const stepBp = num('OF_BOOK_WINDOW_STEP_BP', 10, 0, windowBp - 1);
   const keepBp = num('OF_BOOK_KEEP_BP', 500, windowBp * 2, 5000);
@@ -120,6 +139,11 @@ export function bookConfig(env: Env): BookConfig {
     ipWeightMax: num('OF_BOOK_IP_WEIGHT_MAX', 1200, 100, 2000),
     httpPort: num('OF_BOOK_HTTP_PORT', 7702, 0, 65535),
     httpHost: env.OF_BOOK_HTTP_HOST?.trim() || '127.0.0.1',
+    live: flag('OF_BOOK_LIVE', true),
+    liveHz: num('OF_BOOK_LIVE_HZ', 2, 1, 10),
+    liveBp: num('OF_BOOK_LIVE_BP', 100, 1, keepBp),
+    liveKbps: num('OF_BOOK_LIVE_KBPS', 8, 1, 1024),
+    liveRowTicks: ticksPer('OF_BOOK_LIVE_ROW_TICKS', rowTicks),
     diskPath: env.OF_BOOK_DISK_PATH?.trim() || '/',
     diffMinFreeBytes: num('OF_BOOK_DIFF_MIN_FREE_GB', 20, 0, 10_000) * gb,
     minuteMinFreeBytes: num('OF_BOOK_1M_MIN_FREE_GB', 12, 0, 10_000) * gb,

@@ -5,6 +5,7 @@ import { statfsSync } from 'node:fs';
 import type { SymbolSpec } from '@orderflow/core';
 import {
   type BookRest,
+  type LiqEvent,
   liqKey,
   parseDepthEvent,
   parseDepthSnapshot,
@@ -84,6 +85,12 @@ export class BookRecorder {
   brake = { diff: false, minute: false, liq: false };
   freeBytesLast = 0;
   readonly startedAt: number;
+  /**
+   * Beobachter neuer Liquidationen (Live-Tap, Etappe B): nach der Duplikatprüfung, vor dem Schreiben.
+   * Ein Fehler darin wird abgefangen und ändert nichts an der Aufzeichnung.
+   */
+  onLiqEvent: ((sym: string, ev: LiqEvent) => void) | null = null;
+  liqObserverErrors = 0;
 
   constructor(d: RecorderDeps) {
     this.cfg = d.cfg;
@@ -433,6 +440,12 @@ export class BookRecorder {
       s.liqCount++;
       s.liqLastAt = this.now();
       if (!this.brake.liq) this.writer.liq(s.spec.symId, ev);
+      if (this.onLiqEvent)
+        try {
+          this.onLiqEvent(s.spec.name, ev);
+        } catch {
+          this.liqObserverErrors++;
+        }
     } catch (e) {
       s.parseErrors++;
       this.log('forceOrder parse error', { symbol: s.spec.name, error: String(e) });

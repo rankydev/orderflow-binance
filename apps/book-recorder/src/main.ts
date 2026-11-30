@@ -7,6 +7,7 @@
 // leeren (≤ 20 s), Lock freigeben.
 import { createServer } from 'node:http';
 import { BookRest, BookWeightBudget } from './binance.ts';
+import { BookTap } from './booktap.ts';
 import { bookConfig, bookDbConfig } from './config.ts';
 import { BookRecorder } from './recorder.ts';
 import { BookWriter } from './writer.ts';
@@ -61,6 +62,9 @@ async function run(): Promise<number> {
     rowTicks: cfg.rowTicks,
     checkMs: cfg.checkMs,
     weightPerMin: cfg.weightPerMin,
+    live: cfg.live
+      ? { hz: cfg.liveHz, bp: cfg.liveBp, kbps: cfg.liveKbps, rowTicks: cfg.liveRowTicks }
+      : false,
   });
   // Signale zuerst: auch ein Stopp während des Start-Backoffs endet geordnet
   const stopped = new Promise<void>((resolve) => {
@@ -71,21 +75,41 @@ async function run(): Promise<number> {
     process.once('SIGINT', () => stop('SIGINT'));
     process.once('SIGTERM', () => stop('SIGTERM'));
   });
+  // Live-Tap (Etappe B): liest nur; Fehler bleiben in der Tap
+  const tap =
+    cfg.live && cfg.httpPort > 0
+      ? new BookTap(rec, {
+          hz: cfg.liveHz,
+          bp: cfg.liveBp,
+          kbps: cfg.liveKbps,
+          grid: Object.fromEntries(
+            cfg.symbols.map((s) => [s.name, cfg.liveRowTicks[s.name]! * s.tickRefUnits]),
+          ),
+          log: logLine,
+        })
+      : null;
+  if (tap) rec.onLiqEvent = (sym, ev) => tap.liq(sym, ev);
   writer.start();
   await Promise.race([rec.start(), stopped]);
+  tap?.start();
   const server =
     cfg.httpPort > 0
       ? createServer((req, res) => {
           if (req.url === '/health') {
-            const h = rec!.health();
+            const h = { ...rec!.health(), live: tap ? tap.health() : null };
             res.writeHead(h.healthy ? 200 : 503, { 'content-type': 'application/json' });
             res.end(JSON.stringify(h));
-          } else res.writeHead(404).end();
+          } else if (req.url === '/live' && req.method === 'GET' && tap) tap.attach(req, res);
+          else res.writeHead(404).end();
         }).listen(cfg.httpPort, cfg.httpHost)
       : null;
-  const statsLog = setInterval(() => logLine('stats', rec!.health()), 60_000);
+  const statsLog = setInterval(
+    () => logLine('stats', { ...rec!.health(), live: tap ? tap.health() : null }),
+    60_000,
+  );
   await stopped;
   clearInterval(statsLog);
+  tap?.stop();
   const r = await rec.stop();
   server?.close();
   logLine('stopped', { unwrittenItems: r.left, ...rec.health() });
