@@ -830,6 +830,12 @@ Reihenfolge (genau so):
    `dbpriv|orderflow|of_oi_connect=true|of_oi_temp=false|of_oi_create=false`), Passwörter von of_api,
    of_recorder, of_book und **of_oi** (aus `oi.env`), API neu, laufender Trade- und Book-Recorder werden
    umgestellt (siehe oben). Der oi-recorder läuft noch nicht und wird nicht gestartet.
+   Bricht die Härtungsprüfung ab („Härtung (…) nicht wie erwartet: <Gründe>"), nennt die Meldung jetzt
+   jede verletzte Bedingung mit den gelesenen Werten (z. B. „of_oi (Migration 0020: 1, Rolle: 0) …").
+   Vor den Migrationen darf `of_oi` fehlen, solange 0020 nicht angewendet ist und die Rolle nicht
+   existiert; existiert sie oder ist 0020 angewendet, wird genau CONNECT verlangt. Nur lesend prüfen:
+   `docker exec orderflow-db psql -X -At -U of_admin -d orderflow -c "SELECT version FROM schema_migrations
+ORDER BY 1 DESC LIMIT 3" -c "SELECT rolname FROM pg_roles WHERE rolname LIKE 'of_%' ORDER BY 1"`.
    Wurde Schritt 3 vergessen, bricht `release.sh` **nach** dem Anwenden von 0020 ab („oi.env fehlt –
    zuerst deploy/install-server.sh …"); API und Recorder bleiben auf dem bisherigen Release. Dann
    `deploy/install-server.sh` und dasselbe Release erneut **ohne** `--migrate` (0020 ist schon angewendet).

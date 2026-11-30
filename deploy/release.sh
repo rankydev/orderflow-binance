@@ -275,25 +275,37 @@ PREV=$(sed -n 's/^OF_RELEASE=//p' "$R/.env")
 dbq() { docker exec orderflow-db psql -X -At -v ON_ERROR_STOP=1 -U of_admin -d orderflow -c "$1" </dev/null; }
 # Produktionsmarker (install-server.sh / post-restore.sql); ohne ihn kein Release
 marker_ok() { [ "$(dbq "SELECT coalesce(shobj_description(oid, 'pg_database') LIKE '%orderflow:production%', false) FROM pg_database WHERE datname = 'orderflow'")" = t ]; }
-# Härtung ausführen und prüfen; ab Migration 0013 muss of_recorder CONNECT auf orderflow haben
+# Härtung ausführen und prüfen. Je Anwendungsrolle gilt: ist ihre Migration angewendet (of_recorder
+# 0013, of_book 0018, of_oi 0020) ODER existiert die Rolle, muss sie genau CONNECT auf orderflow haben
+# (sonst darf sie fehlen – vor den Migrationen eines Releases). Jede verletzte Bedingung wird einzeln
+# mit den gelesenen Werten gemeldet, damit ein Abbruch ohne Nachfragen erklärbar ist.
 harden_check() { # $1 = Bezeichnung (vor/nach den Migrationen)
-  local h rec bk oi
+  local h bad role ver applied exists line
   say "Härtung ($1): sql/harden-db.sql"
   h=$(docker exec -i orderflow-db psql -X -At -v ON_ERROR_STOP=1 -U of_admin -d orderflow < "$R/sql/harden-db.sql")
   printf '%s\n' "$h" >&2
-  rec=$(dbq "SELECT count(*) FROM schema_migrations WHERE version = '0013'")
-  bk=$(dbq "SELECT count(*) FROM schema_migrations WHERE version = '0018'")
-  oi=$(dbq "SELECT count(*) FROM schema_migrations WHERE version = '0020'")
+  bad=
+  printf '%s\n' "$h" | grep -qx 'prodmarker|true' || bad="$bad; Produktionsmarker fehlt"
   printf '%s\n' "$h" | grep -qx 'dbpriv|orderflow|of_api_connect=true|of_api_temp=false|of_api_create=false' \
-    && ! printf '%s\n' "$h" | grep -E '^dbpriv\|' | grep -v '^dbpriv|orderflow|' | grep -q 'connect=true' \
-    && ! printf '%s\n' "$h" | grep -q '_temp=true' \
-    && ! printf '%s\n' "$h" | grep -q '_create=true' \
-    && printf '%s\n' "$h" | grep -q '^public_connect|false|public_temp|false|' \
-    && printf '%s\n' "$h" | grep -qx 'prodmarker|true' \
-    && { [ "$rec" = 0 ] || printf '%s\n' "$h" | grep -qx 'dbpriv|orderflow|of_recorder_connect=true|of_recorder_temp=false|of_recorder_create=false'; } \
-    && { [ "$bk" = 0 ] || printf '%s\n' "$h" | grep -qx 'dbpriv|orderflow|of_book_connect=true|of_book_temp=false|of_book_create=false'; } \
-    && { [ "$oi" = 0 ] || printf '%s\n' "$h" | grep -qx 'dbpriv|orderflow|of_oi_connect=true|of_oi_temp=false|of_oi_create=false'; } \
-    || { say "Härtung ($1) nicht wie erwartet – Abbruch, API bleibt auf dem bisherigen Release"; exit 1; }
+    || bad="$bad; of_api ohne genau CONNECT auf orderflow"
+  ! printf '%s\n' "$h" | grep -E '^dbpriv[|]' | grep -v '^dbpriv|orderflow|' | grep -q 'connect=true' \
+    || bad="$bad; Anwendungsrolle darf sich mit einer anderen Datenbank verbinden"
+  ! printf '%s\n' "$h" | grep -q '_temp=true' || bad="$bad; TEMPORARY für eine Anwendungsrolle"
+  ! printf '%s\n' "$h" | grep -q '_create=true' || bad="$bad; CREATE für eine Anwendungsrolle"
+  printf '%s\n' "$h" | grep -q '^public_connect|false|public_temp|false|' || bad="$bad; PUBLIC darf verbinden"
+  for role in of_recorder:0013 of_book:0018 of_oi:0020; do
+    ver=${role#*:} role=${role%%:*}
+    applied=$(dbq "SELECT count(*) FROM schema_migrations WHERE version = '$ver'")
+    exists=$(dbq "SELECT count(*) FROM pg_roles WHERE rolname = '$role'")
+    line="dbpriv|orderflow|${role}_connect=true|${role}_temp=false|${role}_create=false"
+    if [ "$applied" = 0 ] && [ "$exists" = 0 ]; then continue; fi
+    if [ "$applied" != 0 ] && [ "$exists" = 0 ]; then
+      bad="$bad; Migration $ver angewendet, aber Rolle $role fehlt"
+    elif ! printf '%s\n' "$h" | grep -qx "$line"; then
+      bad="$bad; $role (Migration $ver: $applied, Rolle: $exists) ohne genau CONNECT auf orderflow"
+    fi
+  done
+  [ -z "$bad" ] || { say "Härtung ($1) nicht wie erwartet:${bad#;} – Abbruch, API bleibt auf dem bisherigen Release"; exit 1; }
 }
 cd "$R/releases"
 
