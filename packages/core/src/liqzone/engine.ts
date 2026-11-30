@@ -1,0 +1,680 @@
+// Rechenkern LZ1 der geschätzten Liquidationszonen (KONZEPT §13.13). Rein, ohne Node-APIs: läuft in Node
+// und im Browser (Web Worker). Inkrementell: Minuten und OI-Punkte werden angehängt, process() rechnet so
+// weit, wie die Eingaben reichen (ein OI-Fenster erst, wenn sein Endpunkt und alle seine Minuten da sind).
+//
+// Ablauf je OI-Fenster (a, b] zwischen zwei bekannten Punkten (Minuten [a, b)):
+//   ΔOI = oi(b) − oi(a); Abstand 5 min normal, ≤ 30 min „oi_interp" (ΔOI über das ganze Fenster), länger
+//   „oi_gap" (keine Zugänge). Je Minute in Zeitfolge: (1) Abräumen mit Low/High der Minute (Long-Zeilen
+//   r ≥ ⌊Low/G⌋, Short-Zeilen r ≤ ⌊High/G⌋), (2) bei ΔOI > 0 Zugang des Minutenanteils ΔOI · vol/Σvol
+//   gleichmäßig über [Low, High] je Seite und Hebelstufe auf die Zeile des Liquidationspreises
+//   (Dreieckskern). Nach dem Fenster bei ΔOI < 0: Faktor oi(b)/oi(a) auf alle offenen Mengen.
+//   Minuten ohne Umsatz (keine Kerze bzw. fehlend) räumen nicht ab und bekommen nichts.
+//
+// Zustand je „Feld" = UTC-Entstehungstag (nur Zugänge dieses Tages), darin je Seite und Hebelstufe ein
+// dichtes Float64Array über einen Zeilenbereich. Mengen sind gespeichert in Feldeinheiten: gespeichert =
+// Menge / P(t_zugang) · 2^((t_zugang − Tagesbeginn)/H); gelesen = gespeichert · P(t) · 2^(−(t −
+// Tagesbeginn)/H), P = Produkt der Rückgangsfaktoren seit dem ersten Zugang des Felds, H = Halbwertszeit.
+// Damit ist jedes Feld eine Funktion NUR seiner eigenen Zugänge und der Daten danach – Felder älter als
+// W Tage werden verworfen (Alterskappe), und der Zustand zum Zeitpunkt t ist bitgleich unabhängig vom
+// Rechenbeginn S, sobald S ≤ Tagesbeginn(Tag(t) − W) − 30 min (bzw. ohne die 30 min, wenn der OI-Punkt
+// um Tagesbeginn(Tag(t) − W) vorhanden ist; ein Fenster mit Zugängen beginnt höchstens 30 min vor seinem
+// Tag). Gewichte der Hebelstufen werden erst beim Auslesen angewandt (Ergebnis linear in ihnen).
+import {
+  checkParams,
+  LZ_DAY_MS,
+  LZ_LEVELS,
+  LZ_MINUTE_MS,
+  LZ_NL,
+  LZ_KERNEL_FRACTION,
+  liqFactor,
+  oiWindowKind,
+  type LzParams,
+  type LzSide,
+} from './model.ts';
+
+const NK = 2 * LZ_NL;
+const EMPTY_LO = 2 ** 31 - 1;
+const EMPTY_HI = -(2 ** 31);
+
+/** Offene Mengen einer Seite: Zeilen aufsteigend, Menge je Zeile und Stufe (Lots, Index i·8 + l). */
+export interface LzSideLevels {
+  rows: Int32Array;
+  q: Float64Array;
+}
+
+/** Offene Mengen einer Seite, mit Gewichten zusammengefasst (Lots). */
+export interface LzSideWeighted {
+  rows: Int32Array;
+  w: Float64Array;
+}
+
+/** Abräum-Ereignisse (Spalten): Minute (Beginn, ms), Seite, Zeile, Menge je Stufe (Index i·8 + l). */
+export interface LzClearEvents {
+  t: Float64Array;
+  side: Uint8Array;
+  row: Int32Array;
+  q: Float64Array;
+}
+
+export interface LzStats {
+  /** verarbeitete OI-Fenster je Art */
+  windows: { normal: number; interp: number; gap: number };
+  /** ΔOI > 0 ohne Verteilung (Fenster ohne Umsatz bzw. oi_gap), Lots */
+  unplaced: number;
+  /** übersprungene Minuten (ohne Umsatz oder fehlend) */
+  idleMinutes: number;
+  /** verworfene offene Menge durch die Alterskappe (Lots, ungewichtet, Summe über Stufen) */
+  expired: number;
+  /** Abräum-Ereignisse */
+  clearEvents: number;
+}
+
+class Field {
+  readonly day: number;
+  /** Produkt der Rückgangsfaktoren seit dem ersten Zugang. */
+  P = 1;
+  readonly arr: (Float64Array | null)[] = new Array<Float64Array | null>(NK).fill(null);
+  readonly base = new Int32Array(NK);
+  /** belegter Zeilenbereich je (Seite, Stufe), inklusive; leer: lo > hi */
+  readonly lo = new Int32Array(NK).fill(EMPTY_LO);
+  readonly hi = new Int32Array(NK).fill(EMPTY_HI);
+  /** Summe der gespeicherten Mengen je (Seite, Stufe) */
+  readonly tot = new Float64Array(NK);
+  /** zwischengespeichert: topLong() bzw. bottomShort() */
+  tL = EMPTY_HI;
+  bS = EMPTY_LO;
+  constructor(day: number) {
+    this.day = day;
+  }
+  /** größte belegte Long-Zeile bzw. kleinste belegte Short-Zeile über alle Stufen */
+  topLong(): number {
+    let h = EMPTY_HI;
+    for (let l = 0; l < LZ_NL; l++) if (this.hi[l]! > h) h = this.hi[l]!;
+    return h;
+  }
+  bottomShort(): number {
+    let lo = EMPTY_LO;
+    for (let l = LZ_NL; l < NK; l++) if (this.lo[l]! < lo) lo = this.lo[l]!;
+    return lo;
+  }
+  ensure(k: number, a: number, b: number): Float64Array {
+    let arr = this.arr[k];
+    if (arr && a >= this.base[k]! && b < this.base[k]! + arr.length) return arr;
+    if (!arr) {
+      const pad = 64;
+      arr = new Float64Array(b - a + 1 + 2 * pad);
+      this.base[k] = a - pad;
+      this.arr[k] = arr;
+      return arr;
+    }
+    const oldBase = this.base[k]!;
+    const grow = Math.max(64, arr.length >> 2);
+    const nb = Math.min(a, oldBase) - (a < oldBase ? grow : 0);
+    const ne = Math.max(b, oldBase + arr.length - 1) + (b >= oldBase + arr.length ? grow : 0);
+    const next = new Float64Array(ne - nb + 1);
+    next.set(arr, oldBase - nb);
+    this.base[k] = nb;
+    this.arr[k] = next;
+    return next;
+  }
+}
+
+/** Wachsende Spalten der Abräum-Ereignisse. */
+class EventLog {
+  t: number[] = [];
+  side: number[] = [];
+  row: number[] = [];
+  q: number[] = [];
+  take(): LzClearEvents {
+    const out = {
+      t: Float64Array.from(this.t),
+      side: Uint8Array.from(this.side),
+      row: Int32Array.from(this.row),
+      q: Float64Array.from(this.q),
+    };
+    this.t = [];
+    this.side = [];
+    this.row = [];
+    this.q = [];
+    return out;
+  }
+}
+
+export interface LzEngineOptions {
+  /** Abräum-Ereignisse sammeln (Standard true). */
+  events?: boolean;
+  /** Rückruf am Ende jeder Minute, deren Ende ein Vielfaches von sampleStepMs ist. */
+  onSample?: (t: number) => void;
+  sampleStepMs?: number;
+}
+
+export class LzEngine {
+  readonly p: LzParams;
+  private readonly hlMs: number;
+  private readonly fields: Field[] = [];
+  private readonly mult = new Float64Array(NK);
+  // Minuten (fortlaufend ab mStart; bereits verarbeitete werden vorn abgeschnitten)
+  private mStart = Number.NaN;
+  private mLen = 0;
+  private lo = new Int32Array(0);
+  private hi = new Int32Array(0);
+  private buy = new Float64Array(0);
+  private sell = new Float64Array(0);
+  // OI-Punkte ab dem Beginn des nächsten Fensters
+  private oiT: number[] = [];
+  private oiV: number[] = [];
+  /** zuletzt verbrauchter OI-Punkt (Doppelprüfung beim Anhängen) */
+  private lastOiT = Number.NaN;
+  private lastOiV = Number.NaN;
+  /** alle Minuten < cursor sind verarbeitet (NaN = noch kein Fenster begonnen) */
+  private cursor = Number.NaN;
+  private curDay = Number.NEGATIVE_INFINITY;
+  private oiNow: number | null = null;
+  private readonly log: EventLog | null;
+  private readonly onSample: ((t: number) => void) | null;
+  private readonly sampleStep: number;
+  readonly stats: LzStats = {
+    windows: { normal: 0, interp: 0, gap: 0 },
+    unplaced: 0,
+    idleMinutes: 0,
+    expired: 0,
+    clearEvents: 0,
+  };
+  // Hilfspuffer
+  private eW = new Float64Array(64);
+  private eE = new Float64Array(64);
+  private cS = new Int32Array(64);
+  private hS = new Int32Array(64);
+  private dd = new Float64Array(1024);
+  private acc = new Float64Array(1024);
+
+  constructor(p: LzParams, opt: LzEngineOptions = {}) {
+    checkParams(p);
+    this.p = { ...p };
+    this.hlMs = p.halfLifeDays > 0 ? p.halfLifeDays * LZ_DAY_MS : 0;
+    for (let s = 0; s < 2; s++)
+      for (let l = 0; l < LZ_NL; l++)
+        this.mult[s * LZ_NL + l] = liqFactor(s as LzSide, LZ_LEVELS[l]!, p.mmr);
+    this.log = opt.events === false ? null : new EventLog();
+    this.onSample = opt.onSample ?? null;
+    this.sampleStep = opt.sampleStepMs ?? 0;
+    if (this.onSample && !(this.sampleStep > 0 && this.sampleStep % LZ_MINUTE_MS === 0))
+      throw new Error('sampleStepMs muss ein Vielfaches einer Minute sein');
+  }
+
+  /** Bis hierhin verarbeitet (ms, exklusiv); NaN vor dem ersten Fenster. */
+  get processedTo(): number {
+    return this.cursor;
+  }
+
+  /** Ende der angehängten Minuten (ms, exklusiv). */
+  get minutesTo(): number {
+    return this.mStart + this.mLen * LZ_MINUTE_MS;
+  }
+
+  /** Zuletzt verarbeiteter OI-Stand (Lots) oder null. */
+  get oi(): number | null {
+    return this.oiNow;
+  }
+
+  /** Anzahl der lebenden Felder (Entstehungstage). */
+  get fieldCount(): number {
+    return this.fields.length;
+  }
+
+  /**
+   * Hängt fortlaufende Minuten ab t0 an (ms, minutengenau). Eine Minute ohne Umsatz (buyQ + sellQ = 0)
+   * gilt als „keine Kerze": weder Abräumen noch Zugang (so auch fehlende Minuten übergeben).
+   */
+  pushMinutes(
+    t0: number,
+    lo: ArrayLike<number>,
+    hi: ArrayLike<number>,
+    buyQ: ArrayLike<number>,
+    sellQ: ArrayLike<number>,
+  ): void {
+    const n = lo.length;
+    if (hi.length !== n || buyQ.length !== n || sellQ.length !== n)
+      throw new Error('Minutenspalten unterschiedlich lang');
+    if (t0 % LZ_MINUTE_MS !== 0) throw new Error('t0 nicht minutengenau');
+    if (Number.isNaN(this.mStart)) this.mStart = t0;
+    else if (t0 !== this.minutesTo)
+      throw new Error(`Minuten nicht fortlaufend (${t0} ≠ ${this.minutesTo})`);
+    this.compact();
+    const need = this.mLen + n;
+    if (need > this.lo.length) {
+      const cap = Math.max(need, this.lo.length * 2, 1440);
+      const grow = <T extends Int32Array | Float64Array>(a: T, make: (c: number) => T): T => {
+        const b = make(cap);
+        b.set(a.subarray(0, this.mLen) as never);
+        return b;
+      };
+      this.lo = grow(this.lo, (c) => new Int32Array(c));
+      this.hi = grow(this.hi, (c) => new Int32Array(c));
+      this.buy = grow(this.buy, (c) => new Float64Array(c));
+      this.sell = grow(this.sell, (c) => new Float64Array(c));
+    }
+    for (let i = 0; i < n; i++) {
+      const b = buyQ[i]!;
+      const s = sellQ[i]!;
+      if (!(b >= 0) || !(s >= 0)) throw new Error('Minutenvolumen ungültig');
+      if (b + s > 0 && !(lo[i]! > 0 && hi[i]! >= lo[i]!)) throw new Error('Low/High ungültig');
+      this.lo[this.mLen + i] = lo[i]!;
+      this.hi[this.mLen + i] = hi[i]!;
+      this.buy[this.mLen + i] = b;
+      this.sell[this.mLen + i] = s;
+    }
+    this.mLen = need;
+  }
+
+  /** Hängt OI-Punkte an (aufsteigend; ein schon bekannter Punkt mit gleichem Wert wird übergangen). */
+  pushOi(ts: ArrayLike<number>, oi: ArrayLike<number>): void {
+    if (ts.length !== oi.length) throw new Error('OI-Spalten unterschiedlich lang');
+    for (let i = 0; i < ts.length; i++) {
+      const t = ts[i]!;
+      const v = oi[i]!;
+      if (!(v > 0) || !Number.isFinite(v)) throw new Error(`OI ungültig bei ${t}`);
+      const last = this.oiT.length ? this.oiT[this.oiT.length - 1]! : this.lastOiT;
+      if (t === last) {
+        const lv = this.oiT.length ? this.oiV[this.oiV.length - 1]! : this.lastOiV;
+        if (lv !== v) throw new Error(`OI-Punkt ${t} widersprüchlich`);
+        continue;
+      }
+      if (!(t > last) && !Number.isNaN(last)) throw new Error(`OI nicht aufsteigend bei ${t}`);
+      this.oiT.push(t);
+      this.oiV.push(v);
+    }
+  }
+  /** Rechnet so weit wie möglich; liefert processedTo. */
+  process(): number {
+    if (Number.isNaN(this.mStart)) return this.cursor;
+    if (Number.isNaN(this.cursor)) {
+      // erstes Fenster: erster OI-Punkt ab dem Minutenbeginn
+      let i = 0;
+      while (i < this.oiT.length && this.oiT[i]! < this.mStart) i++;
+      this.oiT.splice(0, i);
+      this.oiV.splice(0, i);
+      if (this.oiT.length === 0) return this.cursor;
+      this.cursor = this.oiT[0]!;
+      this.oiNow = this.oiV[0]!;
+    }
+    let i = 0;
+    while (i + 1 < this.oiT.length) {
+      const a = this.oiT[i]!;
+      const b = this.oiT[i + 1]!;
+      if (b > this.minutesTo) break;
+      this.window(a, this.oiV[i]!, b, this.oiV[i + 1]!);
+      this.cursor = b;
+      i++;
+    }
+    if (i > 0) {
+      this.lastOiT = this.oiT[i - 1]!;
+      this.lastOiV = this.oiV[i - 1]!;
+      this.oiT.splice(0, i);
+      this.oiV.splice(0, i);
+    }
+    return this.cursor;
+  }
+
+  /** Verarbeitete Minuten vorn abschneiden (Speicher). */
+  private compact(): void {
+    if (Number.isNaN(this.cursor) || this.cursor <= this.mStart) return;
+    const drop = Math.min(this.mLen, (this.cursor - this.mStart) / LZ_MINUTE_MS);
+    if (drop < 4096 && drop < this.mLen / 2) return;
+    this.lo.copyWithin(0, drop, this.mLen);
+    this.hi.copyWithin(0, drop, this.mLen);
+    this.buy.copyWithin(0, drop, this.mLen);
+    this.sell.copyWithin(0, drop, this.mLen);
+    this.mLen -= drop;
+    this.mStart += drop * LZ_MINUTE_MS;
+  }
+
+  private window(a: number, oa: number, b: number, ob: number): void {
+    const kind = oiWindowKind(b - a);
+    this.stats.windows[kind]++;
+    const d = ob - oa;
+    const i0 = (a - this.mStart) / LZ_MINUTE_MS;
+    const n = (b - a) / LZ_MINUTE_MS;
+    let V = 0;
+    const place = kind !== 'gap' && d > 0;
+    if (place) for (let i = i0; i < i0 + n; i++) V += this.buy[i]! + this.sell[i]!;
+    if (d > 0 && (!place || V === 0)) this.stats.unplaced += d;
+    for (let k = 0; k < n; k++) {
+      const i = i0 + k;
+      const m = a + k * LZ_MINUTE_MS;
+      this.beginDay(Math.floor(m / LZ_DAY_MS));
+      const bq = this.buy[i]!;
+      const sq = this.sell[i]!;
+      const vol = bq + sq;
+      if (vol > 0) {
+        const lo = this.lo[i]!;
+        const hi = this.hi[i]!;
+        this.clear(m, lo, hi);
+        if (place && V > 0) {
+          const q = (d * vol) / V;
+          const shareLong = (1 - this.p.alpha) * 0.5 + (this.p.alpha * bq) / vol;
+          const qL = 2 * q * shareLong;
+          this.add(m, lo, hi, qL, 2 * q - qL);
+        }
+      } else this.stats.idleMinutes++;
+      const end = m + LZ_MINUTE_MS;
+      if (end < b && this.onSample && end % this.sampleStep === 0) this.sample(end);
+    }
+    if (d < 0) {
+      const f = ob / oa;
+      for (const fl of this.fields) fl.P *= f;
+    }
+    this.oiNow = ob;
+    if (this.onSample && b % this.sampleStep === 0) this.sample(b);
+  }
+
+  private sample(t: number): void {
+    this.beginDay(Math.floor(t / LZ_DAY_MS));
+    this.onSample!(t);
+  }
+
+  /** Alterskappe: Felder mit Entstehungstag < day − W verwerfen. */
+  private beginDay(day: number): void {
+    if (day <= this.curDay) return;
+    this.curDay = day;
+    const min = day - this.p.lookbackDays;
+    let k = 0;
+    while (k < this.fields.length && this.fields[k]!.day < min) {
+      const f = this.fields[k]!;
+      // nur Statistik: verworfene Menge zum Tagesbeginn
+      const sc = this.scaleOf(f, day * LZ_DAY_MS);
+      for (let j = 0; j < NK; j++) if (f.lo[j]! <= f.hi[j]!) this.stats.expired += f.tot[j]! * sc;
+      k++;
+    }
+    if (k > 0) this.fields.splice(0, k);
+  }
+
+  /** Faktor gespeichert → Lots zum Zeitpunkt t. */
+  private scaleOf(f: Field, t: number): number {
+    return this.hlMs > 0 ? f.P * Math.pow(2, -(t - f.day * LZ_DAY_MS) / this.hlMs) : f.P;
+  }
+
+  private clear(m: number, lo: number, hi: number): void {
+    const G = this.p.gridUnits;
+    const lowRow = Math.floor(lo / G);
+    const highRow = Math.floor(hi / G);
+    // Long: Zeilen r ≥ lowRow
+    let top = EMPTY_HI;
+    for (const f of this.fields) if (f.tL >= lowRow && f.tL > top) top = f.tL;
+    if (top >= lowRow) this.clearRange(m, 0, lowRow, top);
+    // Short: Zeilen r ≤ highRow
+    let bot = EMPTY_LO;
+    for (const f of this.fields) if (f.bS <= highRow && f.bS < bot) bot = f.bS;
+    if (bot <= highRow) this.clearRange(m, 1, bot, highRow);
+  }
+
+  /** Räumt die Zeilen [r0, r1] einer Seite in allen Feldern ab (Felder aufsteigend: bitgleiche Summen). */
+  private clearRange(m: number, side: LzSide, r0: number, r1: number): void {
+    const span = r1 - r0 + 1;
+    const acc = this.scratchAcc(span * LZ_NL);
+    for (const f of this.fields) {
+      const sc = this.scaleOf(f, m);
+      for (let l = 0; l < LZ_NL; l++) {
+        const k = side * LZ_NL + l;
+        const flo = f.lo[k]!;
+        const fhi = f.hi[k]!;
+        if (flo > fhi || fhi < r0 || flo > r1) continue;
+        const arr = f.arr[k]!;
+        const base = f.base[k]!;
+        const a = Math.max(flo, r0);
+        const b = Math.min(fhi, r1);
+        let removed = 0;
+        for (let r = a; r <= b; r++) {
+          const v = arr[r - base]!;
+          if (v !== 0) {
+            acc[(r - r0) * LZ_NL + l] = acc[(r - r0) * LZ_NL + l]! + v * sc;
+            removed += v;
+            arr[r - base] = 0;
+          }
+        }
+        f.tot[k] = f.tot[k]! - removed;
+        if (side === 0) f.hi[k] = r0 - 1;
+        else f.lo[k] = r1 + 1;
+        if (f.lo[k]! > f.hi[k]!) {
+          f.lo[k] = EMPTY_LO;
+          f.hi[k] = EMPTY_HI;
+          f.tot[k] = 0;
+        }
+      }
+      f.tL = f.topLong();
+      f.bS = f.bottomShort();
+    }
+    for (let i = 0; i < span; i++) {
+      let any = false;
+      for (let l = 0; l < LZ_NL; l++) if (acc[i * LZ_NL + l] !== 0) any = true;
+      if (!any) continue;
+      this.stats.clearEvents++;
+      if (this.log) {
+        this.log.t.push(m);
+        this.log.side.push(side);
+        this.log.row.push(r0 + i);
+        for (let l = 0; l < LZ_NL; l++) this.log.q.push(acc[i * LZ_NL + l]!);
+      }
+    }
+  }
+
+  private scratchAcc(n: number): Float64Array {
+    if (this.acc.length < n) this.acc = new Float64Array(Math.max(n, this.acc.length * 2));
+    this.acc.fill(0, 0, n);
+    return this.acc;
+  }
+
+  private add(m: number, lo: number, hi: number, qLong: number, qShort: number): void {
+    const G = this.p.gridUnits;
+    const day = Math.floor(m / LZ_DAY_MS);
+    let f = this.fields[this.fields.length - 1];
+    if (!f || f.day !== day) {
+      f = new Field(day);
+      this.fields.push(f);
+    }
+    const addScale = this.hlMs > 0 ? Math.pow(2, (m - day * LZ_DAY_MS) / this.hlMs) / f.P : 1 / f.P;
+    // Einstiege: gleichmäßig über [lo, hi], je Zeile Anteil und Mitte des überdeckten Stücks
+    let ne = 0;
+    if (hi === lo) {
+      this.eW[0] = 1;
+      this.eE[0] = lo;
+      ne = 1;
+    } else {
+      const r0 = Math.floor(lo / G);
+      const r1 = Math.floor(hi / G);
+      if (r1 - r0 + 1 > this.eW.length) {
+        const c = 2 * (r1 - r0 + 1);
+        this.eW = new Float64Array(c);
+        this.eE = new Float64Array(c);
+        this.cS = new Int32Array(c);
+        this.hS = new Int32Array(c);
+      }
+      const span = hi - lo;
+      for (let r = r0; r <= r1; r++) {
+        const a = Math.max(lo, r * G);
+        const b = Math.min(hi, (r + 1) * G);
+        if (b <= a) continue;
+        this.eW[ne] = (b - a) / span;
+        this.eE[ne] = (a + b) / 2;
+        ne++;
+      }
+    }
+    for (let s = 0; s < 2; s++) {
+      const q = s === 0 ? qLong : qShort;
+      if (!(q > 0)) continue;
+      for (let l = 0; l < LZ_NL; l++) {
+        const k = s * LZ_NL + l;
+        this.addLevel(f, k, ne, q * addScale);
+      }
+    }
+  }
+
+  /** Zugang einer Stufe: je Einstieg j Dreieck um die Zeile des Liquidationspreises. */
+  private addLevel(f: Field, k: number, ne: number, q: number): void {
+    const G = this.p.gridUnits;
+    const mult = this.mult[k]!;
+    const sharp = this.p.sharp;
+    let a = EMPTY_LO;
+    let b = EMPTY_HI;
+    let maxH = 0;
+    let total = 0;
+    for (let j = 0; j < ne; j++) {
+      const E = this.eE[j]!;
+      const lp = E * mult;
+      const c = Math.floor(lp / G);
+      const h = sharp ? 0 : Math.round((LZ_KERNEL_FRACTION * Math.abs(lp - E)) / G);
+      this.cS[j] = c;
+      this.hS[j] = h;
+      if (c - h < a) a = c - h;
+      if (c + h > b) b = c + h;
+      if (h > maxH) maxH = h;
+      total += q * this.eW[j]!;
+    }
+    const arr = f.ensure(k, a, b);
+    const base = f.base[k]!;
+    // Zweite Differenzen nur bei breitem Kern und zusammenhängendem Träger (sonst direkt): dann ist jede
+    // Zeile in [a, b] echt positiv, Rundungsreste können keine Zeile „erfinden".
+    let contiguous = maxH >= 3;
+    for (let j = 1; contiguous && j < ne; j++) {
+      const gap = Math.abs(this.cS[j]! - this.cS[j - 1]!);
+      if (gap > this.hS[j]! + this.hS[j - 1]! + 1) contiguous = false;
+    }
+    if (!contiguous) {
+      for (let j = 0; j < ne; j++) {
+        const c = this.cS[j]!;
+        const h = this.hS[j]!;
+        const inv = (q * this.eW[j]!) / ((h + 1) * (h + 1));
+        for (let d = -h; d <= h; d++)
+          arr[c + d - base] = arr[c + d - base]! + inv * (h + 1 - Math.abs(d));
+      }
+    } else {
+      const n = b - a + 3;
+      if (this.dd.length < n) this.dd = new Float64Array(Math.max(n, this.dd.length * 2));
+      const dd = this.dd;
+      dd.fill(0, 0, n);
+      for (let j = 0; j < ne; j++) {
+        const c = this.cS[j]!;
+        const h = this.hS[j]!;
+        const inv = (q * this.eW[j]!) / ((h + 1) * (h + 1));
+        dd[c - h - a] = dd[c - h - a]! + inv;
+        dd[c + 1 - a] = dd[c + 1 - a]! - 2 * inv;
+        dd[c + h + 2 - a] = dd[c + h + 2 - a]! + inv;
+      }
+      let d1 = 0;
+      let v = 0;
+      for (let r = a; r <= b; r++) {
+        d1 += dd[r - a]!;
+        v += d1;
+        if (v > 0) arr[r - base] = arr[r - base]! + v;
+      }
+    }
+    if (a < f.lo[k]!) f.lo[k] = a;
+    if (b > f.hi[k]!) f.hi[k] = b;
+    if (k < LZ_NL) {
+      if (b > f.tL) f.tL = b;
+    } else if (a < f.bS) f.bS = a;
+    f.tot[k] = f.tot[k]! + total;
+  }
+
+  /** Abräum-Ereignisse seit dem letzten Aufruf (und leert den Puffer). */
+  takeEvents(): LzClearEvents {
+    if (!this.log) throw new Error('Ereignisse abgeschaltet');
+    return this.log.take();
+  }
+
+  /**
+   * Offene Mengen je Zeile und Stufe einer Seite zum verarbeiteten Zeitpunkt t (Standard processedTo;
+   * innerhalb von onSample der Abtastzeitpunkt), optional auf Zeilen [rowMin, rowMax] begrenzt.
+   */
+  levels(
+    side: LzSide,
+    t: number = this.cursor,
+    rowMin = EMPTY_HI,
+    rowMax = EMPTY_LO,
+  ): LzSideLevels {
+    this.beginDay(Math.floor(t / LZ_DAY_MS));
+    let a = EMPTY_LO;
+    let b = EMPTY_HI;
+    for (const f of this.fields)
+      for (let l = 0; l < LZ_NL; l++) {
+        const k = side * LZ_NL + l;
+        if (f.lo[k]! > f.hi[k]!) continue;
+        if (f.lo[k]! < a) a = f.lo[k]!;
+        if (f.hi[k]! > b) b = f.hi[k]!;
+      }
+    a = Math.max(a, rowMin);
+    b = Math.min(b, rowMax);
+    if (a > b) return { rows: new Int32Array(0), q: new Float64Array(0) };
+    const span = b - a + 1;
+    const acc = new Float64Array(span * LZ_NL);
+    for (const f of this.fields) {
+      const sc = this.scaleOf(f, t);
+      for (let l = 0; l < LZ_NL; l++) {
+        const k = side * LZ_NL + l;
+        const x0 = Math.max(f.lo[k]!, a);
+        const x1 = Math.min(f.hi[k]!, b);
+        if (x0 > x1) continue;
+        const arr = f.arr[k]!;
+        const base = f.base[k]!;
+        for (let r = x0; r <= x1; r++) {
+          const v = arr[r - base]!;
+          if (v !== 0) acc[(r - a) * LZ_NL + l] = acc[(r - a) * LZ_NL + l]! + v * sc;
+        }
+      }
+    }
+    let n = 0;
+    for (let i = 0; i < span; i++) {
+      for (let l = 0; l < LZ_NL; l++)
+        if (acc[i * LZ_NL + l] !== 0) {
+          n++;
+          break;
+        }
+    }
+    const rows = new Int32Array(n);
+    const q = new Float64Array(n * LZ_NL);
+    let j = 0;
+    for (let i = 0; i < span; i++) {
+      let any = false;
+      for (let l = 0; l < LZ_NL; l++) if (acc[i * LZ_NL + l] !== 0) any = true;
+      if (!any) continue;
+      rows[j] = a + i;
+      q.set(acc.subarray(i * LZ_NL, (i + 1) * LZ_NL), j * LZ_NL);
+      j++;
+    }
+    return { rows, q };
+  }
+
+  /** Offene Menge je Stufe einer Seite (Lots) zum Zeitpunkt t, Felder aufsteigend summiert. */
+  openByLevel(side: LzSide, t: number = this.cursor): Float64Array {
+    this.beginDay(Math.floor(t / LZ_DAY_MS));
+    const out = new Float64Array(LZ_NL);
+    for (const f of this.fields) {
+      const sc = this.scaleOf(f, t);
+      for (let l = 0; l < LZ_NL; l++) {
+        const k = side * LZ_NL + l;
+        if (f.lo[k]! <= f.hi[k]!) out[l] = out[l]! + f.tot[k]! * sc;
+      }
+    }
+    return out;
+  }
+}
+
+/** Gewichtete Summe je Zeile: w_i = Σ_l g_l · q[i·8 + l] (Reihenfolge fest: bitgleich bei gleicher Eingabe). */
+export function weightLevels(s: LzSideLevels, weights: ArrayLike<number>): LzSideWeighted {
+  if (weights.length !== LZ_NL) throw new Error('8 Gewichte erwartet');
+  const n = s.rows.length;
+  const w = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    let x = 0;
+    for (let l = 0; l < LZ_NL; l++) x += weights[l]! * s.q[i * LZ_NL + l]!;
+    w[i] = x;
+  }
+  return { rows: s.rows, w };
+}
+
+/** Σ_l g_l · x_l. */
+export function weightSum(x: ArrayLike<number>, weights: ArrayLike<number>): number {
+  let s = 0;
+  for (let l = 0; l < LZ_NL; l++) s += weights[l]! * x[l]!;
+  return s;
+}

@@ -17,3 +17,5 @@ export * from './live/book-wire.ts';
 export * from './liq/codec.ts';
 export * from './book/index.ts';
 export * from './oi/metrics.ts';
+export * from './liqzone/model.ts';
+export * from './liqzone/engine.ts';

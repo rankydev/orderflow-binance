@@ -10,3 +10,5 @@ export * from './profile/index.ts';
 export * from './live/wire.ts';
 export * from './live/book-wire.ts';
 export * from './liq/codec.ts';
+export * from './liqzone/model.ts';
+export * from './liqzone/engine.ts';
