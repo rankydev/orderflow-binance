@@ -34,7 +34,8 @@
 // Importer verschiebt 'shifted' um +5 min und verwirft 'unclear'.
 //
 // Duplikate (gleiche create_time): identische Zeilen werden verworfen und gezählt; widersprüchliche
-// werden deterministisch aufgelöst – es gilt die ERSTE in Dateireihenfolge – und gezählt (mit Werten).
+// werden gezählt (mit Werten), vorläufig gilt die ERSTE in Dateireihenfolge; endgültig entscheidet
+// resolveConflicts den Wert, der zum Mark-Preis passt (sonst wird die Datei verworfen).
 import { DAY_MS } from '../constants.ts';
 import { ParseError, parseDecimal } from '../parser/decimal.ts';
 import type { SymbolSpec } from '../symbols.ts';
@@ -213,25 +214,47 @@ export function slotRanges(ts: readonly number[]): [number, number][] {
 
 export type OiTimeRef = 'at' | 'shifted' | 'unclear';
 
+/** Höchstanteil vergleichbarer Zeilen, die NUR zur anderen Konvention passen (Datei sonst „gemischt"). */
+export const TIME_REF_MAX_OTHER = 0.02;
+
 export interface TimeRefResult {
   ref: OiTimeRef;
   /** Zeilen mit beiden Vergleichskursen */
   n: number;
   /**
    * Zeilen mit oi_val = oi × Mark-Schluss (relativ ≤ 1e-6 = 0,01 bp; meist exakt auf den Cent, in
-   * frühen Dateien bis ≈ 1e-8 Abweichung) bei Minute ts − 1 bzw. ts + 4. Die jeweils andere
-   * Konvention weicht im Median um 4–13 bp ab (gemessen), Trennung also eindeutig.
+   * frühen Dateien bis ≈ 1e-8 Abweichung) bei Minute ts − 1 (at) bzw. ts + 4 (shifted).
    */
   atExact: number;
   shiftedExact: number;
+  /** passt nur zu 'at' / nur zu 'shifted' / zu beiden (Kurs in den 5 min unverändert) / zu keiner */
+  atOnly: number;
+  shiftedOnly: number;
+  both: number;
+  neither: number;
+  /** Zeilen, die nur zur NICHT gewählten Konvention passen (bei 'unclear': max. beider) */
+  other: number;
+}
+
+const EXACT = 1e-6;
+
+/** Passt der Wert der Zeile zu OI × Mark-Schluss der Minute mit Öffnungszeit `openTime`? */
+function fits(r: OiRow, scale: number, close: number | undefined): boolean {
+  if (close === undefined) return false;
+  const v = Number(r.oiVal);
+  return Math.abs(v - (r.oi / scale) * close) <= EXACT * v;
 }
 
 /**
- * Konvention einer Datei aus dem Mark-Preis (Schlusskurs je Minuten-Öffnungszeit). 'at', wenn
- * mindestens die Hälfte der vergleichbaren Zeilen zum Schluss der Minute [ts − 1 min, ts) passt und
- * höchstens ein Viertel so viele zu [ts + 4 min, ts + 5 min) (an ruhigen Tagen passen beide, z. B.
- * BTCUSDT 2026-08-16: 285 gegen 33 von 287); 'shifted' umgekehrt; sonst 'unclear' (auch bei weniger als
- * 48 vergleichbaren Zeilen).
+ * Konvention einer Datei aus dem Mark-Preis (Schlusskurs je Minuten-Öffnungszeit; für die Zeile 00:00
+ * braucht 'at' die Minute 23:59 des Vortags). Gezählt werden nur Zeilen mit beiden Vergleichskursen,
+ * „passt" heißt auf 0,01 bp genau. Eine Zeile passt nur zu 'at', nur zu 'shifted', zu beiden (Kurs in
+ * den 5 min unverändert, an ruhigen Tagen gemessen bis 11,5 %) oder zu keiner (frühe Dateien: Wert um
+ * 0,03–2 bp neben dem Mark-Schluss, gemessen bis 49 % der Zeilen, davon ≈ 98 % näher an der eigenen
+ * Konvention). 'at', wenn mindestens ein Viertel der Zeilen NUR zu 'at' passt (gemessen min. 51 %) und
+ * höchstens TIME_REF_MAX_OTHER (2 %) NUR zu 'shifted' (gemessen max. 0,35 %); 'shifted' umgekehrt;
+ * sonst 'unclear' – gemischte Datei, nicht entscheidbar (z. B. ganz flacher Kurs) oder weniger als 48
+ * vergleichbare Zeilen. Geprüft an allen 1 396 Dateien (KONZEPT §13.12).
  */
 export function classifyTimeRef(
   rows: readonly OiRow[],
@@ -239,21 +262,59 @@ export function classifyTimeRef(
   markClose: (openTime: number) => number | undefined,
 ): TimeRefResult {
   const scale = 10 ** spec.qtyDecimals;
-  let n = 0;
-  let atExact = 0;
-  let shiftedExact = 0;
+  const c = { n: 0, atExact: 0, shiftedExact: 0, atOnly: 0, shiftedOnly: 0, both: 0, neither: 0 };
   for (const r of rows) {
     const a = markClose(r.ts - 60_000);
     const b = markClose(r.ts + 240_000);
     if (a === undefined || b === undefined) continue;
-    n++;
-    const v = Number(r.oiVal);
-    const q = r.oi / scale;
-    if (Math.abs(v - q * a) <= 1e-6 * v) atExact++;
-    if (Math.abs(v - q * b) <= 1e-6 * v) shiftedExact++;
+    c.n++;
+    const fa = fits(r, scale, a);
+    const fb = fits(r, scale, b);
+    if (fa) c.atExact++;
+    if (fb) c.shiftedExact++;
+    if (fa && fb) c.both++;
+    else if (fa) c.atOnly++;
+    else if (fb) c.shiftedOnly++;
+    else c.neither++;
   }
+  const max = c.n * TIME_REF_MAX_OTHER;
   let ref: OiTimeRef = 'unclear';
-  if (n >= 48 && atExact >= n / 2 && shiftedExact <= atExact / 4) ref = 'at';
-  else if (n >= 48 && shiftedExact >= n / 2 && atExact <= shiftedExact / 4) ref = 'shifted';
-  return { ref, n, atExact, shiftedExact };
+  if (c.n >= 48 && c.atOnly >= c.n / 4 && c.shiftedOnly <= max) ref = 'at';
+  else if (c.n >= 48 && c.shiftedOnly >= c.n / 4 && c.atOnly <= max) ref = 'shifted';
+  const other =
+    ref === 'at' ? c.shiftedOnly : ref === 'shifted' ? c.atOnly : Math.max(c.atOnly, c.shiftedOnly);
+  return { ref, ...c, other };
+}
+
+/**
+ * Widersprüchliche Duplikate auflösen: je Zeitpunkt gilt der Wert, der unter der Konvention `ref`
+ * zum Mark-Preis passt. Passt keiner oder mehr als einer (oder fehlt der Kurs), wird die Datei
+ * verworfen (MetricsError). Ohne Konflikte unverändert.
+ */
+export function resolveConflicts(
+  p: MetricsParse,
+  ref: 'at' | 'shifted',
+  spec: SymbolSpec,
+  markClose: (openTime: number) => number | undefined,
+): OiRow[] {
+  if (!p.conflicts.length) return p.rows;
+  const scale = 10 ** spec.qtyDecimals;
+  const off = ref === 'at' ? -60_000 : 240_000;
+  const cands = new Map<number, OiRow[]>();
+  for (const x of p.conflicts) {
+    const l = cands.get(x.ts) ?? [x.kept];
+    l.push(x.dropped);
+    cands.set(x.ts, l);
+  }
+  const win = new Map<number, OiRow>();
+  for (const [ts, l] of cands) {
+    const ok = l.filter((r) => fits(r, scale, markClose(ts + off)));
+    const distinct = new Map(ok.map((r) => [`${r.oi}|${r.oiVal}`, r]));
+    if (distinct.size !== 1)
+      throw new MetricsError(
+        `widersprüchliche Duplikate bei ${new Date(ts).toISOString()}: ${distinct.size} von ${l.length} Werten passen zum Mark-Preis`,
+      );
+    win.set(ts, [...distinct.values()][0]!);
+  }
+  return p.rows.map((r) => win.get(r.ts) ?? r);
 }

@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   canonDecimal,
   classifyTimeRef,
+  resolveConflicts,
   getSymbol,
   METRICS_HEADER,
   MetricsError,
@@ -200,5 +201,92 @@ describe('classifyTimeRef (Zeitbezug aus dem Mark-Preis)', () => {
       ref: 'unclear',
       n: 0,
     });
+  });
+  // gemischte Datei: die ersten k Zeilen Stand 5 min später, der Rest 'at'
+  const mixed = (k: number) => {
+    const a = rowsAt(0);
+    const b = rowsAt(300_000);
+    return a.map((r, i) => (i < k ? b[i]! : r));
+  };
+  it('gemischt: höchstens 2 % der vergleichbaren Zeilen nur zur anderen Konvention, sonst unklar', () => {
+    // n = 287 (00:00 ohne Vortag); 2 % = 5,74 → 5 erlaubt, 6 nicht (Zeile 0 ist nicht vergleichbar)
+    expect(classifyTimeRef(mixed(6), BTC, within)).toMatchObject({
+      ref: 'at',
+      shiftedOnly: 5,
+      other: 5,
+    });
+    expect(classifyTimeRef(mixed(7), BTC, within)).toMatchObject({
+      ref: 'unclear',
+      shiftedOnly: 6,
+    });
+    expect(classifyTimeRef(mixed(58), BTC, within).ref).toBe('unclear'); // ≈ 20 %
+    expect(classifyTimeRef(mixed(144), BTC, within).ref).toBe('unclear'); // halb/halb
+  });
+  it('ruhiger Tag: Zeilen, die zu beiden passen, zählen nicht gegen die Konvention', () => {
+    // in jeder 3. Zeile ist der Kurs nach 5 min unverändert → diese Zeilen passen zu beiden (≈ 33 %)
+    const c = new Map<number, number>();
+    for (let t = T0 - 60_000; t < T0 + 86_400_000; t += 60_000) c.set(t, mark(t));
+    for (let i = 0; i < 288; i += 3) {
+      const ts = T0 + i * 300_000;
+      c.set(ts + 240_000, c.get(ts - 60_000)!);
+    }
+    const rows = Array.from({ length: 288 }, (_, i) => {
+      const ts = T0 + i * 300_000;
+      return {
+        ts,
+        oi: 91_327_150,
+        oiVal: ((91_327_150 / 1000) * c.get(ts - 60_000)!).toFixed(2),
+        topAcc: null,
+        topPos: null,
+        acc: null,
+        taker: null,
+      };
+    });
+    const f = (t: number) => c.get(t);
+    const r = classifyTimeRef(rows, BTC, f);
+    expect(r.both).toBeGreaterThan(0);
+    expect(r).toMatchObject({ ref: 'at', shiftedOnly: 0 });
+    expect(r.atOnly + r.both).toBe(r.n);
+  });
+  it('ganz flacher Tag (alle Zeilen passen zu beiden): nicht entscheidbar → unklar', () => {
+    const c = () => 90_000;
+    const rows = rowsAt(0).map((r) => ({ ...r, oiVal: ((r.oi / 1000) * 90_000).toFixed(2) }));
+    expect(classifyTimeRef(rows, BTC, c)).toMatchObject({ ref: 'unclear', both: 288, atOnly: 0 });
+  });
+});
+
+describe('resolveConflicts', () => {
+  const mark = (t: number) => 90_000 + ((t / 60_000) % 37) * 3.25;
+  const row = (ts: number, oi: number, price: number) => ({
+    ts,
+    oi,
+    oiVal: ((oi / 1000) * price).toFixed(2),
+    topAcc: null,
+    topPos: null,
+    acc: null,
+    taker: null,
+  });
+  const ts = T0 + 10 * 300_000;
+  const good = row(ts, 91_000_000, mark(ts - 60_000));
+  const bad = row(ts, 91_000_500, mark(ts + 120_000));
+  const p = (kept: typeof good, dropped: typeof good) => ({
+    rows: [kept],
+    dataLines: 2,
+    dupIdentical: 0,
+    dupConflict: 1,
+    conflicts: [{ ts, kept, dropped }],
+    invalid: [],
+    missingSlots: 287,
+    missing: [],
+  });
+  it('der zum Mark-Preis passende Wert gilt – unabhängig von der Reihenfolge', () => {
+    expect(resolveConflicts(p(bad, good), 'at', BTC, mark)[0]).toEqual(good);
+    expect(resolveConflicts(p(good, bad), 'at', BTC, mark)[0]).toEqual(good);
+  });
+  it('keiner passt oder Konvention falsch → Datei verworfen', () => {
+    expect(() => resolveConflicts(p(bad, { ...bad, oi: 91_000_700 }), 'at', BTC, mark)).toThrow(
+      MetricsError,
+    );
+    expect(() => resolveConflicts(p(good, bad), 'shifted', BTC, mark)).toThrow(/widersprüchliche/);
   });
 });
