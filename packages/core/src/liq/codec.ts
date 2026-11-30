@@ -56,6 +56,7 @@ export interface LiqMeta {
   /** Lückenlose Zerlegung von [from, to). */
   coverage: LiqCoverageSpan[];
   dataVersion: string;
+  /** Antwort ändert sich nicht mehr (auch mit not_recorded/gap; nie mit pending). */
   final: boolean;
 }
 
@@ -227,7 +228,7 @@ function validateHeader(h: LiqHeader, strict: boolean): void {
   if (h.pos?.['1'] !== 'long' || h.pos?.['2'] !== 'short') fail('pos-Bedeutung fehlt');
   if (!Array.isArray(h.coverage) || h.coverage.length === 0) fail('coverage fehlt');
   let at = h.from;
-  let allOk = true;
+  let pending = false;
   for (const c of h.coverage) {
     if (typeof c !== 'object' || c === null) fail('coverage-Eintrag ungültig');
     if (c.from !== at || !isInt(c.to) || c.to <= c.from || c.to > h.to)
@@ -235,7 +236,7 @@ function validateHeader(h: LiqHeader, strict: boolean): void {
     if (c.status === 'ok') {
       if (c.reason !== null) fail('coverage ok mit Grund');
     } else if (c.status === 'none') {
-      allOk = false;
+      if (c.reason === 'pending') pending = true;
       if (
         !(strict
           ? REASONS.includes(c.reason as LiqCoverageReason)
@@ -246,7 +247,8 @@ function validateHeader(h: LiqHeader, strict: boolean): void {
     at = c.to;
   }
   if (at !== h.to) fail('coverage deckt [from, to) nicht ab');
-  if (h.final && !allOk) fail('final trotz Bereichen ohne Aufzeichnung');
+  // final heißt „ändert sich nicht mehr" – auch mit not_recorded/gap; nur „pending" schließt es aus
+  if (h.final && pending) fail('final trotz noch nicht geschriebener Bereiche (pending)');
   const expect = [
     ...EVENT_COLS.map(([k, t]) => [k, t, h.n] as const),
     ...BAR_COLS.map(([k, t]) => [`b.${k}`, t, h.m] as const),

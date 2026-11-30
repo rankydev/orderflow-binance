@@ -73,7 +73,7 @@ Liquidation". Ein `none`-Abschnitt heißt „unbekannt", mit einem dieser Gründ
 |---|---|
 | `not_recorded` | vor dem Beginn der Aufzeichnung (`book_status.recording_since`, auch `recordingSince` im Header) bzw. nie aufgezeichnet |
 | `gap` | Lücke des Liquidations-Stroms (`book_gap`, Strom `liq`: Verbindung weg, Stopp, Absturz, Notbremse, Rückstau); eine offene Lücke reicht bis „jetzt"; eine einzeln verworfene Liquidation (Lücke `[t, t]`) zählt als `[t, t + 1 ms)` |
-| `pending` | ab dem Rand „jetzt" = jetzt − 3 s (Schreibverzug), auf 10 s abgerundet: noch nicht (sicher) geschrieben |
+| `pending` | ab dem Rand = min(jetzt − 3 s, Wasserstand `book_status.liq_written`), auf 10 s abgerundet: noch nicht sicher festgeschrieben |
 
 Ereignisse in `not_recorded`- und `gap`-Abschnitten werden trotzdem geliefert, falls die DB welche hat.
 Ab `pending` (Rand „jetzt") liest der Server nichts: Das ist die Naht zum Live-Strom. Der Client nimmt
@@ -82,13 +82,26 @@ Ein Decoder akzeptiert künftige Gründe bei `none` (Kleinbuchstaben, Ziffern, `
 
 ## Version, `final` und Cache
 
-- **`final`** gilt, wenn alle drei Bedingungen erfüllt sind:
-  - alle Abschnitte sind `ok`;
-  - `to + 120 s ≤ book_status.last_written`;
+- **Wasserstand** `book_status.liq_written` (Migration 0019): Der Book-Recorder setzt ihn in jeder
+  erfolgreichen Schreibtransaktion auf „Entnahme aus der Warteschlange − 2 s". Ohne neue Einträge
+  schreibt er ihn höchstens alle 5 s fort; bei Fehler oder Backoff bleibt er stehen. Bis zu ihm ist
+  jede empfangene Liquidation festgeschrieben bzw. als Lücke vermerkt.
+- **Rand** = min(jetzt − 3 s, Wasserstand). Schreibt der Book-Recorder verspätet, bleibt der Rand am
+  Wasserstand; die noch nicht geschriebene Liquidation liegt dann hinter dem Rand und kommt live. Ohne
+  Wasserstand (Schema vor 0019, älterer Book-Recorder) gilt nur jetzt − 3 s.
+- **`final`** gilt, wenn alle drei Bedingungen erfüllt sind, unabhängig davon, ob der Bereich
+  `not_recorded` oder geschlossene Lücken enthält:
+  - `to + 120 s ≤ W` (W = Wasserstand, ohne ihn `last_written`);
+  - `to` ≤ Rand (kein `pending`);
   - keine offene liq-Lücke beginnt vor `to`.
 
-  Eine spätere Lücke beginnt nie vor `last_written`: Ein Absturz öffnet sie ab `last_written`, Stopp und
-  Trennung ab „jetzt". Ein finaler Bereich ändert sich deshalb nicht mehr.
+  Bereiche ganz vor dem Aufzeichnungsbeginn sind damit final, sobald ein Wasserstand existiert.
+  `recording_since` wird nur einmal gesetzt (`coalesce` beim Upsert) und ändert sich nie.
+
+  Eine spätere Lücke beginnt nie vor W: Ein Absturz öffnet sie ab dem Wasserstand. Stopp und Trennung
+  öffnen sie ab „jetzt" bzw. der letzten Nachricht (höchstens 15 s zurück, innerhalb der 120 s). Rückstau
+  und Datenfehler betreffen nur nicht geschriebene Einträge hinter W. Ein finaler Bereich ändert sich
+  deshalb nicht mehr.
 - **Finale Antworten** bekommen `Cache-Control: public, max-age=604800` mit ETag/304 und bleiben im
   Server-Cache.
 - **Nicht finale Antworten** bekommen `no-cache`. Ihre `dataVersion` enthält den 10-s-Rand „jetzt", sodass

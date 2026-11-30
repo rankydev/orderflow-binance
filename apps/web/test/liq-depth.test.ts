@@ -142,6 +142,29 @@ describe('Liquidationen: Marker und Naht', () => {
     ).toBe(50);
     expect(edgeOf([{ from: 0, to: 90, status: 'ok', reason: null }], 90)).toBe(90);
   });
+  it('verspäteter Commit: Rand am Wasserstand – die noch nicht geschriebene Liquidation kommt live, einmal', () => {
+    // API: Wasserstand 125 s hinter jetzt → pending ab dem abgerundeten Wasserstand
+    const now = 1_800_000_000_000;
+    const wm = now - 125_000;
+    const edge = wm - (wm % 10_000);
+    const cov = [
+      { from: now - 3_600_000, to: edge, status: 'ok' as const, reason: null },
+      { from: edge, to: now + 60_000, status: 'none' as const, reason: 'pending' as const },
+    ];
+    expect(edgeOf(cov, now + 60_000)).toBe(edge);
+    const late: LiveLiq = {
+      T: now - 60_000,
+      pos: 1,
+      px: 1,
+      ap: '600',
+      q: 100,
+      z: 100,
+      X: 'FILLED',
+    };
+    const tail = liveTailMarks([late, late], edgeOf(cov, now + 60_000), 2);
+    expect(tail).toHaveLength(1);
+    expect(tail[0]!.T).toBe(now - 60_000);
+  });
   it('Summen je Bar: Antwort + Live (Long, Short)', () => {
     const m = barSums(
       [{ bar: [0, 60], longN: [5, 0], shortN: [1, 2] }],

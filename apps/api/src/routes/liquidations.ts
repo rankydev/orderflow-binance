@@ -201,14 +201,16 @@ export function registerLiquidationRoutes(app: FastifyInstance, deps: Deps): voi
     if (to - from > LIQ_MAX_SPAN_DAYS * DAY_MS)
       throw badRequest(`höchstens ${LIQ_MAX_SPAN_DAYS} Tage je Anfrage`);
     const parts = ['liq', LIQ_BUILD_VERSION, s.name, tf, from, to, minUsdt, LIQ_MAX_ROWS];
-    const edge = liqEdge(Date.now());
-    const plan0 = liqPlan(from, to, s.book, edge);
+    const now = Date.now();
+    const edge0 = liqEdge(now, s.book);
+    const plan0 = liqPlan(from, to, s.book, edge0);
     const pre = {
-      dataVersion: versionOf(parts, plan0.final, edge, plan0.fingerprint),
+      dataVersion: versionOf(parts, plan0.final, edge0, plan0.fingerprint),
       final: plan0.final,
     };
     req.ctx.src = 'liq_event';
     const key = `liq|${s.name}|${tf}|${from}|${to}|${minUsdt}`;
+    let edge = edge0;
     return serveVersioned(deps, req, reply, key, pre, async (ctx) => {
       const r = await guardedRead(
         deps,
@@ -216,8 +218,9 @@ export function registerLiquidationRoutes(app: FastifyInstance, deps: Deps): voi
         async (tx) => {
           const st = await tx.rows(
             `SELECT (extract(epoch FROM recording_since) * 1000)::int8,
-                    (extract(epoch FROM last_written) * 1000)::int8
-               FROM book_status WHERE sym_id = $1`,
+                    (extract(epoch FROM last_written) * 1000)::int8,
+                    (extract(epoch FROM (to_jsonb(b) ->> 'liq_written')::timestamptz) * 1000)::int8
+               FROM book_status b WHERE sym_id = $1`,
             [s.symId],
           );
           const gaps = await tx.rows(
@@ -235,7 +238,10 @@ export function registerLiquidationRoutes(app: FastifyInstance, deps: Deps): voi
                     from: int(g[0]),
                     to: g[1] === null ? null : int(g[1]),
                   })),
+                  liqWritten: st[0]?.[2] == null ? null : int(st[0][2]),
                 };
+          // Rand aus dem Snapshot: nie hinter dem festgeschriebenen Wasserstand
+          edge = liqEdge(now, book);
           const plan = liqPlan(from, to, book, edge);
           // Naht zum Live-Strom: gelesen wird nur bis zum Rand „jetzt" (edge, Abschnitt pending);
           // Liquidationen ab edge liefert der Live-Strom (Client: T ≥ edge), ohne Doppelzählung

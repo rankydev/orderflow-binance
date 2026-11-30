@@ -40,6 +40,9 @@ async function run(): Promise<number> {
         `Book-Recorder verweigert den Start mit erhöhten Rechten: ${elevated} (of_book verwenden)`,
       );
     for (const s of cfg.symbols) await writer.checkSymbol(s);
+    // Wasserstand der Liquidationen (Migration 0019): Rand der Liquidations-API
+    if (!(await writer.enableLiqWatermark(cfg.symbols.map((s) => s.symId))))
+      logLine('liq watermark disabled: book_status.liq_written missing (migration 0019)');
     const r = await writer.applyRetention(cfg.retentionDays);
     logLine('retention', { days: r.after, before: r.before });
   } catch (e) {

@@ -237,10 +237,13 @@ export class BookRecorder {
       }
       s.book.recordingSince = st.recordingSince;
       s.book.start(bookGap);
+      // Absturz: Liquidationen fehlen ab ihrem Wasserstand (liq_written, 0019), sonst ab last_written.
+      // Nie vor dem Wasserstand – sonst änderte sich ein schon finaler Bereich der API nachträglich.
+      const liqFrom = st.liqWritten ?? st.lastWritten;
       if (st.openLiqGap !== null) s.liqGapFrom = st.openLiqGap;
-      else if (st.lastWritten !== null) {
-        s.liqGapFrom = st.lastWritten;
-        this.writer.gapOpen(s.spec.symId, 'liq', st.lastWritten, 'crash');
+      else if (liqFrom !== null) {
+        s.liqGapFrom = liqFrom;
+        this.writer.gapOpen(s.spec.symId, 'liq', liqFrom, 'crash');
       }
       await this.writer.writeStatus(this.statusRow(s));
     }
@@ -609,6 +612,7 @@ export class BookRecorder {
         ipWeight1m: this.rest.budget.serverUsed,
       },
       writer: {
+        liqWritten: this.writer.liqWritten,
         queued: this.writer.queued,
         queueBytes: this.writer.queueBytes,
         queueMaxBytes: this.writer.queueMaxBytes,

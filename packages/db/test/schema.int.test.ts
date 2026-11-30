@@ -174,7 +174,11 @@ describe('Migrationen', () => {
   it('0017 auf bestehenden Daten: alte Digests werden Version 1, Untergrenzen aus den Einheiten, down entfernt alles', async () => {
     const all = loadMigrations(MIGRATIONS_DIR);
     const i17 = all.findIndex((m) => m.version === '0017');
-    expect(await migrateDown(sql, all.length - i17)).toEqual(['0018_book', '0017_big_order']);
+    expect(await migrateDown(sql, all.length - i17)).toEqual([
+      '0019_book_liq_written',
+      '0018_book',
+      '0017_big_order',
+    ]);
     await sql`INSERT INTO symbol (sym_id, name, price_unit, price_decimals, tick_ref_units, qty_unit, qty_decimals, data_from)
               VALUES (1, 'BTCUSDT', 0.01, 2, 10, 0.001, 3, '2025-01-01'),
                      (2, 'ETHUSDT', 0.001, 3, 10, 0.001, 3, '2025-01-01')`;
@@ -254,7 +258,11 @@ describe('Migrationen', () => {
     } else {
       await sql`SELECT of_recompress_chunk(${ch!.c as string}::regclass)`;
     }
-    expect(await migrateDown(sql, 2)).toEqual(['0018_book', '0017_big_order']);
+    expect(await migrateDown(sql, 3)).toEqual([
+      '0019_book_liq_written',
+      '0018_book',
+      '0017_big_order',
+    ]);
     const [gone] = await sql`
       SELECT to_regclass('big_order') AS t,
              (SELECT count(*)::int FROM information_schema.columns

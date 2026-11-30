@@ -50,7 +50,20 @@ export interface WriterOptions {
    */
   maxRowAgeMs?: number;
   now?: () => number;
+  /**
+   * sym_ids, für die der Wasserstand der Liquidationen (book_status.liq_written, Migration 0019)
+   * geschrieben wird; leer/fehlt = nicht schreiben (z. B. Schema vor 0019).
+   */
+  liqSymIds?: number[];
 }
+
+/**
+ * Empfangsreserve des Wasserstands: eine Liquidation mit Zeit T kommt spätestens so viel später an
+ * (gemessen E − T ≈ 1–5 ms plus Netz und Verarbeitung); der Wasserstand liegt so weit vor der Entnahme.
+ */
+export const LIQ_WATERMARK_MARGIN_MS = 2_000;
+/** Ohne Einträge wird der Wasserstand höchstens so oft (ms) in einer eigenen Transaktion fortgeschrieben. */
+export const LIQ_WATERMARK_IDLE_MS = 5_000;
 
 export const MAX_ROW_AGE_MS = 3 * 86_400_000;
 
@@ -155,9 +168,13 @@ export class BookWriter implements BookSink {
     recordingSince: number | null;
     openBookGap: number | null;
     openLiqGap: number | null;
+    liqWritten: number | null;
   }> {
-    const [s] = await this
-      .db`SELECT last_written, recording_since FROM book_status WHERE sym_id = ${symId}`;
+    const [s] = this.o.liqSymIds?.length
+      ? await this
+          .db`SELECT last_written, recording_since, liq_written FROM book_status WHERE sym_id = ${symId}`
+      : await this
+          .db`SELECT last_written, recording_since, NULL AS liq_written FROM book_status WHERE sym_id = ${symId}`;
     const gaps = await this.db`
       SELECT stream, from_ts FROM book_gap WHERE sym_id = ${symId} AND to_ts IS NULL AND stream IN ('book', 'liq')
        ORDER BY from_ts`;
@@ -168,6 +185,7 @@ export class BookWriter implements BookSink {
     return {
       lastWritten: s?.last_written ? (s.last_written as Date).getTime() : null,
       recordingSince: s?.recording_since ? (s.recording_since as Date).getTime() : null,
+      liqWritten: s?.liq_written ? (s.liq_written as Date).getTime() : null,
       openBookGap: g('book'),
       openLiqGap: g('liq'),
     };
@@ -336,9 +354,55 @@ export class BookWriter implements BookSink {
     this.timer = setTimeout(loop, this.o.flushMs ?? 1000);
   }
 
+  /**
+   * Wasserstand einschalten, wenn das Schema ihn kennt (Migration 0019); liefert, ob er geschrieben
+   * wird. Ohne 0019 läuft alles wie vorher (die API fällt dann auf „jetzt − 3 s" zurück).
+   */
+  async enableLiqWatermark(symIds: number[]): Promise<boolean> {
+    const [r] = await this.db`
+      SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                      WHERE table_name = 'book_status' AND column_name = 'liq_written') AS ok`;
+    this.o.liqSymIds = r?.ok ? [...symIds] : [];
+    return !!r?.ok;
+  }
+
+  /** Wasserstand der Liquidationen (ms), zuletzt erfolgreich geschrieben; null = noch nie */
+  liqWritten: number | null = null;
+  private wmAt = 0;
+
+  /** Wasserstand in derselben Transaktion fortschreiben (nie zurück). */
+  private async writeWatermark(tx: TransactionSql, t: number): Promise<void> {
+    const ids = this.o.liqSymIds ?? [];
+    if (!ids.length) return;
+    await tx`UPDATE book_status SET liq_written = greatest(coalesce(liq_written, ${ms(t)}), ${ms(t)})
+              WHERE sym_id = ANY(${ids}::smallint[])`;
+  }
+
   /** Alles Eingereihte schreiben (eine Transaktion). Fehler → Einträge bleiben, Backoff. */
   async flush(): Promise<void> {
-    if (!this.queue.length || !this.sql) return;
+    if (!this.sql) return;
+    // Wasserstand: Entnahmezeitpunkt − Reserve; alles bis dahin Empfangene steht in `batch` oder ist
+    // schon geschrieben (verworfenes steht als Lücke in der Warteschlange)
+    const now = (this.o.now ?? Date.now)();
+    const wm = now - LIQ_WATERMARK_MARGIN_MS;
+    if (!this.queue.length) {
+      // auch ohne Einträge fortschreiben (sonst bliebe der Rand der API stehen)
+      if (!this.o.liqSymIds?.length || now - this.wmAt < LIQ_WATERMARK_IDLE_MS) return;
+      try {
+        await this.db.begin(async (tx) => {
+          await this.ensureLock(tx);
+          await this.writeWatermark(tx, wm);
+        });
+        this.wmAt = now;
+        this.liqWritten = Math.max(this.liqWritten ?? wm, wm);
+      } catch (e) {
+        this.errors++;
+        this.lastError = String((e as Error)?.message ?? e).slice(0, 300);
+        this.lastErrorAt = Date.now();
+        this.backoff = Math.min(30_000, Math.max(1000, this.backoff * 2));
+      }
+      return;
+    }
     // Wiederholung nach langem Ausfall: zu alte Minuten/Liquidationen nie schreiben (s. maxRowAgeMs)
     const fresh: Item[] = [];
     for (const it of this.queue) {
@@ -360,7 +424,10 @@ export class BookWriter implements BookSink {
       await this.db.begin(async (tx) => {
         await this.ensureLock(tx);
         await this.writeItems(tx, batch);
+        await this.writeWatermark(tx, wm);
       });
+      this.wmAt = now;
+      this.liqWritten = Math.max(this.liqWritten ?? wm, wm);
       const d = performance.now() - t0;
       this.writes++;
       this.writeMsTotal += d;

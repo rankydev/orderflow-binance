@@ -1350,8 +1350,11 @@ Für eine Live-Tiefenleiste fehlt noch eine Live-Tap des Book-Recorders, analog 
 - Seitenbedeutung ausdrücklich: Spalte `pos` 1 = Long liquidiert (Order SELL), 2 = Short liquidiert
   (Order BUY).
 - Abdeckung aus `book_status`/`book_gap` (Strom `liq`): `not_recorded`, `gap`, `pending`.
-- `final` nur mit 120 s Abstand zu `last_written` und ohne offene Lücke davor.
-- Gelesen wird nur bis zum Rand „jetzt − 3 s" (10-s-Raster); dahinter ergänzt der Live-Strom. Eine neue Live-Verbindung lädt den Rand-Abschnitt nach 15 s neu (Liquidationen vor dem Verbindungsbeginn). Das ist die
+- Wasserstand `book_status.liq_written` (Migration 0019): je erfolgreicher Schreibtransaktion
+  „Entnahme − 2 s", auch ohne neue Einträge (höchstens alle 5 s), bei Fehler stehen bleibend.
+- `final` mit 120 s Abstand zum Wasserstand und ohne offene Lücke vor `to`. Das gilt auch für Bereiche
+  mit `not_recorded` oder geschlossenen Lücken, nie mit `pending`.
+- Gelesen wird nur bis zum Rand min(jetzt − 3 s, Wasserstand), im 10-s-Raster; dahinter ergänzt der Live-Strom. Eine neue Live-Verbindung lädt den Rand-Abschnitt nach 15 s neu (Liquidationen vor dem Verbindungsbeginn). Das ist die
   Naht ohne Doppelzählung.
 - Grenzen: 5 000 Bars, 400 Tage, 1 Mio. gelesene Ereignisse (422 mit `suggestTo`).
 - Gemessen ≈ 1 µs je gelesene Zeile (Columnstore). Bei realen ≈ 100–120 Ereignissen/h ist eine

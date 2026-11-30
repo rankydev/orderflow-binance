@@ -124,6 +124,11 @@ export interface BookInfo {
   lastWritten: number | null;
   /** Lücken des Liquidations-Stroms, aufsteigend; to = null: offen. */
   liqGaps: { from: number; to: number | null }[];
+  /**
+   * Wasserstand der Liquidationen (book_status.liq_written, Migration 0019): bis hierhin ist alles
+   * festgeschrieben; null = unbekannt (älterer Book-Recorder bzw. Schema vor 0019).
+   */
+  liqWritten: number | null;
 }
 
 export interface SymbolState {
@@ -435,7 +440,9 @@ export class Catalog extends EventEmitter {
     // Book-Recorder (Etappe B): Aufzeichnungsbeginn, zuletzt geschrieben, Lücken der Liquidationen
     const ms = (c: string) => `(extract(epoch FROM ${c}) * 1000)::int8`;
     for (const r of await tx.rows(
-      `SELECT sym_id, ${ms('recording_since')}, ${ms('last_written')} FROM book_status`,
+      // liq_written über to_jsonb: liest auch ein Schema vor 0019 (dann NULL)
+      `SELECT sym_id, ${ms('recording_since')}, ${ms('last_written')},
+              ${ms("(to_jsonb(b) ->> 'liq_written')::timestamptz")} FROM book_status b`,
     )) {
       const s = byId.get(int(r[0]));
       if (s)
@@ -443,6 +450,7 @@ export class Catalog extends EventEmitter {
           recordingSince: r[1] === null ? null : int(r[1]),
           lastWritten: r[2] === null ? null : int(r[2]),
           liqGaps: [],
+          liqWritten: r[3] === null ? null : int(r[3]),
         };
     }
     for (const r of await tx.rows(
@@ -451,7 +459,7 @@ export class Catalog extends EventEmitter {
     )) {
       const s = byId.get(int(r[0]));
       if (!s) continue;
-      s.book ??= { recordingSince: null, lastWritten: null, liqGaps: [] };
+      s.book ??= { recordingSince: null, lastWritten: null, liqGaps: [], liqWritten: null };
       s.book.liqGaps.push({ from: int(r[1]), to: r[2] === null ? null : int(r[2]) });
     }
     return out;

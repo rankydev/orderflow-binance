@@ -1,13 +1,21 @@
 // Abdeckung und Unveränderlichkeit der Liquidations-Antwort (docs/LIQUIDATIONS-API.md). Rein, ohne I/O.
 //
 // Je Zeitpunkt t in [from, to):
-//   pending       t ≥ edge (jetzt, auf LIQ_EDGE_STEP_MS abgerundet): noch nicht aufgezeichnet
+//   pending       t ≥ edge = min(jetzt − 3 s, Wasserstand liq_written), auf 10 s abgerundet: noch nicht
+//                 (sicher) festgeschrieben; ab hier liefert der Live-Strom
 //   not_recorded  vor dem Beginn der Aufzeichnung (book_status.recording_since) bzw. nie aufgezeichnet
 //   gap           in einer Lücke des Liquidations-Stroms (book_gap, stream liq; offen = bis jetzt)
 //   ok            sonst
-// final: alles ok, to + LIQ_FINAL_MARGIN_MS ≤ last_written und keine offene Lücke beginnt vor to. Eine
-// spätere Lücke beginnt nie vor last_written (Absturz: ab last_written; Stopp/Trennung: ab jetzt), also
-// ändert sich ein finaler Bereich nicht mehr.
+// final: to + LIQ_FINAL_MARGIN_MS ≤ W (W = liq_written, ohne ihn last_written) und keine OFFENE Lücke
+// beginnt vor to – unabhängig davon, ob der Bereich ok, not_recorded oder geschlossene Lücken enthält.
+// Begründung, warum sich ein finaler Bereich nicht mehr ändert:
+//  - Zeilen: bis W ist alles festgeschrieben; spätere Schreibvorgänge betreffen nur T > W − Reserve
+//    (Wasserstand = Entnahme − 2 s, der Abstand 120 s deckt auch die Erkennung einer stummen Verbindung
+//    von 15 s ab, deren Lücke rückwirkend ab der letzten Nachricht beginnt).
+//  - Lücken: eine neue beginnt nie vor W (Absturz: ab liq_written, Stopp/Trennung: ab jetzt bzw. der
+//    letzten Nachricht, Rückstau/Datenfehler: nur nicht geschriebene Einträge mit T > W).
+//  - recording_since wird nur einmal gesetzt (coalesce beim Upsert) und ändert sich danach nie.
+// Bereiche ganz vor recording_since sind damit final, sobald W existiert.
 import type { LiqCoverageReason, LiqCoverageSpan } from '@orderflow/core';
 import type { BookInfo } from './catalog.ts';
 
@@ -25,12 +33,19 @@ export interface LiqPlan {
   recordingSince: number | null;
 }
 
-/** So viel vor „jetzt" ist alles geschrieben (Schreibtakt 1 s plus Reserve). */
+/** Mindestabstand des Rands zu „jetzt" (Schreibtakt 1 s plus Reserve). */
 export const LIQ_WRITE_DELAY_MS = 3_000;
 
-export function liqEdge(now: number): number {
-  const t = now - LIQ_WRITE_DELAY_MS;
-  return t - (t % LIQ_EDGE_STEP_MS);
+/**
+ * Rand „jetzt": min(now − 3 s, Wasserstand liq_written), auf 10 s abgerundet. Schreibt der
+ * Book-Recorder verspätet (Backoff), bleibt der Rand am Wasserstand stehen – eine noch nicht
+ * festgeschriebene Liquidation liegt dann nie vor dem Rand (der Browser nimmt sie live ab dem Rand).
+ * Ohne Wasserstand (älterer Book-Recorder, Schema vor 0019): nur now − 3 s.
+ */
+export function liqEdge(now: number, book: Pick<BookInfo, 'liqWritten'> | null = null): number {
+  let t = now - LIQ_WRITE_DELAY_MS;
+  if (book?.liqWritten != null) t = Math.min(t, book.liqWritten);
+  return t - (((t % LIQ_EDGE_STEP_MS) + LIQ_EDGE_STEP_MS) % LIQ_EDGE_STEP_MS);
 }
 
 export function liqPlan(from: number, to: number, book: BookInfo | null, edge: number): LiqPlan {
@@ -70,13 +85,9 @@ export function liqPlan(from: number, to: number, book: BookInfo | null, edge: n
     if (last && last.reason === reason) last.to = b;
     else spans.push({ from: a, to: b, status: reason === null ? 'ok' : 'none', reason });
   }
-  const lw = book?.lastWritten ?? null;
+  const w = book?.liqWritten ?? book?.lastWritten ?? null;
   const openBefore = (book?.liqGaps ?? []).some((g) => g.to === null && g.from < to);
-  const final =
-    spans.every((s) => s.status === 'ok') &&
-    lw !== null &&
-    to + LIQ_FINAL_MARGIN_MS <= lw &&
-    !openBefore;
+  const final = w !== null && to + LIQ_FINAL_MARGIN_MS <= w && to <= edge && !openBefore;
   const fingerprint = JSON.stringify([since, gaps.map((g) => [g.from, g.open ? null : g.to])]);
   return { spans, final, fingerprint, recordingSince: since };
 }

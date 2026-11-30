@@ -86,6 +86,17 @@ describe('OFL1', () => {
           ],
         }),
       ),
+    ).not.toThrow(); // final mit not_recorded: ändert sich nicht mehr
+    expect(() =>
+      encodeLiq(
+        data({
+          final: true,
+          coverage: [
+            { from: T0, to: T0 + 3 * H, status: 'ok', reason: null },
+            { from: T0 + 3 * H, to: T0 + 4 * H, status: 'none', reason: 'pending' },
+          ],
+        }),
+      ),
     ).toThrow(LiqFormatError);
     expect(() =>
       encodeLiq(data({ coverage: [{ from: T0, to: T0 + H, status: 'ok', reason: null }] })),

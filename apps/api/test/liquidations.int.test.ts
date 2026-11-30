@@ -90,7 +90,12 @@ beforeAll(async () => {
                                   qty_decimals, data_from)
               VALUES (1, 'BTCUSDT', 0.1, 1, 1, 0.001, 3, '2026-01-01'),
                      (2, 'ETHUSDT', 0.01, 2, 1, 0.001, 3, '2026-01-01'),
-                     (3, 'SOLUSDT', 0.01, 2, 1, 0.01, 2, '2026-01-01')`;
+                     (3, 'SOLUSDT', 0.01, 2, 1, 0.01, 2, '2026-01-01'),
+                     (4, 'BNBUSDT', 0.01, 2, 1, 0.01, 2, '2026-01-01')`;
+  // BNB: Book-Recorder schreibt verspätet – Wasserstand (0019) 125 s hinter jetzt, eine Liquidation
+  // danach (60 s alt) ist schon in der DB sichtbar, gilt aber noch nicht als festgeschrieben
+  await admin`INSERT INTO book_status (sym_id, recording_since, last_written, liq_written, synced)
+              VALUES (4, ${new Date(HNOW - 6 * H)}, ${new Date(NOW)}, ${new Date(NOW - 125_000)}, true)`;
   // BTC: Aufzeichnung ab D0, geschlossene Lücke 2–4 h, offene Lücke ab HNOW − 2 h … (jetzt)
   await admin`INSERT INTO book_status (sym_id, recording_since, last_written, synced)
               VALUES (1, ${new Date(D0)}, ${new Date(NOW)}, true),
@@ -177,7 +182,9 @@ describe('GET /api/v1/liquidations', () => {
       { from: D0 + 4 * H, to: D0 + 6 * H, status: 'ok', reason: null },
     ]);
     expect(d.meta.recordingSince).toBe(D0);
-    expect(d.meta.final).toBe(false); // Bereiche ohne Aufzeichnung → nie final
+    // ändert sich nicht mehr: final auch mit not_recorded und geschlossener Lücke (Wasserstand weit dahinter)
+    expect(d.meta.final).toBe(true);
+    expect(r.res.headers.get('cache-control')).toBe('public, max-age=604800');
     const f = await get(url(D0, D0 + 2 * H));
     expect(f.decode().meta.final).toBe(true);
     expect(f.res.headers.get('cache-control')).toBe('public, max-age=604800');
@@ -194,6 +201,21 @@ describe('GET /api/v1/liquidations', () => {
     expect(d.meta.coverage[1]!.from).toBe(HNOW - 2 * H);
     expect(d.meta.final).toBe(false);
     expect(r.res.headers.get('cache-control')).toBe('no-cache');
+  });
+
+  it('verspäteter Commit: Rand bleibt am Wasserstand, die neuere Liquidation kommt nicht aus der DB', async () => {
+    const t = NOW - 60_000;
+    await insertEvents([{ t, side: 2, px: 60_000, qty: 100, filled: 100, ap: '600' }], 4);
+    const d = (await get(url(HNOW - 2 * H, HNOW + H, undefined, '1h', 'BNBUSDT'))).decode();
+    const wm = NOW - 125_000;
+    const edge = wm - (wm % 10_000);
+    const pend = d.meta.coverage.find((c) => c.reason === 'pending')!;
+    expect(pend.from).toBe(edge);
+    expect(t).toBeGreaterThan(edge);
+    // nicht in der Antwort (der Browser nimmt sie live ab dem Rand), und nicht doppelt
+    expect([...d.events.ts]).not.toContain(t);
+    expect(d.bars.bar.length).toBe(0);
+    expect(d.meta.final).toBe(false);
   });
 
   it('ETH: Aufzeichnung seit 6 h, Ereignis der letzten Stunde (Short)', async () => {

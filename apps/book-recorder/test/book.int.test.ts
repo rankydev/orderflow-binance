@@ -242,6 +242,62 @@ describe('Schreiben, Idempotenz, Kompression', () => {
     }
   });
 
+  it('Wasserstand liq_written (0019): je erfolgreicher Transaktion, auch ohne Einträge; bei Fehler nie vor', async () => {
+    let now = 1_800_000_000_000;
+    const w = writer({ now: () => now });
+    await w.open();
+    try {
+      await sql`INSERT INTO book_status (sym_id, synced) VALUES (${BTC.symId}, true)
+                ON CONFLICT (sym_id) DO UPDATE SET liq_written = NULL`;
+      expect(await w.enableLiqWatermark([BTC.symId])).toBe(true);
+      const wm = async () =>
+        (
+          (await sql`SELECT liq_written FROM book_status WHERE sym_id = ${BTC.symId}`)[0]!
+            .liq_written as Date | null
+        )?.getTime() ?? null;
+      // leere Warteschlange: trotzdem fortgeschrieben (Entnahme − 2 s)
+      await w.flush();
+      expect(await wm()).toBe(now - 2_000);
+      // verspäteter Commit (Schreibrechte entzogen): Liquidation bleibt in der Warteschlange,
+      // Wasserstand bleibt stehen
+      await sql`REVOKE INSERT ON liq_event FROM of_book`;
+      now += 10_000;
+      w.liq(BTC.symId, {
+        symbol: 'BTCUSDT',
+        T: now - 500,
+        E: now - 499,
+        side: 2,
+        px: 6_000_000,
+        avgPx: '60000',
+        qty: 10,
+        filled: 10,
+        lastQ: 10,
+        status: 'FILLED',
+        orderType: 'LIMIT',
+        tif: 'IOC',
+      });
+      await w.flush();
+      expect(w.queued).toBe(1);
+      expect(await wm()).toBe(now - 10_000 - 2_000);
+      // ohne Einträge, aber Fehler beim Fortschreiben (Rechte): auch dann nicht vor
+      await sql`GRANT INSERT ON liq_event TO of_book`;
+      now += 10_000;
+      await w.flush();
+      expect(w.queued).toBe(0);
+      expect(await wm()).toBe(now - 2_000);
+      expect(w.liqWritten).toBe(now - 2_000);
+      // nie zurück
+      now -= 60_000;
+      w.gapOpen(BTC.symId, 'liq', now, 'wm-probe');
+      await w.flush();
+      expect(await wm()).toBe(now + 60_000 - 2_000);
+    } finally {
+      await sql`GRANT INSERT ON liq_event TO of_book`;
+      await sql`DELETE FROM liq_event`;
+      await w.close();
+    }
+  });
+
   it.skipIf(!process.env.OF_TEST_DB_CONTAINER)(
     'teilweise komprimierter book_1m-Chunk: Health-Abfrage findet ihn, book-ctl recompress repariert ihn unter Sperre',
     async () => {

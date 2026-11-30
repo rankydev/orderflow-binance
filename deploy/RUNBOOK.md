@@ -707,7 +707,10 @@ Neu (KONZEPT §13.11, docs/LIQUIDATIONS-API.md):
   `OF_BOOK_LIVE_HZ`, `OF_BOOK_LIVE_BP`, `OF_BOOK_LIVE_KBPS`.
 - **API:** `OF_API_BOOK_LIVE_URL=http://book-recorder:7702/live`.
 - **Web:** Ebenen „Liquidationen" und „Tiefe". Beide sind standardmäßig aus.
-- **Keine Migration.** Die Tabellen aus 0018 genügen.
+- **Migration 0019** (`book_status.liq_written`, Wasserstand der Liquidationen): nur eine neue Spalte
+  ohne Sperre auf Trade-Tabellen. Die Rechte aus 0018 gelten (of_book UPDATE, of_api SELECT), deshalb
+  `release.sh … --migrate 0019`. Ohne 0019 läuft der neue Book-Recorder weiter (Log „liq watermark
+  disabled"); die API fällt dann auf den Rand „jetzt − 3 s" zurück.
 - **Keine nginx-Änderung:** `location = /api/v1/live` (eigene Location, ungepuffert, `limit_conn 4`)
   passt nur auf den Pfad, der Query `ch` geht unverändert durch. `/api/v1/liquidations` läuft über die
   bestehende `/api/`-Location.
@@ -720,7 +723,8 @@ Reihenfolge (genau so):
 3. `deploy/install-server.sh`. Es überträgt `compose.prod.yml`: API mit `OF_API_BOOK_LIVE_URL`,
    Book-Recorder mit `OF_BOOK_HTTP_HOST: 0.0.0.0` und den `OF_BOOK_LIVE*`-Variablen. Außerdem
    überträgt es `bin/book-ctl.sh` (neuer Unterbefehl `live`). Laufende Dienste bleiben unberührt.
-4. `deploy/release.sh "$ID"` (ohne `--migrate`). Die API wird neu erstellt. Sie versucht
+4. **Außerhalb des Finalisierungsfensters:** `deploy/release.sh "$ID" --migrate 0019`. Die Migration
+   läuft wie bei 0018 zwischen den beiden Härtungen; danach wird die API neu erstellt. Sie versucht
    sofort, die Tap zu erreichen; solange der Book-Recorder noch auf dem alten Stand läuft (Loopback),
    misslingt das leise und wird mit Backoff (1–30 s) wiederholt. Danach folgt der Trade-Recorder.
    Zuletzt wird der laufende **Book-Recorder mit umgestellt** (`up -d --no-deps book-recorder`,
@@ -766,6 +770,8 @@ Abschalt-Schalter (ohne Release; Wirkung jeweils nach `install-server.sh` und Ne
 
 Rollback:
 
+- Migration 0019 bleibt bei einem Rollback stehen: Die Spalte stört das alte Image nicht, der alte
+  Book-Recorder schreibt sie nur nicht mehr fort.
 - `deploy/release.sh --rollback` (voriges Image). Die alte API kennt `ch` nicht und lehnt es mit 400
   ab. Schon geladene Browser bekommen beim nächsten `/symbols` kein `live.channels` mehr. Sie fragen
   dann ohne `ch` an; Trades-Live geht weiter, die neuen Ebenen zeigen „Server ohne Live-Buch".
