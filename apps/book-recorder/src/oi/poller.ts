@@ -219,48 +219,60 @@ export class OiPoller {
     const horizon = ceilSlot(now - OI_REST_HORIZON_MS);
     const keep: SymState['open'] = [];
     let asked = 0;
-    for (const h of st.open) {
-      if (h.tries >= HOLE_TRIES || now - h.since > HOLE_MAX_AGE_MS || h.from < horizon) {
-        st.holeGivenUp++;
-        this.log('rest hole given up (archive import fills it)', {
-          symbol: spec.name,
-          from: iso(h.from),
-          to: iso(h.to),
-          tries: h.tries,
-        });
-        continue;
-      }
-      if (asked >= HOLE_PER_CYCLE || this.ac.signal.aborted) {
-        keep.push(h);
-        continue;
-      }
-      asked++;
-      h.tries++;
-      const pts = await this.o.rest.hist(spec, h.from, h.to, this.ac.signal);
-      st.pages++;
-      if (pts.length) {
-        st.inserted += await this.o.sink.insert(spec.symId, pts);
-        st.fetched += pts.length;
-        st.holeRefilled += pts.length;
-        this.log('rest hole refilled', {
-          symbol: spec.name,
-          from: iso(h.from),
-          to: iso(h.to),
-          points: pts.length,
-        });
-      }
-      const got = new Set(pts.map((p) => p.ts));
-      let hs: number | null = null;
-      for (let t = h.from; t <= h.to + OI_PERIOD_MS; t += OI_PERIOD_MS) {
-        const miss = t <= h.to && !got.has(t);
-        if (miss && hs === null) hs = t;
-        if (!miss && hs !== null) {
-          keep.push({ from: hs, to: t - OI_PERIOD_MS, tries: h.tries, since: h.since });
-          hs = null;
+    const list = st.open;
+    let i = 0;
+    let current: SymState['open'][number] | null = null;
+    try {
+      for (; i < list.length; i++) {
+        const h = list[i]!;
+        current = null;
+        if (h.tries >= HOLE_TRIES || now - h.since > HOLE_MAX_AGE_MS || h.from < horizon) {
+          st.holeGivenUp++;
+          this.log('rest hole given up (archive import fills it)', {
+            symbol: spec.name,
+            from: iso(h.from),
+            to: iso(h.to),
+            tries: h.tries,
+          });
+          continue;
         }
+        if (asked >= HOLE_PER_CYCLE || this.ac.signal.aborted) {
+          keep.push(h);
+          continue;
+        }
+        asked++;
+        h.tries++;
+        current = h; // bis der Versuch ausgewertet ist: bei einem Fehler bleibt das Loch offen
+        const pts = await this.o.rest.hist(spec, h.from, h.to, this.ac.signal);
+        st.pages++;
+        if (pts.length) {
+          st.inserted += await this.o.sink.insert(spec.symId, pts);
+          st.fetched += pts.length;
+          st.holeRefilled += pts.length;
+          this.log('rest hole refilled', {
+            symbol: spec.name,
+            from: iso(h.from),
+            to: iso(h.to),
+            points: pts.length,
+          });
+        }
+        const got = new Set(pts.map((p) => p.ts));
+        let hs: number | null = null;
+        for (let t = h.from; t <= h.to + OI_PERIOD_MS; t += OI_PERIOD_MS) {
+          const miss = t <= h.to && !got.has(t);
+          if (miss && hs === null) hs = t;
+          if (!miss && hs !== null) {
+            keep.push({ from: hs, to: t - OI_PERIOD_MS, tries: h.tries, since: h.since });
+            hs = null;
+          }
+        }
+        current = null;
       }
+    } finally {
+      // auch bei einem Fehler (REST, DB) mitten im Durchlauf: aufgegebene Löcher sind entfernt,
+      // gefüllte Teile ebenso; das gerade bearbeitete und alle noch nicht bearbeiteten bleiben offen
+      st.open = [...keep, ...(current ? [current] : []), ...list.slice(current ? i + 1 : i)];
     }
-    st.open = keep;
   }
 
   /** Ein Durchgang für die Grenze `target` mit Wiederholungen, solange ihr Punkt fehlt. */

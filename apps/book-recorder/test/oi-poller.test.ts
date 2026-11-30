@@ -219,6 +219,44 @@ describe('OiPoller', () => {
     expect(rest.calls.filter((c) => c.start === b[0]).length).toBe(3);
   });
 
+  it('Fehler mitten im Nachfragen (REST bzw. DB): aufgegebene bleiben weg, offene bleiben offen, nichts doppelt', async () => {
+    const { rest, sink, mk } = setup();
+    const p = mk();
+    await p.init();
+    const st = p.state.get('BTCUSDT')!;
+    const h = (k: number, tries = 0) => ({ from: T0 - k * P, to: T0 - k * P, tries, since: T0 });
+    for (const k of [3, 5, 7]) rest.holes.add(T0 - k * P);
+    st.open = [h(3, 3), h(5), h(7)];
+    rest.fail = new Error('Binance 503');
+    await expect(p.refillHoles(BTC)).rejects.toThrow('503');
+    expect(st.holeGivenUp).toBe(1);
+    expect(st.open.map((x) => [x.from, x.tries])).toEqual([
+      [T0 - 5 * P, 1],
+      [T0 - 7 * P, 0],
+    ]);
+    // Binance liefert nach, aber die DB fällt beim Einfügen aus
+    rest.holes.clear();
+    const ins = sink.insert.bind(sink);
+    let dbDown = true;
+    sink.insert = async (id, pts) => {
+      if (dbDown) throw new Error('DB weg');
+      return ins(id, pts);
+    };
+    await expect(p.refillHoles(BTC)).rejects.toThrow('DB weg');
+    expect(st.holeGivenUp).toBe(1);
+    expect(st.holeRefilled).toBe(0);
+    expect(st.open.map((x) => [x.from, x.tries])).toEqual([
+      [T0 - 5 * P, 2],
+      [T0 - 7 * P, 0],
+    ]);
+    dbDown = false;
+    await p.refillHoles(BTC);
+    expect(st.open).toEqual([]);
+    expect(st.holeRefilled).toBe(2);
+    expect(st.holeGivenUp).toBe(1);
+    expect(sink.slots(BTC.symId)).toEqual([T0 - 7 * P, T0 - 5 * P]);
+  });
+
   it('höchstens 2 Lochanfragen je Symbol und Durchgang, höchstens 20 offene Löcher', async () => {
     const { clock, rest, sink, mk } = setup();
     const base = T0 - 86_400_000;
