@@ -438,6 +438,8 @@ export class LiveClient {
   bookLive: BookLive | null = null;
   /** angefragte Kanäle (ohne liq/depth: URL exakt wie bisher, ohne ch) */
   private channels: readonly LiveChannel[] = ['bars'];
+  /** Kanäle der offenen Verbindung (URL beim Verbinden) */
+  private connectedCh: readonly LiveChannel[] = ['bars'];
   private chanTimer: unknown = null;
   connected = false;
   /** Tab unsichtbar und getrennt (verbindet beim Sichtbarwerden). */
@@ -516,7 +518,9 @@ export class LiveClient {
     this.chanTimer = this.o.setTimer(() => {
       this.chanTimer = null;
       if (this.closed || !this.sym || this.paused) return;
-      if (this.es) {
+      // nur neu verbinden, wenn die offene Verbindung andere Kanäle hat (z. B. gleich mit den neuen
+      // Kanälen geöffnet: nichts zu tun)
+      if (this.es && this.connectedCh.join() !== this.channels.join()) {
         this.disconnect();
         this.attempt = 0;
         this.connect();
@@ -593,6 +597,7 @@ export class LiveClient {
     if (this.closed || !this.sym || this.es) return;
     const sym = this.sym;
     const withBook = this.channels.length > 1;
+    this.connectedCh = this.channels;
     const url =
       `${this.o.base}/api/v1/live?sym=${encodeURIComponent(sym)}` +
       (withBook ? `&ch=${this.channels.join(',')}` : '');

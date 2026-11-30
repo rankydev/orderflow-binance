@@ -217,3 +217,16 @@ describe('BookLive / bookUiState', () => {
     expect(b.depth.ready).toBe(false);
   });
 });
+
+describe('Kanäle beim ersten Verbinden', () => {
+  it('Ebene schon vor dem Symbol an: genau eine Verbindung mit ch, kein Neuverbinden', () => {
+    const h = harness();
+    h.hub.setOffered(['bars', 'liq', 'depth']);
+    const a = h.hub.subscribe(() => {});
+    a.setChannels(['depth']);
+    a.setSymbol('BTCUSDT');
+    h.advance(LIVE_CHANNEL_DEBOUNCE_MS * 3);
+    expect(h.es).toHaveLength(1);
+    expect(h.es[0]!.url).toBe('http://x/api/v1/live?sym=BTCUSDT&ch=bars,depth');
+  });
+});

@@ -644,9 +644,14 @@
         title="Ebenen: Imbalance, Profil, Big Trades, Liquidationen, Tiefe, Stats"
         testid="layers-menu"
       >
-        {#snippet trigger()}Ebenen ({[fpo.imbalance, ps.profileOn, ps.btOn, fpo.stats].filter(
-            Boolean,
-          ).length}) ▾{/snippet}
+        {#snippet trigger()}Ebenen ({[
+            fpo.imbalance,
+            ps.profileOn,
+            ps.btOn,
+            ps.lqOn,
+            ps.dp.on,
+            fpo.stats,
+          ].filter(Boolean).length}) ▾{/snippet}
         <span class="sec">Ebenen</span>
         {@render layers(true)}
       </Popover>

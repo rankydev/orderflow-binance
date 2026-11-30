@@ -314,6 +314,10 @@
     // Start; ist die API (noch) nicht erreichbar, sichtbar melden und alle 10 s erneut versuchen
     const start = (): void => {
       if (ctl !== c) return;
+      // Ebenen Liquidationen/Tiefe VOR dem ersten Verbinden setzen: die Live-Verbindung öffnet dann
+      // gleich mit den richtigen Kanälen (sonst einmal ohne ch und nach 300 ms neu)
+      resolveLq(ps.sym, true);
+      applyDp();
       c.init(
         ps.sym,
         ps.tf,
@@ -1573,45 +1577,45 @@
         {/if}
       </div>
     {/if}
+    {#if ps.view === 'chart' && (ps.lqOn || ps.dp.on) && (ps.lro || ps.dro)}
+      <!-- Legende Liquidationen / Tiefe (Etappe B): Zustand und dauerhaft der Hinweis auf die Grenzen -->
+      <div class="lq-legend" class:below={ps.btOn} data-testid="lq-legend">
+        {#if ps.lqOn && ps.lro}
+          {@const lro = ps.lro}
+          {#if !lro.available}
+            <span class="hint">Liquidationen für {ps.sym} nicht aufgezeichnet</span>
+          {:else}
+            <span class="lq-info" title={LIQ_INCOMPLETE_NOTE}>
+              <b><span class="tri-l">▼</span><span class="tri-s">▲</span> Liquidationen</b>
+              ≥ {fmtUsdtShort(lro.minUsdt)} USDT · {lro.drawn}{lro.drawn < lro.markers
+                ? ` von ${lro.markers}`
+                : ''}{lro.live ? ` · ${lro.live} live` : ''}{lro.omitted > 0
+                ? ' · nur die größten je Bar'
+                : ''}
+            </span>
+            {#if lro.loading > 0}<span class="muted">· lädt …</span>{/if}
+            {#if lro.coverageNote}<span class="cov" data-testid="lq-coverage">
+                · {lro.coverageNote}
+              </span>{/if}
+            <span class="warn" data-testid="lq-incomplete">· {LIQ_INCOMPLETE_NOTE}</span>
+            {#if lro.liveState !== 'ok'}<span class="muted" data-testid="lq-state">
+                · live: {lro.liveLabel}
+              </span>{/if}
+            {#if lro.error}<span class="err">· {lro.error}</span>{/if}
+          {/if}
+        {/if}
+        {#if ps.dp.on && ps.dro}
+          {@const dro = ps.dro}
+          <span class="dp-info" data-testid="dp-legend" data-state={dro.state} title={DEPTH_NOTE}>
+            <b>Tiefe jetzt</b> · {dro.state === 'ok' ? `${dro.rows} Zeilen` : dro.label}{dro.coarser
+              ? ' · gröberes Raster'
+              : ''} · <span class="muted">{DEPTH_NOTE}</span>
+          </span>
+        {/if}
+      </div>
+    {/if}
   </div>
 
-  {#if ps.view === 'chart' && (ps.lqOn || ps.dp.on) && (ps.lro || ps.dro)}
-    <!-- Legende Liquidationen / Tiefe (Etappe B): Zustand und dauerhaft der Hinweis auf die Grenzen -->
-    <div class="lq-legend" class:below={ps.btOn} data-testid="lq-legend">
-      {#if ps.lqOn && ps.lro}
-        {@const lro = ps.lro}
-        {#if !lro.available}
-          <span class="hint">Liquidationen für {ps.sym} nicht aufgezeichnet</span>
-        {:else}
-          <span class="lq-info" title={LIQ_INCOMPLETE_NOTE}>
-            <b><span class="tri-l">▼</span><span class="tri-s">▲</span> Liquidationen</b>
-            ≥ {fmtUsdtShort(lro.minUsdt)} USDT · {lro.drawn}{lro.drawn < lro.markers
-              ? ` von ${lro.markers}`
-              : ''}{lro.live ? ` · ${lro.live} live` : ''}{lro.omitted > 0
-              ? ' · nur die größten je Bar'
-              : ''}
-          </span>
-          {#if lro.loading > 0}<span class="muted">· lädt …</span>{/if}
-          {#if lro.coverageNote}<span class="cov" data-testid="lq-coverage">
-              · {lro.coverageNote}
-            </span>{/if}
-          <span class="warn" data-testid="lq-incomplete">· {LIQ_INCOMPLETE_NOTE}</span>
-          {#if lro.liveState !== 'ok'}<span class="muted" data-testid="lq-state">
-              · live: {lro.liveLabel}
-            </span>{/if}
-          {#if lro.error}<span class="err">· {lro.error}</span>{/if}
-        {/if}
-      {/if}
-      {#if ps.dp.on && ps.dro}
-        {@const dro = ps.dro}
-        <span class="dp-info" data-testid="dp-legend" data-state={dro.state} title={DEPTH_NOTE}>
-          <b>Tiefe jetzt</b> · {dro.state === 'ok' ? `${dro.rows} Zeilen` : dro.label}{dro.coarser
-            ? ' · gröberes Raster'
-            : ''} · <span class="muted">{DEPTH_NOTE}</span>
-        </span>
-      {/if}
-    </div>
-  {/if}
   {#if drawings}
     <input
       class="file-in"

@@ -502,6 +502,7 @@ export function formatStat(v: number, unit: Unit, qtyDecimals: number): string {
   // Prozent: ab |x| ≥ 10 ganzzahlig, darunter eine Stelle (einheitlich mit der kompakten Form)
   if (unit === 'pct') return Math.abs(v) >= 9.95 ? `${Math.round(v)}%` : `${v.toFixed(1)}%`;
   if (unit === 'ratio') return v.toFixed(2);
+  if (unit === 'usdt' && Math.abs(v) < 1000) return String(Math.round(v));
   const q = unit === 'count' || unit === 'usdt' ? v : v / 10 ** qtyDecimals;
   const a = Math.abs(q);
   const sign = q < 0 ? '-' : '';
@@ -532,6 +533,7 @@ export function formatStatCompact(v: number, unit: Unit, qtyDecimals: number): s
   if (!Number.isFinite(v)) return '–';
   if (unit === 'pct') return `${Math.round(v)}%`;
   if (unit === 'ratio') return v.toFixed(1);
+  if (unit === 'usdt' && Math.abs(v) < 999.5) return String(Math.round(v));
   const q = unit === 'count' || unit === 'usdt' ? v : v / 10 ** qtyDecimals;
   const a = Math.abs(q);
   const sign = q < 0 ? '-' : '';

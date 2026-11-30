@@ -159,7 +159,16 @@ export class DepthLayer implements IPanePrimitive<Time> {
     const label = this.host.atLiveEdge() ? 'Tiefe jetzt' : 'Tiefe jetzt (nicht Chartzeit)';
     if (!s || st !== 'ok' || !v || v.lo === null || v.hi === null) {
       this.text(ctx, label, x0, 4, hpr, vpr, w);
-      this.text(ctx, BOOK_UI_LABELS[st === 'ok' ? 'nosync' : st], x0, Hm / 2 - 6, hpr, vpr, w);
+      // Zustand mittig, auf die Spaltenbreite umbrochen (nie abgeschnitten)
+      const words = BOOK_UI_LABELS[st === 'ok' ? 'nosync' : st].split(' ');
+      const lines: string[] = [];
+      for (const wd of words) {
+        const last = lines[lines.length - 1];
+        if (last && ctx.measureText(`${last} ${wd}`).width <= (w - 10) * hpr)
+          lines[lines.length - 1] = `${last} ${wd}`;
+        else lines.push(wd);
+      }
+      lines.forEach((l, i) => this.text(ctx, l, x0, Hm / 2 - 6 + i * 14, hpr, vpr, w));
       ctx.restore();
       this.finish(t0);
       return;
