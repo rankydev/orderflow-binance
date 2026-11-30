@@ -13,10 +13,13 @@
 //                         Endpunkt liefert den Header heute nicht)
 //   OF_OI_MAX_AGE_S       Health ungesund, wenn der jüngste Punkt älter ist (Standard 900)
 //   OF_OI_HTTP_PORT / _HOST   Health (Standard 7703 auf 127.0.0.1 – nur im Container; 0 = aus)
+//   OF_OI_HEALTH_FILE     Herzschlag-Datei (Standard aus): alle 30 s geschrieben, solange gesund, sonst
+//                         gelöscht – für den Docker-Healthcheck ohne zweiten Node-Prozess (128–192 MB Limit)
 //   OF_BINANCE_REST_BASE  Standard https://fapi.binance.com
 // Logs: eine JSON-Zeile je Ereignis (keine Secrets). SIGTERM/SIGINT: laufenden Abruf abbrechen,
 // Verbindung schließen (Lock frei), Exit 0.
 import { getSymbol, parseConfig, type DbConfig, type SymbolSpec } from '@orderflow/core';
+import { rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { BookWeightBudget, DEFAULT_REST_BASE } from '../binance.ts';
 import { OiPoller } from './poller.ts';
@@ -36,6 +39,7 @@ export interface OiConfig {
   maxAgeMs: number;
   httpPort: number;
   httpHost: string;
+  healthFile: string;
   restBase: string;
 }
 
@@ -68,6 +72,7 @@ export function oiConfig(env: Env): OiConfig {
     maxAgeMs: num('OF_OI_MAX_AGE_S', 900, 300, 86_400) * 1000,
     httpPort: num('OF_OI_HTTP_PORT', 7703, 0, 65535),
     httpHost: env.OF_OI_HTTP_HOST?.trim() || '127.0.0.1',
+    healthFile: env.OF_OI_HEALTH_FILE?.trim() || '',
     restBase: env.OF_BINANCE_REST_BASE?.trim() || DEFAULT_REST_BASE,
   };
 }
@@ -88,10 +93,11 @@ export function oiLog(msg: string, fields: Record<string, unknown> = {}): void {
 export async function runOi(env: Env = process.env): Promise<number> {
   const cfg = oiConfig(env);
   const t0 = Date.now();
-  let health: () => { healthy: boolean } & Record<string, unknown> = () => ({
-    healthy: true,
-    enabled: false,
-  });
+  // vor dem ersten Stand: deaktiviert = gesund (untätig), sonst „startet" (ungesund)
+  let health: () => { healthy: boolean } & Record<string, unknown> = () =>
+    cfg.enabled
+      ? { healthy: false, enabled: true, reasons: ['startet'] }
+      : { healthy: true, enabled: false };
   const server =
     cfg.httpPort > 0
       ? createServer((req, res) => {
@@ -110,10 +116,23 @@ export async function runOi(env: Env = process.env): Promise<number> {
     rssMb: Math.round(process.memoryUsage().rss / 1048576),
     heapUsedMb: Math.round(process.memoryUsage().heapUsed / 1048576),
   });
+  const beat = () => {
+    if (!cfg.healthFile) return;
+    try {
+      const h = health();
+      if (h.healthy) writeFileSync(cfg.healthFile, JSON.stringify({ t: new Date().toISOString() }));
+      else rmSync(cfg.healthFile, { force: true });
+    } catch (e) {
+      oiLog('health file error', { error: e instanceof Error ? e.message : String(e) });
+    }
+  };
+  const beatTimer = setInterval(beat, 30_000);
+  beat();
   if (!cfg.enabled) {
     oiLog('disabled (OF_OI=0): idle, no REST, no DB writes');
     const sig = await stopped;
     oiLog('shutdown', { signal: sig });
+    clearInterval(beatTimer);
     server?.close();
     return 0;
   }
@@ -179,6 +198,8 @@ export async function runOi(env: Env = process.env): Promise<number> {
   const stats = setInterval(() => oiLog('stats', health()), 300_000);
   const why = await Promise.race([stopped, loop.then(() => 'loop-end')]);
   clearInterval(stats);
+  clearInterval(beatTimer);
+  if (cfg.healthFile) rmSync(cfg.healthFile, { force: true });
   oiLog('shutdown', { signal: why });
   await poller.stop();
   await store.close();

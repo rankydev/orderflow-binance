@@ -191,7 +191,15 @@ export class OiPoller {
         try {
           if (await this.syncSymbol(spec, target)) {
             todo.delete(spec.name);
-            if (attempt > 0) st.late++;
+            if (attempt > 0) {
+              st.late++;
+              this.log('late point', {
+                symbol: spec.name,
+                ts: iso(target),
+                attempt,
+                afterS: Math.round((this.now() - target) / 1000),
+              });
+            }
           }
           st.lastCycleAt = this.now();
         } catch (e) {
@@ -207,7 +215,7 @@ export class OiPoller {
     }
     // Nachholen beim Start (ohne Wiederholungen) zählt nicht: der Punkt der laufenden Grenze ist
     // meist noch nicht veröffentlicht, der reguläre Durchgang holt ihn
-    if (retries === 0) return;
+    if (retries === 0 || this.ac.signal.aborted) return; // Stopp mitten im Warten ist kein Fehlen
     for (const n of todo) {
       const st = this.state.get(n)!;
       st.missed++;
