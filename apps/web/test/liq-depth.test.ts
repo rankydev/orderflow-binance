@@ -33,6 +33,7 @@ import {
   clusterCellHyst,
   clusterMarks,
   defaultLiqMin,
+  drawnGroups,
   groupOf,
   stepHyst,
   pow2Ceil,
@@ -672,5 +673,17 @@ describe('Kaskaden: Hover', () => {
       10_000,
     );
     expect(two).toMatch(/Zeit 2026-11-30 \d\d:00:05 – 2026-12-02 \d\d:00:05 /);
+  });
+});
+
+describe('Kaskaden: Kappung erst nach dem Filter auf den sichtbaren Bereich', () => {
+  it('große Gruppen in den Zusatzzellen verdrängen keine sichtbaren', () => {
+    const g = (T: number, sum: number) =>
+      groupOf([{ T, pos: 1, px: 1, avgPx: 100, qty: 1, filled: 1, notional: sum, live: false }]);
+    const vis = [g(1_000, 10), g(2_000, 20), g(3_000, 30)];
+    const outside = [g(-5_000, 1e9), g(9_000, 1e9)];
+    const d = drawnGroups([...outside, ...vis], 0, 5_000, 2);
+    expect(d.map((x) => x.T).sort()).toEqual([2_000, 3_000]);
+    expect(drawnGroups([...outside, ...vis], 0, 5_000, 10)).toHaveLength(3);
   });
 });

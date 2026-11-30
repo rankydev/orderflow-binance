@@ -32,10 +32,28 @@ describe('liqPlan', () => {
       { from: T + H, to: T + 2 * H, status: 'ok', reason: null },
       { from: T + 2 * H, to: T + 2 * H + 60_000, status: 'none', reason: 'gap' },
       { from: T + 2 * H + 60_000, to: T + 5 * H, status: 'ok', reason: null },
-      { from: T + 5 * H, to: T + 7 * H, status: 'none', reason: 'gap' },
-      { from: T + 7 * H, to: T + 8 * H, status: 'none', reason: 'pending' },
+      // offene Lücke hat Vorrang vor pending (Ausfall bleibt sichtbar)
+      { from: T + 5 * H, to: T + 8 * H, status: 'none', reason: 'gap' },
     ]);
     expect(p.final).toBe(false);
+  });
+  it('Ausfall des Liquidations-Stroms: Rand eingefroren vor der Lücke, die Lücke bleibt „gap"', () => {
+    const book = {
+      recordingSince: T,
+      lastWritten: T + 9 * H,
+      liqWritten: T + 4 * H, // Wasserstand steht (E-Deckel)
+      liqGaps: [{ from: T + 4 * H + 30_000, to: null }],
+    };
+    const edge = T + 4 * H; // eingefroren
+    const p = liqPlan(T, T + 6 * H, book, edge);
+    expect(p.spans).toEqual([
+      { from: T, to: T + 4 * H, status: 'ok', reason: null },
+      { from: T + 4 * H, to: T + 4 * H + 30_000, status: 'none', reason: 'pending' },
+      { from: T + 4 * H + 30_000, to: T + 6 * H, status: 'none', reason: 'gap' },
+    ]);
+    expect(p.final).toBe(false);
+    // vor der Lücke und genug vor dem Wasserstand: final (unverändert sicher)
+    expect(liqPlan(T, T + 3 * H, book, edge).final).toBe(true);
   });
   it('final nur mit Abstand zu last_written und ohne offene Lücke davor', () => {
     const book = { recordingSince: T, lastWritten: T + 2 * H, liqGaps: [], liqWritten: null };

@@ -197,7 +197,9 @@ describe('GET /api/v1/liquidations', () => {
     const r = await get(url(HNOW - 3 * H, HNOW + 2 * H));
     const d = r.decode();
     const reasons = d.meta.coverage.map((c) => c.reason);
-    expect(reasons).toEqual([null, 'gap', 'pending']);
+    // offene Lücke (Stopp) hat Vorrang vor pending: bis zum Ende als Lücke sichtbar
+    expect(reasons).toEqual([null, 'gap']);
+    expect(d.meta.coverage[1]!.to).toBe(HNOW + 2 * H);
     expect(d.meta.coverage[1]!.from).toBe(HNOW - 2 * H);
     expect(d.meta.final).toBe(false);
     expect(r.res.headers.get('cache-control')).toBe('no-cache');

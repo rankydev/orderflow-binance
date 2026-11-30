@@ -309,11 +309,11 @@ describe('Schreiben, Idempotenz, Kompression', () => {
       now += 6_000;
       await w.flush();
       const before = await wm();
-      expect(before).toBe(now - 6_000 - 2_000); // e − 1 s liegt dahinter: bleibt stehen
+      expect(before).toBe(now - 6_000 - 2_000); // e − 2 s liegt dahinter: bleibt stehen
       e = now - 500;
       now += 6_000;
       await w.flush();
-      expect(await wm()).toBe(e - 1_000);
+      expect(await wm()).toBe(e - 2_000);
     } finally {
       await sql`GRANT INSERT ON liq_event TO of_book`;
       await sql`GRANT UPDATE ON book_status TO of_book`;

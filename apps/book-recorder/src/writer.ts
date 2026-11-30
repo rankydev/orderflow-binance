@@ -65,7 +65,9 @@ export const LIQ_WATERMARK_MARGIN_MS = 2_000;
 /** Ohne Einträge wird der Wasserstand höchstens so oft (ms) in einer eigenen Transaktion fortgeschrieben. */
 export const LIQ_WATERMARK_IDLE_MS = 5_000;
 /** Abstand des Wasserstands zur Engine-Zeit der zuletzt verarbeiteten Liquidations-Nachricht. */
-export const LIQ_WATERMARK_E_MARGIN_MS = 1_000;
+// 2 s: forceOrder bündelt je 1 s (das gemeldete Ereignis kann bis ≈ 1 s vor seinem E liegen), und die
+// Reihenfolge über die Ströme der Verbindung (forceOrder, markPrice) ist nicht garantiert
+export const LIQ_WATERMARK_E_MARGIN_MS = 2_000;
 
 export const MAX_ROW_AGE_MS = 3 * 86_400_000;
 

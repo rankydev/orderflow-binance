@@ -73,7 +73,7 @@ Liquidation". Ein `none`-Abschnitt heißt „unbekannt", mit einem dieser Gründ
 |---|---|
 | `not_recorded` | vor dem Beginn der Aufzeichnung (`book_status.recording_since`, auch `recordingSince` im Header) bzw. nie aufgezeichnet |
 | `gap` | Lücke des Liquidations-Stroms (`book_gap`, Strom `liq`: Verbindung weg, Stopp, Absturz, Notbremse, Rückstau); eine offene Lücke reicht bis „jetzt"; eine einzeln verworfene Liquidation (Lücke `[t, t]`) zählt als `[t, t + 1 ms)` |
-| `pending` | ab dem Rand = min(jetzt − 3 s, Wasserstand `book_status.liq_written`), auf 10 s abgerundet: noch nicht sicher festgeschrieben |
+| `pending` | ab dem Rand = min(jetzt − 3 s, Wasserstand `book_status.liq_written`), auf 10 s abgerundet: noch nicht sicher festgeschrieben; eine offene Lücke hat Vorrang (Ausfall bleibt als Lücke sichtbar, auch wenn der Rand eingefroren ist) |
 
 Ereignisse in `not_recorded`- und `gap`-Abschnitten werden trotzdem geliefert, falls die DB welche hat.
 Ab `pending` (Rand „jetzt") liest der Server nichts: Das ist die Naht zum Live-Strom. Der Client nimmt
@@ -84,7 +84,7 @@ Ein Decoder akzeptiert künftige Gründe bei `none` (Kleinbuchstaben, Ziffern, `
 
 - **Wasserstand** `book_status.liq_written` (Migration 0019): Der Book-Recorder setzt ihn in jeder
   erfolgreichen Schreibtransaktion auf min(Entnahme aus der Warteschlange − 2 s, Engine-Zeit E der
-  zuletzt verarbeiteten Nachricht der Liquidations-Verbindung − 1 s). Ohne neue Einträge
+  zuletzt verarbeiteten Nachricht der Liquidations-Verbindung − 2 s). Ohne neue Einträge
   schreibt er ihn höchstens alle 5 s fort; bei Fehler oder Backoff bleibt er stehen. Bis zu ihm ist
   jede empfangene Liquidation festgeschrieben bzw. als Lücke vermerkt.
 - **Rand** = min(jetzt − 3 s, Wasserstand). Schreibt der Book-Recorder verspätet, bleibt der Rand am

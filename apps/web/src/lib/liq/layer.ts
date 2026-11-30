@@ -33,6 +33,7 @@ import {
   clusterCell,
   clusterCellHyst,
   clusterMarks,
+  drawnGroups,
   edgeOf,
   groupOf,
   fmtUsdtShort,
@@ -619,9 +620,14 @@ export class LiqLayer implements IPanePrimitive<Time> {
         if (m.T >= toMs) break;
         cand.push(m);
       }
-    let groups = cell ? clusterMarks(cand, tfSec, cell) : cand.map((m) => groupOf([m]));
-    if (groups.length > LIQ_MAX_DRAWN)
-      groups = [...groups].sort((x, y) => y.sum - x.sum).slice(0, LIQ_MAX_DRAWN);
+    const all = cell ? clusterMarks(cand, tfSec, cell) : cand.map((m) => groupOf([m]));
+    // bündeln mit Zusatzzellen, gezeichnet (und gekappt) nur, was im sichtbaren Bereich liegt
+    const groups = drawnGroups(
+      all,
+      vis ? vis[0] * 1000 : -Infinity,
+      vis ? (vis[1] + tfSec) * 1000 : Infinity,
+      LIQ_MAX_DRAWN,
+    );
     // größte zuerst zeichnen, kleinere darüber
     groups.sort((x, y) => y.sum - x.sum || x.T - y.T);
     const n = groups.length;

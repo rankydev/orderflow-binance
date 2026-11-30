@@ -422,3 +422,18 @@ export function clusterCellHyst(
     kP: stepHyst(prev?.kP ?? null, needP),
   };
 }
+
+/**
+ * Zu zeichnende Gruppen: erst auf den SICHTBAREN Zeitbereich [fromMs, toMs) filtern, dann auf die
+ * größten `max` kappen – Gruppen der Zusatzzellen jenseits des Rands (nur für die Bündelung) verdrängen
+ * so nie sichtbare.
+ */
+export function drawnGroups(
+  groups: readonly LiqGroup[],
+  fromMs: number,
+  toMs: number,
+  max: number,
+): LiqGroup[] {
+  const vis = groups.filter((g) => g.T >= fromMs && g.T < toMs);
+  return vis.length > max ? [...vis].sort((a, b) => b.sum - a.sum).slice(0, max) : vis;
+}

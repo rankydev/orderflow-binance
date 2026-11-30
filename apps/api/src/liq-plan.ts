@@ -70,10 +70,12 @@ export function liqPlan(from: number, to: number, book: BookInfo | null, edge: n
     add(g.to);
   }
   const pts = [...cuts].sort((a, b) => a - b);
+  // Lücken vor pending: fällt der Liquidations-Strom aus, friert der Wasserstand (und damit der Rand)
+  // ein – die offene Ausfall-Lücke muss trotzdem als „gap" sichtbar sein, nicht als „pending"
   const reasonAt = (t: number): LiqCoverageReason | null => {
+    for (const g of gaps) if (t >= g.from && t < g.to) return 'gap';
     if (t >= edge) return 'pending';
     if (since === null || t < since) return 'not_recorded';
-    for (const g of gaps) if (t >= g.from && t < g.to) return 'gap';
     return null;
   };
   const spans: LiqCoverageSpan[] = [];
