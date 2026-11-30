@@ -33,6 +33,8 @@ export interface SymbolInfo {
    * Symbol nicht verfügbar. minUsdt = kleinste zulässige Schwelle in ganzen USDT.
    */
   bigTrades?: { floorN: number; minUsdt: number; notionalDecimals: number } | null;
+  /** Liquidationen (docs/LIQUIDATIONS-API.md, Etappe B); fehlt bei älteren Servern. */
+  liquidations?: { available: boolean; recordingSince: number | null };
 }
 
 export interface SymbolsResponse {
@@ -48,7 +50,16 @@ export interface SymbolsResponse {
       maxMatchedRows: number;
       maxMinUsdt: number;
     };
+    liquidations?: {
+      maxBars: number;
+      maxRows: number;
+      maxSourceRows: number;
+      maxSpanDays: number;
+      maxMinUsdt: number;
+    };
   };
+  /** Live-Fähigkeiten (Etappe B): Kanäle von /api/v1/live (`ch`); fehlt = nur bars */
+  live?: { channels: string[] };
 }
 
 /** Datenitem beider Serien (Kerzen + Footprint); Preise als Gleitkomma für die Bibliothek, Ganzzahlen für Zeilen. */

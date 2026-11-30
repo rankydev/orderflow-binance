@@ -7,6 +7,10 @@
 // LiveClient: Verbindung, Neuverbinden mit Backoff, Sequenzsprung → neu verbinden, Stille-Wächter,
 // unsichtbarer Tab → nach 30 s trennen, beim Sichtbarwerden neu verbinden.
 import {
+  BOOK_STATUS_DOWN,
+  DepthBook,
+  isBookLiveMsgType,
+  parseBookLiveMsg,
   bucketOf,
   combineBars,
   groupByBucket,
@@ -14,7 +18,11 @@ import {
   LIVE_DELAY_MS,
   LiveBook,
   parseLiveMsg,
+  type BookLiveMsg,
+  type BookLiveStatus,
   type LiveBar,
+  type LiveChannel,
+  type LiveLiq,
   type LiveMsg,
   type LiveStatus,
   type OhlcvLite,
@@ -327,6 +335,91 @@ export interface EventSourceLike {
   close(): void;
 }
 
+/** Live-Liquidationen im Browser höchstens so viele (älteste fallen weg; die API liefert die Historie). */
+export const BOOK_LIVE_MAX_LIQS = 5_000;
+/** Neuverbinden nach einer Kanaländerung erst nach dieser Ruhe (mehrere Schalter → eine Verbindung). */
+export const LIVE_CHANNEL_DEBOUNCE_MS = 300;
+
+/**
+ * Buch/Liquidationen eines Live-Stroms (Etappe B, book-wire.ts): bstat, Tiefenstand (DepthBook) und die
+ * zuletzt empfangenen Liquidationen. Gehört zu genau einer Verbindung; neu bei jedem Verbinden.
+ */
+export class BookLive {
+  readonly depth: DepthBook;
+  status: BookLiveStatus | null = null;
+  /** Liquidationen aufsteigend nach Empfang (höchstens BOOK_LIVE_MAX_LIQS) */
+  readonly liqs: LiveLiq[] = [];
+  /** Zähler: Änderungen der Liquidationsliste (Ebene zeichnet nur bei neuer Version neu) */
+  liqVersion = 0;
+  depthVersion = 0;
+  /** Zeit (Browser, monoton) des letzten Tiefenstands */
+  depthAt = 0;
+
+  constructor(sym: string) {
+    this.depth = new DepthBook(sym);
+  }
+
+  /** ok | gap (Tiefenfolge gesprungen → neu verbinden) | ignored */
+  apply(m: BookLiveMsg, now: number): 'ok' | 'gap' | 'ignored' {
+    switch (m.t) {
+      case 'bstat':
+        this.status = { ...m.status };
+        if (!m.status.recorder) {
+          // Stand des weggefallenen Book-Recorders gilt nicht mehr (neuer Strom beginnt mit dsnap)
+          this.depth.reset();
+          this.depthVersion++;
+        }
+        return 'ok';
+      case 'liq':
+        this.liqs.push(m.ev);
+        if (this.liqs.length > BOOK_LIVE_MAX_LIQS)
+          this.liqs.splice(0, this.liqs.length - BOOK_LIVE_MAX_LIQS);
+        this.liqVersion++;
+        return 'ok';
+      case 'dsnap':
+      case 'ddelta': {
+        const r = this.depth.apply(m);
+        if (r === 'gap' || r === 'nosnap') return 'gap';
+        if (r !== 'ok') return 'ignored';
+        this.depthVersion++;
+        this.depthAt = now;
+        return 'ok';
+      }
+    }
+  }
+}
+
+/**
+ * Zustand der Book-Ebenen für die Anzeige: 'off' (Server ohne Kanäle), 'connecting', 'down' (Book-Recorder
+ * nicht erreichbar), 'nosync' (Buch nicht synchron), 'ok'.
+ */
+export type BookUiState = 'off' | 'connecting' | 'down' | 'nosync' | 'ok';
+
+export function bookUiState(
+  offered: boolean,
+  connected: boolean,
+  b: BookLive | null,
+  needDepth: boolean,
+): BookUiState {
+  if (!offered) return 'off';
+  if (!connected || !b || !b.status) return 'connecting';
+  if (!b.status.recorder) return 'down';
+  if (needDepth && (!b.status.synced || !b.status.depthWs || !b.depth.state.synced))
+    return 'nosync';
+  if (!needDepth && !b.status.liqWs) return 'nosync';
+  return 'ok';
+}
+
+export const BOOK_UI_LABELS: Record<BookUiState, string> = {
+  off: 'Server ohne Live-Buch',
+  connecting: 'verbindet …',
+  down: 'Book-Recorder nicht erreichbar',
+  nosync: 'nicht synchron',
+  ok: 'live',
+};
+
+export { BOOK_STATUS_DOWN };
+
 export interface LiveClientOptions {
   base: string;
   factory?: (url: string) => EventSourceLike;
@@ -336,15 +429,29 @@ export interface LiveClientOptions {
   clearTimer?: (id: unknown) => void;
   /** Sichtbarkeit (Standard document); null = immer sichtbar */
   doc?: Pick<Document, 'visibilityState' | 'addEventListener' | 'removeEventListener'> | null;
-  onChange: (kind: LiveMsg['t'] | 'conn', m?: LiveMsg) => void;
+  onChange: (kind: LiveMsg['t'] | BookLiveMsg['t'] | 'conn', m?: LiveMsg | BookLiveMsg) => void;
 }
 
 export class LiveClient {
   book: LiveBook | null = null;
+  /** Buch/Liquidationen dieser Verbindung (nur mit Kanälen liq/depth) */
+  bookLive: BookLive | null = null;
+  /** angefragte Kanäle (ohne liq/depth: URL exakt wie bisher, ohne ch) */
+  private channels: readonly LiveChannel[] = ['bars'];
+  private chanTimer: unknown = null;
   connected = false;
   /** Tab unsichtbar und getrennt (verbindet beim Sichtbarwerden). */
   paused = false;
-  readonly stats = { connects: 0, gaps: 0, invalid: 0, messages: 0, silences: 0 };
+  readonly stats = {
+    connects: 0,
+    gaps: 0,
+    invalid: 0,
+    messages: 0,
+    silences: 0,
+    bookMessages: 0,
+    bookBytes: 0,
+    depthGaps: 0,
+  };
   private sym: string | null = null;
   private es: EventSourceLike | null = null;
   private attempt = 0;
@@ -391,6 +498,33 @@ export class LiveClient {
     this.o.onChange('conn');
   }
 
+  /** Angefragte Kanäle. */
+  get requestedChannels(): readonly LiveChannel[] {
+    return this.channels;
+  }
+
+  /**
+   * Kanäle ändern (bars ist immer dabei). Eine offene Verbindung wird nach LIVE_CHANNEL_DEBOUNCE_MS neu
+   * aufgebaut (EventSource kann die URL nicht ändern); die Bars bekommen dabei einen neuen snap.
+   */
+  setChannels(ch: readonly LiveChannel[]): void {
+    const next: LiveChannel[] = ['bars', ...ch.filter((c) => c !== 'bars')];
+    const norm = (['bars', 'liq', 'depth'] as const).filter((c) => next.includes(c));
+    if (norm.join() === this.channels.join()) return;
+    this.channels = norm;
+    if (this.chanTimer !== null) this.o.clearTimer(this.chanTimer);
+    this.chanTimer = this.o.setTimer(() => {
+      this.chanTimer = null;
+      if (this.closed || !this.sym || this.paused) return;
+      if (this.es) {
+        this.disconnect();
+        this.attempt = 0;
+        this.connect();
+        this.o.onChange('conn');
+      }
+    }, LIVE_CHANNEL_DEBOUNCE_MS);
+  }
+
   /** ms seit der letzten Nachricht. */
   silentMs(): number {
     return this.connected ? this.o.now() - this.lastMsgAt : Infinity;
@@ -423,6 +557,8 @@ export class LiveClient {
 
   close(): void {
     this.closed = true;
+    if (this.chanTimer !== null) this.o.clearTimer(this.chanTimer);
+    this.chanTimer = null;
     this.disconnect();
     this.o.doc?.removeEventListener('visibilitychange', this.onVis);
   }
@@ -456,7 +592,10 @@ export class LiveClient {
   private connect(): void {
     if (this.closed || !this.sym || this.es) return;
     const sym = this.sym;
-    const url = `${this.o.base}/api/v1/live?sym=${encodeURIComponent(sym)}`;
+    const withBook = this.channels.length > 1;
+    const url =
+      `${this.o.base}/api/v1/live?sym=${encodeURIComponent(sym)}` +
+      (withBook ? `&ch=${this.channels.join(',')}` : '');
     let es: EventSourceLike;
     try {
       es = this.o.factory(url);
@@ -472,6 +611,7 @@ export class LiveClient {
       if (this.es === es) this.o.onChange('conn');
     });
     this.book = new LiveBook(sym);
+    this.bookLive = withBook ? new BookLive(sym) : null;
     this.health.reset();
     this.lastMsgAt = this.o.now();
     this.lastTickAt = this.o.now();
@@ -517,12 +657,31 @@ export class LiveClient {
   private onMessage(data: string): void {
     this.lastMsgAt = this.o.now();
     this.connected = true;
-    let m: LiveMsg | null;
+    let raw: unknown;
     try {
-      m = parseLiveMsg(JSON.parse(data));
+      raw = JSON.parse(data);
     } catch {
-      m = null;
+      raw = null;
     }
+    // Buch/Liquidationen (Etappe B): eigene Typen, eigene Folge (dseq)
+    if (isBookLiveMsgType((raw as { t?: unknown } | null)?.t)) {
+      const bm = parseBookLiveMsg(raw);
+      if (!bm || !this.bookLive || bm.sym !== this.sym) {
+        this.stats.invalid++;
+        return;
+      }
+      this.stats.bookMessages++;
+      this.stats.bookBytes += data.length;
+      const r = this.bookLive.apply(bm, this.o.now());
+      if (r === 'gap') {
+        this.stats.depthGaps++;
+        this.reconnectNow();
+        return;
+      }
+      if (r === 'ok') this.o.onChange(bm.t, bm);
+      return;
+    }
+    const m: LiveMsg | null = raw === null ? null : parseLiveMsg(raw);
     if (!m || !this.book) {
       this.stats.invalid++;
       return;
@@ -580,3 +739,5 @@ export class LiveClient {
     es?.close();
   }
 }
+
+export type { LiveChannel };

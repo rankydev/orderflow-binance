@@ -10,10 +10,16 @@
 //  - Unsichtbarer Tab, Neuverbinden, Stille-Wächter: unverändert im LiveClient (live.ts).
 //  - onCount: Zahl offener Verbindungen geändert (der Abfrage-Begrenzer passt seine Kapazität an).
 // Rein (ohne DOM, Fabrik/Timer/Dokument injizierbar), getestet in test/live-hub.test.ts.
-import { LiveClient, type LiveClientOptions, type LiveUiState } from './live.ts';
-import type { LiveMsg } from '@orderflow/core/browser';
+//  - Kanäle (Etappe B): jedes Abonnement nennt, was seine sichtbaren Ebenen brauchen (liq, depth); die
+//    Verbindung des Symbols fragt die Vereinigung an – aber nur Kanäle, die der Server anbietet
+//    (/symbols live.channels, setOffered). Weiterhin EINE Verbindung je Symbol.
+import { LiveClient, type LiveChannel, type LiveClientOptions, type LiveUiState } from './live.ts';
+import type { BookLiveMsg, LiveMsg } from '@orderflow/core/browser';
 
-export type LiveListener = (kind: LiveMsg['t'] | 'conn', m?: LiveMsg) => void;
+export type LiveListener = (
+  kind: LiveMsg['t'] | BookLiveMsg['t'] | 'conn',
+  m?: LiveMsg | BookLiveMsg,
+) => void;
 
 interface Entry {
   client: LiveClient;
@@ -31,6 +37,29 @@ export class LiveHub {
   /** Zähler für Tests/Diagnose */
   readonly stats = { created: 0, closed: 0 };
   private lastOpen = 0;
+  /** vom Server angebotene Kanäle (/symbols live.channels); ohne Angabe nur bars */
+  private offered: readonly LiveChannel[] = ['bars'];
+
+  /** Angebot des Servers (bei jedem /symbols-Ergebnis). Ändert ggf. die Kanäle offener Verbindungen. */
+  setOffered(ch: readonly string[] | null | undefined): void {
+    const next = (['bars', 'liq', 'depth'] as const).filter((c) => ch?.includes(c));
+    if (next.join() === this.offered.join()) return;
+    this.offered = next.length ? next : ['bars'];
+    for (const sym of this.entries.keys()) this.updateChannels(sym);
+  }
+
+  offers(c: LiveChannel): boolean {
+    return this.offered.includes(c);
+  }
+
+  /** @internal Kanäle der Verbindung eines Symbols = Vereinigung der Abonnements ∩ Angebot. */
+  updateChannels(sym: string): void {
+    const e = this.entries.get(sym);
+    if (!e) return;
+    const want = new Set<LiveChannel>(['bars']);
+    for (const s of e.subs) for (const c of s.channels) if (this.offered.includes(c)) want.add(c);
+    e.client.setChannels([...want]);
+  }
 
   constructor(o: LiveHubOptions) {
     this.o = o;
@@ -73,10 +102,12 @@ export class LiveHub {
       this.entries.set(sym, e);
       this.stats.created++;
       e.subs.add(sub);
+      this.updateChannels(sym); // vor dem ersten Verbinden: gleich mit den richtigen Kanälen
       client.setSymbol(sym); // meldet 'conn' an alle (hier: nur sub)
       return client;
     }
     e.subs.add(sub);
+    this.updateChannels(sym);
     // geteilte Verbindung: Stand sofort melden (ein vorhandenes LiveBook gilt auch für dieses Panel)
     sub.deliver('conn');
     return e.client;
@@ -86,7 +117,10 @@ export class LiveHub {
   release(sym: string, sub: LiveSub): void {
     const e = this.entries.get(sym);
     if (!e || !e.subs.delete(sub)) return;
-    if (e.subs.size > 0) return;
+    if (e.subs.size > 0) {
+      this.updateChannels(sym);
+      return;
+    }
     this.entries.delete(sym);
     e.client.close();
     this.stats.closed++;
@@ -115,6 +149,8 @@ export class LiveSub {
   private client: LiveClient | null = null;
   private closed = false;
   private detached = false;
+  /** Kanäle, die die sichtbaren Ebenen dieses Panels brauchen (liq, depth) */
+  channels: readonly LiveChannel[] = [];
 
   constructor(hub: LiveHub, listener: LiveListener) {
     this.hub = hub;
@@ -127,6 +163,24 @@ export class LiveSub {
 
   get book() {
     return this.client?.book ?? null;
+  }
+
+  /** Buch/Liquidationen der geteilten Verbindung (null ohne Kanäle liq/depth) */
+  get bookLive() {
+    return this.client?.bookLive ?? null;
+  }
+
+  /** Bietet der Server diesen Kanal an? */
+  offers(c: LiveChannel): boolean {
+    return this.hub.offers(c);
+  }
+
+  /** Kanäle dieses Panels setzen (z. B. Ebene „Tiefe" an/aus); die Verbindung folgt entprellt. */
+  setChannels(ch: readonly LiveChannel[]): void {
+    const norm = (['liq', 'depth'] as const).filter((c) => ch.includes(c));
+    if (norm.join() === this.channels.join()) return;
+    this.channels = norm;
+    if (this.sym !== null && !this.detached && !this.closed) this.hub.updateChannels(this.sym);
   }
 
   get connected(): boolean {
@@ -142,7 +196,18 @@ export class LiveSub {
   }
 
   get stats() {
-    return this.client?.stats ?? { connects: 0, gaps: 0, invalid: 0, messages: 0, silences: 0 };
+    return (
+      this.client?.stats ?? {
+        connects: 0,
+        gaps: 0,
+        invalid: 0,
+        messages: 0,
+        silences: 0,
+        bookMessages: 0,
+        bookBytes: 0,
+        depthGaps: 0,
+      }
+    );
   }
 
   uiState(): LiveUiState {
@@ -196,7 +261,7 @@ export class LiveSub {
   }
 
   /** @internal */
-  deliver(kind: LiveMsg['t'] | 'conn', m?: LiveMsg): void {
+  deliver(kind: LiveMsg['t'] | BookLiveMsg['t'] | 'conn', m?: LiveMsg | BookLiveMsg): void {
     if (this.closed) return;
     this.listener?.(kind, m);
   }
