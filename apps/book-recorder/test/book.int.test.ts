@@ -291,8 +291,32 @@ describe('Schreiben, Idempotenz, Kompression', () => {
       w.gapOpen(BTC.symId, 'liq', now, 'wm-probe');
       await w.flush();
       expect(await wm()).toBe(now + 60_000 - 2_000);
+      now += 60_000;
+      // Leerlauf mit Fehler → Backoff; nach Erfolg im Leerlauf wieder 0
+      await sql`REVOKE UPDATE ON book_status FROM of_book`;
+      now += 6_000;
+      await w.flush();
+      expect((w as unknown as { backoff: number }).backoff).toBeGreaterThan(0);
+      await sql`GRANT UPDATE ON book_status TO of_book`;
+      now += 6_000;
+      await w.flush();
+      expect((w as unknown as { backoff: number }).backoff).toBe(0);
+      expect(await wm()).toBe(now - 2_000);
+      // Deckel: Engine-Zeit der zuletzt verarbeiteten Liquidations-Nachricht − 1 s (Event-Loop-Block,
+      // Uhrabweichung); im Leerlauf läuft er mit E weiter, nie zurück
+      let e = now - 10_000;
+      w.liqClock = () => e;
+      now += 6_000;
+      await w.flush();
+      const before = await wm();
+      expect(before).toBe(now - 6_000 - 2_000); // e − 1 s liegt dahinter: bleibt stehen
+      e = now - 500;
+      now += 6_000;
+      await w.flush();
+      expect(await wm()).toBe(e - 1_000);
     } finally {
       await sql`GRANT INSERT ON liq_event TO of_book`;
+      await sql`GRANT UPDATE ON book_status TO of_book`;
       await sql`DELETE FROM liq_event`;
       await w.close();
     }

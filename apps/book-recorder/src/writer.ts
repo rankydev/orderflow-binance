@@ -64,6 +64,8 @@ export interface WriterOptions {
 export const LIQ_WATERMARK_MARGIN_MS = 2_000;
 /** Ohne Einträge wird der Wasserstand höchstens so oft (ms) in einer eigenen Transaktion fortgeschrieben. */
 export const LIQ_WATERMARK_IDLE_MS = 5_000;
+/** Abstand des Wasserstands zur Engine-Zeit der zuletzt verarbeiteten Liquidations-Nachricht. */
+export const LIQ_WATERMARK_E_MARGIN_MS = 1_000;
 
 export const MAX_ROW_AGE_MS = 3 * 86_400_000;
 
@@ -366,6 +368,14 @@ export class BookWriter implements BookSink {
     return !!r?.ok;
   }
 
+  /**
+   * Engine-Zeit E der zuletzt VERARBEITETEN Nachricht der Liquidations-Verbindung (forceOrder und
+   * markPrice@1s auf derselben Verbindung) oder null. Deckelt den Wasserstand: nach einem Block der
+   * Event-Loop liegen gepufferte Socket-Daten noch ungelesen, während der Flush-Timer schon läuft; und
+   * die Uhr des Containers kann gegen die der Engine abweichen.
+   */
+  liqClock: (() => number | null) | null = null;
+
   /** Wasserstand der Liquidationen (ms), zuletzt erfolgreich geschrieben; null = noch nie */
   liqWritten: number | null = null;
   private wmAt = 0;
@@ -384,7 +394,11 @@ export class BookWriter implements BookSink {
     // Wasserstand: Entnahmezeitpunkt − Reserve; alles bis dahin Empfangene steht in `batch` oder ist
     // schon geschrieben (verworfenes steht als Lücke in der Warteschlange)
     const now = (this.o.now ?? Date.now)();
-    const wm = now - LIQ_WATERMARK_MARGIN_MS;
+    const e = this.liqClock?.() ?? null;
+    const wm = Math.min(
+      now - LIQ_WATERMARK_MARGIN_MS,
+      e !== null ? e - LIQ_WATERMARK_E_MARGIN_MS : Number.POSITIVE_INFINITY,
+    );
     if (!this.queue.length) {
       // auch ohne Einträge fortschreiben (sonst bliebe der Rand der API stehen)
       if (!this.o.liqSymIds?.length || now - this.wmAt < LIQ_WATERMARK_IDLE_MS) return;
@@ -395,6 +409,7 @@ export class BookWriter implements BookSink {
         });
         this.wmAt = now;
         this.liqWritten = Math.max(this.liqWritten ?? wm, wm);
+        this.backoff = 0;
       } catch (e) {
         this.errors++;
         this.lastError = String((e as Error)?.message ?? e).slice(0, 300);

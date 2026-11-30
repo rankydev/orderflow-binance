@@ -92,6 +92,8 @@ async function run(): Promise<number> {
         })
       : null;
   if (tap) rec.onLiqEvent = (sym, ev) => tap.liq(sym, ev);
+  // Wasserstand nie über die Engine-Zeit der zuletzt verarbeiteten Liquidations-Nachricht hinaus
+  writer.liqClock = () => (rec && rec.liqLastE > 0 ? rec.liqLastE : null);
   writer.start();
   await Promise.race([rec.start(), stopped]);
   tap?.start();

@@ -418,8 +418,15 @@ export class BookRecorder {
   }
 
   // ---- Liquidationen ----
+  /**
+   * Engine-Zeit E der zuletzt verarbeiteten Nachricht der Liquidations-Verbindung (forceOrder oder
+   * markPrice@1s als Herzschlag); 0 = noch keine. Deckel des Wasserstands (Writer.liqClock).
+   */
+  liqLastE = 0;
+
   private onLiq(role: Role, stream: string, data: unknown): void {
-    const d = data as { e?: string };
+    const d = data as { e?: string; E?: number };
+    if (typeof d.E === 'number' && Number.isFinite(d.E) && d.E > this.liqLastE) this.liqLastE = d.E;
     if (role === 'secondary') {
       // die zweite Verbindung liefert: übernehmen (Duplikate fängt der Schlüssel ab)
       this.liqFeed.promote();

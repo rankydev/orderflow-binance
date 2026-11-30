@@ -5,6 +5,9 @@
 -- Bei Fehler/Backoff bleibt er stehen. Die API liest Liquidationen nur bis min(jetzt − 3 s, liq_written)
 -- (Naht zum Live-Strom) und bestimmt damit `final`. Rechte: Tabellenrechte aus 0018 gelten für die neue
 -- Spalte (of_book SELECT/INSERT/UPDATE, of_api SELECT).
+-- kurze Sperre (ALTER TABLE braucht ACCESS EXCLUSIVE auf book_status; der Book-Recorder schreibt dort
+-- alle 1–10 s): lieber abbrechen und wiederholen als Leser/Schreiber warten lassen, wie 0017/0018
+SET LOCAL lock_timeout = '5s';
 ALTER TABLE book_status ADD COLUMN liq_written timestamptz;
 COMMENT ON COLUMN book_status.liq_written IS
   'Liquidationen bis hierhin vollständig festgeschrieben (Wasserstand des Book-Recorders, Etappe B)';
