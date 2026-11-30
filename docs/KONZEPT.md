@@ -1855,6 +1855,19 @@ Worker in B2c). Keine Web-UI in dieser Etappe.
   jüngsten Punkt neu.
 - Live: Neue OI-Punkte kommen nur durch erneutes Laden des offenen Blocks (≤ 5 min Takt, Verzug 1–3 min).
   Einen OI-Kanal im Live-Strom gibt es nicht.
+- **Nachbesserung nach dem Review (2026-11-30):**
+  - Lesen (`levels`, `weighted`, `openByLevel`) ist ohne Seiteneffekt und nur zum Zeitpunkt des Zustands
+    erlaubt (`stateTime`, sonst `LzReadError`). Den Tageswechsel macht die Verarbeitung selbst, an
+    derselben Stelle wie vorher; Ergebnisse sind unverändert bitgleich.
+  - Eingaben werden geprüft (`LzInputError`). Ein geänderter Randpunkt wirft `LzInputChangedError`.
+  - `Field.tot` wird beim täglichen Neuaufbau neu summiert (keine Drift).
+  - Prüfpunkte `checkpoint()`/`restore()` sind gebaut und getestet (bitgleich weiter).
+  - `final` verlangt für fehlende Slots zusätzlich, dass sie älter als der REST-Horizont (30 Tage) sind,
+    und bei einem fehlenden 00:00-Slot auch die Bestätigung des Vortags.
+  - Lückenminuten werden auch unter `pending` genullt. Der Katalog zählt OI-Tage neu, wenn die Route eine
+    Abweichung findet.
+  - Die Unabhängigkeit vom Rechenbeginn ist zusätzlich getestet für W 1/3/7 × Halbwertszeit 0/1/7 ×
+    scharf/Kern, mit Einzellücken, langer Lücke und `oi_interp` über Mitternacht (Beginn 30 min vor dem
+    Tag); die Gegenprobe (Beginn genau um Mitternacht ohne den Punkt 00:00) weicht ab.
 - B2c: Worker-Anbindung, Zeichnen (Bänder halbtransparent unter den gemeldeten Liquidationen, §13.11),
-  Kennzeichnung von Einschwingen und Abdeckung, URL-Namensraum `lqz…`. Prüfpunkte für den Worker
-  (Zustand sichern statt W Tage neu zu rechnen) sind nicht gebaut.
+  Kennzeichnung von Einschwingen und Abdeckung, URL-Namensraum `lqz…`.

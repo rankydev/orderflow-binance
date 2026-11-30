@@ -63,7 +63,7 @@ Reihenfolge der Tabelle):
 |---|---|---|
 | `not_available` | none | vor `symbol.data_from` bzw. vor dem ersten OI-Punkt |
 | `pending` | none | ab `committedTo` (Minuten noch nicht geschrieben) bzw. ab dem jüngsten OI-Punkt (das Fenster dahinter ist noch nicht bestimmbar) |
-| `bars_missing` | none | Tag ohne Daten, Live-Tag vor dem Aufzeichnungsbeginn, Lückenminute (`data_minute_issue` gap/missing); die Kerzen dort sind **genullt** |
+| `bars_missing` | none | Tag ohne Daten, Live-Tag vor dem Aufzeichnungsbeginn, Lückenminute (`data_minute_issue` gap/missing); die Kerzen dort sind **genullt** – auch wenn die Minute wegen eines stärkeren Grundes (z. B. `pending`) anders ausgewiesen ist |
 | `oi_gap` | partial | OI fehlt länger als 30 min (Abstand der bekannten Punkte > 30 min): keine Zugänge, der Netto-Rückgang wird angewandt |
 | `oi_interp` | partial | OI fehlt höchstens 30 min (5 min < Abstand ≤ 30 min): ΔOI wird über das ganze Fenster verteilt |
 | `bars_provisional` | partial | Tag nicht unveränderlich (Live-Tag, offene Randminute, veraltet) |
@@ -77,9 +77,14 @@ die zusammengesetzten Blöcke findet. Ein Decoder akzeptiert künftige Gründe (
 `final` gilt, wenn alle drei Bedingungen erfüllt sind:
 
 1. Jeder Tag in `[from, to)` hat einen unveränderlichen Tagesstand (`data_day.immutable`, wie `/bars`).
-2. Jeder OI-Slot in `[from, to]` ist vorhanden oder **als fehlend bestätigt**. Bestätigt heißt: `oi_day`
-   des Slot-Tages hat den Status `ok` (das Archiv hat den Slot nicht) oder `missing` (Archiv 404). Das gilt
-   auch für den Slot `to` (00:00 des Folgetages).
+2. Jeder OI-Slot in `[from, to]` ist vorhanden oder **als fehlend bestätigt**. Bestätigt heißt beides:
+   - `oi_day` des Slot-Tages hat den Status `ok` (das Archiv hat den Slot nicht) oder `missing` (Archiv
+     404);
+   - der Slot ist älter als der REST-Horizont von 30 Tagen (`slot < jetzt − 30 d`). Davor kann der
+     oi-recorder ihn noch nachfüllen.
+
+   Ein fehlender **00:00-Slot** eines Tages D (auch `from` und `to`) kann aus der Archivdatei von D − 1
+   kommen (Zeitbezug `shifted`, KONZEPT §13.12). Er ist nur bestätigt, wenn D **und** D − 1 bestätigt sind.
 3. Es gibt keinen `pending`-Abschnitt. Damit ist auch das letzte Fenster bis zum Punkt nach `to` bestimmt.
 
 Warum sich eine finale Antwort nicht mehr ändert:
@@ -87,8 +92,8 @@ Warum sich eine finale Antwort nicht mehr ändert:
 - Unveränderliche Tage ändern sich nur durch einen Neuimport. Der erhöht `data_day.version` und damit
   die Version.
 - Vorhandene OI-Zeilen ändern sich nicht: Der oi-recorder fügt hinter dem jüngsten Punkt an. Löcher
-  füllt er höchstens ≈ 6 h nach ihrer Entdeckung nach (KONZEPT §13.12); solche Slots sind bis zur
-  Bestätigung durch das Archiv nie final.
+  füllt er nach (KONZEPT §13.12), höchstens innerhalb des REST-Horizonts. Ein fehlender Slot ist deshalb
+  erst jenseits des Horizonts final.
 - Ein Archivimport von Hand ersetzt REST-Zeilen nur bei abweichenden Werten (gemessen nie, KONZEPT §13.12).
   Er schreibt `oi_day` neu, und dessen Fingerabdruck geht in die Version ein.
 - **Restrisiko:** Ein solcher Ersatz ändert den Inhalt unter einer finalen Antwort, die ein Browser bis zu
@@ -100,8 +105,10 @@ Nicht finale Antworten hashen zusätzlich die Minute „jetzt" und den jüngsten
 neue Punkte geben so innerhalb einer Minute eine neue Version.
 
 Die Version vorab (für `304` ohne Datenbankabfrage) kommt aus dem Katalog: Der hält je Symbol den ersten und
-jüngsten Punkt, `oi_day` und die Punkte je Tag (fortgeschrieben ab 2 Tagen vor dem bisher jüngsten Punkt bzw.
-eines geänderten Manifests).
+jüngsten Punkt, `oi_day` und die Punkte je Tag. Fortgeschrieben wird ab 2 Tagen vor dem bisher jüngsten
+Punkt und ab dem Tag eines geänderten Manifests. Findet die Route in ihrem Snapshot andere Punktzahlen
+als der Katalog (z. B. ein älterer nachgefüllter Punkt), zählt der Katalog ab diesem Tag neu. Danach
+stimmen Vorab-Version und Antwort wieder überein (`304` ohne Datenbank, getestet).
 
 | Fall | `Cache-Control` | Server-Cache |
 |---|---|---|
@@ -118,6 +125,19 @@ eines geänderten Manifests).
 - **Live:** Neue Minuten hängt der Client aus dem bestehenden Live-Strom an (`LzEngine.pushMinutes`). Neue
   OI-Punkte kommen höchstens alle 5 min (Verzug ≈ 1–3 min, §13.12) durch erneutes Laden des offenen Blocks.
   Der Kern rechnet ein Fenster erst, wenn sein Endpunkt da ist (`processedTo`).
+- **Neu rechnen:** Ändert sich die `dataVersion` eines **nicht finalen** Blocks, muss der Client den Kern
+  ab einem Prüfpunkt vor diesem Block neu rechnen. Inhalte können sich ändern (nachgefüllte OI-Punkte,
+  provisorische Kerzen, nachträglich gemeldete Lückenminuten); Anhängen allein genügt dann nicht.
+- **Fehler des Kerns:**
+  - `LzInputError`: ungültige Eingabe (Raster, nicht endliche Werte, Reihenfolge); der Kern ist
+    unverändert.
+  - `LzInputChangedError` (`t`): ein schon bekannter OI-Punkt kommt mit anderem Wert, z. B. am gemeinsamen
+    Blockrand. Dann neu rechnen wie oben.
+  - `LzReadError`: Lesen geht nur zum Zeitpunkt des Zustands (`stateTime` = `processedTo`, in `onSample`
+    der Abtastzeitpunkt). Eine Live-Abtastung hinter `processedTo` liest also `processedTo`.
+- **Prüfpunkte:** `engine.checkpoint()` liefert eine strukturiert klonbare Kopie (postMessage/IndexedDB,
+  nicht JSON). `LzEngine.restore(cp)` rechnet bitgleich weiter. Ein Worker hält z. B. einen Prüfpunkt je
+  Blockgrenze und rechnet nach einer Änderung ab dem letzten gültigen statt W Tage neu.
 
 ## `/symbols`
 
