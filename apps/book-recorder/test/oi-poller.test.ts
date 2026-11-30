@@ -3,6 +3,10 @@
 import { getSymbol, type SymbolSpec } from '@orderflow/core';
 import { describe, expect, it } from 'vitest';
 import { BookWeightBudget } from '../src/binance.ts';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { heartbeat, oiConfig } from '../src/oi/main.ts';
 import { OiPoller } from '../src/oi/poller.ts';
 import { OI_PERIOD_MS, OiRest, parseOiHist, RateLimitError, type OiPoint } from '../src/oi/rest.ts';
 import type { OiSink } from '../src/oi/store.ts';
@@ -178,6 +182,58 @@ describe('OiPoller', () => {
     await q.cycle(T0, 0);
     expect(contiguous(b.sink.slots(BTC.symId))).toBe(true);
     expect(b.sink.slots(BTC.symId).at(-1)).toBe(T0);
+  });
+
+  it('bestätigte Löcher: begrenzt erneut nachgefragt – nachgelieferte Punkte werden eingefügt, sonst Aufgabe nach 3 Versuchen', async () => {
+    const { clock, rest, sink, mk, logs } = setup();
+    const base = T0 - 3600_000;
+    sink.seed(BTC.symId, base, base);
+    const a = [base + 3 * P, base + 4 * P];
+    const b = [base + 8 * P];
+    for (const t of [...a, ...b]) rest.holes.add(t);
+    const p = mk();
+    await p.init();
+    await p.cycle(T0, 0); // Start: Löcher entdeckt, kein Nachfragen
+    const st = p.state.get('BTCUSDT')!;
+    expect(st.open.map((h) => [h.from, h.to])).toEqual([
+      [a[0], a[1]],
+      [b[0], b[0]],
+    ]);
+    // Binance liefert das erste Loch nach
+    for (const t of a) rest.holes.delete(t);
+    rest.calls = [];
+    clock.t = T0 + P + 60_000;
+    await p.cycle(T0 + P);
+    expect(sink.slots(BTC.symId)).toEqual(expect.arrayContaining(a));
+    expect(st.holeRefilled).toBe(2);
+    expect(st.open.map((h) => [h.from, h.tries])).toEqual([[b[0], 1]]);
+    // genau eine Anfrage je offenem Loch und Durchgang (hier 2) zusätzlich zum regulären Abruf
+    expect(rest.calls.filter((c) => c.end < T0).length).toBe(2);
+    for (let k = 2; k <= 4; k++) {
+      clock.t = T0 + k * P + 60_000;
+      await p.cycle(T0 + k * P);
+    }
+    expect(st.open).toEqual([]);
+    expect(st.holeGivenUp).toBe(1);
+    expect(logs.some((l) => l.msg.startsWith('rest hole given up'))).toBe(true);
+    expect(rest.calls.filter((c) => c.start === b[0]).length).toBe(3);
+  });
+
+  it('höchstens 2 Lochanfragen je Symbol und Durchgang, höchstens 20 offene Löcher', async () => {
+    const { clock, rest, sink, mk } = setup();
+    const base = T0 - 86_400_000;
+    sink.seed(BTC.symId, base, base);
+    for (let k = 1; k <= 50; k++) rest.holes.add(base + 2 * k * P);
+    const p = mk();
+    await p.init();
+    await p.cycle(T0, 0);
+    const st = p.state.get('BTCUSDT')!;
+    expect(st.open.length).toBe(20);
+    expect(st.holeGivenUp).toBe(30);
+    rest.calls = [];
+    clock.t = T0 + P + 60_000;
+    await p.cycle(T0 + P);
+    expect(rest.calls.filter((c) => c.end < T0).length).toBe(2);
   });
 
   it('verspäteter Punkt: Wiederholung findet ihn (late); zu spät → missed, nächster Durchgang holt ihn', async () => {
@@ -419,5 +475,37 @@ describe('OiRest', () => {
     expect(() => parseOiHist({ ...b, symbol: 'ETHUSDT' }, BTC)).toThrow(/Symbol/);
     expect(() => parseOiHist({ ...b, timestamp: T0 + 1000 }, BTC)).toThrow(/Raster/);
     expect(() => parseOiHist({ ...b, sumOpenInterest: '1.0005' }, BTC)).toThrow(/Nachkommastellen/);
+  });
+});
+
+describe('Herzschlag und Konfiguration', () => {
+  it('Datei nur solange gesund; ungesund löscht sie; leerer Pfad = aus; Fehler werfen nicht', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ofb-oi-hb-'));
+    const f = join(dir, 'oi-healthy');
+    heartbeat(
+      f,
+      () => true,
+      () => new Date(T0),
+    );
+    expect(JSON.parse(readFileSync(f, 'utf8'))).toEqual({ t: new Date(T0).toISOString() });
+    heartbeat(f, () => false);
+    expect(existsSync(f)).toBe(false);
+    heartbeat('', () => true);
+    expect(() => heartbeat(join(dir, 'fehlt', 'x'), () => true)).not.toThrow();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  it('oiConfig: Standardwerte, Schalter, Grenzen', () => {
+    const c = oiConfig({});
+    expect(c).toMatchObject({
+      enabled: true,
+      offsetMs: 60_000,
+      retries: 3,
+      retryMs: 45_000,
+      reqPerMin: 20,
+      healthFile: '',
+    });
+    expect(oiConfig({ OF_OI: '0' }).enabled).toBe(false);
+    expect(() => oiConfig({ OF_OI: 'ja' })).toThrow();
+    expect(() => oiConfig({ OF_OI_OFFSET_S: '300' })).toThrow();
   });
 });

@@ -86,6 +86,24 @@ export function oiDbConfig(env: Env): DbConfig {
   return parseConfig({ ...env, OF_DB_USER: user, OF_DB_PASSWORD: password }).db;
 }
 
+/**
+ * Herzschlag-Datei für den Docker-Healthcheck: schreiben, solange gesund, sonst löschen (leerer Pfad =
+ * aus). Fehler werden geloggt, nie geworfen.
+ */
+export function heartbeat(
+  file: string,
+  healthy: () => boolean,
+  now: () => Date = () => new Date(),
+): void {
+  if (!file) return;
+  try {
+    if (healthy()) writeFileSync(file, JSON.stringify({ t: now().toISOString() }));
+    else rmSync(file, { force: true });
+  } catch (e) {
+    oiLog('health file error', { error: e instanceof Error ? e.message : String(e) });
+  }
+}
+
 export function oiLog(msg: string, fields: Record<string, unknown> = {}): void {
   console.log(JSON.stringify({ t: new Date().toISOString(), c: 'oi-recorder', msg, ...fields }));
 }
@@ -116,16 +134,7 @@ export async function runOi(env: Env = process.env): Promise<number> {
     rssMb: Math.round(process.memoryUsage().rss / 1048576),
     heapUsedMb: Math.round(process.memoryUsage().heapUsed / 1048576),
   });
-  const beat = () => {
-    if (!cfg.healthFile) return;
-    try {
-      const h = health();
-      if (h.healthy) writeFileSync(cfg.healthFile, JSON.stringify({ t: new Date().toISOString() }));
-      else rmSync(cfg.healthFile, { force: true });
-    } catch (e) {
-      oiLog('health file error', { error: e instanceof Error ? e.message : String(e) });
-    }
-  };
+  const beat = () => heartbeat(cfg.healthFile, () => health().healthy);
   const beatTimer = setInterval(beat, 30_000);
   beat();
   if (!cfg.enabled) {

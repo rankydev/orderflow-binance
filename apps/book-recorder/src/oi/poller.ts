@@ -5,7 +5,8 @@
 // mit startTime UND endTime. Fehlt der Punkt B noch (Binance liefert verspätet), bis zu `retries`
 // Wiederholungen im Abstand `retryMs`; danach holt ihn der nächste Durchgang (er beginnt wieder nach
 // dem jüngsten gespeicherten Punkt). Innere Löcher (Slots, nach denen schon Punkte kamen) liefert
-// Binance nie nach: sie werden gezählt und gemeldet, das Archiv ersetzt sie (oi-import). Ein Bereich
+// Binance laut Doku nie nach: sie werden gezählt, gemeldet und begrenzt erneut nachgefragt (je Loch
+// 3 Versuche in den Folgedurchgängen, höchstens 6 h); den Rest ersetzt das Archiv (oi-import). Ein Bereich
 // ohne spätere Punkte gilt nicht als Loch, sondern wird beim nächsten Versuch erneut geholt.
 // Liegt der Rückstand weiter zurück als REST reicht (≈ 30 Tage), wird der ältere Teil als
 // „Archivimport nötig" gemeldet und ab dem REST-Horizont nachgeholt.
@@ -44,6 +45,13 @@ export interface SymState {
   /** innere Löcher (Slots), die REST nicht geliefert hat */
   holeSlots: number;
   holes: { from: string; to: string }[];
+  /**
+   * offene Löcher, die begrenzt erneut nachgefragt werden: je Durchgang höchstens HOLE_PER_CYCLE je
+   * Symbol, je Loch höchstens HOLE_TRIES Versuche und nur bis HOLE_MAX_AGE_MS nach der Entdeckung
+   */
+  open: { from: number; to: number; tries: number; since: number }[];
+  holeRefilled: number;
+  holeGivenUp: number;
   /** Punkte der Grenze, die erst bei einer Wiederholung kamen / im Durchgang ganz fehlten */
   late: number;
   missed: number;
@@ -55,6 +63,15 @@ export interface SymState {
 }
 
 const iso = (t: number) => new Date(t).toISOString();
+
+/** offene Löcher je Symbol (älteste fallen heraus, gemeldet) */
+export const HOLE_MAX_OPEN = 20;
+/** Nachfragen je Loch (eine je regulärem Durchgang) */
+export const HOLE_TRIES = 3;
+/** Löcher je Symbol und Durchgang */
+export const HOLE_PER_CYCLE = 2;
+/** nach so langer Zeit seit der Entdeckung kein Nachfragen mehr (das Archiv ersetzt den Rest) */
+export const HOLE_MAX_AGE_MS = 6 * 3_600_000;
 const floorSlot = (t: number) => t - (t % OI_PERIOD_MS);
 const ceilSlot = (t: number) => (t % OI_PERIOD_MS === 0 ? t : floorSlot(t) + OI_PERIOD_MS);
 
@@ -85,6 +102,9 @@ export class OiPoller {
         fetched: 0,
         pages: 0,
         holeSlots: 0,
+        open: [],
+        holeRefilled: 0,
+        holeGivenUp: 0,
         holes: [],
         late: 0,
         missed: 0,
@@ -171,12 +191,76 @@ export class OiPoller {
     st.holeSlots += n;
     st.holes.push({ from: iso(from), to: iso(to) });
     if (st.holes.length > 20) st.holes.shift();
+    st.open.push({ from, to, tries: 0, since: this.now() });
+    if (st.open.length > HOLE_MAX_OPEN) {
+      const x = st.open.shift()!;
+      st.holeGivenUp++;
+      this.log('rest hole dropped (too many open)', {
+        symbol: spec.name,
+        from: iso(x.from),
+        to: iso(x.to),
+      });
+    }
     this.log('rest hole (not delivered, archive will fill)', {
       symbol: spec.name,
       from: iso(from),
       to: iso(to),
       slots: n,
     });
+  }
+
+  /**
+   * Bestätigte Löcher begrenzt erneut nachfragen (Binance liefert sie laut Doku nie nach; falls doch,
+   * wird es so erkannt). Je Symbol höchstens HOLE_PER_CYCLE Anfragen je Durchgang.
+   */
+  async refillHoles(spec: SymbolSpec): Promise<void> {
+    const st = this.state.get(spec.name)!;
+    const now = this.now();
+    const horizon = ceilSlot(now - OI_REST_HORIZON_MS);
+    const keep: SymState['open'] = [];
+    let asked = 0;
+    for (const h of st.open) {
+      if (h.tries >= HOLE_TRIES || now - h.since > HOLE_MAX_AGE_MS || h.from < horizon) {
+        st.holeGivenUp++;
+        this.log('rest hole given up (archive import fills it)', {
+          symbol: spec.name,
+          from: iso(h.from),
+          to: iso(h.to),
+          tries: h.tries,
+        });
+        continue;
+      }
+      if (asked >= HOLE_PER_CYCLE || this.ac.signal.aborted) {
+        keep.push(h);
+        continue;
+      }
+      asked++;
+      h.tries++;
+      const pts = await this.o.rest.hist(spec, h.from, h.to, this.ac.signal);
+      st.pages++;
+      if (pts.length) {
+        st.inserted += await this.o.sink.insert(spec.symId, pts);
+        st.fetched += pts.length;
+        st.holeRefilled += pts.length;
+        this.log('rest hole refilled', {
+          symbol: spec.name,
+          from: iso(h.from),
+          to: iso(h.to),
+          points: pts.length,
+        });
+      }
+      const got = new Set(pts.map((p) => p.ts));
+      let hs: number | null = null;
+      for (let t = h.from; t <= h.to + OI_PERIOD_MS; t += OI_PERIOD_MS) {
+        const miss = t <= h.to && !got.has(t);
+        if (miss && hs === null) hs = t;
+        if (!miss && hs !== null) {
+          keep.push({ from: hs, to: t - OI_PERIOD_MS, tries: h.tries, since: h.since });
+          hs = null;
+        }
+      }
+    }
+    st.open = keep;
   }
 
   /** Ein Durchgang für die Grenze `target` mit Wiederholungen, solange ihr Punkt fehlt. */
@@ -216,6 +300,17 @@ export class OiPoller {
     // Nachholen beim Start (ohne Wiederholungen) zählt nicht: der Punkt der laufenden Grenze ist
     // meist noch nicht veröffentlicht, der reguläre Durchgang holt ihn
     if (retries === 0 || this.ac.signal.aborted) return; // Stopp mitten im Warten ist kein Fehlen
+    for (const spec of this.o.symbols) {
+      if (this.ac.signal.aborted) break;
+      try {
+        await this.refillHoles(spec);
+      } catch (e) {
+        const st = this.state.get(spec.name)!;
+        st.errors++;
+        st.lastError = e instanceof Error ? e.message : String(e);
+        this.log('hole refill error', { symbol: spec.name, error: st.lastError });
+      }
+    }
     for (const n of todo) {
       const st = this.state.get(n)!;
       st.missed++;
@@ -269,6 +364,9 @@ export class OiPoller {
         missed: st.missed,
         holeSlots: st.holeSlots,
         holes: st.holes.slice(-5),
+        openHoles: st.open.map((h) => ({ from: iso(h.from), to: iso(h.to), tries: h.tries })),
+        holeRefilled: st.holeRefilled,
+        holeGivenUp: st.holeGivenUp,
         archiveNeeded: st.archiveNeeded,
         errors: st.errors,
         lastError: st.lastError,
