@@ -830,6 +830,9 @@ Reihenfolge (genau so):
    `dbpriv|orderflow|of_oi_connect=true|of_oi_temp=false|of_oi_create=false`), Passwörter von of_api,
    of_recorder, of_book und **of_oi** (aus `oi.env`), API neu, laufender Trade- und Book-Recorder werden
    umgestellt (siehe oben). Der oi-recorder läuft noch nicht und wird nicht gestartet.
+   Wurde Schritt 3 vergessen, bricht `release.sh` **nach** dem Anwenden von 0020 ab („oi.env fehlt –
+   zuerst deploy/install-server.sh …"); API und Recorder bleiben auf dem bisherigen Release. Dann
+   `deploy/install-server.sh` und dasselbe Release erneut **ohne** `--migrate` (0020 ist schon angewendet).
 5. **Archivimport** (vor dem Start des oi-recorders, damit dieser nur den laufenden Tag per REST holt):
    `deploy/book.sh oi-import 2025-01-01 <gestern>`. Läuft als `importer` im ops-Profil (of_admin,
    `mem_limit` 1200 MB, `cpus` 1.0), je Symbol nacheinander. Erwartet (gemessen auf dem Mac,
@@ -838,10 +841,11 @@ Reihenfolge (genau so):
    unter `/var/lib/orderflow-binance/data/raw/binance-vision` (dürfen danach gelöscht werden; der
    Recorder-Cache-Bereinigung sind sie unbekannt), ≈ 200 980 Zeilen je Symbol, Tabelle ≈ 56 MB. Je Tag
    eine kurze Transaktion, keine Sperre auf fremden Tabellen; Abbruch (Ctrl-C) und Wiederholung sind
-   sicher (idempotent). Exit 3 = eine Datei verworfen (Ausgabe `rejected`, z. B. „Zeitbezug unklar") –
+   sicher (idempotent). Exit 3 = eine Datei verworfen (Ausgabe `rejected`, z. B. „Zeitbezug unklar oder Datei gemischt"
+   oder „widersprüchliche Duplikate"; gemessen: keine) –
    die übrigen Tage sind geschrieben. Erwartete Lücken (fehlende Slots): BTC 44, ETH 48 (Liste
-   KONZEPT §13.12); Tage `at` 160 / `shifted` 538 (Stand 2026-11-30 – Binance erzeugt das Archiv gerade
-   neu, die Aufteilung kann sich verschieben).
+   KONZEPT §13.12); Tage `at` 164 / `shifted` 534 (Stand 2026-11-30 abends – Binance erzeugt das Archiv
+   gerade neu, die Aufteilung verschiebt sich).
 6. `deploy/book.sh oi-start` – `--profile oi up -d --no-deps oi-recorder`, wartet ≤ 5 min auf
    „healthy" (verlangt `oi.env` und 0020). Er holt die Punkte seit dem Ende des Archivs (heute 00:00 bis
    jetzt, eine Seite je Symbol) und läuft dann im 5-Minuten-Takt (Abruf 60 s nach der Grenze).
@@ -849,8 +853,10 @@ Reihenfolge (genau so):
 Prüfen (alles nur lesend):
 
 - Sofort: `deploy/book.sh oi-health` → `healthy: true`, je Symbol `last` ≤ 10 min alt, `holeSlots` 0,
+  `openHoles` leer,
   `archiveNeeded: null`, `errors` 0, `rest.rateLimited` 0, `rssMb` ≈ 60–120 (Grenze 192 MB).
-- `deploy/book.sh oi-report` → `oi_rows|…|src1|…` je Monat ab 2025-01, `oi_rows|…|src2` nur heute,
+- `deploy/book.sh oi-report` → `oi_hole|Symbol|von|bis|Slots` listet jede Lücke der letzten 30 Tage
+  (REST-Bereich und Archiv; erwartet: keine), `oi_rows|…|src1|…` je Monat ab 2025-01, `oi_rows|…|src2` nur heute,
   `oi_day|…|ok|at|…` und `…|ok|shifted|…`, keine `oi_day_bad|`-Zeilen, `oi_gap30|BTCUSDT|0|…` (bzw. die
   bekannten Archivlücken, falls im Fenster), `oi_last|…` jünger als 10 min.
 - Nach ≥ 30 min erneut `oi-report`: `oi_gap30` unverändert, `oi_last` aktuell (Naht Archiv → REST

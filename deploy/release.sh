@@ -359,7 +359,10 @@ else
   fi
   # Rolle of_oi (ab 0020, oi-recorder): Passwort aus oi.env, gleiches Verfahren
   if [ "$(dbq "SELECT count(*) FROM schema_migrations WHERE version = '0020'")" = 1 ]; then
-    [ -f /etc/orderflow-binance/oi.env ] || { say "oi.env fehlt – zuerst deploy/install-server.sh; Abbruch"; exit 1; }
+    [ -f /etc/orderflow-binance/oi.env ] || {
+      say "Abbruch: Migration 0020 ist angewendet, aber /etc/orderflow-binance/oi.env fehlt – zuerst deploy/install-server.sh ausführen (erzeugt oi.env), dann dieses Release erneut OHNE --migrate (0020 ist schon da). API und Recorder laufen unverändert auf dem bisherigen Release."
+      exit 1
+    }
     OF_RELEASE=$ID $C run --rm -T ops test -f apps/book-recorder/src/cli/oi-role-password.ts </dev/null \
       || { say "Release enthält oi-role-password nicht, Schema ist ab 0020 – Abbruch"; exit 1; }
     say "Passwort der Rolle of_oi aus oi.env setzen"

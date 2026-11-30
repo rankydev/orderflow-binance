@@ -179,13 +179,27 @@ SELECT 'oi_day|' || s.name || '|' || d.status || '|' || coalesce(d.time_ref, '-'
   FROM oi_day d JOIN symbol s USING (sym_id) GROUP BY s.name, d.status, d.time_ref ORDER BY 1;
 SELECT 'oi_day_bad|' || s.name || '|' || d.day || '|' || d.status || '|' || left(coalesce(d.note, ''), 160)
   FROM oi_day d JOIN symbol s USING (sym_id) WHERE d.status <> 'ok' ORDER BY d.day DESC LIMIT 20;
--- fehlende 5-Minuten-Slots der letzten 30 Tage (bis vor 15 min) je Symbol
-SELECT 'oi_gap30|' || s.name || '|' || count(*) FILTER (WHERE o.ts IS NULL) || '|' ||
-       coalesce(min(g.t) FILTER (WHERE o.ts IS NULL)::text, '-') || '…' || coalesce(max(g.t) FILTER (WHERE o.ts IS NULL)::text, '-')
-  FROM symbol s
-  CROSS JOIN generate_series(date_trunc('hour', now() - interval '30 days'), now() - interval '15 minutes', interval '5 minutes') g(t)
-  LEFT JOIN oi_5m o ON o.sym_id = s.sym_id AND o.ts = date_bin('5 minutes', g.t, timestamptz 'epoch')
- WHERE s.name IN ('BTCUSDT', 'ETHUSDT') GROUP BY s.name ORDER BY 1;
+-- fehlende 5-Minuten-Slots der letzten 30 Tage (REST-Bereich, bis vor 15 min) je Symbol: Anzahl und
+-- die jüngsten 20 Lücken als Bereiche (oi_hole|Symbol|von|bis|Slots); Archivlücken desselben Zeitraums
+-- erscheinen ebenso (Ursache: oi_day.note bzw. Health holes/openHoles des oi-recorders)
+WITH g AS (
+  SELECT s.sym_id, s.name, g.t
+    FROM symbol s
+   CROSS JOIN generate_series(date_trunc('hour', now() - interval '30 days'), now() - interval '15 minutes', interval '5 minutes') g(t)
+   WHERE s.name IN ('BTCUSDT', 'ETHUSDT')
+     AND NOT EXISTS (SELECT 1 FROM oi_5m o WHERE o.sym_id = s.sym_id AND o.ts = g.t)
+), r AS (
+  SELECT name, t, t - (row_number() OVER (PARTITION BY name ORDER BY t)) * interval '5 minutes' AS grp FROM g
+), h AS (
+  SELECT name, min(t) AS von, max(t) AS bis, count(*) AS n FROM r GROUP BY name, grp
+)
+SELECT line FROM (
+  SELECT 'oi_gap30|' || s.name || '|' || coalesce((SELECT sum(n) FROM h WHERE h.name = s.name), 0) AS line, s.name, 0 AS o, NULL::timestamptz AS v
+    FROM symbol s WHERE s.name IN ('BTCUSDT', 'ETHUSDT')
+  UNION ALL
+  SELECT 'oi_hole|' || name || '|' || von || '|' || bis || '|' || n, name, 1, von
+    FROM (SELECT h.*, row_number() OVER (PARTITION BY name ORDER BY von DESC) AS k FROM h) x WHERE k <= 20
+) y ORDER BY name, o, v;
 SELECT 'oi_size|' || pg_size_pretty(pg_total_relation_size('oi_5m')) || '|' || pg_size_pretty(pg_total_relation_size('oi_day'));
 SQL
     docker stats --no-stream --format 'mem|{{.Name}}|{{.MemUsage}}|cpu {{.CPUPerc}}' "$OIC" 2>/dev/null || echo "mem|$OIC|nicht laufend"

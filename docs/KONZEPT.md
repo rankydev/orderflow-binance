@@ -1507,7 +1507,8 @@ Dateien BTCUSDT/ETHUSDT 2025-01-01 … 2026-11-29):
   count_toptrader_long_short_ratio,sum_toptrader_long_short_ratio,count_long_short_ratio,
   sum_taker_long_short_vol_ratio`. Zeit `YYYY-MM-DD HH:MM:SS` UTC, immer auf dem 5-Minuten-Raster.
 - Zeilen oft **unsortiert** (309 bzw. 310 Dateien; 00:00 steht meist am Ende). Duplikate: 0 (Parser
-  verwirft identische, löst widersprüchliche nach Dateireihenfolge auf und zählt beides).
+  verwirft identische; bei widersprüchlichen gilt der Wert, der zum Mark-Preis passt, sonst wird die Datei
+  verworfen; beides wird gezählt).
 - Mengen mit 16 Nachkommastellen, nie mehr als 3 von null verschieden (Skala `qty_decimals` = 3).
 - **„0E-16"** (Java-BigDecimal-Null) bei OI und/oder Wert: BTC 39, ETH 43 Zeilen an 8 bzw. 7 Tagen, z. T.
   in Blöcken (2025-07-21 16:20–17:05). OI = 0 ist kein Marktzustand → Zeile ungültig, Slot fehlt
@@ -1541,9 +1542,9 @@ Minute ts + k, k ∈ {−10 … +9}:
   die 538 `shifted`-Dateien ältere Erzeugungsdaten (Juli–November 2026; BTCUSDT geprüft): **Binance
   erzeugt das Archiv offenbar gerade mit dem neuen Zeitbezug neu.** Dateien (und SHA256) ändern sich
   also noch.
-- Folge im Importer: Zeitbezug je Datei aus den Mark-Klines desselben Tages bestimmen (`classifyTimeRef`:
-  ≥ 50 % der Zeilen passen auf 0,01 bp zur einen Minute, höchstens ¼ davon zur anderen); `shifted` um
-  +5 min verschieben (der letzte Slot gehört zum Folgetag 00:00 und wird von dort übernommen); unklar
+- Folge im Importer: Zeitbezug je Datei aus den Mark-Klines desselben Tages (und der Minute 23:59 des
+  Vortags für die Zeile 00:00) bestimmen (`classifyTimeRef`, Regel und Messung unten unter
+  „Nachbesserung"); `shifted` um +5 min verschieben (der letzte Slot gehört zum Folgetag 00:00 und wird von dort übernommen); unklar
   oder Mark-Klines fehlen → Datei verworfen. `oi_5m.ts` ist damit überall der Stand-Zeitpunkt wie bei
   REST. Am Übergang `at` → `shifted` (2025-03-15, 2025-06-13) liefert keine Datei 00:00 (je 1 Slot
   fehlt); am Übergang `shifted` → `at` liefern beide Dateien 00:00 – gemessen gleich
@@ -1629,3 +1630,42 @@ Lauf 1 18:45–19:06 UTC (21 min), Pause 7 min (Grenzen 19:05 und 19:10 verpasst
 Entscheidung daraus: `mem_limit` **192 MB** statt 128 MB (ein `docker exec … node` für die Detail-Health
 scheiterte unter 128 MB). Der Docker-Healthcheck prüft deshalb eine Herzschlag-Datei (`OF_OI_HEALTH_FILE`,
 alle 30 s, nur solange gesund) statt je Prüfung einen zweiten Node-Prozess zu starten.
+
+**Nachbesserung nach dem Review (2026-11-30, Abend):**
+
+- **Gemischte Dateien:** `classifyTimeRef` zählt je Zeile „passt nur zu `at`", „nur zu `shifted`", „zu
+  beiden" (Kurs in den 5 min unverändert) und „zu keiner" (Wert 0,03–2 bp neben dem Mark-Schluss;
+  frühe Dateien). Regel: mindestens ¼ der Zeilen nur zur eigenen Konvention und höchstens **2 %** nur zur
+  anderen, sonst wird die Datei verworfen (gemischt, nicht entscheidbar oder < 48 vergleichbare Zeilen).
+  Nachgemessen an allen 1 396 Dateien (neu geladen, Stand 2026-11-30 abends):
+
+  | | BTCUSDT | ETHUSDT |
+  |---|---|---|
+  | nur zur anderen Konvention, je Datei höchstens | 1 Zeile (0,35 %), in 7 Dateien | 1 Zeile, in 10 Dateien |
+  | zu beiden passend, höchstens | 11,5 % (2026-08-16) | 2,1 % |
+  | zu keiner passend, höchstens | 47,6 % (2025-01-08; 98 % davon näher an der eigenen) | 49 % (2025-01-06) |
+  | nur zur eigenen, mindestens | 52 % | 51 % |
+  | verworfen | 0 | 0 |
+
+  Die Grenze 2 % liegt also weit über dem gemessenen Rauschen (0,35 %) und weit unter jeder echten
+  Mischung (eine Datei mit 20 % fremder Konvention wird verworfen, Test). „Zu keiner" zählt bewusst nicht
+  als fremd. Je Tag stehen die Zahlen in `oi_day.note`, je Lauf `timeRefOther` in der Zusammenfassung.
+- **Seit dem Nachmittag hat Binance vier weitere Tage neu erzeugt:** `at` jetzt 2025-01-01…03-14,
+  2025-04-01…**06-16**, ab 2026-11-16 (164 Tage); `shifted` 2025-03-15…03-31 und **2025-06-17**…2026-11-15
+  (534). Der Import ergibt unverändert BTC 200 980 / ETH 200 976 Zeilen, 0 verworfene Dateien, 44 bzw. 48
+  fehlende Slots (der Übergangs-Slot 00:00 liegt jetzt am 2025-06-17 statt 06-13); Wiederholung: 0
+  Änderungen.
+- **Widersprüchliche Duplikate:** es gilt der Wert, der unter der Konvention der Datei zum Mark-Preis
+  passt; passt keiner oder mehr als ein verschiedener Wert, wird die Datei verworfen (`resolveConflicts`).
+  In den echten Dateien: 0 Konflikte.
+- **Zeile 00:00 von `at`-Dateien** wird jetzt mit der Mark-Minute 23:59 des Vortags geprüft (die Klines
+  des Vortags lädt `importer oi` vorab; fehlen sie, bleibt nur diese Zeile ungeprüft).
+- **Re-Import mit schlechterer Vortagsdatei:** liefert die Datei des Tages den Slot 00:00 nicht und ist die
+  Vortagsdatei fehlend oder verworfen, bleibt eine schon gespeicherte 00:00-Archivzeile stehen
+  (`keptSlots`, Notiz „00:00 aus früherem Import behalten"); ein schlechterer Lauf verschlechtert die
+  Daten nie.
+- **REST-Löcher** werden nach der Bestätigung begrenzt erneut nachgefragt: je Loch höchstens 3 Versuche
+  (einer je regulärem Durchgang), höchstens 2 Löcher je Symbol und Durchgang, höchstens 20 offene Löcher,
+  höchstens 6 h nach der Entdeckung, nie jenseits des REST-Horizonts; nachgelieferte Punkte werden
+  eingefügt (`holeRefilled`), der Rest bleibt für den Archivimport (`holeGivenUp`, Health `openHoles`).
+  `deploy/book.sh oi-report` zeigt alle fehlenden Slots der letzten 30 Tage als Bereiche (`oi_hole|…`).
