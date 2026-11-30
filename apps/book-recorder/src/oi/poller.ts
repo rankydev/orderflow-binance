@@ -5,7 +5,8 @@
 // mit startTime UND endTime. Fehlt der Punkt B noch (Binance liefert verspätet), bis zu `retries`
 // Wiederholungen im Abstand `retryMs`; danach holt ihn der nächste Durchgang (er beginnt wieder nach
 // dem jüngsten gespeicherten Punkt). Innere Löcher (Slots, nach denen schon Punkte kamen) liefert
-// Binance nie nach: sie werden gezählt und gemeldet, das Archiv ersetzt sie am Folgetag.
+// Binance nie nach: sie werden gezählt und gemeldet, das Archiv ersetzt sie (oi-import). Ein Bereich
+// ohne spätere Punkte gilt nicht als Loch, sondern wird beim nächsten Versuch erneut geholt.
 // Liegt der Rückstand weiter zurück als REST reicht (≈ 30 Tage), wird der ältere Teil als
 // „Archivimport nötig" gemeldet und ab dem REST-Horizont nachgeholt.
 // Geschrieben wird nur eingefügt (ON CONFLICT DO NOTHING): vorhandene Archiv- oder REST-Zeilen bleiben.
@@ -127,6 +128,10 @@ export class OiPoller {
         ...st.archiveNeeded,
       });
     }
+    // cover: erster Slot, über den noch nichts entschieden ist. Löcher gelten erst als bestätigt, wenn
+    // ein SPÄTERER Punkt geliefert wurde – eine (auch ganz) leere Seite ohne spätere Daten wird nicht
+    // übersprungen, sondern im nächsten Versuch erneut geholt (vorübergehend leere Antwort).
+    let cover = start;
     while (start <= target) {
       const end = Math.min(target, start + (OI_PAGE_LIMIT - 1) * OI_PERIOD_MS);
       const raw = await this.o.rest.hist(spec, start, end, this.ac.signal);
@@ -142,39 +147,36 @@ export class OiPoller {
       if (pts.length) {
         const n = await this.o.sink.insert(spec.symId, pts);
         st.inserted += n;
-      }
-      const maxTs = pts.length ? pts[pts.length - 1]!.ts : null;
-      // Löcher: in einer Vollseite (end < target) jeder fehlende Slot; in der letzten Seite nur vor
-      // dem jüngsten gelieferten Punkt (der Rest kann noch kommen)
-      const holeEnd = end < target ? end : maxTs === null ? start - OI_PERIOD_MS : maxTs;
-      let hs: number | null = null;
-      for (let t = start; t <= holeEnd + OI_PERIOD_MS; t += OI_PERIOD_MS) {
-        const missing = t <= holeEnd && !seen.has(t);
-        if (missing && hs === null) hs = t;
-        if (!missing && hs !== null) {
-          const n = (t - hs) / OI_PERIOD_MS;
-          st.holeSlots += n;
-          st.holes.push({ from: iso(hs), to: iso(t - OI_PERIOD_MS) });
-          if (st.holes.length > 20) st.holes.shift();
-          this.log('rest hole (not delivered, archive will fill)', {
-            symbol: spec.name,
-            from: iso(hs),
-            to: iso(t - OI_PERIOD_MS),
-            slots: n,
-          });
-          hs = null;
+        const maxTs = pts[pts.length - 1]!.ts;
+        let hs: number | null = null;
+        for (let t = cover; t <= maxTs; t += OI_PERIOD_MS) {
+          const missing = !seen.has(t);
+          if (missing && hs === null) hs = t;
+          if (!missing && hs !== null) {
+            this.hole(spec, st, hs, t - OI_PERIOD_MS);
+            hs = null;
+          }
         }
+        cover = maxTs + OI_PERIOD_MS;
+        st.last = Math.max(st.last ?? 0, maxTs);
       }
-      if (end < target) {
-        // Vollseite abgeschlossen (auch leer): weiter hinter ihr Ende, ihre Löcher sind gemeldet
-        st.last = Math.max(st.last ?? 0, end);
-        start = end + OI_PERIOD_MS;
-      } else {
-        if (maxTs !== null) st.last = Math.max(st.last ?? 0, maxTs);
-        break;
-      }
+      if (end >= target) break;
+      start = end + OI_PERIOD_MS;
     }
     return st.last !== null && st.last >= target;
+  }
+
+  private hole(spec: SymbolSpec, st: SymState, from: number, to: number): void {
+    const n = (to - from) / OI_PERIOD_MS + 1;
+    st.holeSlots += n;
+    st.holes.push({ from: iso(from), to: iso(to) });
+    if (st.holes.length > 20) st.holes.shift();
+    this.log('rest hole (not delivered, archive will fill)', {
+      symbol: spec.name,
+      from: iso(from),
+      to: iso(to),
+      slots: n,
+    });
   }
 
   /** Ein Durchgang für die Grenze `target` mit Wiederholungen, solange ihr Punkt fehlt. */
@@ -203,6 +205,9 @@ export class OiPoller {
         }
       }
     }
+    // Nachholen beim Start (ohne Wiederholungen) zählt nicht: der Punkt der laufenden Grenze ist
+    // meist noch nicht veröffentlicht, der reguläre Durchgang holt ihn
+    if (retries === 0) return;
     for (const n of todo) {
       const st = this.state.get(n)!;
       st.missed++;

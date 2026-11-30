@@ -29,7 +29,10 @@ class FakeRest {
   holes = new Set<number>();
   delay: (ts: number) => number = () => 30_000;
   fail: Error | null = null;
-  constructor(private clock: Clock) {}
+  private readonly clock: Clock;
+  constructor(clock: Clock) {
+    this.clock = clock;
+  }
   async hist(spec: SymbolSpec, start: number, end: number): Promise<OiPoint[]> {
     this.calls.push({ sym: spec.name, start, end });
     if (this.fail) {
@@ -82,7 +85,7 @@ function setup(o: { now?: number; symbols?: SymbolSpec[] } = {}) {
   const clock = new Clock(o.now ?? T0 + 60_000);
   const rest = new FakeRest(clock);
   const sink = new MemSink();
-  const logs: { msg: string; f?: Record<string, unknown> }[] = [];
+  const logs: { msg: string; f: Record<string, unknown> | undefined }[] = [];
   const mk = () =>
     new OiPoller({
       symbols: o.symbols ?? [BTC],
@@ -141,6 +144,40 @@ describe('OiPoller', () => {
     rest.calls = [];
     await p.cycle(T0 + P, 0);
     expect(rest.calls[0]!.start).toBe(T0 + P);
+  });
+
+  it('lange Lücke über mehr als eine Seite: ein Loch, erst durch spätere Punkte bestätigt; leere Antwort ohne spätere Daten wird erneut geholt', async () => {
+    const { rest, sink, mk } = setup();
+    const from = T0 - 3 * 86_400_000;
+    sink.seed(BTC.symId, from, from);
+    for (let k = 1; k <= 600; k++) rest.holes.add(from + k * P);
+    const p = mk();
+    await p.init();
+    await p.cycle(T0, 0);
+    const st = p.state.get('BTCUSDT')!;
+    expect(st.holeSlots).toBe(600);
+    expect(st.holes).toEqual([
+      { from: new Date(from + P).toISOString(), to: new Date(from + 600 * P).toISOString() },
+    ]);
+    expect(st.last).toBe(T0);
+    // vorübergehend leere Antworten: nichts übersprungen, nächster Versuch holt alles
+    const b = setup();
+    b.sink.seed(BTC.symId, from, from);
+    const realHist = b.rest.hist.bind(b.rest);
+    let empty = true;
+    b.rest.hist = async (spec, s, e) => {
+      const r = await realHist(spec, s, e);
+      return empty ? [] : r;
+    };
+    const q = b.mk();
+    await q.init();
+    await q.cycle(T0, 0);
+    expect(q.state.get('BTCUSDT')!.last).toBe(from);
+    expect(q.state.get('BTCUSDT')!.holeSlots).toBe(0);
+    empty = false;
+    await q.cycle(T0, 0);
+    expect(contiguous(b.sink.slots(BTC.symId))).toBe(true);
+    expect(b.sink.slots(BTC.symId).at(-1)).toBe(T0);
   });
 
   it('verspäteter Punkt: Wiederholung findet ihn (late); zu spät → missed, nächster Durchgang holt ihn', async () => {
@@ -247,6 +284,46 @@ describe('OiPoller', () => {
 describe('OiRest', () => {
   const ok = (body: unknown, h: Record<string, string> = {}) =>
     new Response(JSON.stringify(body), { status: 200, headers: h });
+
+  it('Punkte mit OI = 0 bzw. Wert = 0 werden verworfen (wie „0E-16" im Archiv)', async () => {
+    const rest = new OiRest('https://x', new BookWeightBudget(20, 1200), async () =>
+      ok([
+        {
+          symbol: 'BTCUSDT',
+          sumOpenInterest: '0.00000000',
+          sumOpenInterestValue: '0',
+          timestamp: T0,
+        },
+        {
+          symbol: 'BTCUSDT',
+          sumOpenInterest: '5.000',
+          sumOpenInterestValue: '0.000',
+          timestamp: T0 + P,
+        },
+        {
+          symbol: 'BTCUSDT',
+          sumOpenInterest: '5.000',
+          sumOpenInterestValue: '7',
+          timestamp: T0 + 2 * P,
+        },
+      ]),
+    );
+    expect((await rest.hist(BTC, T0, T0 + 2 * P)).map((p) => p.ts)).toEqual([T0 + 2 * P]);
+    expect(rest.zeroDropped).toBe(2);
+  });
+
+  it('SIGTERM bricht auch eine laufende Anfrage ab (Signal an fetch)', async () => {
+    let got: AbortSignal | undefined;
+    const rest = new OiRest('https://x', new BookWeightBudget(20, 1200), async (_u, i) => {
+      got = i?.signal ?? undefined;
+      return ok([]);
+    });
+    const ac = new AbortController();
+    await rest.hist(BTC, T0, T0, ac.signal);
+    expect(got!.aborted).toBe(false);
+    ac.abort();
+    expect(got!.aborted).toBe(true);
+  });
 
   it('Anfrage mit startTime, endTime und limit 500; Antwort geprüft, gefiltert, sortiert', async () => {
     const urls: string[] = [];

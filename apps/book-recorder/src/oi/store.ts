@@ -114,12 +114,23 @@ export class OiStore implements OiSink {
   async insert(symId: number, pts: readonly OiPoint[]): Promise<number> {
     if (!pts.length) return 0;
     await this.ensure();
-    const n = await this.db`
-      INSERT INTO oi_5m (sym_id, ts, oi, oi_val, src)
-      SELECT ${symId}, t, o, v, 2
-        FROM unnest(${pts.map((p) => new Date(p.ts))}::timestamptz[], ${pts.map((p) => String(p.oi))}::bigint[],
-                    ${pts.map((p) => p.oiVal)}::numeric[]) AS u(t, o, v)
-      ON CONFLICT (sym_id, ts) DO NOTHING`;
-    return n.count;
+    // Lock-Prüfung und Einfügen in EINER Transaktion: verbindet der Client zwischen ensure() und dem
+    // INSERT neu, schriebe er sonst ohne Lock
+    return this.db.begin(async (tx) => {
+      const [l] = await tx`
+        SELECT count(*)::int AS n FROM pg_locks
+         WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND objid = ${OI_LOCK_KEY} AND granted`;
+      if (l?.n !== 1)
+        throw new Error(
+          'oi-Lock auf dieser Verbindung nicht gehalten (neu verbunden?) – Wiederholung',
+        );
+      const n = await tx`
+        INSERT INTO oi_5m (sym_id, ts, oi, oi_val, src)
+        SELECT ${symId}, t, o, v, 2
+          FROM unnest(${pts.map((p) => new Date(p.ts))}::timestamptz[], ${pts.map((p) => String(p.oi))}::bigint[],
+                      ${pts.map((p) => p.oiVal)}::numeric[]) AS u(t, o, v)
+        ON CONFLICT (sym_id, ts) DO NOTHING`;
+      return n.count;
+    });
   }
 }

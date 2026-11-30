@@ -156,6 +156,7 @@ export async function runOi(env: Env = process.env): Promise<number> {
         requests: rest.requests,
         errors: rest.errors,
         rateLimited: rest.rateLimited,
+        zeroDropped: rest.zeroDropped,
         lastUsedWeight: rest.lastUsedWeight,
         ownUsedLastMin: rest.budget.used(),
       },

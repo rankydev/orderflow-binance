@@ -7,6 +7,8 @@
   "scripts": {
     "start": "node --env-file-if-exists=../../.env src/main.ts run",
     "role:password": "node --env-file-if-exists=../../.env src/cli/book-role-password.ts",
+    "oi": "node --env-file-if-exists=../../.env src/main.ts oi-run",
+    "oi-role:password": "node --env-file-if-exists=../../.env src/cli/oi-role-password.ts",
     "typecheck": "tsc -p tsconfig.json"
   },
   "devDependencies": {

@@ -112,6 +112,9 @@ const API_READABLE = [
   'book_gap',
   'book_snap',
   'book_status',
+  // Open Interest (0020, Etappe B2a): für die geschätzten Liquidationszonen (B2b)
+  'oi_5m',
+  'oi_day',
   'liq_event',
 ];
 

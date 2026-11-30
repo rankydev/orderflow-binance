@@ -287,8 +287,16 @@ export class OiDbWriter {
       if (r.status !== 'ok' || !r.parse) {
         const [prev] =
           await tx`SELECT status FROM oi_day WHERE sym_id = ${spec.symId} AND day = ${dayStr}::date`;
-        // eine erfolgreich importierte Datei wird nicht durch „fehlt jetzt" überschrieben
-        if (prev?.status === 'ok' && r.status === 'missing') return;
+        // ein erfolgreicher Import bleibt das Manifest (oi_5m behält seine Zeilen): ein späteres „fehlt"
+        // oder „verworfen" (z. B. Neuerzeugung bei Binance, Mark-Klines vorübergehend 404) wird nur
+        // als Notiz vermerkt, Status und Zähler bleiben
+        if (prev?.status === 'ok') {
+          const msg = `letzter Versuch ${new Date().toISOString()}: ${r.status} – ${r.note ?? ''}`;
+          await tx`
+            UPDATE oi_day SET note = left(${msg} || coalesce('; ' || note, ''), 1000)
+             WHERE sym_id = ${spec.symId} AND day = ${dayStr}::date`;
+          return;
+        }
         await tx`
           INSERT INTO oi_day (sym_id, day, src, status, path, sha256, checksum_ok, rows, missing_slots, note, importer_version)
           VALUES (${spec.symId}, ${dayStr}::date, 1, ${r.status}, ${r.path}, ${r.sha256}, ${r.sha256 ? true : null},
@@ -302,6 +310,10 @@ export class OiDbWriter {
       }
       const p = r.parse;
       const tr = r.timeRef!;
+      // gegen den oi-recorder (INSERT … ON CONFLICT DO NOTHING): ohne diese Sperre könnte er zwischen
+      // SELECT und INSERT einen Slot des Tages einfügen (unique_violation, Tag zurückgerollt). Er wartet
+      // höchstens seinen lock_timeout (5 s) und wiederholt; Leser stört sie nicht.
+      await tx`LOCK TABLE oi_5m IN SHARE ROW EXCLUSIVE MODE`;
       const rows = await tx`
         SELECT (extract(epoch FROM ts) * 1000)::bigint AS ts, oi, oi_val::text AS oi_val,
                top_acc_ratio::text AS top_acc, top_pos_ratio::text AS top_pos, acc_ratio::text AS acc,

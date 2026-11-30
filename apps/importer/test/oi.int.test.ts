@@ -224,6 +224,20 @@ describe('Archivimport oi', () => {
     expect(y!.r.note).toMatch(/Zeitbezug unklar/);
   });
 
+  it('späterer Fehlschlag (verworfen) überschreibt ein ok-Manifest nicht', async () => {
+    const d = D + 4;
+    const before = await day(d);
+    putMetrics(d, { head: 'kaputt' });
+    const [x] = await importDays([d]);
+    expect(x!.r.status).toBe('rejected');
+    const [m] =
+      await sql`SELECT status, rows, time_ref, note FROM oi_day WHERE day = ${formatDay(d)}::date`;
+    expect(m).toMatchObject({ status: 'ok', rows: 287, time_ref: 'at' });
+    expect(m!.note).toMatch(/^letzter Versuch .*rejected/);
+    expect(await day(d)).toEqual(before);
+    putMetrics(d, { drop: [5], change: new Map([[7, oiAt(t0(d) + 7 * P) + 1000]]) });
+  });
+
   it('Raster-CHECK der Tabelle', async () => {
     await expect(
       sql`INSERT INTO oi_5m (sym_id, ts, oi, oi_val, src) VALUES (1, '2026-01-01 00:01:00+00', 1, 1, 2)`,

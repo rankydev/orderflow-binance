@@ -53,6 +53,8 @@ export class OiRest {
   requests = 0;
   errors = 0;
   rateLimited = 0;
+  /** verworfene Punkte mit OI = 0 bzw. Wert = 0 */
+  zeroDropped = 0;
   lastUsedWeight: number | null = null;
   private readonly fetchFn: typeof fetch;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -85,7 +87,10 @@ export class OiRest {
     const url = `${this.base}/futures/data/openInterestHist?symbol=${spec.name}&period=5m&startTime=${startTime}&endTime=${endTime}&limit=${OI_PAGE_LIMIT}`;
     let r: Response;
     try {
-      r = await this.fetchFn(url, { signal: AbortSignal.timeout(15_000) });
+      const timeout = AbortSignal.timeout(15_000);
+      r = await this.fetchFn(url, {
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      });
     } catch (e) {
       this.errors++;
       throw e;
@@ -115,7 +120,11 @@ export class OiRest {
     if (!Array.isArray(body)) throw new Error('openInterestHist: Antwort ist keine Liste');
     const pts = (body as RawOiHist[]).map((x) => parseOiHist(x, spec));
     pts.sort((a, b) => a.ts - b.ts);
-    return pts.filter((p) => p.ts >= startTime && p.ts <= endTime);
+    // OI = 0 bzw. Wert = 0 ist wie „0E-16" im Archiv ein fehlender Messwert (KONZEPT §13.12): verwerfen,
+    // der Slot zählt als Loch
+    const zero = (p: OiPoint) => p.oi === 0 || p.oiVal === '0';
+    this.zeroDropped += pts.filter(zero).length;
+    return pts.filter((p) => p.ts >= startTime && p.ts <= endTime && !zero(p));
   }
 }
 
