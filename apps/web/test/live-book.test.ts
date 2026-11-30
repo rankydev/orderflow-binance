@@ -269,3 +269,17 @@ describe('Rollback auf einen Server ohne Kanäle', () => {
     expect(a.offers('depth')).toBe(true);
   });
 });
+
+describe('Naht nach Neuverbinden / Wiederkehr des Book-Recorders', () => {
+  it('since = serverMs der bstat, mit der der Recorder erreichbar wurde; Epoche bei jeder Wiederkehr', () => {
+    const b = new BookLive('BTCUSDT');
+    expect(b.since).toBeNull();
+    b.apply({ ...bstat('BTCUSDT'), serverMs: 1_000 }, 0);
+    expect([b.epoch, b.since]).toEqual([1, 1_000]);
+    b.apply({ ...bstat('BTCUSDT'), serverMs: 2_000 }, 0); // weiter erreichbar: keine neue Epoche
+    expect([b.epoch, b.since]).toEqual([1, 1_000]);
+    b.apply({ ...bstat('BTCUSDT', false, false), serverMs: 3_000 }, 0);
+    b.apply({ ...bstat('BTCUSDT'), serverMs: 9_000 }, 0); // Upstream der API wieder da
+    expect([b.epoch, b.since]).toEqual([2, 9_000]);
+  });
+});

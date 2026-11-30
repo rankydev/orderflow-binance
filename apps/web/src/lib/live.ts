@@ -349,8 +349,16 @@ let bookLiveSeq = 0;
 export class BookLive {
   /** Kennung dieser Instanz (je Verbindung neu): Teil der Zeichen-Schlüssel der Ebenen */
   readonly id = ++bookLiveSeq;
-  /** Beginn der Verbindung (ms, Uhr des Browsers): Live-Liquidationen erst ab hier vollständig */
-  readonly since = Date.now();
+  /**
+   * Live-Liquidationen sind ab hier vollständig (ms, Uhr des Servers: serverMs der bstat-Nachricht,
+   * mit der der Book-Recorder erreichbar wurde); null = noch unbekannt.
+   */
+  since: number | null = null;
+  /**
+   * Abschnitt des Live-Stroms: zählt bei jedem Übergang „Book-Recorder erreichbar" (erste bstat,
+   * Wiederkehr nach einem Ausfall des API-Upstreams). Liquidationen dazwischen fehlen live.
+   */
+  epoch = 0;
   readonly depth: DepthBook;
   status: BookLiveStatus | null = null;
   /** Liquidationen aufsteigend nach Empfang (höchstens BOOK_LIVE_MAX_LIQS) */
@@ -369,6 +377,10 @@ export class BookLive {
   apply(m: BookLiveMsg, now: number): 'ok' | 'gap' | 'ignored' {
     switch (m.t) {
       case 'bstat':
+        if (m.status.recorder && !this.status?.recorder) {
+          this.epoch++;
+          this.since = m.serverMs > 0 ? m.serverMs : Date.now();
+        }
         this.status = { ...m.status };
         if (!m.status.recorder) {
           // Stand des weggefallenen Book-Recorders gilt nicht mehr (neuer Strom beginnt mit dsnap)

@@ -2581,12 +2581,15 @@ export class ChartController {
     if (this.destroyed) return;
     // Buch/Liquidationen (Etappe B): nur die Ebenen neu zeichnen, die Bars bleiben unberührt
     if (kind === 'liq' || kind === 'bstat' || kind === 'dsnap' || kind === 'ddelta') {
-      if (kind === 'liq' || kind === 'bstat')
+      if (kind === 'liq' || kind === 'bstat') {
+        // neue Verbindung oder Wiederkehr des Book-Recorders (Epoche): Naht neu laden
+        const b = this.live.bookLive;
         this.liq.liveChanged(
-          this.live.bookLive?.id ?? 0,
-          this.live.bookLive?.liqVersion ?? 0,
-          this.live.bookLive?.since ?? 0,
+          b ? b.id * 1000 + b.epoch : 0,
+          b?.liqVersion ?? 0,
+          b?.since ?? Date.now(),
         );
+      }
       if (kind !== 'liq' && this.depth.enabled) this.depth.redraw();
       return;
     }

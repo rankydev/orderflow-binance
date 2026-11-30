@@ -21,7 +21,12 @@ import {
   visibleRows,
 } from '../src/lib/depth/model.ts';
 import { DepthLayer } from '../src/lib/depth/layer.ts';
-import { LiqLayer, type LiqHost } from '../src/lib/liq/layer.ts';
+import {
+  LIQ_NONFINAL_TTL_MS,
+  LIQ_SEAM_RELOAD_MS,
+  LiqLayer,
+  type LiqHost,
+} from '../src/lib/liq/layer.ts';
 import {
   barSums,
   defaultLiqMin,
@@ -311,6 +316,15 @@ describe('LiqLayer mit gefälschter API', () => {
     // aufgezeichnet, keine Liquidation: 0
     expect(layer.barSum(T0 / 1000 + 300)).toEqual([0, 0]);
     expect(layer.barNote(T0 / 1000 - 600)).toBe('Liquidationen: nicht aufgezeichnet');
+    // neue Live-Epoche (Neuverbinden bzw. Wiederkehr des Book-Recorders): nicht finale Abschnitte
+    // laufen nach LIQ_SEAM_RELOAD_MS ab (Liquidationen der Ausfallzeit kommen aus der DB)
+    const cache = (layer as unknown as { cache: Map<string, { loadedAt: number; final: boolean }> })
+      .cache;
+    layer.liveChanged(2, 0, edge + 30_000);
+    const t = performance.now();
+    for (const e of cache.values())
+      if (!e.final)
+        expect(e.loadedAt).toBeLessThanOrEqual(t - LIQ_NONFINAL_TTL_MS + LIQ_SEAM_RELOAD_MS + 5);
     layer.destroy();
   });
 
