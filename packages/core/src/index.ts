@@ -19,3 +19,4 @@ export * from './book/index.ts';
 export * from './oi/metrics.ts';
 export * from './liqzone/model.ts';
 export * from './liqzone/engine.ts';
+export * from './liqzone/codec.ts';
