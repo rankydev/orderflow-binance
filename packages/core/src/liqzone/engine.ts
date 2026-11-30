@@ -152,6 +152,15 @@ export class LzEngine {
   readonly p: LzParams;
   private readonly hlMs: number;
   private readonly fields: Field[] = [];
+  /**
+   * Summe aller Felder je (Seite, Stufe, Zeile) in Tageseinheiten: offene Lots = agg · gC · 2^(−(t −
+   * Tagesbeginn)/H). Zum Tagesbeginn aus den Felder neu gebildet (aufsteigend: bitgleich unabhängig vom
+   * Rechenbeginn), danach mit denselben Zugängen und Abräumungen fortgeschrieben wie die Felder. Damit
+   * kostet das Auslesen nur die Zeilen, nicht Felder × Zeilen.
+   */
+  private agg = new Field(0);
+  /** Produkt der Rückgangsfaktoren seit Tagesbeginn. */
+  private gC = 1;
   private readonly mult = new Float64Array(NK);
   // Minuten (fortlaufend ab mStart; bereits verarbeitete werden vorn abgeschnitten)
   private mStart = Number.NaN;
@@ -215,6 +224,13 @@ export class LzEngine {
   /** Zuletzt verarbeiteter OI-Stand (Lots) oder null. */
   get oi(): number | null {
     return this.oiNow;
+  }
+
+  /** Speicher des Zonenzustands in Bytes (Float64Arrays aller Felder; ohne Minutenpuffer). */
+  get stateBytes(): number {
+    let b = 0;
+    for (const f of [...this.fields, this.agg]) for (const a of f.arr) if (a) b += a.byteLength;
+    return b;
   }
 
   /** Anzahl der lebenden Felder (Entstehungstage). */
@@ -363,6 +379,7 @@ export class LzEngine {
     if (d < 0) {
       const f = ob / oa;
       for (const fl of this.fields) fl.P *= f;
+      this.gC *= f;
     }
     this.oiNow = ob;
     if (this.onSample && b % this.sampleStep === 0) this.sample(b);
@@ -387,6 +404,40 @@ export class LzEngine {
       k++;
     }
     if (k > 0) this.fields.splice(0, k);
+    this.rebuildAgg(day);
+  }
+
+  /** Summe zum Tagesbeginn aus den Feldern (aufsteigend). */
+  private rebuildAgg(day: number): void {
+    const agg = new Field(day);
+    const t = day * LZ_DAY_MS;
+    for (const f of this.fields) {
+      const sc = this.scaleOf(f, t);
+      for (let k = 0; k < NK; k++) {
+        const lo = f.lo[k]!;
+        const hi = f.hi[k]!;
+        if (lo > hi) continue;
+        const dst = agg.ensure(k, lo, hi);
+        const db = agg.base[k]!;
+        const src = f.arr[k]!;
+        const sb = f.base[k]!;
+        for (let r = lo; r <= hi; r++) {
+          const v = src[r - sb]!;
+          if (v !== 0) dst[r - db] = dst[r - db]! + v * sc;
+        }
+        if (lo < agg.lo[k]!) agg.lo[k] = lo;
+        if (hi > agg.hi[k]!) agg.hi[k] = hi;
+      }
+    }
+    this.agg = agg;
+    this.gC = 1;
+  }
+
+  /** Faktor Tageseinheiten → Lots zum Zeitpunkt t (t im Tag der Summe). */
+  private aggScale(t: number): number {
+    return this.hlMs > 0
+      ? this.gC * Math.pow(2, -(t - this.agg.day * LZ_DAY_MS) / this.hlMs)
+      : this.gC;
   }
 
   /** Faktor gespeichert → Lots zum Zeitpunkt t. */
@@ -443,6 +494,19 @@ export class LzEngine {
       }
       f.tL = f.topLong();
       f.bS = f.bottomShort();
+    }
+    const g = this.agg;
+    for (let l = 0; l < LZ_NL; l++) {
+      const k = side * LZ_NL + l;
+      const a = Math.max(g.lo[k]!, r0);
+      const b = Math.min(g.hi[k]!, r1);
+      if (a <= b) g.arr[k]!.fill(0, a - g.base[k]!, b - g.base[k]! + 1);
+      if (side === 0) g.hi[k] = Math.min(g.hi[k]!, r0 - 1);
+      else g.lo[k] = Math.max(g.lo[k]!, r1 + 1);
+      if (g.lo[k]! > g.hi[k]!) {
+        g.lo[k] = EMPTY_LO;
+        g.hi[k] = EMPTY_HI;
+      }
     }
     for (let i = 0; i < span; i++) {
       let any = false;
@@ -532,6 +596,11 @@ export class LzEngine {
     }
     const arr = f.ensure(k, a, b);
     const base = f.base[k]!;
+    // Summe in Tageseinheiten: das Feld ist das des laufenden Tages (gleiche Halbwertszeit-Basis)
+    const g = this.agg;
+    const ga = g.ensure(k, a, b);
+    const gb = g.base[k]!;
+    const ratio = f.P / this.gC;
     // Zweite Differenzen nur bei breitem Kern und zusammenhängendem Träger (sonst direkt): dann ist jede
     // Zeile in [a, b] echt positiv, Rundungsreste können keine Zeile „erfinden".
     let contiguous = maxH >= 3;
@@ -544,8 +613,11 @@ export class LzEngine {
         const c = this.cS[j]!;
         const h = this.hS[j]!;
         const inv = (q * this.eW[j]!) / ((h + 1) * (h + 1));
-        for (let d = -h; d <= h; d++)
-          arr[c + d - base] = arr[c + d - base]! + inv * (h + 1 - Math.abs(d));
+        for (let d = -h; d <= h; d++) {
+          const v = inv * (h + 1 - Math.abs(d));
+          arr[c + d - base] = arr[c + d - base]! + v;
+          ga[c + d - gb] = ga[c + d - gb]! + v * ratio;
+        }
       }
     } else {
       const n = b - a + 3;
@@ -565,7 +637,10 @@ export class LzEngine {
       for (let r = a; r <= b; r++) {
         d1 += dd[r - a]!;
         v += d1;
-        if (v > 0) arr[r - base] = arr[r - base]! + v;
+        if (v > 0) {
+          arr[r - base] = arr[r - base]! + v;
+          ga[r - gb] = ga[r - gb]! + v * ratio;
+        }
       }
     }
     if (a < f.lo[k]!) f.lo[k] = a;
@@ -574,6 +649,8 @@ export class LzEngine {
       if (b > f.tL) f.tL = b;
     } else if (a < f.bS) f.bS = a;
     f.tot[k] = f.tot[k]! + total;
+    if (a < g.lo[k]!) g.lo[k] = a;
+    if (b > g.hi[k]!) g.hi[k] = b;
   }
 
   /** Abräum-Ereignisse seit dem letzten Aufruf (und leert den Puffer). */
@@ -593,55 +670,105 @@ export class LzEngine {
     rowMax = EMPTY_LO,
   ): LzSideLevels {
     this.beginDay(Math.floor(t / LZ_DAY_MS));
+    const g = this.agg;
+    const sc = this.aggScale(t);
     let a = EMPTY_LO;
     let b = EMPTY_HI;
-    for (const f of this.fields)
-      for (let l = 0; l < LZ_NL; l++) {
-        const k = side * LZ_NL + l;
-        if (f.lo[k]! > f.hi[k]!) continue;
-        if (f.lo[k]! < a) a = f.lo[k]!;
-        if (f.hi[k]! > b) b = f.hi[k]!;
-      }
+    for (let l = 0; l < LZ_NL; l++) {
+      const k = side * LZ_NL + l;
+      if (g.lo[k]! > g.hi[k]!) continue;
+      if (g.lo[k]! < a) a = g.lo[k]!;
+      if (g.hi[k]! > b) b = g.hi[k]!;
+    }
     a = Math.max(a, rowMin);
     b = Math.min(b, rowMax);
     if (a > b) return { rows: new Int32Array(0), q: new Float64Array(0) };
     const span = b - a + 1;
     const acc = new Float64Array(span * LZ_NL);
-    for (const f of this.fields) {
-      const sc = this.scaleOf(f, t);
-      for (let l = 0; l < LZ_NL; l++) {
-        const k = side * LZ_NL + l;
-        const x0 = Math.max(f.lo[k]!, a);
-        const x1 = Math.min(f.hi[k]!, b);
-        if (x0 > x1) continue;
-        const arr = f.arr[k]!;
-        const base = f.base[k]!;
-        for (let r = x0; r <= x1; r++) {
-          const v = arr[r - base]!;
-          if (v !== 0) acc[(r - a) * LZ_NL + l] = acc[(r - a) * LZ_NL + l]! + v * sc;
+    const used = new Uint8Array(span);
+    let n = 0;
+    for (let l = 0; l < LZ_NL; l++) {
+      const k = side * LZ_NL + l;
+      const x0 = Math.max(g.lo[k]!, a);
+      const x1 = Math.min(g.hi[k]!, b);
+      if (x0 > x1) continue;
+      const arr = g.arr[k]!;
+      const base = g.base[k]!;
+      for (let r = x0; r <= x1; r++) {
+        const v = arr[r - base]!;
+        if (v === 0) continue;
+        acc[(r - a) * LZ_NL + l] = v * sc;
+        if (used[r - a] === 0) {
+          used[r - a] = 1;
+          n++;
         }
       }
-    }
-    let n = 0;
-    for (let i = 0; i < span; i++) {
-      for (let l = 0; l < LZ_NL; l++)
-        if (acc[i * LZ_NL + l] !== 0) {
-          n++;
-          break;
-        }
     }
     const rows = new Int32Array(n);
     const q = new Float64Array(n * LZ_NL);
     let j = 0;
     for (let i = 0; i < span; i++) {
-      let any = false;
-      for (let l = 0; l < LZ_NL; l++) if (acc[i * LZ_NL + l] !== 0) any = true;
-      if (!any) continue;
+      if (used[i] === 0) continue;
       rows[j] = a + i;
       q.set(acc.subarray(i * LZ_NL, (i + 1) * LZ_NL), j * LZ_NL);
       j++;
     }
     return { rows, q };
+  }
+
+  /**
+   * Gewichtete offene Mengen einer Seite (Lots) zum Zeitpunkt t, auf Zeilen [rowMin, rowMax] begrenzt:
+   * bitgleich mit weightLevels(levels(…), weights), aber ohne die Stufen einzeln anzulegen.
+   */
+  weighted(
+    side: LzSide,
+    weights: ArrayLike<number>,
+    t: number = this.cursor,
+    rowMin = EMPTY_HI,
+    rowMax = EMPTY_LO,
+  ): LzSideWeighted {
+    if (weights.length !== LZ_NL) throw new Error('8 Gewichte erwartet');
+    this.beginDay(Math.floor(t / LZ_DAY_MS));
+    const g = this.agg;
+    const sc = this.aggScale(t);
+    let a = EMPTY_LO;
+    let b = EMPTY_HI;
+    for (let l = 0; l < LZ_NL; l++) {
+      const k = side * LZ_NL + l;
+      if (g.lo[k]! > g.hi[k]!) continue;
+      if (g.lo[k]! < a) a = g.lo[k]!;
+      if (g.hi[k]! > b) b = g.hi[k]!;
+    }
+    a = Math.max(a, rowMin);
+    b = Math.min(b, rowMax);
+    if (a > b) return { rows: new Int32Array(0), w: new Float64Array(0) };
+    const span = b - a + 1;
+    const acc = new Float64Array(span);
+    const used = new Uint8Array(span);
+    for (let l = 0; l < LZ_NL; l++) {
+      const k = side * LZ_NL + l;
+      const x0 = Math.max(g.lo[k]!, a);
+      const x1 = Math.min(g.hi[k]!, b);
+      const gl = weights[l]!;
+      // gleiche Summationsreihenfolge wie weightLevels (Stufen aufsteigend, auch mit Gewicht 0)
+      for (let r = a; r <= b; r++) {
+        const v = r >= x0 && r <= x1 ? g.arr[k]![r - g.base[k]!]! : 0;
+        acc[r - a] = acc[r - a]! + gl * (v * sc);
+        if (v !== 0) used[r - a] = 1;
+      }
+    }
+    let n = 0;
+    for (let i = 0; i < span; i++) n += used[i]!;
+    const rows = new Int32Array(n);
+    const w = new Float64Array(n);
+    let j = 0;
+    for (let i = 0; i < span; i++) {
+      if (used[i] === 0) continue;
+      rows[j] = a + i;
+      w[j] = acc[i]!;
+      j++;
+    }
+    return { rows, w };
   }
 
   /** Offene Menge je Stufe einer Seite (Lots) zum Zeitpunkt t, Felder aufsteigend summiert. */

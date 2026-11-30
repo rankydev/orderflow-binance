@@ -7,6 +7,7 @@ import {
   LZ_DEFAULT_WEIGHTS,
   LZ_LEVELS,
   LZ_NL,
+  LzColumnRecorder,
   LzEngine,
   liqFactor,
   liqPrice,
@@ -588,5 +589,62 @@ describe('Halbwertszeit und Gewichte', () => {
     expect(LZ_DEFAULT_WEIGHTS.reduce((x, y) => x + y, 0)).toBe(1);
     const open = e.openByLevel(0);
     expect(weightSum(open, sum)).toBeCloseTo(weightSum(open, g1) + weightSum(open, g2), 6);
+  });
+});
+
+describe('Auslesen', () => {
+  const mk = market(6, 3);
+  const p = params({ lookbackDays: 2, sharp: false, halfLifeDays: 3 });
+
+  it('Tagessumme = Felder (je Stufe), weighted = weightLevels(levels) bitgleich, Fenster', () => {
+    let checked = 0;
+    const e: LzEngine = new LzEngine(p, {
+      sampleStepMs: 7 * 3_600_000 + 13 * MIN,
+      onSample: (t) => {
+        for (const side of [0, 1] as const) {
+          const lv = e.levels(side, t);
+          const open = e.openByLevel(side, t);
+          for (let l = 0; l < LZ_NL; l++) {
+            let x = 0;
+            for (let i = 0; i < lv.rows.length; i++) x += lv.q[i * LZ_NL + l]!;
+            expect(x).toBeCloseTo(open[l]!, 6);
+          }
+          const a = weightLevels(lv, LZ_DEFAULT_WEIGHTS);
+          const b = e.weighted(side, LZ_DEFAULT_WEIGHTS, t);
+          expect([...b.rows]).toEqual([...a.rows]);
+          expect(Buffer.from(b.w.buffer).equals(Buffer.from(a.w.buffer))).toBe(true);
+          if (lv.rows.length > 10) {
+            const r0 = lv.rows[3]!;
+            const r1 = lv.rows[8]!;
+            const c = e.weighted(side, LZ_DEFAULT_WEIGHTS, t, r0, r1);
+            expect([...c.rows]).toEqual([...a.rows].filter((r) => r >= r0 && r <= r1));
+          }
+        }
+        checked++;
+      },
+    });
+    e.pushMinutes(T0, mk.lo, mk.hi, mk.b, mk.s);
+    e.pushOi(mk.oiT, mk.oiV);
+    e.process();
+    expect(checked).toBeGreaterThan(15);
+  });
+
+  it('Spalten-Rekorder: Spalten je Abtastung, Long vor Short, Fenster', () => {
+    const rec = new LzColumnRecorder(LZ_DEFAULT_WEIGHTS, () => [9000, 11000]);
+    const e: LzEngine = new LzEngine(p, {
+      sampleStepMs: 3_600_000,
+      onSample: (t) => rec.sample(e, t),
+    });
+    e.pushMinutes(T0, mk.lo, mk.hi, mk.b, mk.s);
+    e.pushOi(mk.oiT, mk.oiV);
+    e.process();
+    const c = rec.take();
+    expect(c.t.length).toBe(6 * 24);
+    expect(c.off.length).toBe(2 * c.t.length + 1);
+    expect(c.off[c.off.length - 1]).toBe(c.rows.length);
+    const last = c.t.length - 1;
+    const lw = e.weighted(1, LZ_DEFAULT_WEIGHTS, c.t[last]!, 9000, 11000);
+    expect([...c.rows.subarray(c.off[2 * last + 1], c.off[2 * last + 2])]).toEqual([...lw.rows]);
+    expect(c.rows.every((r) => r >= 9000 && r <= 11000)).toBe(true);
   });
 });
