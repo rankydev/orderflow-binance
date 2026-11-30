@@ -623,17 +623,22 @@ Prüfen (alles nur lesend):
 
 - Sofort: `deploy/book.sh health` → `healthy: true`, je Symbol `state: synced`,
   `lastEventAgeMs` < 1 000, `eventLagMs` ≈ 1–5 (E − T), `writer.errors` 0, `writer.dropped` alles 0,
-  `rest.ipWeight1m` weit unter 1 200, `rssMb` ≈ 140–170.
+  `rest.ipWeight1m` weit unter 1 200, `rssMb` ≈ 110–230 (steigt in der ersten halben Stunde auf ein
+  Plateau; zstd/Allocator, kein Leck).
 - Nach 5–10 min: `checksPassed` ≥ 1 je Symbol, `checksFailed` 0 (Selbstprüfung gegen REST auf
   derselben Update-ID; eine Abweichung führt automatisch zur Neusynchronisation und steht als Lücke
-  `check_mismatch` in `book_gap`).
+  `check_mismatch` in `book_gap`). `out.viewErrors` 0 (Fensterstrom-Fehler: nie normal, macht den
+  Dienst `unhealthy`, Lücke `window_mismatch`).
 - `deploy/book.sh report nach-start` → `status|…|synced=t`, keine `gap_open|` außer ggf. `liq`,
   `size|…`, `retention|book_diff|14 days`.
 - Nach ≥ 30 min: `deploy/book.sh verify 2026-MM-DDTHH:MM:00Z 2026-MM-DDTHH:MM:00Z` (Zeitraum der
   ersten 30 min) → je Symbol `undetectedGaps 0`, `snapshotMismatches 0`, `minutesDiffer 0`,
-  `minutesEqual = minutesCompared` (Exit 0). Läuft im ops-Container als of_admin, nur lesend.
+  `minutesEqual = minutesCompared`, `restChecked` ≥ 1 und `restMismatches 0` (unabhängiger
+  Vergleich gegen die gespeicherten REST-Stände der Börse) (Exit 0). Läuft im ops-Container als
+  of_admin, nur lesend; prüft alle Symbole und meldet am Ende einen gemeinsamen Exit-Code.
 - `deploy/postcheck.sh <baseline>` (prüft jetzt auch `orderflow-book-recorder`: healthy oder gültig
-  angehalten, kein Port, 7702 nicht auf dem Host) und `journalctl -u orderflow-monitor.service -n 3`.
+  angehalten, kein veröffentlichter Port; Health 7702 lauscht nur im Container – ein fremder Dienst
+  auf Host-Port 7702 stört nicht) und `journalctl -u orderflow-monitor.service -n 3`.
 - Trade-Recorder unbeeinflusst: `deploy/recorder.sh health` wie vorher (keine neuen REST-Fehler,
   `restWeightUsed1m` steigt höchstens um ≈ 20 je Selbstprüfung).
 
@@ -642,13 +647,17 @@ Speicher und Platte überwachen:
 - `deploy/book.sh report <name>` → `mem|orderflow-book-recorder|<cgroup>|cpu …` und Health `rssMb`.
   Health wird `unhealthy` ab RSS > 450 MB (Monitor meldet es); das harte Limit 512 MB beendet den
   Prozess (Neustart durch Docker, Lücke wird vermerkt).
-- Plattenbedarf (Probelauf 24 min, eher ruhiger Markt; KONZEPT §13.6): Rohdaten (`book_diff` +
-  `book_snap` inkl. Index) ≈ 0,7 GB/Tag beide Symbole → ≈ 10 GB bei 14 Tagen Aufbewahrung (bei
-  lebhaftem Markt mehr; `OF_BOOK_DIFF_RETENTION_DAYS` senken oder `OF_BOOK_DIFF=0`); `book_1m`
-  komprimiert ≈ 55 MB/Tag (≈ 1,7 GB/Monat, dauerhaft). Notbremse: unter
-  20 GB frei hält der Prozess zuerst die Rohdaten an (`book_gap` stream `diff`, reason `disk_low`),
-  unter 12 GB `book_1m`, unter 8 GB die Liquidationen – alles vor der Spool-Grenze des Trade-
-  Recorders (5 GB) und gemeldet als `unhealthy` (Monitor-Alarm). Freigabe mit 1 GB Hysterese.
+- Plattenbudget beide Symbole (Probeläufe und Review, eher ruhiger Markt; KONZEPT §13.6):
+  - Rohdaten (`book_diff` + `book_snap` inkl. Index) ≈ 0,7–0,85 GB/Tag → bei 14 Tagen
+    Aufbewahrung **≈ 10–12 GB** (bei lebhaftem Markt mehr; `OF_BOOK_DIFF_RETENTION_DAYS` senken
+    oder `OF_BOOK_DIFF=0`).
+  - `book_1m` ≈ 0,45 GB/Tag roh, davon höchstens ≈ 5 Tage ≈ 2,2 GB unkomprimiert (Chunk 1 Tag,
+    Columnstore nach 4 Tagen); komprimiert ≈ 57 MB/Tag ≈ 1,7 GB/Monat ≈ **20 GB/Jahr** (dauerhaft;
+    späterer Rollup auf gröbere Zeilen ohne Schemaänderung möglich, KONZEPT §13.5).
+  - Zusammen im ersten Monat ≈ 15 GB, danach + ≈ 1,7 GB je Monat. Notbremse: unter
+    20 GB frei hält der Prozess zuerst die Rohdaten an (`book_gap` stream `diff`, reason `disk_low`),
+    unter 12 GB `book_1m`, unter 8 GB die Liquidationen – alles vor der Spool-Grenze des Trade-
+    Recorders (5 GB) und gemeldet als `unhealthy` (Monitor-Alarm). Freigabe mit 1 GB Hysterese.
 
 Abschalten / Einstellungen (ohne Release):
 
@@ -663,6 +672,13 @@ Abschalten / Einstellungen (ohne Release):
   (`of_book_set_retention`), ältere Chunks löscht die Policy beim nächsten Lauf.
 - Wer von Hand auf dem Server ändert, braucht beim nächsten Release `OF_ALLOW_COMPOSE_DIFF=1` oder
   überträgt die Änderung ins Repo.
+- Absturzschleife: der Prozess wartet ab dem zweiten Start binnen 10 min selbst (10 s, 20 s … höchstens
+  5 min, Log `start backoff`), Docker startet ihn neu (`restart: unless-stopped`). Ursache im Journal
+  (`docker logs orderflow-book-recorder`), notfalls `deploy/book.sh stop`.
+- Release mit laufendem Book-Recorder: wird er nach dem Umstellen nicht binnen 3 min healthy, läuft
+  `release.sh` trotzdem zu Ende und endet mit **Exit 2** („Release aktiv – WARNUNG …"); API, Web und
+  Trade-Recorder sind dann umgestellt, nur der Book-Recorder braucht einen Blick
+  (`deploy/book.sh health`).
 
 Rollback:
 

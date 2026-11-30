@@ -15,7 +15,8 @@
 # 7. Härtung (sql/harden-db.sql), Dumps löschen (außer --keep-dump)
 #
 # Voraussetzung: deploy/install-server.sh ist gelaufen (DB-Container healthy, leere DB).
-# --replace: ersetzt eine nicht leere Ziel-DB (nur bei gestoppter API; Runbook „Neu übertragen").
+# --replace: ersetzt eine nicht leere Ziel-DB (nur bei gestoppter API, gestopptem Recorder und Book-Recorder;
+#            Runbook „Neu übertragen").
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 resolve_host "${1:-}"

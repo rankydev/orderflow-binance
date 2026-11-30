@@ -1145,18 +1145,22 @@ Struktur:
 - Stufen der Nachricht, deren Spanne L enthält, sind ausgenommen.
 - Innerhalb des Schnappschusses und des vollständigen Bereichs muss jede Stufe exakt gleich sein.
 - Bei einer Abweichung: Zähler, Log, Lücke `check_mismatch`, Neusynchronisation.
-- Im Probelauf: 24 von 24 bestanden, je ≈ 1 700–1 900 verglichene Stufen; in den Vorläufen weitere 8 von 8.
+- Der Fensteranteil des REST-Schnappschusses wird mit L als `book_snap`-Art `rest` gespeichert (unabhängiger Stand der Börse, Abschnitt 13.4).
+- Ergänzt die Prüfung das Fenster, dürfen nur neu gelernte Stufen geändert werden. Jede andere Änderung ist ein **Fensterstrom-Fehler**.
+- Vor jedem gespeicherten Schnappschuss gilt außerdem die Invariante „gefenstertes Buch = volles Buch ∩ Fenster". Ein Verstoß zählt ebenfalls als Fensterstrom-Fehler.
+- Ein Fensterstrom-Fehler führt zu Zähler (`viewErrors`), Log, `unhealthy` und je einer Lücke `window_mismatch` in `diff` und `1m` ab dem letzten Schnappschuss; das Fenster wird korrigiert.
+- Probeläufe: 24/24 und 18/18 Prüfungen bestanden (je ≈ 1 700–1 900 verglichene Stufen), 0 Fensterstrom-Fehler.
 
 ### 13.3 Datenmodell (Migration 0018)
 
 | Tabelle | Inhalt | Speicherung |
 |---|---|---|
 | `book_diff` | Rohdaten des Fensters ±1 % (Abschnitt 13.4): je Symbol und Block (10 s) eine Zeile mit `ts` = T der ersten Nachricht, `u_first`, `u_last`, `t_last`, Zählern und `data` (binär, zstd) | Hypertable 1 Tag, kein Columnstore (schon komprimiert, `STORAGE EXTERNAL`), Retention 14 Tage (`OF_BOOK_DIFF_RETENTION_DAYS`, beim Start per `of_book_set_retention` gesetzt); ganz abschaltbar mit `OF_BOOK_DIFF=0` |
-| `book_snap` | gefenstertes Buch nach Nachricht u: `start` (erste Synchronisation eines Prozesses), `sync`, `periodic` (60 s), `check` (nach Ergänzung), `resume` (nach einer diff-Lücke); Fenster, Coverage | wie `book_diff` |
-| `book_1m` | je Minute, Seite und Preiszeile (`px` = untere Grenze, `h` = Höhe): `qms` = ∫ Ruhemenge dt (Lot·ms; Mittel = `qms`/`cover_ms`), `q_max`, `q_end` (NULL = am Minutenende ungültig), `q_inc`/`q_dec` (Σ Zu-/Abnahmen echter Diffs), `cover_ms`, `complete` | Hypertable 7 Tage, Columnstore nach 4 Tagen (segmentby `sym_id, side`), dauerhaft |
+| `book_snap` | gefenstertes Buch nach Nachricht u: `start` (erste Synchronisation eines Prozesses), `sync`, `periodic` (60 s), `check` (nach Ergänzung), `resume` (nach einer diff-Lücke); Fenster, Coverage. Dazu `rest`: der REST-Stand der Selbstprüfung bei u = L im Fenster und im verglichenen Bereich – nur Prüfstand, nie Startpunkt | wie `book_diff` |
+| `book_1m` | je Minute, Seite und Preiszeile (`px` = untere Grenze, `h` = Höhe): `qms` = ∫ Ruhemenge dt (Lot·ms; Mittel = `qms`/`cover_ms`), `q_max`, `q_end` (NULL = am Minutenende ungültig), `q_inc`/`q_dec` (Σ Zu-/Abnahmen echter Diffs), `cover_ms`, `complete` | Hypertable 1 Tag, Columnstore nach 4 Tagen (segmentby `sym_id, side`), dauerhaft; Schlüssel (sym, ts, side, **h**, px) |
 | `liq_event` | jede empfangene Liquidation: T, Seite (1 = BUY = Short liquidiert, 2 = SELL = Long liquidiert), `px` (p), `avg_px` (ap exakt als numeric), `qty`, `filled`, `last_q`, Status, E | Hypertable 30 Tage, Columnstore nach 4 Tagen; PK (sym, T, Seite, px, qty, filled) verwirft Duplikate (Überlappung, Neuverbindung) |
 | `book_gap` | Zeiten ohne Daten je Symbol und Strom: `book` (Buch nicht synchron: Lücke, Verbindung, Stopp, Absturz, Selbstprüfung), `diff` (nur Rohdaten fehlen: Notbremse, Rückstau), `1m`, `liq` | klein, dauerhaft |
-| `book_status` | Aufzeichnungsbeginn, zuletzt geschrieben, synchron, letzte u, Health-Auszug | eine Zeile je Symbol |
+| `book_status` | Aufzeichnungsbeginn, zuletzt geschrieben, synchron, letzte u, letzter Start und Starts in Folge (Start-Backoff), Health-Auszug | eine Zeile je Symbol |
 
 `book_1m`, `liq_event` und `book_gap` entstehen im Prozess direkt aus dem lokalen Buch und hängen nicht von gespeicherten Rohdaten ab. Das Nachrechnen `book_1m ← book_diff` gibt es nur, wenn Rohdaten vorhanden sind.
 
@@ -1193,10 +1197,11 @@ Zustand zu jedem Zeitpunkt = letzter Schnappschuss + alle Datensätze mit größ
 - zstd bringt nur ≈ 20 % (das Varint-Format ist schon dicht).
 - 1-s-Blöcke wären kaum größer (2,0 kB/s); 10 s halbieren die Zeilen und Indexeinträge.
 
-**Prüfbarkeit:** `book-check.ts verify` rechnet mit demselben `MinuteAggregator` wie der Prozess `book_1m` aus `book_snap` + `book_diff` + `book_gap` nach und vergleicht exakt. Dazu kommen zwei Proben:
+**Prüfbarkeit:** `book-check.ts verify` rechnet mit demselben `MinuteAggregator` wie der Prozess `book_1m` aus `book_snap` + `book_diff` + `book_gap` nach und vergleicht exakt. Dazu kommen drei Proben:
 
 - **Schnappschuss-Probe:** Jeder periodische bzw. `check`-Schnappschuss muss exakt aus dem vorigen + Diffs entstehen.
 - **Ketten-Probe:** `pu` muss an das vorige `u` anschließen; sonst ist es eine unentdeckte Lücke.
+- **REST-Probe (unabhängig):** Die Rekonstruktion bei u = L muss dem gespeicherten REST-Stand der Börse (`rest`) entsprechen, und zwar im gemeinsamen Fenster und im verglichenen Bereich; die Stufen der Nachricht, deren Spanne L enthält, sind ausgenommen. Die Schnappschuss-Probe prüft nur die eigene Konsistenz. Die REST-Probe prüft dagegen gegen eine fremde Quelle; ein Fehler im eigenen Fensterstrom fällt hier auf (Test mit absichtlich eingebautem Emitter-Fehler). Eine Abweichung ohne vermerkte Lücke (`check_mismatch` bzw. `window_mismatch`) zählt als `restUndetected`; dann endet verify mit Exit 1.
 
 Ausgenommen sind Minuten mit diff-/1m-Lücke oder Absturz (dort fehlen Daten; das ist vermerkt). Die Startminute eines Prozesses wird live wie im Nachrechnen nicht gezählt (Schnappschuss `start`), damit eine beim Stopp geschriebene Teilminute eindeutig bleibt.
 
@@ -1211,7 +1216,20 @@ Zeilen je Minute im ±1-%-Fenster (gemessen):
 | BTC | 7 858 | 2 616 | 1 414 | 295 | 149 |
 | ETH | 3 373 | 788 | 399 | 82 | 42 |
 
-Im Columnstore sind das ≈ 22 Byte je Zeile. Dieser Wert ist eine obere Schranke, gemessen an einem 24-min-Chunk. Bei 10 Ticks ergibt das ≈ 55 MB/Tag für beide Symbole (≈ 1,7 GB/Monat, ≈ 20 GB/Jahr). Soll `book_1m` jahrelang dauerhaft bleiben, sind 50 Ticks (≈ 5× weniger) oder ein späteres Rollup nach z. B. 90 Tagen die Alternative. Das ist eine offene Produktentscheidung.
+Im Columnstore sind das ≈ 22 Byte je Zeile. Dieser Wert ist eine obere Schranke, gemessen an kurzen Chunks. Bei 10 Ticks ergibt das ≈ 55–57 MB/Tag für beide Symbole (≈ 1,7 GB/Monat, ≈ 20 GB/Jahr).
+
+Entscheidung (vorläufig, Koordinator): 10 Ticks bleiben. Ein späterer Rollup alter Minuten, z. B. älter als 90 Tage auf 50 Ticks, ist **ohne Schemaänderung** möglich:
+
+- Die Höhe `h` ist Teil des Schlüssels. Ein Rollup schreibt die groben Zeilen (`h` = 50 Ticks) neben die feinen und löscht danach die feinen.
+- Leser filtern bzw. gruppieren nach `h`.
+- Die Kennzahlen lassen sich exakt zusammenfassen: `qms`, `q_inc` und `q_dec` sind additiv, `cover_ms` gleich. `q_max` ist danach nur noch eine obere Schranke (Summe der Zeilenmaxima), `q_end` additiv, `complete` = alle.
+- Der Rollup-Job ist nicht gebaut. Er muss ältere, komprimierte Chunks unter Sperre umschreiben, wie die Teilübertragung (§2.3).
+
+**Chunks und Columnstore:**
+
+- Chunk 1 Tag. Geschrieben wird nur die abgeschlossene Minute, gelesen über Zeitbereiche.
+- Columnstore nach 4 Tagen wie bei allen Projekttabellen. Eine kürzere Frist würde die Marge offener Chunks (`of_hot_margin()` = 3 Tage) unterschreiten: Der Trade-Recorder meldet jeden komprimierten Chunk eines public-Hypertables innerhalb der Marge als Alarm.
+- Roh liegen damit höchstens ≈ 5 Tage ≈ 2,2 GB statt 11 Tage bei 7-Tage-Chunks.
 
 ### 13.6 Messung des Probelaufs (2026-11-29, 22:52–23:16 UTC, 24 min, beide Symbole, Wegwerf-DB)
 
@@ -1245,6 +1263,26 @@ Prozess:
 - 10 Schreibtransaktionen/min, im Mittel 18 ms, höchstens 67 ms.
 - Warteschlange höchstens 0,4 MB (Grenze 48 MB), 0 Fehler, 0 Verluste.
 - Eine während des Laufs serverseitig getrennte DB-Verbindung baute der Schreiber selbst wieder auf, mit neuem Lock und ohne Fehler.
+
+**Zweiter Probelauf mit dem endgültigen Code** (2026-11-29 23:52 – 2026-11-30 00:10 UTC, 18 min, beide Symbole, Wegwerf-DB, `OF_BOOK_CHECK_MS` 120 000):
+
+| Größe | BTC | ETH |
+|---|---|---|
+| Nachrichten / gespeicherte Stufen | 9,7/s / 1 329/s | 9,7/s / 851/s |
+| `book_diff` | 2,8 kB/s ≈ 242 MB/Tag | 2,6 kB/s ≈ 224 MB/Tag |
+| Ketten-Probe (Nachrichten, unentdeckte Lücken) | 11 324, 0 | 11 086, 0 |
+| Schnappschuss-Probe | 21/21 | 22/22 |
+| **REST-Probe** (unabhängig, verglichene Stufen) | 9/9 gleich (15 491) | 9/9 gleich (16 843) |
+| Minuten nachgerechnet, gleich | 16/16 (20 416 Zeilen) | 16/16 (5 769 Zeilen) |
+| Fensterstrom-Fehler | 0 | 0 |
+| Liquidationen | 25 | 27 |
+| Zeilen `complete` | 32 % | 76 % |
+
+Prozess: RSS 117–153 MB, Heap ≤ 28 MB, CPU im Mittel 2,7 % (Spitze 6 %), 0 Schreibfehler, 0 Verluste. `book_1m` im Columnstore 26 B/Zeile (kurzer Chunk) ≈ 60 MB/Tag. Das Review maß an einem eigenen Lauf RSS bis 228 MB und hochgerechnet ≈ 12 GB Rohdaten bei 14 Tagen. Ehrliches Budget beider Symbole:
+
+- Rohdaten ≈ 0,5–0,85 GB/Tag, bei 14 Tagen ≈ 7–12 GB (Marktaktivität),
+- `book_1m` ≈ 57–60 MB/Tag komprimiert ≈ 20 GB/Jahr, dazu höchstens ≈ 2,2 GB unkomprimiert,
+- RSS bis ≈ 230 MB (Limit 512 MB).
 
 ### 13.7 Zwischenstufen ohne Rohdaten (gemessen und geschätzt)
 
@@ -1282,7 +1320,9 @@ Alle Schwellen liegen über der Spool-Grenze des Trade-Recorders (5 GB) und der 
 - Bei DB-Ausfall bleibt alles in der Warteschlange (Backoff bis 30 s).
 - Über 48 MB werden zuerst die ältesten Rohdaten verworfen, dann Minuten, dann Liquidationen. Jeder Verwurf wird als Lücke vermerkt.
 
-**Beenden (SIGTERM):** Lücke ab Stopp, offene Blöcke und Teilminute schreiben, Warteschlange leeren (≤ 20 s). Nach einem Absturz beginnt die Lücke bei `last_written`.
+**Beenden (SIGTERM):** Lücke ab Stopp, offene Blöcke und Teilminute schreiben, Warteschlange leeren (hartes Zeitlimit 20 s). Nach einem Absturz beginnt die Lücke bei `last_written` (für Minutenzeilen der Minutenbeginn, also nie nach dem echten Datenende).
+
+**Absturzschleife:** `book_status` zählt Starts in Folge mit weniger als 10 min Abstand. Ab dem zweiten wartet der Prozess vor dem ersten REST-Zugriff 10 s, 20 s, 40 s … bis höchstens 5 min. Nach 10 min stabilem Lauf wird der Zähler zurückgesetzt. Docker startet mit `restart: unless-stopped` neu; eine Schleife zieht so höchstens zwei Schnappschüsse (Gewicht 40) je 5 min.
 
 **Health** (`/health`, nur im Container): je Symbol synchron, Alter, Lücken, Prüfungen; dazu Rückstand, Fehler, RSS, Platte. Monitor und Postcheck behandeln den Dienst als optional. Betrieb: RUNBOOK „Release Book-Recorder (Etappe A)".
 

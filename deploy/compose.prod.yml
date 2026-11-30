@@ -333,6 +333,8 @@ services:
     image: orderflow-api:${OF_RELEASE:?OF_RELEASE in /opt/orderflow-binance/.env setzen}
     container_name: orderflow-book-recorder
     profiles: [book]
+    # Neustart durch Docker; gegen eine Absturzschleife wartet der Prozess selbst vor dem ersten
+    # REST-Zugriff (Starts in Folge < 10 min: 10 s, 20 s, … höchstens 5 min; Zähler in book_status)
     restart: unless-stopped
     depends_on:
       db:
@@ -367,9 +369,9 @@ services:
       # Health nur im Container (Loopback; Monitor/book-ctl per docker exec), kein Compose-Netz nötig
       OF_BOOK_HTTP_HOST: 127.0.0.1
       OF_BOOK_HTTP_PORT: '7702'
-      # Heap: lokal gemessen heapUsed ≤ ≈ 40 MB, RSS ≈ 140–160 MB (2 Symbole, ±1 %, Probelauf
-      # 2026-11-29); 256 MB Old-Space lassen Reserve für Rückstau (≤ 48 MB Warteschlange) und
-      # Spitzen, deutlich unter dem Container-Limit
+      # Heap: gemessen heapUsed ≤ ≈ 50 MB, RSS bis ≈ 230 MB (2 Symbole, ±1 %, Probeläufe und Review
+      # 2026-11-29; Plateau durch zstd/Allocator, kein Leck); 256 MB Old-Space lassen Reserve für
+      # Rückstau (≤ 48 MB Warteschlange) und Spitzen, deutlich unter dem Container-Limit
       NODE_OPTIONS: --max-old-space-size=256
     networks: [internal]
     read_only: true
