@@ -1,6 +1,8 @@
 // Orderbuch-Recorder (Etappe A, KONZEPT §13) – eigener Prozess, vom Trade-Recorder vollständig
 // getrennt (eigene Verbindungen, eigene DB-Rolle of_book, eigener Lock, eigenes REST-Budget).
 //   node --env-file-if-exists=.env apps/book-recorder/src/main.ts run
+// Unterbefehl oi-run: eigener Prozess oi-recorder (Etappe B2a, src/oi/main.ts) – teilt nur Code, keinen
+// Laufzeitzustand; `run` bleibt unverändert.
 // Konfiguration: src/config.ts. Health: GET http://<OF_BOOK_HTTP_HOST>:<OF_BOOK_HTTP_PORT>/health
 // (200 gesund / 503 mit Gründen). Logs: eine JSON-Zeile je Ereignis auf stdout (keine Secrets).
 // SIGTERM/SIGINT: Lücke ab Stopp vermerken, offene Blöcke und die Teilminute schreiben, Warteschlange
@@ -127,7 +129,17 @@ export async function main(argv: string[]): Promise<number> {
     const code = await run();
     process.exit(code);
   }
-  console.error('Verwendung: main.ts run');
+  if (cmd === 'oi-run') {
+    const { oiLog, runOi } = await import('./oi/main.ts');
+    let code = 1;
+    try {
+      code = await runOi();
+    } catch (e) {
+      oiLog('fatal', { error: e instanceof Error ? (e.stack ?? e.message) : String(e) });
+    }
+    process.exit(code);
+  }
+  console.error('Verwendung: main.ts run | oi-run');
   return 2;
 }
 

@@ -1,0 +1,266 @@
+// Laufende Fortschreibung von oi_5m per REST openInterestHist (Etappe B2a, KONZEPT §13.12).
+//
+// Takt: je 5-Minuten-Grenze B ein Durchgang um B + offset (Standard 60 s, gemessen §13.12). Je Symbol
+// werden alle Slots nach dem jüngsten gespeicherten Punkt bis B geholt – in Seiten zu ≤ 500 Punkten
+// mit startTime UND endTime. Fehlt der Punkt B noch (Binance liefert verspätet), bis zu `retries`
+// Wiederholungen im Abstand `retryMs`; danach holt ihn der nächste Durchgang (er beginnt wieder nach
+// dem jüngsten gespeicherten Punkt). Innere Löcher (Slots, nach denen schon Punkte kamen) liefert
+// Binance nie nach: sie werden gezählt und gemeldet, das Archiv ersetzt sie am Folgetag.
+// Liegt der Rückstand weiter zurück als REST reicht (≈ 30 Tage), wird der ältere Teil als
+// „Archivimport nötig" gemeldet und ab dem REST-Horizont nachgeholt.
+// Geschrieben wird nur eingefügt (ON CONFLICT DO NOTHING): vorhandene Archiv- oder REST-Zeilen bleiben.
+import type { SymbolSpec } from '@orderflow/core';
+import {
+  OI_PAGE_LIMIT,
+  OI_PERIOD_MS,
+  OI_REST_HORIZON_MS,
+  type OiPoint,
+  type OiRest,
+} from './rest.ts';
+import type { OiSink } from './store.ts';
+
+export interface PollerOptions {
+  symbols: SymbolSpec[];
+  rest: Pick<OiRest, 'hist'>;
+  sink: OiSink;
+  /** Abstand des Durchgangs zur 5-Minuten-Grenze (ms) */
+  offsetMs: number;
+  /** Wiederholungen, solange der Punkt der Grenze fehlt */
+  retries: number;
+  retryMs: number;
+  /** Health: höchstes Alter des jüngsten Punkts (ms), sonst ungesund */
+  maxAgeMs: number;
+  log?: (msg: string, f?: Record<string, unknown>) => void;
+  now?: () => number;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}
+
+export interface SymState {
+  last: number | null;
+  inserted: number;
+  fetched: number;
+  pages: number;
+  /** innere Löcher (Slots), die REST nicht geliefert hat */
+  holeSlots: number;
+  holes: { from: string; to: string }[];
+  /** Punkte der Grenze, die erst bei einer Wiederholung kamen / im Durchgang ganz fehlten */
+  late: number;
+  missed: number;
+  /** älterer Rückstand jenseits des REST-Horizonts → Archivimport nötig */
+  archiveNeeded: { from: string; to: string } | null;
+  lastCycleAt: number | null;
+  lastError: string | null;
+  errors: number;
+}
+
+const iso = (t: number) => new Date(t).toISOString();
+const floorSlot = (t: number) => t - (t % OI_PERIOD_MS);
+const ceilSlot = (t: number) => (t % OI_PERIOD_MS === 0 ? t : floorSlot(t) + OI_PERIOD_MS);
+
+export class OiPoller {
+  readonly state = new Map<string, SymState>();
+  cycles = 0;
+  private readonly o: PollerOptions;
+  private readonly now: () => number;
+  private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+  private readonly ac = new AbortController();
+  private running: Promise<void> | null = null;
+  fatal: string | null = null;
+
+  constructor(o: PollerOptions) {
+    this.o = o;
+    this.now = o.now ?? Date.now;
+    this.sleep =
+      o.sleep ??
+      ((ms, signal) =>
+        new Promise((r) => {
+          const t = setTimeout(r, ms);
+          signal?.addEventListener('abort', () => (clearTimeout(t), r()), { once: true });
+        }));
+    for (const s of o.symbols)
+      this.state.set(s.name, {
+        last: null,
+        inserted: 0,
+        fetched: 0,
+        pages: 0,
+        holeSlots: 0,
+        holes: [],
+        late: 0,
+        missed: 0,
+        archiveNeeded: null,
+        lastCycleAt: null,
+        lastError: null,
+        errors: 0,
+      });
+  }
+
+  private log(msg: string, f: Record<string, unknown> = {}): void {
+    this.o.log?.(msg, f);
+  }
+
+  /** Stand aus der DB laden (jüngster Punkt je Symbol). */
+  async init(): Promise<void> {
+    for (const s of this.o.symbols)
+      this.state.get(s.name)!.last = await this.o.sink.lastTs(s.symId);
+  }
+
+  /**
+   * Holt für ein Symbol alle Slots nach dem jüngsten Punkt bis `target` (einschließlich). Liefert
+   * true, wenn danach ein Punkt bei `target` (oder später) vorhanden ist.
+   */
+  async syncSymbol(spec: SymbolSpec, target: number): Promise<boolean> {
+    const st = this.state.get(spec.name)!;
+    const now = this.now();
+    const horizon = ceilSlot(now - OI_REST_HORIZON_MS);
+    let start = st.last === null ? horizon : st.last + OI_PERIOD_MS;
+    if (start < horizon) {
+      const gap = { from: iso(start), to: iso(horizon - OI_PERIOD_MS) };
+      if (!st.archiveNeeded || st.archiveNeeded.from !== gap.from) {
+        st.archiveNeeded = gap;
+        this.log('rest horizon exceeded: archive import needed', { symbol: spec.name, ...gap });
+      }
+      start = horizon;
+    } else if (st.last === null && !st.archiveNeeded) {
+      st.archiveNeeded = { from: spec.dataFrom, to: iso(horizon - OI_PERIOD_MS) };
+      this.log('no oi data yet: archive import needed for older part', {
+        symbol: spec.name,
+        ...st.archiveNeeded,
+      });
+    }
+    while (start <= target) {
+      const end = Math.min(target, start + (OI_PAGE_LIMIT - 1) * OI_PERIOD_MS);
+      const raw = await this.o.rest.hist(spec, start, end, this.ac.signal);
+      st.pages++;
+      const seen = new Set<number>();
+      const pts: OiPoint[] = [];
+      for (const p of raw)
+        if (!seen.has(p.ts)) {
+          seen.add(p.ts);
+          pts.push(p);
+        }
+      st.fetched += pts.length;
+      if (pts.length) {
+        const n = await this.o.sink.insert(spec.symId, pts);
+        st.inserted += n;
+      }
+      const maxTs = pts.length ? pts[pts.length - 1]!.ts : null;
+      // Löcher: in einer Vollseite (end < target) jeder fehlende Slot; in der letzten Seite nur vor
+      // dem jüngsten gelieferten Punkt (der Rest kann noch kommen)
+      const holeEnd = end < target ? end : maxTs === null ? start - OI_PERIOD_MS : maxTs;
+      let hs: number | null = null;
+      for (let t = start; t <= holeEnd + OI_PERIOD_MS; t += OI_PERIOD_MS) {
+        const missing = t <= holeEnd && !seen.has(t);
+        if (missing && hs === null) hs = t;
+        if (!missing && hs !== null) {
+          const n = (t - hs) / OI_PERIOD_MS;
+          st.holeSlots += n;
+          st.holes.push({ from: iso(hs), to: iso(t - OI_PERIOD_MS) });
+          if (st.holes.length > 20) st.holes.shift();
+          this.log('rest hole (not delivered, archive will fill)', {
+            symbol: spec.name,
+            from: iso(hs),
+            to: iso(t - OI_PERIOD_MS),
+            slots: n,
+          });
+          hs = null;
+        }
+      }
+      if (end < target) {
+        // Vollseite abgeschlossen (auch leer): weiter hinter ihr Ende, ihre Löcher sind gemeldet
+        st.last = Math.max(st.last ?? 0, end);
+        start = end + OI_PERIOD_MS;
+      } else {
+        if (maxTs !== null) st.last = Math.max(st.last ?? 0, maxTs);
+        break;
+      }
+    }
+    return st.last !== null && st.last >= target;
+  }
+
+  /** Ein Durchgang für die Grenze `target` mit Wiederholungen, solange ihr Punkt fehlt. */
+  async cycle(target: number, retries = this.o.retries): Promise<void> {
+    this.cycles++;
+    const todo = new Set(this.o.symbols.map((s) => s.name));
+    for (let attempt = 0; attempt <= retries && todo.size && !this.ac.signal.aborted; attempt++) {
+      if (attempt > 0) await this.sleep(this.o.retryMs, this.ac.signal);
+      for (const spec of this.o.symbols) {
+        if (!todo.has(spec.name) || this.ac.signal.aborted) continue;
+        const st = this.state.get(spec.name)!;
+        try {
+          if (await this.syncSymbol(spec, target)) {
+            todo.delete(spec.name);
+            if (attempt > 0) st.late++;
+          }
+          st.lastCycleAt = this.now();
+        } catch (e) {
+          st.errors++;
+          st.lastError = e instanceof Error ? e.message : String(e);
+          this.log('sync error', { symbol: spec.name, error: st.lastError, attempt });
+          if (e instanceof Error && e.name === 'LockLostError') {
+            this.fatal = e.message;
+            this.ac.abort();
+          }
+        }
+      }
+    }
+    for (const n of todo) {
+      const st = this.state.get(n)!;
+      st.missed++;
+      this.log('point not yet available', {
+        symbol: n,
+        ts: iso(target),
+        last: st.last === null ? null : iso(st.last),
+      });
+    }
+  }
+
+  /** Dauerschleife: sofortiges Nachholen, dann je Grenze + offset. */
+  start(): Promise<void> {
+    this.running = (async () => {
+      await this.cycle(floorSlot(this.now()), 0);
+      while (!this.ac.signal.aborted) {
+        const now = this.now();
+        let next = floorSlot(now) + this.o.offsetMs;
+        if (next <= now) next += OI_PERIOD_MS;
+        await this.sleep(next - now, this.ac.signal);
+        if (this.ac.signal.aborted) break;
+        await this.cycle(floorSlot(this.now()));
+      }
+    })();
+    return this.running;
+  }
+
+  async stop(): Promise<void> {
+    this.ac.abort();
+    await this.running?.catch(() => {});
+  }
+
+  health(): { healthy: boolean; reasons: string[]; symbols: Record<string, unknown> } {
+    const now = this.now();
+    const reasons: string[] = [];
+    if (this.fatal) reasons.push(`fatal: ${this.fatal}`);
+    const symbols: Record<string, unknown> = {};
+    for (const [name, st] of this.state) {
+      const age = st.last === null ? null : now - st.last;
+      if (age === null || age > this.o.maxAgeMs)
+        reasons.push(
+          `${name}: jüngster Punkt ${age === null ? 'fehlt' : `${Math.round(age / 1000)} s alt`}`,
+        );
+      symbols[name] = {
+        last: st.last === null ? null : iso(st.last),
+        lastAgeS: age === null ? null : Math.round(age / 1000),
+        inserted: st.inserted,
+        fetched: st.fetched,
+        pages: st.pages,
+        late: st.late,
+        missed: st.missed,
+        holeSlots: st.holeSlots,
+        holes: st.holes.slice(-5),
+        archiveNeeded: st.archiveNeeded,
+        errors: st.errors,
+        lastError: st.lastError,
+      };
+    }
+    return { healthy: reasons.length === 0, reasons, symbols };
+  }
+}
