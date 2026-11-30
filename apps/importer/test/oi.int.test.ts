@@ -13,7 +13,7 @@ import {
 import { connect, dropAndCreateDatabase, migrateDown, migrateUp, type Sql } from '@orderflow/db';
 import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { OiStore } from '../../book-recorder/src/oi/store.ts';
+import { LockLostError, OiStore } from '../../book-recorder/src/oi/store.ts';
 import { assembleDay, OiDbWriter, readMetricsDay, type OiDayRead } from '../src/oi.ts';
 import { putVisionFile, tmpDir } from './helpers.ts';
 
@@ -42,16 +42,21 @@ function putMetrics(
     drop?: number[];
     change?: Map<number, number>;
     head?: string;
+    /** ab dieser Zeile Stand 5 min später (gemischte Datei) */
+    shiftFrom?: number;
+    extra?: string[];
   } = {},
 ) {
   const lines = [o.head ?? METRICS_HEADER.join(',')];
   for (let i = 0; i < 288; i++) {
     if (o.drop?.includes(i)) continue;
     const ct = day * 86_400_000 + i * P;
-    const st = ct + (o.offsetMs ?? (o.shifted ? P : 0));
+    const st =
+      ct + (o.offsetMs ?? (o.shifted || (o.shiftFrom !== undefined && i >= o.shiftFrom) ? P : 0));
     const oi = o.change?.get(i) ?? oiAt(st - (st % P));
     lines.push(`${time(ct)},BTCUSDT,${oi / 1000},${val(oi, st)},1.5,2.25,1.75,0.9`);
   }
+  lines.push(...(o.extra ?? []));
   putVisionFile(
     dataDir,
     `futures/um/daily/metrics/BTCUSDT/BTCUSDT-metrics-${formatDay(day)}.zip`,
@@ -84,7 +89,7 @@ async function importDays(days: number[]) {
       const rows =
         r.status === 'ok'
           ? assembleDay(d, r, prev)
-          : { rows: [], missing: [], carried: 0, carryConflict: 0 };
+          : { rows: [], missing: [], carried: 0, carryConflict: 0, keep: [] };
       prev = r;
       out.push({ r, rows, res: await w.writeDay(BTC, r, rows) });
     }
@@ -238,6 +243,86 @@ describe('Archivimport oi', () => {
     putMetrics(d, { drop: [5], change: new Map([[7, oiAt(t0(d) + 7 * P) + 1000]]) });
   });
 
+  it('Vortagsdatei beim Re-Import nicht ok: Slot 00:00 (aus der verschobenen Vortagsdatei) bleibt', async () => {
+    const d = D + 1; // 00:00 stammt aus D ('shifted')
+    const before = await day(d);
+    expect(before[0]!.ts).toBe(t0(d));
+    putMetrics(D, { head: 'kaputt' });
+    try {
+      const [x] = await importDays([d]);
+      expect(x!.rows.keep).toEqual([t0(d)]);
+      expect(x!.res).toMatchObject({ deleted: 0, keptSlots: 1, inserted: 0, updated: 0 });
+      expect(await day(d)).toEqual(before);
+      const [m] =
+        await sql`SELECT status, rows, missing_slots, note FROM oi_day WHERE day = ${formatDay(d)}::date`;
+      expect(m).toMatchObject({ status: 'ok', rows: 288, missing_slots: 0 });
+      expect(m!.note).toMatch(/00:00 aus früherem Import behalten/);
+    } finally {
+      putMetrics(D, { shifted: true });
+    }
+  });
+
+  it('gemischte Datei (ab 12:00 Stand 5 min später) wird verworfen; Zählung im Grund', async () => {
+    const d = D + 6;
+    putMetrics(d, { shiftFrom: 144 });
+    putMark(d);
+    const [x] = await importDays([d]);
+    expect(x!.r.status).toBe('rejected');
+    expect(x!.r.note).toMatch(/gemischt.*nur bei ts\+5 min: 14[34]/);
+    expect(await day(d)).toHaveLength(0);
+  });
+
+  it('widersprüchliche Duplikate: der zum Mark-Preis passende Wert gilt, sonst Datei verworfen', async () => {
+    const d = D + 7;
+    putMark(d);
+    const ct = t0(d) + 50 * P;
+    const bad = `${time(ct)},BTCUSDT,${(oiAt(ct) + 3) / 1000},${val(oiAt(ct) + 3, ct + 7 * 60_000)},1,1,1,1`;
+    putMetrics(d, { extra: [bad] }); // passende Zeile zuerst, falsche danach
+    let [x] = await importDays([d]);
+    expect(x!.r.status).toBe('ok');
+    expect(x!.r.parse!.dupConflict).toBe(1);
+    expect((await day(d)).find((r) => r.ts === ct)!.oi).toBe(oiAt(ct));
+    // nur falsche Werte für denselben Slot → verworfen
+    const bad2 = `${time(ct)},BTCUSDT,${(oiAt(ct) + 5) / 1000},${val(oiAt(ct) + 5, ct + 7 * 60_000)},1,1,1,1`;
+    putMetrics(d, { drop: [50], extra: [bad, bad2] });
+    [x] = await importDays([d]);
+    expect(x!.r.status).toBe('rejected');
+    expect(x!.r.note).toMatch(/widersprüchliche Duplikate/);
+  });
+
+  it('Zeile 00:00 einer at-Datei wird mit der Mark-Minute 23:59 des Vortags geprüft', async () => {
+    const r = await readMetricsDay(dataDir, BTC, D + 2); // Vortags-Klines D+1 liegen vor
+    expect(r.timeRef).toMatchObject({ ref: 'at', n: 288, atOnly: 288 });
+    const r0 = await readMetricsDay(dataDir, BTC, D - 1); // Vortag D−2 ohne Klines: 00:00 ungeprüft
+    expect(r0.timeRef!.n).toBe(287);
+  });
+
+  it('gleichzeitiges REST-Einfügen während des Imports: Import wartet auf die Tabellensperre, kein Konflikt', async () => {
+    const d = D + 8;
+    putMetrics(d);
+    putMark(d);
+    const o = connect({ ...cfg, user: ROLE, password: PW });
+    try {
+      const ts = t0(d) + 20 * P;
+      let release!: () => void;
+      const held = new Promise<void>((r) => (release = r));
+      const tx = o.begin(async (t) => {
+        await t`INSERT INTO oi_5m (sym_id, ts, oi, oi_val, src) VALUES (1, ${new Date(ts)}, ${oiAt(ts) + 1}, 1, 2)`;
+        await held;
+      });
+      await new Promise((r) => setTimeout(r, 200));
+      const imp = importDays([d]);
+      await new Promise((r) => setTimeout(r, 500));
+      release();
+      await tx;
+      const [x] = await imp;
+      expect(x!.res).toMatchObject({ restDiff: 1, inserted: 287, updated: 1 });
+      expect((await day(d)).find((r) => r.ts === ts)).toMatchObject({ oi: oiAt(ts), src: 1 });
+    } finally {
+      await o.end();
+    }
+  });
+
   it('Raster-CHECK der Tabelle', async () => {
     await expect(
       sql`INSERT INTO oi_5m (sym_id, ts, oi, oi_val, src) VALUES (1, '2026-01-01 00:01:00+00', 1, 1, 2)`,
@@ -310,7 +395,7 @@ describe('OiStore (oi-recorder, Rolle of_oi)', () => {
       const second = new OiStore({ ...cfg, user: ROLE, password: PW });
       await expect(second.open()).rejects.toThrow(/oi-Lock/);
       const last = (await st.lastTs(1))!;
-      expect(last).toBe(t0(D + 5) - P); // jüngster Archivslot (D+4 23:55)
+      expect(last).toBe(t0(D + 9) - P); // jüngster Archivslot (D+8 23:55)
       const n = await st.insert(1, [
         { ts: last, oi: 1, oiVal: '1' }, // vorhanden (Archiv) → bleibt
         { ts: last + P, oi: 7, oiVal: '8.5' },
@@ -320,13 +405,26 @@ describe('OiStore (oi-recorder, Rolle of_oi)', () => {
       expect(await st.lastTs(1)).toBe(last + 2 * P);
       const [r] = await sql`SELECT oi::int AS oi, src FROM oi_5m WHERE ts = ${new Date(last)}`;
       expect(r).toEqual({ oi: oiAt(last), src: 1 });
-      expect(await st.archiveUntil(1)).toBe(formatDay(D + 4));
+      expect(await st.archiveUntil(1)).toBe(formatDay(D + 8));
       // Verbindung serverseitig getrennt → neu verbinden, Lock neu nehmen
       await sql`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'orderflow-oi-recorder'`;
       expect(await st.insert(1, [{ ts: last + 3 * P, oi: 1, oiVal: '1' }])).toBe(1);
       expect(st.reconnects).toBe(1);
       const admin = new OiStore(cfg);
       await expect(admin.open()).rejects.toThrow(/oi-Lock/);
+      // Verbindung weg und ein anderer Prozess hat den Lock inzwischen → LockLostError (kein stilles Schreiben)
+      await sql`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'orderflow-oi-recorder'`;
+      const other = new OiStore({ ...cfg, user: ROLE, password: PW });
+      await other.open();
+      try {
+        const err = await st
+          .insert(1, [{ ts: last + 4 * P, oi: 1, oiVal: '1' }])
+          .catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(LockLostError);
+        expect((err as Error).name).toBe('LockLostError');
+      } finally {
+        await other.close();
+      }
     } finally {
       await st.close();
     }

@@ -21,10 +21,11 @@ import {
 import { appendFileSync, readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { connect } from '@orderflow/db';
-import { downloadFile } from './download.ts';
+import { downloadFile, HttpStatusError } from './download.ts';
 import { repairOpenChunks } from './maintenance.ts';
 import {
   assembleDay,
+  markRef,
   oiDayLine,
   OiDbWriter,
   readMetricsDay,
@@ -378,6 +379,8 @@ async function runOi(argv: string[]): Promise<number> {
     refShifted: 0,
     carried: 0,
     carryConflict: 0,
+    timeRefOther: 0,
+    keptSlots: 0,
     missingSlots: 0,
     slotGaps: [] as string[],
     downloaded: 0,
@@ -393,6 +396,15 @@ async function runOi(argv: string[]): Promise<number> {
     // Vortagsdatei: liefert bei Zeitbezug 'shifted' den Slot 00:00 des ersten Tages
     let prev: OiDayRead | null = await readMetricsDay(dataDir, spec, a - 1, (s) => log(s));
     for (let d = a; d <= b; d += conc) {
+      // Mark-Klines des Stapels samt Vortag vorab (je Datei genau ein Download; readMetricsDay nutzt
+      // die Vortagsdatei nur, wenn sie lokal vorliegt). 404 ist hier kein Fehler (meldet readMetricsDay).
+      await Promise.all(
+        Array.from({ length: Math.min(b, d + conc - 1) - d + 2 }, (_, i) =>
+          downloadFile(dataDir, markRef(spec, d - 1 + i), (s) => log(s)).catch((e: unknown) => {
+            if (!(e instanceof HttpStatusError && e.status === 404)) throw e;
+          }),
+        ),
+      );
       // Laden/Prüfen parallel, Schreiben in Tagesreihenfolge
       const batch: Promise<OiDayRead>[] = [];
       for (let x = d; x <= Math.min(b, d + conc - 1); x++)
@@ -405,7 +417,7 @@ async function runOi(argv: string[]): Promise<number> {
           res = await writer.writeDay(
             spec,
             r,
-            day ?? { rows: [], missing: [], carried: 0, carryConflict: 0 },
+            day ?? { rows: [], missing: [], carried: 0, carryConflict: 0, keep: [] },
           );
         log(oiDayLine(spec, r, day, res));
         tot.days++;
@@ -423,6 +435,7 @@ async function runOi(argv: string[]): Promise<number> {
           if (r.timeRef?.ref === 'shifted') tot.refShifted++;
           tot.carried += day.carried;
           tot.carryConflict += day.carryConflict;
+          tot.timeRefOther += r.timeRef?.other ?? 0;
           tot.missingSlots += day.missing.length;
           if (day.missing.length) tot.slotGaps.push(`${formatDay(r.day)}:${day.missing.length}`);
         }
@@ -433,6 +446,7 @@ async function runOi(argv: string[]): Promise<number> {
           tot.unchanged += res.unchanged;
           tot.restDiff += res.restDiff;
           tot.restFilled += res.restFilled;
+          tot.keptSlots += res.keptSlots;
           for (const x of res.restDiffSamples)
             console.log(`OI ${spec.name} REST≠Archiv ${x.ts}: REST ${x.rest} Archiv ${x.archive}`);
         }

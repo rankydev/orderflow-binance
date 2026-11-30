@@ -22,6 +22,7 @@
 import {
   canonDecimal,
   classifyTimeRef,
+  resolveConflicts,
   DAY_MS,
   formatDay,
   MetricsError,
@@ -36,7 +37,7 @@ import {
 } from '@orderflow/core';
 import { connect, type Sql } from '@orderflow/db';
 import { downloadFile, HttpStatusError } from './download.ts';
-import { absPath, relPath, type FileRef } from './files.ts';
+import { absPath, isPresent, relPath, type FileRef } from './files.ts';
 import { readSingleEntry, streamSingleEntry, ZipError } from './zip.ts';
 
 /** Transaktions-Advisory-Lock des oi-Imports (eigener Schlüssel, unabhängig vom Trade-Importer). */
@@ -68,6 +69,8 @@ export interface OiDbResult {
   restDiff: number;
   restFilled: number;
   restKept: number;
+  /** 00:00-Archivzeilen, die mangels brauchbarer Vortagsdatei unverändert blieben */
+  keptSlots: number;
   /** Beispiele abweichender REST-Zeilen (höchstens 5 je Tag) */
   restDiffSamples: { ts: string; rest: string; archive: string }[];
 }
@@ -79,6 +82,11 @@ export interface OiDayRows {
   carried: number;
   /** Slot in beiden Dateien mit verschiedenen Werten (die Datei des Tages gilt) */
   carryConflict: number;
+  /**
+   * Slots, über die dieser Lauf nichts aussagen kann (00:00, wenn die Datei des Tages ihn nicht liefert
+   * und die Vortagsdatei fehlt bzw. nicht ok ist): eine schon gespeicherte Archivzeile bleibt.
+   */
+  keep: number[];
 }
 
 export function metricsRef(spec: SymbolSpec, day: number): FileRef {
@@ -174,14 +182,26 @@ export async function readMetricsDay(
       (await zipText(absPath(dataDir, mref), `${spec.name}-1m-${d}.csv`)).text,
       day,
     );
-    out.timeRef = classifyTimeRef(out.parse.rows, spec, (t) => closes.get(t));
+    // Vortags-Klines, falls lokal vorhanden (runOi lädt sie vorab; hier nie parallel nachladen):
+    // Minute 23:59 prüft die Zeile 00:00 einer 'at'-Datei mit
+    const pref = markRef(spec, day - 1);
+    if (isPresent(absPath(dataDir, pref)) && (await get(pref))) {
+      const pc = parseMarkCloses(
+        (await zipText(absPath(dataDir, pref), `${spec.name}-1m-${formatDay(day - 1)}.csv`)).text,
+        day - 1,
+      );
+      for (const [t, v] of pc) if (t >= day * DAY_MS - 60_000) closes.set(t, v);
+    }
+    const mark = (t: number) => closes.get(t);
+    out.timeRef = classifyTimeRef(out.parse.rows, spec, mark);
     const tr = out.timeRef;
     if (tr.ref === 'unclear')
       throw new MetricsError(
-        `Zeitbezug unklar (exakt bei ts: ${tr.atExact}/${tr.n}, bei ts+5 min: ${tr.shiftedExact}/${tr.n})`,
+        `Zeitbezug unklar oder Datei gemischt (nur bei ts: ${tr.atOnly}, nur bei ts+5 min: ${tr.shiftedOnly}, beide: ${tr.both}, keine: ${tr.neither} von ${tr.n})`,
       );
+    const resolved = resolveConflicts(out.parse, tr.ref, spec, mark);
     const shift = tr.ref === 'shifted' ? OI_SLOT_MS : 0;
-    out.rows = out.parse.rows.map((r) => ({ ...r, ts: r.ts + shift }));
+    out.rows = resolved.map((r) => ({ ...r, ts: r.ts + shift }));
     return { ...out, status: 'ok' };
   } catch (e) {
     if (e instanceof MetricsError || e instanceof ZipError)
@@ -213,7 +233,8 @@ export function assembleDay(day: number, cur: OiDayRead, prev: OiDayRead | null)
   const rows = [...by.values()].sort((a, b) => a.ts - b.ts);
   const missing: number[] = [];
   for (let t = from; t < to; t += OI_SLOT_MS) if (!by.has(t)) missing.push(t);
-  return { rows, missing, carried, carryConflict };
+  const keep = prev?.status === 'ok' || by.has(from) ? [] : [from];
+  return { rows, missing, carried, carryConflict, keep };
 }
 
 const iso = (t: number) => new Date(t).toISOString();
@@ -274,6 +295,7 @@ export class OiDbWriter {
       restDiff: 0,
       restFilled: 0,
       restKept: 0,
+      keptSlots: 0,
       restDiffSamples: [],
     };
     const from = new Date(r.day * DAY_MS);
@@ -362,7 +384,12 @@ export class OiDbWriter {
         else upd.push(a);
       }
       // übrige Archivzeilen des Tags, die die Datei nicht mehr enthält; REST-Zeilen bleiben
-      const del = [...ex.values()].filter((e) => e.src === 1).map((e) => new Date(e.ts));
+      // Slots, über die dieser Lauf nichts sagen kann (00:00 ohne brauchbare Vortagsdatei), bleiben:
+      // ein schlechterer Lauf darf gespeicherte Daten nie verschlechtern
+      const kept = [...ex.values()].filter((e) => e.src === 1 && day.keep.includes(e.ts));
+      const del = [...ex.values()]
+        .filter((e) => e.src === 1 && !day.keep.includes(e.ts))
+        .map((e) => new Date(e.ts));
       const cols = (xs: OiRow[]) =>
         [
           xs.map((x) => new Date(x.ts)),
@@ -396,11 +423,18 @@ export class OiDbWriter {
           await tx`DELETE FROM oi_5m WHERE sym_id = ${spec.symId} AND src = 1 AND ts = ANY(${del}::timestamptz[])`;
         res.deleted = n.count;
       }
-      const first = day.rows[0]?.ts;
-      const last = day.rows[day.rows.length - 1]?.ts;
+      const present = [...day.rows.map((x) => x.ts), ...kept.map((e) => e.ts)].sort(
+        (a, b) => a - b,
+      );
+      const first = present[0];
+      const last = present[present.length - 1];
+      const missingSlots = day.missing.length - kept.length;
+      res.keptSlots = kept.length;
       const notes = [
-        `Zeitbezug ${tr.ref} (exakt bei ts ${tr.atExact}/${tr.n}, bei ts+5 min ${tr.shiftedExact}/${tr.n})`,
+        `Zeitbezug ${tr.ref} (nur bei ts ${tr.atOnly}, nur bei ts+5 min ${tr.shiftedOnly}, beide ${tr.both}, keine ${tr.neither} von ${tr.n})`,
       ];
+      if (kept.length)
+        notes.push(`00:00 aus früherem Import behalten (Vortagsdatei fehlt oder nicht ok)`);
       if (day.carried) notes.push(`${day.carried} Slot(s) aus der Vortagsdatei`);
       if (day.carryConflict)
         notes.push(`${day.carryConflict} Slot(s) weichen von der Vortagsdatei ab`);
@@ -409,8 +443,8 @@ export class OiDbWriter {
       await tx`
         INSERT INTO oi_day (sym_id, day, src, status, path, sha256, checksum_ok, rows, dup_identical, dup_conflict,
                             invalid_rows, missing_slots, time_ref, first_ts, last_ts, rest_diff, rest_filled, note, importer_version)
-        VALUES (${spec.symId}, ${dayStr}::date, 1, 'ok', ${r.path}, ${r.sha256}, true, ${day.rows.length},
-                ${p.dupIdentical}, ${p.dupConflict}, ${p.invalid.length}, ${day.missing.length}, ${tr.ref},
+        VALUES (${spec.symId}, ${dayStr}::date, 1, 'ok', ${r.path}, ${r.sha256}, true, ${present.length},
+                ${p.dupIdentical}, ${p.dupConflict}, ${p.invalid.length}, ${missingSlots}, ${tr.ref},
                 ${first === undefined ? null : new Date(first)}, ${last === undefined ? null : new Date(last)},
                 ${res.restDiff}, ${res.restFilled}, ${notes.join('; ').slice(0, 1000)},
                 ${this.version})
@@ -441,7 +475,7 @@ export function oiDayLine(
   const gaps = slotRanges(day.missing)
     .map(([a, b]) => `${iso(a).slice(11, 16)}–${iso(b + OI_SLOT_MS).slice(11, 16)}`)
     .join(',');
-  let s = `OI ${spec.name} ${d} ok ref=${r.timeRef?.ref} rows=${day.rows.length} lines=${p.dataLines} dup=${p.dupIdentical} conflict=${p.dupConflict} invalid=${p.invalid.length} carried=${day.carried} carryConflict=${day.carryConflict} missing=${day.missing.length}`;
+  let s = `OI ${spec.name} ${d} ok ref=${r.timeRef?.ref} rows=${day.rows.length} lines=${p.dataLines} dup=${p.dupIdentical} conflict=${p.dupConflict} invalid=${p.invalid.length} carried=${day.carried} carryConflict=${day.carryConflict} other=${r.timeRef?.other ?? 0} missing=${day.missing.length}`;
   if (gaps) s += ` [${gaps}]`;
   if (db)
     s += ` db: +${db.inserted} ~${db.updated} -${db.deleted} =${db.unchanged} restDiff=${db.restDiff} restFilled=${db.restFilled}`;
