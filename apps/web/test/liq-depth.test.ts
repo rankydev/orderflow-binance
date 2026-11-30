@@ -460,3 +460,60 @@ describe('Tiefenleiste: Zustände und Hover', () => {
     expect(layer('down').readout().label).toBe('Book-Recorder nicht erreichbar');
   });
 });
+
+describe('Tiefenleiste: Zeichenkosten bei weit entferntem bekanntem Bereich', () => {
+  it('Schraffur auf die Pane begrenzt (nicht proportional zur Entfernung)', () => {
+    const b = new BookLive('BTCUSDT');
+    b.apply(
+      {
+        v: BOOK_WIRE_VERSION,
+        t: 'bstat',
+        sym: 'BTCUSDT',
+        serverMs: 1,
+        status: { recorder: true, depthWs: true, synced: true, liqWs: true },
+      },
+      0,
+    );
+    const st: DepthState = {
+      T: 1,
+      synced: true,
+      grid: 10,
+      bb: 900_000,
+      ba: 900_010,
+      loRow: 89_990,
+      hiRow: 90_010,
+      bids: new Map([[89_999, 5000]]),
+      asks: new Map([[90_001, 7000]]),
+    };
+    b.apply(depthSnapMsg('BTCUSDT', st, 0, 1), 0);
+    // sichtbar 1 000–1 024 USDT, bekannte Tiefe bei 90 000: y der Tiefe ≈ −3,5 Mio. px
+    const l = new DepthLayer({
+      sym: () => SYM,
+      priceToY: (p) => (1024 - p) * 25,
+      coordinateToPrice: (y) => 1024 - y / 25,
+      rowUnits: () => 10,
+      bookLive: () => b,
+      uiState: () => 'ok',
+      atLiveEdge: () => true,
+    });
+    l.enabled = true;
+    let lines = 0;
+    const ctx = new Proxy(
+      {},
+      {
+        get: (_t, k) =>
+          k === 'lineTo' ? () => lines++ : k === 'measureText' ? () => ({ width: 10 }) : () => {},
+        set: () => true,
+      },
+    ) as unknown as CanvasRenderingContext2D;
+    (l as unknown as { draw: (s: unknown) => void }).draw({
+      context: ctx,
+      horizontalPixelRatio: 1,
+      verticalPixelRatio: 1,
+      mediaSize: { width: 900, height: 600 },
+      bitmapSize: { width: 900, height: 600 },
+    });
+    expect(lines).toBeGreaterThan(0);
+    expect(lines).toBeLessThan(200);
+  });
+});

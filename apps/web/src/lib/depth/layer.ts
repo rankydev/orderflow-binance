@@ -188,9 +188,14 @@ export class DepthLayer implements IPanePrimitive<Time> {
     // unbekannt: über hi bzw. unter lo des bekannten Bereichs schraffiert
     const yKnownTop = y(v.hi);
     const yKnownBot = y(v.lo);
-    if (yKnownTop !== null && yKnownTop > 0) this.hatch(ctx, x0, 0, w, yKnownTop, hpr, vpr);
-    if (yKnownBot !== null && yKnownBot < Hm)
-      this.hatch(ctx, x0, yKnownBot, w, Hm - yKnownBot, hpr, vpr);
+    // auf die Pane begrenzt: liegt der bekannte Bereich weit außerhalb (Chart in der Vergangenheit
+    // bzw. Preisachse verschoben), wären die Koordinaten sonst riesig (gemessen 18 ms je Frame)
+    const cl = (y: number) => Math.min(Hm, Math.max(0, y));
+    if (yKnownTop !== null && yKnownTop > 0) this.hatch(ctx, x0, 0, w, cl(yKnownTop), hpr, vpr);
+    if (yKnownBot !== null && yKnownBot < Hm) {
+      const y0 = cl(yKnownBot);
+      this.hatch(ctx, x0, y0, w, Hm - y0, hpr, vpr);
+    }
     const { rows, max } = visibleRows(v, lo, hi);
     const inner = w - 4;
     const right = Math.round((Wm - 2) * hpr);
