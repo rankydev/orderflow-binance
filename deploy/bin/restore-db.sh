@@ -57,6 +57,10 @@ if [ "$tables" != 0 ]; then
     say "--replace verlangt einen gestoppten Book-Recorder (deploy/book.sh stop) – sonst schriebe er während des Restores in die neue Datenbank"
     exit 1
   fi
+  if [ "$(docker ps -q -f name='^orderflow-oi-recorder$')" != "" ]; then
+    say "--replace verlangt einen gestoppten oi-recorder (deploy/book.sh oi-stop) – sonst schriebe er während des Restores in die neue Datenbank"
+    exit 1
+  fi
   say "ersetze Datenbank $DB (DROP/CREATE)"
   psql_c -d postgres -c "DROP DATABASE $DB WITH (FORCE)" -c "CREATE DATABASE $DB OWNER $ADMIN"
 fi

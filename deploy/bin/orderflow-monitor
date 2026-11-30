@@ -9,6 +9,7 @@ set -uo pipefail
 # Namen/Pfade für lokale Tests überschreibbar
 DBC=${OF_DB_CONTAINER:-orderflow-db} APIC=${OF_API_CONTAINER:-orderflow-api} RECC=${OF_REC_CONTAINER:-orderflow-recorder}
 BKC=${OF_BOOK_CONTAINER:-orderflow-book-recorder}
+OIC=${OF_OI_CONTAINER:-orderflow-oi-recorder}
 HOT_SQL=${OF_HOT_SQL:-/opt/orderflow-binance/sql/hot-chunks.sql}
 ROOT=${OF_ROOT:-/opt/orderflow-binance}
 reasons=()
@@ -107,6 +108,20 @@ if docker inspect "$BKC" >/dev/null 2>&1; then
     if [ "$h" != healthy ]; then
       br=$(docker exec "$BKC" node -e "fetch('http://127.0.0.1:7702/health').then(r=>r.json()).then(j=>console.log((j.reasons||[]).join('; ')),()=>console.log('health unreachable'))" 2>/dev/null) || br="health unreachable"
       reasons+=("$BKC: $h${br:+ ($br)}")
+    fi
+  fi
+fi
+# oi-recorder (Etappe B2a) ist OPTIONAL wie der Book-Recorder: fehlt der Container oder ist er bewusst
+# angehalten (oi.stopped), kein Fehler; läuft er bzw. soll er laufen und ist nicht healthy → Alarm.
+if docker inspect "$OIC" >/dev/null 2>&1; then
+  osm=$(stop_marker "$OIC" "$ROOT/oi.stopped")
+  if [ "${osm%% *}" = valid ]; then
+    echo "info: oi-recorder bewusst angehalten seit $(cat "$ROOT/oi.stopped") (${osm#valid } h)"
+  else
+    h=$(health "$OIC")
+    if [ "$h" != healthy ]; then
+      orr=$(docker exec "$OIC" node -e "fetch('http://127.0.0.1:7703/health').then(r=>r.json()).then(j=>console.log((j.reasons||[]).join('; ')),()=>console.log('health unreachable'))" 2>/dev/null) || orr="health unreachable"
+      reasons+=("$OIC: $h${orr:+ ($orr)}")
     fi
   fi
 fi

@@ -198,6 +198,8 @@ services:
         required: false
       - path: /etc/orderflow-binance/book.env # OF_BOOK_DB_PASSWORD (Rollenpasswort of_book, ab 0018)
         required: false
+      - path: /etc/orderflow-binance/oi.env # OF_OI_DB_PASSWORD (Rollenpasswort of_oi, ab 0020)
+        required: false
     environment:
       OF_DB_HOST: db
       OF_DB_PORT: '5432'
@@ -412,6 +414,73 @@ services:
       retries: 4
       # Start: Verbindung + REST-Schnappschuss je Symbol dauert Sekunden; 2 min Reserve
       start_period: 120s
+    logging: *logging
+
+  # Open-Interest-Fortschreibung (Etappe B2a, KONZEPT §13.12): eigener Dienst im eigenen Profil „oi" –
+  # startet nie von selbst, nur über deploy/book.sh oi-start (bin/book-ctl.sh). Eigener Prozess, damit
+  # Trade-/Book-Recorder für ihn nie neu starten und seine Fehler isoliert bleiben; eigenes Profil, damit
+  # `--profile book …` ihn nie mitnimmt. REST openInterestHist (Gewicht 0, eigenes Limit) je 5 min und
+  # Symbol, Rolle of_oi (nur INSERT in oi_5m), kein Port, kein Datenverzeichnis.
+  oi-recorder:
+    image: orderflow-api:${OF_RELEASE:?OF_RELEASE in /opt/orderflow-binance/.env setzen}
+    container_name: orderflow-oi-recorder
+    profiles: [oi]
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - /etc/orderflow-binance/oi.env # OF_OI_DB_PASSWORD (Rolle of_oi)
+    environment:
+      OF_DB_HOST: db
+      OF_DB_PORT: '5432'
+      OF_DB_NAME: orderflow
+      OF_OI_DB_USER: of_oi
+      # Abschalt-Schalter: 0 = untätig (kein REST, keine DB-Schreibzugriffe, Health 200), Aufzeichnung der
+      # anderen Dienste unberührt
+      OF_OI: '1'
+      OF_OI_SYMBOLS: BTCUSDT,ETHUSDT
+      # Abruf 60 s nach jeder 5-Minuten-Grenze, bis 3 Wiederholungen im Abstand 45 s (gemessen: der Punkt
+      # erscheint 16–170 s nach der Grenze, Zyklus 15 min); höchstens 20 Anfragen/min (Binance: 1 000 / 5 min)
+      OF_OI_OFFSET_S: '60'
+      OF_OI_RETRIES: '3'
+      OF_OI_RETRY_S: '45'
+      OF_OI_REQ_PER_MIN: '20'
+      OF_OI_IP_WEIGHT_MAX: '1200'
+      OF_OI_MAX_AGE_S: '900'
+      # Health nur im Container (127.0.0.1, kein ports-Eintrag); dazu Herzschlag-Datei für den
+      # Docker-Healthcheck (alle 30 s, nur solange gesund) – ohne zweiten Node-Prozess je Prüfung
+      OF_OI_HTTP_HOST: 127.0.0.1
+      OF_OI_HTTP_PORT: '7703'
+      OF_OI_HEALTH_FILE: /tmp/oi-healthy
+      # Heap: gemessen heapUsed 15–17 MB (Probelauf 2 × 21 min, §13.12); 64 MB Old-Space
+      NODE_OPTIONS: --max-old-space-size=64
+    networks: [internal]
+    read_only: true
+    tmpfs:
+      - /tmp:size=4m
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    init: true
+    # 192 statt 128 MB: gemessen RSS 75–83 MB (macOS, Node 24) und im amd64-Image unter Emulation
+    # 113 MB nach dem Start; jedes `docker exec … node` (deploy/book.sh oi-health, Monitor bei Störung)
+    # startet einen zweiten Node-Prozess (≈ 40–50 MB) – unter 128 MB scheiterte das im Test
+    mem_limit: 192m
+    memswap_limit: 192m
+    cpus: 0.1
+    pids_limit: 32
+    oom_score_adj: 900
+    stop_grace_period: 20s
+    command: ['node', 'apps/book-recorder/src/main.ts', 'oi-run']
+    healthcheck:
+      # Herzschlag jünger als 2 min (der Prozess schreibt ihn nur, solange /health gesund ist)
+      test: ['CMD-SHELL', 'test -n "$(find /tmp/oi-healthy -mmin -2 2>/dev/null)"']
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      # Start (bei cpus 0.1 einige Sekunden) und Nachholen: ein Rückstand bis 30 Tage braucht ≈ 18 Seiten je
+      # Symbol, bei 20 Anfragen/min ≈ 2 min; danach erst gesund (jüngster Punkt ≤ 15 min)
+      start_period: 300s
     logging: *logging
 
 networks:

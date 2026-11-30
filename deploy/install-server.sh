@@ -62,7 +62,13 @@ if [ ! -f "$E/book.env" ]; then
   printf 'OF_BOOK_DB_PASSWORD=%s\n' "$(gen)" > "$E/book.env"
   echo "book.env erzeugt"
 fi
-chmod 600 "$E/db.env" "$E/api.env" "$E/recorder.env" "$E/book.env"
+if [ ! -f "$E/oi.env" ]; then
+  # Passwort der Rolle of_oi (Migration 0020, oi-recorder); gesetzt von release.sh nach den
+  # Migrationen, gelesen vom Container oi-recorder
+  printf 'OF_OI_DB_PASSWORD=%s\n' "$(gen)" > "$E/oi.env"
+  echo "oi.env erzeugt"
+fi
+chmod 600 "$E/db.env" "$E/api.env" "$E/recorder.env" "$E/book.env" "$E/oi.env"
 
 # systemd-Units (nur eigene Dateien)
 install -m 644 "$STAGE/systemd/orderflow-monitor.service" "$STAGE/systemd/orderflow-monitor.timer" /etc/systemd/system/

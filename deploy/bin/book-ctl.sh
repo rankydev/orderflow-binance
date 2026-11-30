@@ -21,8 +21,21 @@
 #                    [liest]    book-check verify (book_1m aus book_diff nachrechnen, Schnappschuss-
 #                               und Ketten-Probe) im ops-Container; FROM/TO ISO-UTC, Standard beide Symbole
 #
+# Open Interest (Etappe B2a, eigener Dienst oi-recorder im Profil „oi", KONZEPT §13.12):
+#   oi-start [MIN]   [schreibt] Dienst oi-recorder starten, Haltemarke oi.stopped entfernen, bis „healthy"
+#                               warten (Standard ≤ 5 min). Verlangt oi.env und Migration 0020. Book- und
+#                               Trade-Recorder bleiben unberührt (--no-deps, eigenes Profil).
+#   oi-stop          [schreibt] anhalten (Container bleibt), Haltemarke /opt/orderflow-binance/oi.stopped
+#   oi-health        [liest]    Health-Auszug (jüngster Punkt je Symbol, Löcher, „Archivimport nötig",
+#                               REST-Anfragen/429, RSS)
+#   oi-report        [liest]    Zeilen je Quelle und Monat, Archiv-Tage je Status und Zeitbezug, Lücken
+#                               (fehlende Slots) der letzten 30 Tage, letzte Punkte, Speicher des Containers
+#   oi-import FROM TO [SYM]
+#                    [schreibt] Archivimport (importer oi --db) im ops-Profil (Dienst importer, of_admin,
+#                               /data); FROM/TO YYYY-MM-DD, TO höchstens gestern; Standard beide Symbole
+#
 # Pfade/Namen für lokale Tests überschreibbar: OF_ROOT, OF_COMPOSE, OF_DB_CONTAINER, OF_DB_NAME,
-# OF_BOOK_CONTAINER.
+# OF_BOOK_CONTAINER, OF_OI_CONTAINER.
 set -euo pipefail
 R=${OF_ROOT:-/opt/orderflow-binance}
 C=${OF_COMPOSE:-docker compose -p orderflow-binance -f $R/compose.prod.yml --env-file $R/.env}
@@ -30,12 +43,16 @@ DBC=${OF_DB_CONTAINER:-orderflow-db}
 DBN=${OF_DB_NAME:-orderflow}
 BKC=${OF_BOOK_CONTAINER:-orderflow-book-recorder}
 APIC=${OF_API_CONTAINER:-orderflow-api}
+OIC=${OF_OI_CONTAINER:-orderflow-oi-recorder}
 say() { printf '[book-ctl %s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 psql_admin() { docker exec -i "$DBC" psql -X -At -v ON_ERROR_STOP=1 -U of_admin -d "$DBN" "$@"; }
 book_health() {
   docker exec "$BKC" node -e "fetch('http://127.0.0.1:7702/health').then(async r=>{const j=await r.json();const s={};for(const[k,v]of Object.entries(j.symbols||{}))s[k]={state:v.state,lastEventAgeMs:v.lastEventAgeMs,eventLagMs:v.eventLagMs,gapOpenSince:v.bookGapOpenSince,resyncs:v.sync.resyncs,gaps:v.sync.gaps,checksPassed:v.sync.checksPassed,checksFailed:v.sync.checksFailed,lastCheck:v.out.lastCheck&&v.out.lastCheck.status,windowLevels:v.windowLevels,bookLevels:v.bookLevels,liq:v.liq.count};console.log(JSON.stringify({status:r.status,healthy:j.healthy,reasons:j.reasons,diffEnabled:j.diffEnabled,rssMb:j.rssMb,heapUsedMb:j.heapUsedMb,diskFreeGb:j.diskFreeGb,brake:j.brake,depthWs:j.depthWs,liqWs:j.liqWs,rest:j.rest,writer:{queued:j.writer.queued,queueBytes:j.writer.queueBytes,oldestQueuedAgeMs:j.writer.oldestQueuedAgeMs,errors:j.writer.errors,lastError:j.writer.lastError,dropped:j.writer.dropped},symbols:s}))},e=>{console.log(JSON.stringify({status:0,error:String(e)}));process.exit(1)})" </dev/null
 }
-migrated() { [ "$(psql_admin -c "SELECT count(*) FROM schema_migrations WHERE version = '0018'" </dev/null)" = 1 ]; }
+migrated() { [ "$(psql_admin -c "SELECT count(*) FROM schema_migrations WHERE version = '${1:-0018}'" </dev/null)" = 1 ]; }
+oi_health() {
+  docker exec "$OIC" node -e "fetch('http://127.0.0.1:7703/health').then(async r=>{const j=await r.json();console.log(JSON.stringify({status:r.status,...j}))},e=>{console.log(JSON.stringify({status:0,error:String(e)}));process.exit(1)})" </dev/null
+}
 
 cmd=${1:-}
 [ $# -gt 0 ] && shift
@@ -120,6 +137,65 @@ SQL
     rc=0
     for sym in ${3:-BTCUSDT ETHUSDT}; do
       $C run --rm -T ops node apps/book-recorder/src/cli/book-check.ts verify --symbol "$sym" --from "$from" --to "$to" </dev/null || rc=1
+    done
+    exit $rc
+    ;;
+  oi-start)
+    [ -f /etc/orderflow-binance/oi.env ] || [ -n "${OF_ROOT:-}" ] || { say "oi.env fehlt – zuerst install-server.sh"; exit 1; }
+    migrated 0020 || { say "Migration 0020 fehlt – zuerst release.sh … --migrate 0020"; exit 1; }
+    wait_min=${1:-5}
+    printf '%s' "$wait_min" | grep -qE '^[0-9]+$' && [ "$wait_min" -ge 1 ] || { say "oi-start [MIN]: MIN ≥ 1"; exit 2; }
+    rm -f "$R/oi.stopped"
+    $C --profile oi up -d --no-deps oi-recorder </dev/null
+    st=missing
+    for _ in $(seq 1 $(( wait_min * 6 ))); do
+      st=$(docker inspect -f '{{.State.Health.Status}}' "$OIC" 2>/dev/null || echo missing)
+      [ "$st" = healthy ] && break
+      # Neustart durch Docker (restart: unless-stopped) ist kein Abbruchgrund, weiter warten
+      case "$(docker inspect -f '{{.State.Running}}/{{.State.Restarting}}' "$OIC" 2>/dev/null)" in
+        true/*|*/true) ;;
+        *) say "oi-recorder läuft nicht"; docker logs --tail 30 "$OIC" >&2; exit 1 ;;
+      esac
+      sleep 10
+    done
+    oi_health || true
+    [ "$st" = healthy ] || { say "oi-recorder nach $wait_min min nicht healthy (Status $st) – oi-health/Logs prüfen; er läuft weiter"; exit 1; }
+    say "oi-recorder healthy"
+    ;;
+  oi-stop)
+    $C --profile oi stop oi-recorder </dev/null
+    date -u +%FT%TZ > "$R/oi.stopped"
+    say "oi-recorder angehalten: $(docker inspect -f '{{.State.Status}}' "$OIC" 2>/dev/null || echo fehlt)"
+    ;;
+  oi-health) oi_health ;;
+  oi-report)
+    psql_admin <<'SQL'
+SELECT 'oi_rows|' || s.name || '|' || to_char(date_trunc('month', o.ts), 'YYYY-MM') || '|src' || o.src || '|' || count(*)
+  FROM oi_5m o JOIN symbol s USING (sym_id) GROUP BY s.name, date_trunc('month', o.ts), o.src ORDER BY 1;
+SELECT 'oi_last|' || s.name || '|' || max(o.ts) || '|src' || (array_agg(o.src ORDER BY o.ts DESC))[1]
+  FROM oi_5m o JOIN symbol s USING (sym_id) GROUP BY s.name ORDER BY 1;
+SELECT 'oi_day|' || s.name || '|' || d.status || '|' || coalesce(d.time_ref, '-') || '|days=' || count(*)
+       || '|' || min(d.day) || '…' || max(d.day) || '|missing_slots=' || sum(d.missing_slots) || '|rest_diff=' || sum(d.rest_diff)
+  FROM oi_day d JOIN symbol s USING (sym_id) GROUP BY s.name, d.status, d.time_ref ORDER BY 1;
+SELECT 'oi_day_bad|' || s.name || '|' || d.day || '|' || d.status || '|' || left(coalesce(d.note, ''), 160)
+  FROM oi_day d JOIN symbol s USING (sym_id) WHERE d.status <> 'ok' ORDER BY d.day DESC LIMIT 20;
+-- fehlende 5-Minuten-Slots der letzten 30 Tage (bis vor 15 min) je Symbol
+SELECT 'oi_gap30|' || s.name || '|' || count(*) FILTER (WHERE o.ts IS NULL) || '|' ||
+       coalesce(min(g.t) FILTER (WHERE o.ts IS NULL)::text, '-') || '…' || coalesce(max(g.t) FILTER (WHERE o.ts IS NULL)::text, '-')
+  FROM symbol s
+  CROSS JOIN generate_series(date_trunc('hour', now() - interval '30 days'), now() - interval '15 minutes', interval '5 minutes') g(t)
+  LEFT JOIN oi_5m o ON o.sym_id = s.sym_id AND o.ts = date_bin('5 minutes', g.t, timestamptz 'epoch')
+ WHERE s.name IN ('BTCUSDT', 'ETHUSDT') GROUP BY s.name ORDER BY 1;
+SELECT 'oi_size|' || pg_size_pretty(pg_total_relation_size('oi_5m')) || '|' || pg_size_pretty(pg_total_relation_size('oi_day'));
+SQL
+    docker stats --no-stream --format 'mem|{{.Name}}|{{.MemUsage}}|cpu {{.CPUPerc}}' "$OIC" 2>/dev/null || echo "mem|$OIC|nicht laufend"
+    ;;
+  oi-import)
+    from=${1:?oi-import FROM TO [SYM]} to=${2:?oi-import FROM TO [SYM]}
+    migrated 0020 || { say "Migration 0020 fehlt"; exit 1; }
+    rc=0
+    for sym in ${3:-BTCUSDT ETHUSDT}; do
+      $C run --rm -T importer node apps/importer/src/main.ts oi --symbol "$sym" --from "$from" --to "$to" --db --quiet </dev/null || rc=$?
     done
     exit $rc
     ;;

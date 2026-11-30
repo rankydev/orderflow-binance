@@ -326,6 +326,19 @@ unless-stopped`, Health-Startphase 2,5 h (REST-Nachholen: ≈ 7 Daten-Minuten je
   und Postcheck nur einen Hinweis; läuft er und ist ungesund, ist das ein Alarm. Ablauf: RUNBOOK
   „Release Book-Recorder (Etappe A)".
 
+## oi-recorder auf dem VPS (Etappe B2a, vorbereitet)
+
+- **Dienst:** `oi-recorder` in `compose.prod.yml` (eigenes Profil `oi`, Container
+  `orderflow-oi-recorder`; gestartet nur über `deploy/book.sh oi-start`). Gleiches Image, Befehl
+  `node apps/book-recorder/src/main.ts oi-run` (eigener Prozess; der Book-Recorder-Prozess ist
+  unverändert). UID 10001, nur lesendes Wurzeldateisystem, kein Datenverzeichnis, kein Port (Health
+  `127.0.0.1:7703` nur im Container). DB-Zugang ausschließlich als `of_oi` (nur `INSERT` in `oi_5m`;
+  Passwort aus `/etc/orderflow-binance/oi.env`, von `install-server.sh` erzeugt, von `release.sh` mit
+  `oi-role-password.ts` gesetzt). `mem_limit 192m` ohne Swap, Heap 64 MB, `cpus 0.1`, `oom_score_adj 900`.
+- **Werkzeuge:** `bin/book-ctl.sh` `oi-start`, `oi-stop`, `oi-health`, `oi-report`, `oi-import`
+  (Archivimport im ops-Dienst `importer` als of_admin), vom Mac `deploy/book.sh`.
+- **Optional** wie der Book-Recorder (Haltemarke `oi.stopped`). Ablauf: RUNBOOK „Release B2a".
+
 ## Web-Release 2026-11-25, 14:43 UTC (ausgeführt)
 
 Release `20261125T144233Z-0749081bfb` (Inhalt Commit 0749081: Kerzen-Schalter, TPO-Interaktion;

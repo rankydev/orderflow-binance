@@ -145,6 +145,17 @@ if docker inspect orderflow-book-recorder >/dev/null 2>&1; then
   fi
   [ -z "$(docker inspect -f '{{range $p, $b := .NetworkSettings.Ports}}{{if $b}}{{$p}} {{end}}{{end}}' orderflow-book-recorder)" ] || { echo "  Book-Recorder veröffentlicht einen Port"; exit 1; }
 fi
+# oi-recorder (optional, Etappe B2a): wie der Book-Recorder
+if docker inspect orderflow-oi-recorder >/dev/null 2>&1; then
+  st=$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' orderflow-oi-recorder)
+  echo "  orderflow-oi-recorder: $st"
+  if [ "$st" != "running healthy" ]; then
+    sm=$(stop_marker orderflow-oi-recorder /opt/orderflow-binance/oi.stopped)
+    [ "${sm%% *}" = valid ] || { echo "  oi-recorder weder healthy noch gültig bewusst angehalten ($sm)"; exit 1; }
+    echo "  oi-recorder bewusst angehalten (Marke gültig, ${sm#valid } h)"
+  fi
+  [ -z "$(docker inspect -f '{{range $p, $b := .NetworkSettings.Ports}}{{if $b}}{{$p}} {{end}}{{end}}' orderflow-oi-recorder)" ] || { echo "  oi-recorder veröffentlicht einen Port"; exit 1; }
+fi
 # Recorder-Health/Ereignisse (7701) nur im Compose-Netz – auf dem Host lauscht niemand darauf.
 # Book-Health (7702) lauscht nur auf 127.0.0.1 IM Container (eigener Netz-Namensraum): ein Dienst
 # auf Host-Port 7702 gehört nicht uns und ist kein Fehler; geprüft ist oben „kein veröffentlichter Port"

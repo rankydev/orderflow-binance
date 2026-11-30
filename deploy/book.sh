@@ -4,11 +4,12 @@
 #
 #   deploy/book.sh [root@host] start [MIN] | stop | health | live | recompress [--apply] | verify FROM TO [SYM]
 #   deploy/book.sh [root@host] report <name>   → Bericht nach $OF_RELEASE_DIR/state/book-<name>.txt
+#   Open Interest (oi-recorder, Etappe B2a): oi-start [MIN] | oi-stop | oi-health | oi-report | oi-import FROM TO [SYM]
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 resolve_host "${1:-}"
 [ "$SHIFTED" = 1 ] && shift
-sub=${1:?Unterbefehl fehlt (start|stop|health|live|report|recompress|verify)}
+sub=${1:?Unterbefehl fehlt (start|stop|health|live|report|recompress|verify|oi-start|oi-stop|oi-health|oi-report|oi-import)}
 shift
 if [ "$sub" = report ]; then
   name=${1:?report braucht einen Namen, z. B. nach-start}

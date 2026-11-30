@@ -22,6 +22,10 @@
 # Ziel-Image ihn nicht enthält; ein angehaltener bleibt stehen (dann deploy/book.sh start). Wird er
 # danach nicht binnen 3 min healthy, läuft das Release trotzdem zu Ende (Rauchtest, Aufräumen) und
 # endet mit Exit 2 („Release aktiv, Book-Recorder ungesund"); Exit 1 bleibt für echte Fehler.
+# Ebenso der oi-recorder (Dienst oi-recorder, Profil „oi", Etappe B2a): läuft er, wird er zuletzt auf das
+# Release umgestellt (Neustart ≈ Sekunden; verpasste 5-Minuten-Punkte holt er per REST nach) bzw.
+# angehalten, wenn das Ziel-Image ihn nicht enthält; ein angehaltener bleibt stehen (deploy/book.sh
+# oi-start); nicht binnen 3 min healthy → Exit 2 wie beim Book-Recorder.
 #
 # Ablauf: Upload nach /opt/orderflow-binance/releases/<id>/ → sha256sum -c → docker load →
 # Migrationsstand prüfen (ausstehende Migrationen nur mit --migrate) → Passwort der API-Rolle aus
@@ -99,6 +103,15 @@ if [ "$ROLLBACK" = 1 ]; then # Ziel wie im Rollback unten bestimmen
 fi
 bk=$(docker inspect -f '{{.State.Running}}' orderflow-book-recorder 2>/dev/null || echo false)
 printf 'bk|running|%s\n' "$bk"
+oi=$(docker inspect -f '{{.State.Running}}' orderflow-oi-recorder 2>/dev/null || echo false)
+printf 'oi|running|%s\n' "$oi"
+if [ "$oi" = true ] && [ -n "$ID" ] && docker image inspect "orderflow-api:$ID" >/dev/null 2>&1; then
+  if docker run --rm --network none --entrypoint test "orderflow-api:$ID" -f apps/book-recorder/src/oi/main.ts </dev/null; then
+    printf 'target|oi|yes\n'
+  else
+    printf 'target|oi|no\n'
+  fi
+fi
 if [ "$bk" = true ] && [ -n "$ID" ] && docker image inspect "orderflow-api:$ID" >/dev/null 2>&1; then
   if docker run --rm --network none --entrypoint test "orderflow-api:$ID" -f apps/book-recorder/src/main.ts </dev/null; then
     printf 'target|book|yes\n'
@@ -230,6 +243,18 @@ if [ "$(pre 'bk|running')" = true ]; then
   fi
 fi
 
+if [ "$(pre 'oi|running')" = true ]; then
+  ohas=$(pre 'target|oi')
+  if [ -z "$ohas" ] && [ -n "$GIT" ] && git -C "$REPO_DIR" cat-file -e "$GIT^{commit}" 2>/dev/null; then
+    if git -C "$REPO_DIR" cat-file -e "$GIT:apps/book-recorder/src/oi/main.ts" 2>/dev/null; then ohas=yes; else ohas=no; fi
+  fi
+  if [ "$ohas" = no ]; then
+    warn "oi-recorder läuft; das Ziel-Image enthält ihn nicht – das Release wird ihn ANHALTEN (Haltemarke oi.stopped; fehlende Punkte holt er nach dem Wiederstart ≤ 30 Tage per REST nach)"
+  else
+    log "oi-recorder läuft; das Release stellt ihn zuletzt um (Neustart ≈ Sekunden, verpasste Punkte per REST nachgeholt)"
+  fi
+fi
+
 if [ "$ROLLBACK" = 0 ]; then
   log "Upload $ID"
   remote "$SRV_ROOT/releases/$ID" <<'EOF'
@@ -252,12 +277,13 @@ dbq() { docker exec orderflow-db psql -X -At -v ON_ERROR_STOP=1 -U of_admin -d o
 marker_ok() { [ "$(dbq "SELECT coalesce(shobj_description(oid, 'pg_database') LIKE '%orderflow:production%', false) FROM pg_database WHERE datname = 'orderflow'")" = t ]; }
 # Härtung ausführen und prüfen; ab Migration 0013 muss of_recorder CONNECT auf orderflow haben
 harden_check() { # $1 = Bezeichnung (vor/nach den Migrationen)
-  local h rec bk
+  local h rec bk oi
   say "Härtung ($1): sql/harden-db.sql"
   h=$(docker exec -i orderflow-db psql -X -At -v ON_ERROR_STOP=1 -U of_admin -d orderflow < "$R/sql/harden-db.sql")
   printf '%s\n' "$h" >&2
   rec=$(dbq "SELECT count(*) FROM schema_migrations WHERE version = '0013'")
   bk=$(dbq "SELECT count(*) FROM schema_migrations WHERE version = '0018'")
+  oi=$(dbq "SELECT count(*) FROM schema_migrations WHERE version = '0020'")
   printf '%s\n' "$h" | grep -qx 'dbpriv|orderflow|of_api_connect=true|of_api_temp=false|of_api_create=false' \
     && ! printf '%s\n' "$h" | grep -E '^dbpriv\|' | grep -v '^dbpriv|orderflow|' | grep -q 'connect=true' \
     && ! printf '%s\n' "$h" | grep -q '_temp=true' \
@@ -266,6 +292,7 @@ harden_check() { # $1 = Bezeichnung (vor/nach den Migrationen)
     && printf '%s\n' "$h" | grep -qx 'prodmarker|true' \
     && { [ "$rec" = 0 ] || printf '%s\n' "$h" | grep -qx 'dbpriv|orderflow|of_recorder_connect=true|of_recorder_temp=false|of_recorder_create=false'; } \
     && { [ "$bk" = 0 ] || printf '%s\n' "$h" | grep -qx 'dbpriv|orderflow|of_book_connect=true|of_book_temp=false|of_book_create=false'; } \
+    && { [ "$oi" = 0 ] || printf '%s\n' "$h" | grep -qx 'dbpriv|orderflow|of_oi_connect=true|of_oi_temp=false|of_oi_create=false'; } \
     || { say "Härtung ($1) nicht wie erwartet – Abbruch, API bleibt auf dem bisherigen Release"; exit 1; }
 }
 cd "$R/releases"
@@ -330,6 +357,14 @@ else
     say "Passwort der Rolle of_book aus book.env setzen"
     OF_RELEASE=$ID $C run --rm -T ops node apps/book-recorder/src/cli/book-role-password.ts </dev/null
   fi
+  # Rolle of_oi (ab 0020, oi-recorder): Passwort aus oi.env, gleiches Verfahren
+  if [ "$(dbq "SELECT count(*) FROM schema_migrations WHERE version = '0020'")" = 1 ]; then
+    [ -f /etc/orderflow-binance/oi.env ] || { say "oi.env fehlt – zuerst deploy/install-server.sh; Abbruch"; exit 1; }
+    OF_RELEASE=$ID $C run --rm -T ops test -f apps/book-recorder/src/cli/oi-role-password.ts </dev/null \
+      || { say "Release enthält oi-role-password nicht, Schema ist ab 0020 – Abbruch"; exit 1; }
+    say "Passwort der Rolle of_oi aus oi.env setzen"
+    OF_RELEASE=$ID $C run --rm -T ops node apps/book-recorder/src/cli/oi-role-password.ts </dev/null
+  fi
 fi
 
 printf 'OF_RELEASE=%s\n' "$ID" > "$R/.env.new" && mv -f "$R/.env.new" "$R/.env"
@@ -393,6 +428,30 @@ if [ "$(docker inspect -f '{{.State.Running}}' orderflow-book-recorder 2>/dev/nu
     date -u +%FT%TZ > "$R/book.stopped"
   fi
 fi
+# oi-recorder (Etappe B2a): nur wenn er läuft – zuletzt umstellen bzw. anhalten (ohne oi im Image).
+# Unabhängig von Trade-/Book-Recorder (eigenes Profil, --no-deps).
+if [ "$(docker inspect -f '{{.State.Running}}' orderflow-oi-recorder 2>/dev/null)" = true ]; then
+  if docker run --rm --network none --entrypoint test "orderflow-api:$ID" -f apps/book-recorder/src/oi/main.ts </dev/null; then
+    say "oi-recorder läuft – auf $ID umstellen"
+    $C --profile oi up -d --no-deps oi-recorder </dev/null
+    ost=missing
+    for _ in $(seq 1 18); do # ≤ 3 min
+      ost=$(docker inspect -f '{{.State.Health.Status}}' orderflow-oi-recorder 2>/dev/null || echo missing)
+      [ "$ost" = healthy ] && break
+      sleep 10
+    done
+    if [ "$ost" = healthy ]; then
+      say "oi-recorder healthy auf $ID"
+    else
+      OI_WARN="oi-recorder nach dem Umstellen auf $ID nicht healthy (Status $ost) – deploy/book.sh oi-health; er läuft weiter, alles andere ist umgestellt"
+      say "!!! $OI_WARN"
+    fi
+  else
+    say "!!! Release $ID enthält keinen oi-recorder – er wird ANGEHALTEN"
+    $C --profile oi stop oi-recorder </dev/null
+    date -u +%FT%TZ > "$R/oi.stopped"
+  fi
+fi
 say "current → $(readlink "$R/current")"
 
 code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 http://127.0.0.1:8780/api/v1/symbols)
@@ -412,15 +471,16 @@ for d in $(ls -1 | grep -E '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]+$'); do
     say "entfernt: $d"
   fi
 done
-if [ -n "${BOOK_WARN:-}" ]; then
-  say "Release $ID aktiv – WARNUNG (optionaler Dienst): $BOOK_WARN"
+if [ -n "${BOOK_WARN:-}${OI_WARN:-}" ]; then
+  say "Release $ID aktiv – WARNUNG (optionaler Dienst): ${BOOK_WARN:-}${BOOK_WARN:+${OI_WARN:+ / }}${OI_WARN:-}"
   exit 2
 fi
 say "Release $ID aktiv"
 EOF
-# Exit 2 = Release aktiv, nur der optionale Book-Recorder ist ungesund (Meldung oben); sonst Fehler
+# Exit 2 = Release aktiv, nur ein optionaler Dienst (Book-Recorder, oi-recorder) ist ungesund (Meldung
+# oben); sonst Fehler
 if [ "$rc" = 2 ]; then
-  warn "Release aktiv, Book-Recorder ungesund (siehe oben) – deploy/book.sh health"
+  warn "Release aktiv, optionaler Dienst ungesund (siehe oben) – deploy/book.sh health bzw. oi-health"
   log "fertig (Exit 2)"
   exit 2
 fi

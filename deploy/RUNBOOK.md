@@ -790,6 +790,102 @@ Rollback:
   nicht und ignoriert sie.
 - Für einen sauberen Stand `compose.prod.yml` des vorigen Commits mit `install-server.sh` übertragen.
 
+## Release B2a (Open-Interest-Daten) – vorbereitet, nicht ausgeführt
+
+Neu (KONZEPT §13.12):
+
+- **Migration 0020:** normale Tabellen `oi_5m`, `oi_day` (keine Hypertables, keine Sperre auf
+  bestehenden Tabellen außer dem GRANT auf `symbol`, `lock_timeout` 5 s), Rolle `of_oi`.
+- **Dienst `oi-recorder`** (Container `orderflow-oi-recorder`, eigenes Profil `oi`, gleiches Image):
+  REST `openInterestHist` je 5 min und Symbol, schreibt nur als `of_oi` in `oi_5m`. Kein Port (Health
+  `127.0.0.1:7703` im Container), `mem_limit` 192 MB, `cpus` 0.1. Secret `/etc/orderflow-binance/oi.env`
+  (`OF_OI_DB_PASSWORD`, von `install-server.sh` erzeugt, nie ausgegeben), Passwort setzt `release.sh`
+  mit `oi-role-password.ts` (nur SCRAM-Verifier).
+- **Archivimport:** `importer oi` (Dienst `importer`, ops-Profil, als of_admin, Dateien unter
+  `/var/lib/orderflow-binance/data/raw/binance-vision/futures/um/daily/{metrics,markPriceKlines}`).
+- Steuerung über `deploy/book.sh oi-start | oi-stop | oi-health | oi-report | oi-import FROM TO [SYM]`
+  (Erweiterung von `bin/book-ctl.sh`; kein neues Skript).
+- Kein Web/API-Teil (B2b/B2c).
+
+**Ehrlich zu den laufenden Recordern:** Der oi-recorder selbst startet Trade- und Book-Recorder nie neu
+(eigener Container, eigenes Profil, `--no-deps`). **`release.sh` erstellt aber bei jedem Release mit
+neuem Image einen laufenden Trade-Recorder und einen laufenden Book-Recorder neu** – das ist sein
+bestehender Ablauf (gleiche Image-Kennung für alle Dienste) und gilt auch für dieses Release: Trade-
+Recorder ≈ Spool-Wiedergabe + REST-Nachholen (Warten ≤ 10 min auf „healthy"), Book-Recorder ≈ 10–20 s
+Neustart, als Lücke in `book_gap` vermerkt. Wer das vermeiden will, muss das Release verschieben; einen
+Schalter „Recorder nicht umstellen" gibt es bewusst nicht (alte und neue Images dürften sonst
+auseinanderlaufen). Die **Schritte nach dem Release** (Import, oi-start) berühren die Recorder nicht.
+
+Reihenfolge (genau so):
+
+1. Mac: `npm run check` und `npm run test:db:throwaway` grün; `ID=$(deploy/build-release.sh)`.
+2. `deploy/preflight.sh` (Baseline der Nachbarn).
+3. `deploy/install-server.sh` – überträgt `compose.prod.yml` (Dienst `oi-recorder` im Profil `oi`,
+   `ops` liest optional `oi.env`), `sql/` (Härtung und Prüfberichte kennen `of_oi`), `bin/`
+   (`book-ctl.sh` mit `oi-*`, Monitor und `restore-db.sh` mit oi-Teil), erzeugt `oi.env` (nur wenn
+   fehlend, 0600). Startet nur `db` (unverändert ⇒ nichts). API und Recorder bleiben unberührt.
+4. **Außerhalb des Finalisierungsfensters** (nicht zwischen 06:00 UTC und dem Abschluss des Vortags):
+   `deploy/release.sh "$ID" --migrate 0020`. Ablauf: Härtung vor den Migrationen, `cli.ts up` (genau
+   0020; Abbruch nach 5 s Sperrwartezeit, dann einfach wiederholen), Härtung danach (verlangt jetzt
+   `dbpriv|orderflow|of_oi_connect=true|of_oi_temp=false|of_oi_create=false`), Passwörter von of_api,
+   of_recorder, of_book und **of_oi** (aus `oi.env`), API neu, laufender Trade- und Book-Recorder werden
+   umgestellt (siehe oben). Der oi-recorder läuft noch nicht und wird nicht gestartet.
+5. **Archivimport** (vor dem Start des oi-recorders, damit dieser nur den laufenden Tag per REST holt):
+   `deploy/book.sh oi-import 2025-01-01 <gestern>`. Läuft als `importer` im ops-Profil (of_admin,
+   `mem_limit` 1200 MB, `cpus` 1.0), je Symbol nacheinander. Erwartet (gemessen auf dem Mac,
+   KONZEPT §13.12): je Symbol ≈ 9 min (Download-gebunden, 4 parallel), ≈ 32 MB Download (metrics
+   7,9–8,1 MB + Mark-Preis-Klines 24 MB, beide mit .CHECKSUM geprüft) → zusammen ≈ 18 min und ≈ 64 MB
+   unter `/var/lib/orderflow-binance/data/raw/binance-vision` (dürfen danach gelöscht werden; der
+   Recorder-Cache-Bereinigung sind sie unbekannt), ≈ 200 980 Zeilen je Symbol, Tabelle ≈ 56 MB. Je Tag
+   eine kurze Transaktion, keine Sperre auf fremden Tabellen; Abbruch (Ctrl-C) und Wiederholung sind
+   sicher (idempotent). Exit 3 = eine Datei verworfen (Ausgabe `rejected`, z. B. „Zeitbezug unklar") –
+   die übrigen Tage sind geschrieben. Erwartete Lücken (fehlende Slots): BTC 44, ETH 48 (Liste
+   KONZEPT §13.12); Tage `at` 160 / `shifted` 538 (Stand 2026-11-30 – Binance erzeugt das Archiv gerade
+   neu, die Aufteilung kann sich verschieben).
+6. `deploy/book.sh oi-start` – `--profile oi up -d --no-deps oi-recorder`, wartet ≤ 5 min auf
+   „healthy" (verlangt `oi.env` und 0020). Er holt die Punkte seit dem Ende des Archivs (heute 00:00 bis
+   jetzt, eine Seite je Symbol) und läuft dann im 5-Minuten-Takt (Abruf 60 s nach der Grenze).
+
+Prüfen (alles nur lesend):
+
+- Sofort: `deploy/book.sh oi-health` → `healthy: true`, je Symbol `last` ≤ 10 min alt, `holeSlots` 0,
+  `archiveNeeded: null`, `errors` 0, `rest.rateLimited` 0, `rssMb` ≈ 60–120 (Grenze 192 MB).
+- `deploy/book.sh oi-report` → `oi_rows|…|src1|…` je Monat ab 2025-01, `oi_rows|…|src2` nur heute,
+  `oi_day|…|ok|at|…` und `…|ok|shifted|…`, keine `oi_day_bad|`-Zeilen, `oi_gap30|BTCUSDT|0|…` (bzw. die
+  bekannten Archivlücken, falls im Fenster), `oi_last|…` jünger als 10 min.
+- Nach ≥ 30 min erneut `oi-report`: `oi_gap30` unverändert, `oi_last` aktuell (Naht Archiv → REST
+  lückenlos: der erste REST-Punkt ist heute 00:00, der letzte Archivpunkt gestern 23:55).
+- `deploy/postcheck.sh <baseline>` (prüft jetzt auch `orderflow-oi-recorder`: healthy oder gültig
+  angehalten, kein veröffentlichter Port) und `journalctl -u orderflow-monitor.service -n 3`.
+- Trade-/Book-Recorder: `deploy/recorder.sh health`, `deploy/book.sh health` wie nach jedem Release.
+
+Abschalten / Einstellungen (ohne Release):
+
+- Ganz aus: `deploy/book.sh oi-stop` (Haltemarke `oi.stopped`; Monitor und Postcheck melden nur einen
+  Hinweis). Wieder an: `deploy/book.sh oi-start` – fehlende Punkte holt er per REST nach (bis ≈ 30 Tage;
+  älter → Health `archiveNeeded`, dann `oi-import` für die gemeldeten Tage).
+- Schalter im Dienst: `OF_OI: '0'` in `deploy/compose.prod.yml`, `install-server.sh`, dann `oi-stop` +
+  `oi-start` – der Prozess läuft untätig weiter (kein REST, keine DB-Schreibzugriffe, Health 200).
+- Archiv nachziehen (optional, z. B. monatlich; ergänzt die Verhältnisse und seltene REST-Löcher, ersetzt
+  REST-Zeilen nur bei abweichenden Werten und zählt sie in `oi_day.rest_diff`):
+  `deploy/book.sh oi-import <von> <gestern>`. Ein nächtlicher Timer ist nicht nötig (REST = Archiv,
+  gemessen an 29 Tagen, KONZEPT §13.12).
+- Binance erzeugt das metrics-Archiv gerade neu (Zeitbezug, KONZEPT §13.12). Neu importieren mit den
+  neuen Dateien: vorher `/var/lib/orderflow-binance/data/raw/binance-vision/futures/um/daily/metrics`
+  und `…/markPriceKlines` löschen (vorhandene, geprüfte Dateien werden nie neu geladen), dann
+  `oi-import`. Werte gleich → `oi_5m` unverändert.
+- Release mit laufendem oi-recorder: `release.sh` stellt ihn zuletzt um (Sekunden; verpasste Punkte holt
+  er nach) und endet bei „nicht healthy binnen 3 min" mit **Exit 2** wie beim Book-Recorder.
+
+Rollback:
+
+- Nur den Dienst: `deploy/book.sh oi-stop`.
+- Release: `deploy/release.sh --rollback` – enthält das vorige Image keinen oi-recorder, hält
+  `release.sh` einen laufenden selbst an (Haltemarke `oi.stopped`).
+- Migration 0020 bleibt (ohne oi-recorder schreibt niemand hinein, die API liest die Tabellen noch
+  nicht). `cli.ts down` verweigert die Produktionsdatenbank; Entfernen nur bewusst mit
+  `0020_oi.down.sql` von Hand (Daten gehen verloren, Archiv ist neu importierbar, REST nur 30 Tage).
+
 ## Nach dem Rollout – wichtig
 
 - **Niemand wird alarmiert.** Der Monitor schreibt nur ins Journal (und markiert die Unit als
@@ -827,7 +923,12 @@ Rollback:
 | B4      | `release.sh … --migrate 0018`: wie R4, zusätzlich `book-role-password.ts` (ALTER ROLE of_book PASSWORD, SCRAM-Verifier); läuft ein Book-Recorder: `--profile book up -d book-recorder` bzw. ohne Book-Recorder im Ziel-Image `stop book-recorder` + Haltemarke `/opt/orderflow-binance/book.stopped`                                                                                                                                                                                                                                                                                                                                    |
 | B5      | `book-ctl.sh start`: `--profile book up -d book-recorder` (Container `orderflow-book-recorder`, kein Port), entfernt die Haltemarke; der Prozess setzt beim Start die Aufbewahrung (`of_book_set_retention`) und schreibt nur in die Tabellen aus 0018                                                                                                                                                                                                                                                                                                                                                                                  |
 | –       | `book-ctl.sh stop` (Rücknahme): `--profile book stop book-recorder`, schreibt die Haltemarke `/opt/orderflow-binance/book.stopped`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| –       | Jeder Restore (`restore-db.sh`, auch `transfer-db.sh --replace`): `post-restore.sql` setzt den Produktionsmarker neu; `--replace` verlangt gestoppte API, gestoppten Recorder **und** gestoppten Book-Recorder                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| O3      | `install-server.sh` (wie 2): zusätzlich `/etc/orderflow-binance/oi.env` erzeugen (nur wenn fehlend, 0600), neue `compose.prod.yml` (Dienst `oi-recorder` im Profil `oi`), `bin/book-ctl.sh` mit `oi-*`                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| O4      | `release.sh … --migrate 0020`: wie B4, zusätzlich `oi-role-password.ts` (ALTER ROLE of_oi PASSWORD, SCRAM-Verifier); läuft ein oi-recorder: `--profile oi up -d --no-deps oi-recorder` bzw. ohne oi im Ziel-Image `stop oi-recorder` + Haltemarke `/opt/orderflow-binance/oi.stopped`                                                                                                                                                                                                                                                                                                                                                   |
+| O5      | `book-ctl.sh oi-import FROM TO`: `run --rm importer … importer oi --db` (Download nach `/var/lib/orderflow-binance/data/raw/binance-vision/futures/um/daily/{metrics,markPriceKlines}`, je Tag `INSERT`/`UPDATE`/`DELETE` in `oi_5m` des Tages, Upsert `oi_day`)                                                                                                                                                                                                                                                                                                                                                                        |
+| O6      | `book-ctl.sh oi-start`: `--profile oi up -d --no-deps oi-recorder` (Container `orderflow-oi-recorder`, kein Port), entfernt die Haltemarke; der Prozess fügt nur in `oi_5m` ein                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| –       | `book-ctl.sh oi-stop` (Rücknahme): `--profile oi stop oi-recorder`, schreibt die Haltemarke `/opt/orderflow-binance/oi.stopped`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| –       | Jeder Restore (`restore-db.sh`, auch `transfer-db.sh --replace`): `post-restore.sql` setzt den Produktionsmarker neu; `--replace` verlangt gestoppte API, gestoppten Recorder, gestoppten Book-Recorder **und** gestoppten oi-recorder                                                                                                                                                                                                                                                                                                                                                                                                  |
 | 5       | `install` `/etc/nginx/conf.d/orderflow-binance.conf`, `/etc/nginx/snippets/orderflow-binance-headers.conf`, `/etc/nginx/snippets/orderflow-binance-proxy.conf`, `/etc/nginx/sites-available/orderflow.rankyhub.com` (erst Bootstrap, dann endgültig), `ln -sfn` nach `sites-enabled/zz-orderflow.rankyhub.com`; Probe-Datei im ACME-Webroot (wieder gelöscht)                                                                                                                                                                                                                                                                           |
 | 5       | `nginx -t && systemctl reload nginx` (zweimal)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | 5       | `certbot certonly --account <id aus renewal/*.conf> --webroot -w /var/www/orderflow-acme -d orderflow.rankyhub.com --cert-name orderflow.rankyhub.com --non-interactive --keep-until-expiring --deploy-hook 'nginx -t && systemctl reload nginx'` (legt `/etc/letsencrypt/{live,archive,renewal}/orderflow.rankyhub.com*` an)                                                                                                                                                                                                                                                                                                           |
