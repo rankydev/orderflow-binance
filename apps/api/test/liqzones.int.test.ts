@@ -18,7 +18,9 @@ import {
 import { connect, dropAndCreateDatabase, migrateUp, type Sql } from '@orderflow/db';
 import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { Catalog } from '../src/catalog.ts';
 import { parseApiConfig, type ApiConfig } from '../src/config.ts';
+import { createPool } from '../src/db.ts';
 import { startApi, type RunningApi } from '../src/main.ts';
 import { mirrorApiRole } from './api-role.ts';
 
@@ -274,6 +276,32 @@ describe('GET /api/v1/liqzones/input', () => {
     }
     expect(revalidated).toBe(true);
     await admin`DELETE FROM oi_5m WHERE sym_id = 1 AND ts = ${new Date(D0 + 10 * H + 5 * MIN)}`;
+  });
+
+  it('Katalog: Neuzähl-Marke wird auch bei zwei parallelen Aktualisierungen verbraucht, Zählung stimmt', async () => {
+    const sql = createPool(apiCfg());
+    const cat = new Catalog(sql, {
+      pollMs: 3_600_000,
+      lockRetries: 3,
+      maxSourceRows: 300_000,
+      log: () => {},
+    });
+    const t = new Date(D0 + 10 * H + 10 * MIN);
+    try {
+      await cat.refresh();
+      const before = cat.symbol('BTCUSDT')!.oi!.counts.get(DD)!.n;
+      await admin`INSERT INTO oi_5m (sym_id, ts, oi, oi_val, src) VALUES (1, ${t}, 8000456, 1, 2)`;
+      cat.markOiDirty('BTCUSDT', DD);
+      // zweite Aktualisierung parallel (wie nach einem Zeitlimit der ersten)
+      const run = () => (cat as unknown as { doRefresh(): Promise<void> }).doRefresh();
+      await Promise.all([run(), run()]);
+      expect(cat.symbol('BTCUSDT')!.oi!.counts.get(DD)!.n).toBe(before + 1);
+      expect((cat as unknown as { oiDirty: Map<string, number> }).oiDirty.size).toBe(0);
+    } finally {
+      await admin`DELETE FROM oi_5m WHERE sym_id = 1 AND ts = ${t}`;
+      await cat.stop();
+      await sql.end();
+    }
   });
 
   it('/symbols: liqZones und limits.liqzones', async () => {

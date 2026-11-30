@@ -305,10 +305,10 @@ export class Catalog extends EventEmitter {
   /**
    * OI-Tage, ab denen die Punkte je Tag neu zu zählen sind (je Symbol der früheste; von der Route
    * gemeldet, wenn ihr Snapshot vom Katalog abweicht). Entfernt erst nach einer erfolgreichen
-   * Aktualisierung, die ihn verwendet hat.
+   * Aktualisierung, die ihn verwendet hat (die verwendeten Marken hält jede Aktualisierung lokal: auch
+   * eine zweite, parallel laufende – nach einem Zeitlimit – löscht nur ihre eigenen).
    */
   private readonly oiDirty = new Map<string, number>();
-  private oiDirtyUsed = new Map<string, number>();
 
   markOiDirty(sym: string, day: number): void {
     const d = this.oiDirty.get(sym);
@@ -388,11 +388,11 @@ export class Catalog extends EventEmitter {
   }
 
   private async doRefresh(): Promise<void> {
-    this.oiDirtyUsed = new Map();
+    const used = new Map<string, number>();
     const { value: next } = await readTx(
       this.sql,
       { signal: this.ac.signal, lockRetries: this.opt.lockRetries },
-      (tx) => this.load(tx),
+      (tx) => this.load(tx, used),
     );
     await this.updateStats(next);
     const events: DayChanged[] = [];
@@ -408,13 +408,12 @@ export class Catalog extends EventEmitter {
           if (!s.days.has(d)) events.push({ sym: s.name, day: d, version: null });
     }
     this.syms = next;
-    for (const [sym, d] of this.oiDirtyUsed)
-      if (this.oiDirty.get(sym) === d) this.oiDirty.delete(sym);
+    for (const [sym, d] of used) if (this.oiDirty.get(sym) === d) this.oiDirty.delete(sym);
     // Beim ersten Laden keine Ereignisflut
     if (this.lastRefresh > 0) for (const ev of events) this.emit('dayChanged', ev);
   }
 
-  private async load(tx: ReadTx): Promise<Map<string, SymbolState>> {
+  private async load(tx: ReadTx, used: Map<string, number>): Promise<Map<string, SymbolState>> {
     const symRows = await tx.rows(
       `SELECT s.sym_id, s.name, s.price_decimals, s.qty_decimals, s.tick_ref_units,
               (SELECT h.min_step_units FROM symbol_tick_history h
@@ -506,7 +505,7 @@ export class Catalog extends EventEmitter {
       s.book ??= { recordingSince: null, lastWritten: null, liqGaps: [], liqWritten: null };
       s.book.liqGaps.push({ from: int(r[1]), to: r[2] === null ? null : int(r[2]) });
     }
-    if (symRows[0]?.[9] === true) await this.loadOi(tx, out);
+    if (symRows[0]?.[9] === true) await this.loadOi(tx, out, used);
     return out;
   }
 
@@ -517,7 +516,11 @@ export class Catalog extends EventEmitter {
    * Entdeckung nach, §13.12) und ab dem frühesten Tag, dessen Manifest sich geändert hat (Archivimport);
    * beim ersten Laden alles (≈ 0,4 Mio. Zeilen, einmalig).
    */
-  private async loadOi(tx: ReadTx, out: Map<string, SymbolState>): Promise<void> {
+  private async loadOi(
+    tx: ReadTx,
+    out: Map<string, SymbolState>,
+    used: Map<string, number>,
+  ): Promise<void> {
     const ms = (c: string) => `(extract(epoch FROM ${c}) * 1000)::int8`;
     const byId = new Map([...out.values()].map((s) => [s.symId, s]));
     for (const s of out.values())
@@ -551,7 +554,7 @@ export class Catalog extends EventEmitter {
       const old = this.syms.get(s.name)?.oi;
       let from = Math.floor(oi.since / DAY_MS);
       const dirty = this.oiDirty.get(s.name);
-      if (dirty !== undefined) this.oiDirtyUsed.set(s.name, dirty);
+      if (dirty !== undefined) used.set(s.name, dirty);
       if (old && old.last !== null && old.since === oi.since) {
         from = Math.floor(old.last / DAY_MS) - OI_RECOUNT_DAYS;
         for (const [d, v] of oi.days) if (old.days.get(d)?.fp !== v.fp) from = Math.min(from, d);
