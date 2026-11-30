@@ -211,9 +211,8 @@ describe('BookHub über den LiveHub', () => {
     await until(() => old.bars.length === 2 && ca.bars.length === 2);
     expect(cl.book[1]!.t).toBe('liq');
     expect(ca.book.filter((m) => m.t === 'liq')).toHaveLength(1);
-    // alter Client: exakt der bisherige Strom (nur Bars-Nachrichten, eigene Folgenummern)
+    // alter Client: nur Bars-Nachrichten (bytegenau geprüft im Test „Client ohne ch" unten)
     expect(old.book).toHaveLength(0);
-    expect(old.raw.every((b) => /"t":"(snap|tick|commit|status)"/.test(b))).toBe(true);
     expect(cl.book.some((m) => m.t === 'dsnap' || m.t === 'ddelta')).toBe(false);
     // Sprung im Book-Upstream (9 fehlt) → neu verbinden; neuer dsnap geht als dsnap weiter
     bk.send(sse(depthDeltaMsg('BTCUSDT', st([[9, 3]]), st([[9, 4]]), 10, T0)!));
@@ -245,6 +244,69 @@ describe('BookHub über den LiveHub', () => {
     const late = await reader(sAll.url, ac);
     await until(() => late.book.length >= 2);
     expect(late.book[0]!.t === 'bstat' && late.book[0]!.status.recorder).toBe(false);
+  });
+
+  it('Client ohne ch: Bytes mit und ohne BookHub exakt gleich (auch während Book-Verkehr)', async () => {
+    const barsA = await fakeUpstream();
+    const barsB = await fakeUpstream();
+    const bk = await fakeUpstream();
+    cleanup.push(barsA.close, barsB.close, bk.close);
+    const book = new BookHub({ url: bk.url });
+    const hubA = new LiveHub({ url: barsA.url, maxClients: 10 });
+    const hubB = new LiveHub({ url: barsB.url, maxClients: 10, book });
+    cleanup.push(
+      () => hubA.stop(),
+      () => hubB.stop(),
+      () => book.stop(),
+    );
+    hubA.start();
+    hubB.start();
+    book.start();
+    await until(
+      () => barsA.clients.size === 1 && barsB.clients.size === 1 && bk.clients.size === 1,
+    );
+    const both = (x: string) => {
+      barsA.send(x);
+      barsB.send(x);
+    };
+    both(sse(snap(1)));
+    await until(() => hubA.stats.upstreamMessages === 1 && hubB.stats.upstreamMessages === 1);
+    const sA = await serve(hubA);
+    const sB = await serve(hubB); // ohne ch
+    const sC = await serve(hubB, ['bars', 'liq', 'depth']); // daneben ein Client mit Kanälen
+    cleanup.push(sA.close, sB.close, sC.close);
+    const raw = async (u: string, ac: AbortController) => {
+      const res = await fetch(u, { signal: ac.signal });
+      const box = { text: '' };
+      void (async () => {
+        const dec = new TextDecoder();
+        try {
+          for await (const ch of res.body!) box.text += dec.decode(ch, { stream: true });
+        } catch {
+          /* abgebrochen */
+        }
+      })();
+      return box;
+    };
+    const ac = new AbortController();
+    cleanup.push(() => ac.abort());
+    const a = await raw(sA.url, ac);
+    const b = await raw(sB.url, ac);
+    const c = await reader(sC.url, ac);
+    for (let i = 2; i <= 6; i++) {
+      both(sse(tick(i)));
+      bk.send(
+        sse(bstat(true)) +
+          sse(depthSnapMsg('BTCUSDT', st([[9, i]]), i, T0)) +
+          sse({ ...liq, ev: { ...liq.ev, T: T0 + i } }),
+      );
+      await sleep(30);
+    }
+    await until(() => (a.text.match(/"t":"tick"/g) ?? []).length === 5);
+    await until(() => (b.text.match(/"t":"tick"/g) ?? []).length === 5);
+    await until(() => c.book.filter((m) => m.t === 'liq').length === 5);
+    expect(b.text).toBe(a.text);
+    expect(b.text).not.toMatch(/bstat|dsnap|ddelta|"t":"liq"/);
   });
 
   it('ein langsamer Client (Gegendruck) wird getrennt, auch über Book-Nachrichten', async () => {
