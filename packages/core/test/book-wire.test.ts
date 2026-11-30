@@ -183,6 +183,40 @@ describe('buildDepth', () => {
       expect(r).toBeLessThanOrEqual(d.hiRow!);
     }
   });
+  it('Kurs unter bidLo gefallen: Angebote bleiben bekannt, Gebote unbekannt (Bereich ab best ask)', () => {
+    const d = buildDepth({
+      bids,
+      asks,
+      coverage: { bidLo: 1002, askHi: 1024 },
+      synced: true,
+      T: 1,
+      grid: 10,
+      bp: 10_000,
+    });
+    // best bid 1000 < bidLo 1002 → bekannt ab best ask 1001 → erste ganze Zeile 101
+    expect(d.loRow).toBe(101);
+    expect(d.hiRow).toBe(101);
+    expect(d.bids.size).toBe(0);
+    expect([...d.asks]).toEqual([[101, 6]]);
+  });
+  it('Kurs über askHi gestiegen: Gebote bleiben bekannt (Bereich bis best bid)', () => {
+    const d = buildDepth({
+      bids,
+      asks,
+      coverage: { bidLo: 980, askHi: 999 },
+      synced: true,
+      T: 1,
+      grid: 10,
+      bp: 10_000,
+    });
+    expect(d.loRow).toBe(98);
+    expect(d.hiRow).toBe(99); // best bid 1000 → Zeilen bis 999
+    expect(d.asks.size).toBe(0);
+    expect([...d.bids]).toEqual([
+      [98, 1],
+      [99, 9],
+    ]);
+  });
   it('nicht synchron bzw. ohne Coverage: keine Zeilen', () => {
     const d1 = buildDepth({
       bids,

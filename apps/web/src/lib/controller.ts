@@ -593,6 +593,8 @@ export class ChartController {
     // Hover-Anzeige (W10): exakte Werte der Zelle unter dem Zeiger, als DOM-Text, höchstens einmal
     // je Animation-Frame berechnet (O(log Zeilen)); kein Neuzeichnen des Charts.
     this.chart.subscribeCrosshairMove((p) => {
+      // Tiefenleiste: auch rechts vom letzten Bar (dort hat das Fadenkreuz keine Zeit)
+      this.hoverPoint = p.point && (p.paneIndex ?? 0) === 0 ? { x: p.point.x, y: p.point.y } : null;
       this.hoverParam =
         p.point && p.time !== undefined
           ? { t: p.time as number, x: p.point.x, y: p.point.y, pane: p.paneIndex ?? 0 }
@@ -688,6 +690,7 @@ export class ChartController {
   /** Rückruf für die Hover-Anzeige (Text oder ''), gesetzt vom UI. */
   onHover: ((text: string) => void) | null = null;
   private hoverParam: { t: number; x: number; y: number; pane: number } | null = null;
+  private hoverPoint: { x: number; y: number } | null = null;
   /** true = Klicks im Chart gerade ignorieren (ein Klick hat nur ein Menü geschlossen); vom UI gesetzt. */
   clickBlocked: (() => boolean) | null = null;
   /** Rückruf nach Änderungen am Profilzustand durch Chart-Eingaben (Bereich gewählt). */
@@ -699,6 +702,8 @@ export class ChartController {
    * Minuten und Grund – eine dünne Lücken-Markierung ist so immer auflösbar.
    */
   hoverText(): string {
+    const hp = this.hoverPoint;
+    if (hp && this.depth.hits(hp.x)) return this.depth.hoverText(hp.x, hp.y);
     const t = this.hoverTextInner();
     const p = this.hoverParam;
     if (!p || t.startsWith('Big Trade ') || t.startsWith('Liquidation ') || t.startsWith('Tiefe'))

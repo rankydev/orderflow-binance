@@ -276,12 +276,17 @@ export function buildDepth(x: BuildDepthInput): DepthState {
   if (bb === null || ba === null) return d;
   const mid = (bb + ba) / 2;
   const span = (mid * x.bp) / 10_000;
-  const bidLo = Math.max(x.coverage.bidLo, Math.ceil(mid - span));
-  const askHi = Math.min(x.coverage.askHi, Math.floor(mid + span));
+  // Ist der Kurs unter bidLo gefallen (bzw. über askHi gestiegen), ist die Gebotsseite (Angebotsseite)
+  // nirgends vollständig bekannt; die andere Seite bleibt es. Gebote ≥ best ask kann es nicht geben
+  // (gekreuztes Buch), also beginnt der bekannte Bereich dann bei best ask (endet bei best bid).
+  const bidLoEff = x.coverage.bidLo <= bb ? x.coverage.bidLo : ba;
+  const askHiEff = x.coverage.askHi >= ba ? x.coverage.askHi : bb;
+  const bidLo = Math.max(bidLoEff, Math.ceil(mid - span));
+  const askHi = Math.min(askHiEff, Math.floor(mid + span));
   // erste vollständig bekannte Gebotszeile: r·g ≥ bidLo; letzte Angebotszeile: (r+1)·g − 1 ≤ askHi
   const loRow = Math.ceil(bidLo / g);
   const hiRow = Math.floor((askHi + 1) / g) - 1;
-  if (bidLo > bb || askHi < ba || loRow > hiRow) return d;
+  if (loRow > hiRow || x.coverage.bidLo > x.coverage.askHi) return d;
   d.loRow = loRow;
   d.hiRow = hiRow;
   const lim = (hiRow + 1) * g;
