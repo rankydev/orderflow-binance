@@ -1351,7 +1351,8 @@ Für eine Live-Tiefenleiste fehlt noch eine Live-Tap des Book-Recorders, analog 
   (Order BUY).
 - Abdeckung aus `book_status`/`book_gap` (Strom `liq`): `not_recorded`, `gap`, `pending`.
 - Wasserstand `book_status.liq_written` (Migration 0019): je erfolgreicher Schreibtransaktion
-  „Entnahme − 2 s", auch ohne neue Einträge (höchstens alle 5 s), bei Fehler stehen bleibend.
+  min(Entnahme − 2 s, E der zuletzt verarbeiteten Nachricht der Liquidations-Verbindung − 1 s; markPrice@1s
+  hält E im Leerlauf in Bewegung), auch ohne neue Einträge (höchstens alle 5 s), bei Fehler stehen bleibend.
 - `final` mit 120 s Abstand zum Wasserstand und ohne offene Lücke vor `to`. Das gilt auch für Bereiche
   mit `not_recorded` oder geschlossenen Lücken, nie mit `pending`.
 - Gelesen wird nur bis zum Rand min(jetzt − 3 s, Wasserstand), im 10-s-Raster; dahinter ergänzt der Live-Strom. Eine neue Live-Verbindung lädt den Rand-Abschnitt nach 15 s neu (Liquidationen vor dem Verbindungsbeginn). Das ist die
@@ -1440,10 +1441,16 @@ Compose-Netz):
       werden Nachbarzellen mit nahen Schwerpunkten verbunden (Union-Find, reihenfolgeunabhängig).
     - Scrollen ändert nichts; beim Zoomen lösen sich Bündel an Zweierpotenzen schrittweise auf. Ein
       neues Ereignis ändert nur die eigene bzw. eine benachbarte Gruppe.
+    - Hysterese: Die Rasterstufe wechselt erst, wenn die nötige Größe die Zweierpotenz um ≥ 15 %
+      verlässt. Kleine Autoskalierungen der Preisachse beim Scrollen lassen die Bündel stehen.
+    - Keine Kappung vor dem Bündeln (sie verfälschte die Summen). Gemessen bei 5 000 sichtbaren
+      Markern: 1,1–5,0 ms je Anordnung (nur bei Daten-, Zoom- oder Größenänderung).
     - Der Sammel-Marker hat Doppelrand und Anzahl „×n". Seine Größe richtet sich nach Σ Notional, er
       sitzt am Durchschnittspreis (nach Notional gewichtet) und in der Bar des größten Ereignisses. Ein
       dünner Strich zeigt die Preisspanne.
-    - Hover: Anzahl, Summe, Preis- und Zeitspanne, größtes Ereignis.
+    - Hover: Anzahl, „Σ ≥ Schwelle" (nur die gezeichneten Ereignisse; die Stats-Zeilen summieren
+      alle), Preis- und Zeitspanne (über eine Tagesgrenze mit Datum an beiden Enden), größtes
+      Ereignis.
     - Gemessen bei 377 Ereignissen (davon 300 synthetisch): 33 statt 377 Marker, Zeichnen der Ebene
       0,1–0,2 ms statt 0,4–0,5 ms.
 - **Ebene „Tiefe":** Overlay am rechten Rand innerhalb der Hauptpane, keine Layout-Änderung.

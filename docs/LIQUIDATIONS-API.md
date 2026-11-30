@@ -83,7 +83,8 @@ Ein Decoder akzeptiert künftige Gründe bei `none` (Kleinbuchstaben, Ziffern, `
 ## Version, `final` und Cache
 
 - **Wasserstand** `book_status.liq_written` (Migration 0019): Der Book-Recorder setzt ihn in jeder
-  erfolgreichen Schreibtransaktion auf „Entnahme aus der Warteschlange − 2 s". Ohne neue Einträge
+  erfolgreichen Schreibtransaktion auf min(Entnahme aus der Warteschlange − 2 s, Engine-Zeit E der
+  zuletzt verarbeiteten Nachricht der Liquidations-Verbindung − 1 s). Ohne neue Einträge
   schreibt er ihn höchstens alle 5 s fort; bei Fehler oder Backoff bleibt er stehen. Bis zu ihm ist
   jede empfangene Liquidation festgeschrieben bzw. als Lücke vermerkt.
 - **Rand** = min(jetzt − 3 s, Wasserstand). Schreibt der Book-Recorder verspätet, bleibt der Rand am
