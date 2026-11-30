@@ -1369,6 +1369,11 @@ Compose-Netz):
 - Liest nur; Fehler bleiben in der Tap. Höchstens 2 Clients, Gegendruck 1 MB, abschaltbar mit
   `OF_BOOK_LIVE=0`.
 - Adaptive Drossel: über 8 kB/s je Symbol halbiert sie den Takt bis auf 1 Hz.
+- Läuft der Kurs aus dem bekannten Bereich (bei BTC nur ≈ ±0,24 % nach einer Synchronisation), ist
+  eine Seite unbekannt, bis die nächste Selbstprüfung (≤ 5 min) den Bereich erweitert. Die Leiste
+  zeigt dann die andere Seite und schraffiert den Rest. Gemessen: nach einem Rückgang um ≈ 0,4 % in
+  einer Minute waren alle Gebote unbekannt. Ein zusätzlicher REST-Schnappschuss beim Verlassen des
+  Bereichs (Gewicht 20, gedrosselt) ist offen.
 
 **Weg zum Browser** – keine zusätzliche Verbindung:
 
