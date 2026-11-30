@@ -315,7 +315,7 @@ unless-stopped`, Health-Startphase 2,5 h (REST-Nachholen: ≈ 7 Daten-Minuten je
 - **Dienst:** `book-recorder` in `compose.prod.yml` (Profil `book`, Container
   `orderflow-book-recorder`; gestartet nur über `deploy/book.sh start`). Gleiches Image (kopiert
   `apps/book-recorder/src`), UID 10001, nur lesendes Wurzeldateisystem, kein Datenverzeichnis (schreibt
-  nur in die DB), kein Port (Health `127.0.0.1:7702` nur im Container, Monitor per `docker exec`).
+  nur in die DB), kein Port nach außen (Health und Live-Tap auf 7702 nur im Compose-Netz, Etappe B; Monitor per `docker exec`).
   DB-Zugang ausschließlich als `of_book` (Passwort aus `/etc/orderflow-binance/book.env`, 0600, von
   `install-server.sh` erzeugt, von `release.sh` mit `book-role-password.ts` gesetzt). `mem_limit
 512m` ohne Swap, Heap 256 MB, `cpus 0.5`, `oom_score_adj 800` (vor allen anderen),

@@ -137,6 +137,11 @@ services:
       # Live-Updates (Etappe 1): genau eine SSE-Verbindung zum Recorder, verteilt an /api/v1/live;
       # leer = aus (/api/v1/live antwortet 503, die Seite zeigt „getrennt")
       OF_API_RECORDER_LIVE_URL: http://recorder:7701/live
+      # Etappe B (KONZEPT §13.11): Liquidationen und Tiefe über DENSELBEN Client-Strom (/api/v1/live
+      # ?ch=bars,liq,depth); eine Verbindung zur Live-Tap des Book-Recorders (nur Compose-Netz). Läuft
+      # er nicht (Profil book), verbindet die API mit Backoff neu; Trades-Live bleibt unberührt. Leer =
+      # aus (/symbols bietet dann nur den Kanal bars an)
+      OF_API_BOOK_LIVE_URL: http://book-recorder:7702/live
       # Höchstzahl gleichzeitiger Live-Clients (darüber 503); je Client ≈ 1–2 kB/s. Muss
       # ≤ OF_API_MAX_CONNECTIONS − 64 sein (256 − 64 = 192; die API prüft das beim Start)
       OF_API_LIVE_MAX: '100'
@@ -366,9 +371,16 @@ services:
       OF_BOOK_1M_MIN_FREE_GB: '12'
       OF_BOOK_LIQ_MIN_FREE_GB: '8'
       OF_BOOK_QUEUE_MB: '48'
-      # Health nur im Container (Loopback; Monitor/book-ctl per docker exec), kein Compose-Netz nötig
-      OF_BOOK_HTTP_HOST: 127.0.0.1
+      # Health und Live-Tap (Etappe B) im Compose-Netz: 0.0.0.0 im Container, KEIN ports-Eintrag – nach
+      # außen ist nichts veröffentlicht; die API verbindet sich über http://book-recorder:7702/live
+      OF_BOOK_HTTP_HOST: 0.0.0.0
       OF_BOOK_HTTP_PORT: '7702'
+      # Live-Tap: 1 = an, 0 = aus (Abschalt-Schalter; Aufzeichnung unberührt). Tiefe je Symbol mit 2 Hz
+      # (adaptiv bis 1 Hz über 8 kB/s), nur Coverage ∩ ±1 %, Raster = OF_BOOK_ROW_TICKS (1 bzw. 0,10 USDT)
+      OF_BOOK_LIVE: '1'
+      OF_BOOK_LIVE_HZ: '2'
+      OF_BOOK_LIVE_BP: '100'
+      OF_BOOK_LIVE_KBPS: '8'
       # Heap: gemessen heapUsed ≤ ≈ 50 MB, RSS bis ≈ 230 MB (2 Symbole, ±1 %, Probeläufe und Review
       # 2026-11-29; Plateau durch zstd/Allocator, kein Leck); 256 MB Old-Space lassen Reserve für
       # Rückstau (≤ 48 MB Warteschlange) und Spitzen, deutlich unter dem Container-Limit

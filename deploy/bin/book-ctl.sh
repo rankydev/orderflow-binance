@@ -15,6 +15,8 @@
 #                               je Chunk unter kurzer Sperre (lock_timeout 2 s) vollständig neu
 #                               komprimieren – nur kalte Chunks (range_end ≤ now() − of_hot_margin()),
 #                               nur diese beiden Tabellen, als of_admin
+#   live             [liest]    Live-Tap (Etappe B): Clients, Bytes/s und Takt je Symbol beim Book-Recorder,
+#                               Book-Verteiler der API (verbunden, Clients, Bytes Tiefe/Liquidationen)
 #   verify FROM TO [SYM]
 #                    [liest]    book-check verify (book_1m aus book_diff nachrechnen, Schnappschuss-
 #                               und Ketten-Probe) im ops-Container; FROM/TO ISO-UTC, Standard beide Symbole
@@ -27,6 +29,7 @@ C=${OF_COMPOSE:-docker compose -p orderflow-binance -f $R/compose.prod.yml --env
 DBC=${OF_DB_CONTAINER:-orderflow-db}
 DBN=${OF_DB_NAME:-orderflow}
 BKC=${OF_BOOK_CONTAINER:-orderflow-book-recorder}
+APIC=${OF_API_CONTAINER:-orderflow-api}
 say() { printf '[book-ctl %s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 psql_admin() { docker exec -i "$DBC" psql -X -At -v ON_ERROR_STOP=1 -U of_admin -d "$DBN" "$@"; }
 book_health() {
@@ -61,6 +64,10 @@ case "$cmd" in
     say "Book-Recorder angehalten: $(docker inspect -f '{{.State.Status}}' "$BKC" 2>/dev/null || echo fehlt)"
     ;;
   health) book_health ;;
+  live)
+    docker exec "$BKC" node -e "fetch('http://127.0.0.1:7702/health').then(async r=>{const j=await r.json();console.log(JSON.stringify({tap:j.live}))},e=>{console.log(JSON.stringify({tap:null,error:String(e)}));process.exit(1)})" </dev/null || true
+    docker exec "$APIC" node -e "fetch('http://127.0.0.1:8781/health').then(async r=>{const j=await r.json();console.log(JSON.stringify({apiBook:j.book??null,apiLiveClients:j.live&&j.live.clients}))},e=>{console.log(JSON.stringify({apiBook:null,error:String(e)}));process.exit(1)})" </dev/null
+    ;;
   report)
     psql_admin <<'SQL'
 SELECT 'status|' || s.name || '|since=' || coalesce(b.recording_since::text, '-') || '|last_written=' || coalesce(b.last_written::text, '-')

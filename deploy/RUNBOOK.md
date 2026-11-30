@@ -598,7 +598,7 @@ ausgegeben), `bin/book-ctl.sh` bzw. `deploy/book.sh`. Vom Trade-Recorder vollst�
 WebSocket-Verbindungen (`/public` Tiefe, `/market` Liquidationen), eigene DB-Rolle und eigener
 Advisory-Lock, REST nur für Schnappschüsse mit eigenem Budget (120/min) und Warten, solange die IP
 mehr als 1 200/min verbraucht hat; keine Sperren auf Trade-Tabellen (0018 legt nur neue Objekte an).
-Kein Port nach außen (Health nur im Container auf 127.0.0.1:7702). Speicher hart 512 MB
+Kein Port nach außen (Health im Container auf Port 7702; seit Etappe B im Compose-Netz, nie veröffentlicht). Speicher hart 512 MB
 (`mem_limit`/`memswap_limit`), Heap 256 MB. Datenmodell und Grenzen: KONZEPT §13.
 
 Reihenfolge (genau so):
@@ -694,6 +694,85 @@ Rollback:
   hinein, die Aufbewahrung räumt `book_diff`/`book_snap` nach 14 Tagen leer). `cli.ts down` verweigert
   die Produktionsdatenbank (Marker); eine vollständige Entfernung wäre eine bewusste, eigene
   Entscheidung (Daten gehen verloren) mit `0018_book.down.sql` von Hand.
+
+## Release Etappe B (Liquidationen im Chart, Live-Tiefenleiste) – vorbereitet, nicht ausgeführt
+
+Neu (KONZEPT §13.11, docs/LIQUIDATIONS-API.md):
+
+- **API:** `GET /api/v1/liquidations` (liest `liq_event`, `book_status`, `book_gap`; `of_api` hat die
+  Rechte seit 0018). Dazu erweitert `/api/v1/live` den bestehenden Strom um die optionalen Kanäle
+  `ch=bars,liq,depth`. Ohne `ch` ist der Strom exakt der bisherige.
+- **Book-Recorder:** Live-Tap `GET /live` auf Port 7702. Sie bindet im Container an `0.0.0.0` und ist
+  nur im Compose-Netz erreichbar, **kein** `ports:`-Eintrag. Neue Variablen: `OF_BOOK_LIVE`,
+  `OF_BOOK_LIVE_HZ`, `OF_BOOK_LIVE_BP`, `OF_BOOK_LIVE_KBPS`.
+- **API:** `OF_API_BOOK_LIVE_URL=http://book-recorder:7702/live`.
+- **Web:** Ebenen „Liquidationen" und „Tiefe". Beide sind standardmäßig aus.
+- **Keine Migration.** Die Tabellen aus 0018 genügen.
+- **Keine nginx-Änderung:** `location = /api/v1/live` (eigene Location, ungepuffert, `limit_conn 4`)
+  passt nur auf den Pfad, der Query `ch` geht unverändert durch. `/api/v1/liquidations` läuft über die
+  bestehende `/api/`-Location.
+- **Verbindungen:** Je Browser bleibt es bei höchstens einer SSE-Verbindung je angezeigtem Symbol.
+
+Reihenfolge (genau so):
+
+1. Mac: `npm run check` und `npm run test:db:throwaway` grün; `ID=$(deploy/build-release.sh)`.
+2. `deploy/preflight.sh` (Baseline).
+3. `deploy/install-server.sh`. Es überträgt `compose.prod.yml`: API mit `OF_API_BOOK_LIVE_URL`,
+   Book-Recorder mit `OF_BOOK_HTTP_HOST: 0.0.0.0` und den `OF_BOOK_LIVE*`-Variablen. Außerdem
+   überträgt es `bin/book-ctl.sh` (neuer Unterbefehl `live`). Laufende Dienste bleiben unberührt.
+4. `deploy/release.sh "$ID"` (ohne `--migrate`). Die API wird neu erstellt. Sie versucht
+   sofort, die Tap zu erreichen; solange der Book-Recorder noch auf dem alten Stand läuft (Loopback),
+   misslingt das leise und wird mit Backoff (1–30 s) wiederholt. Danach folgt der Trade-Recorder.
+   Zuletzt wird der laufende **Book-Recorder mit umgestellt** (`up -d --no-deps book-recorder`,
+   Neustart ≈ 10–20 s, als Lücke in `book_gap` vermerkt). Erst mit dem neuen Container lauscht er im
+   Compose-Netz, dann verbindet die API.
+   Läuft der Book-Recorder nicht (Haltemarke), danach `deploy/book.sh start`.
+
+Prüfen (nur lesend):
+
+- `deploy/book.sh health` → healthy wie bisher, beide Symbole `synced`.
+- `deploy/book.sh live`:
+  - `tap.errors` 0, `tap.clients` 1 (die API);
+  - je Symbol `bytesPerS` gemessen ≈ 1–2,5 kB/s und `periodMs` 500. 1 000 heißt: die Drossel hat
+    gegriffen, unkritisch;
+  - `apiBook.upstreamConnected` true, `upstreamGaps` 0.
+- `curl -s https://orderflow.rankyhub.com/api/v1/symbols | jq '.live, [.symbols[].liquidations]'`
+  → `{"channels":["bars","liq","depth"]}` und je Symbol `available: true` mit `recordingSince`.
+- `curl -s -o /dev/null -w '%{http_code} %{content_type}\n' 'https://orderflow.rankyhub.com/api/v1/liquidations?sym=BTCUSDT&tf=1h&from=<h0>&to=<h1>'`
+  → `200 application/octet-stream`. Dabei sind `<h0>` und `<h1>` volle Stunden in ms seit dem Start
+  der Aufzeichnung.
+- **Browser:**
+  - `?lq=1&dp=1` zeigt Dreiecke (magenta ▼ Long, cyan ▲ Short) und die Tiefenleiste rechts.
+  - Die Legende enthält „unvollständig laut Börse …".
+  - Netzwerk: genau **eine** Anfrage `/api/v1/live?sym=…&ch=bars,liq,depth` je Symbol.
+- **Ohne Ebenen** (alte Links): `/api/v1/live?sym=…` ohne `ch`, Verhalten wie vor dem Release.
+- `deploy/postcheck.sh <baseline>`: Book-Recorder ohne veröffentlichten Port, API healthy.
+
+Abschalt-Schalter (ohne Release; Wirkung jeweils nach `install-server.sh` und Neustart des Dienstes):
+
+- **Nur die Tap aus:** in `compose.prod.yml` `OF_BOOK_LIVE: '0'`, dann `deploy/install-server.sh` und
+  `deploy/book.sh stop` + `start`.
+  - Die Aufzeichnung läuft unverändert.
+  - Die API meldet den Ebenen „Book-Recorder nicht erreichbar".
+  - Liquidations-Historie über `/api/v1/liquidations` bleibt; Trades-Live ist unberührt.
+- **Kanäle in der API aus:** `OF_API_BOOK_LIVE_URL: ''`, `install-server.sh`, API neu
+  (`deploy/release.sh "$ID"` mit demselben Release oder `docker compose … up -d api`).
+  - `/symbols` bietet dann nur `bars` an, Browser fragen kein `ch` mehr an.
+  - Die Liquidations-Ebene zeigt weiter die Historie, ohne Live-Ergänzung.
+- **Book-Recorder ganz aus:** `deploy/book.sh stop` wie bisher.
+  - Die Ebenen melden „Book-Recorder nicht erreichbar" (gemessen: nach ≈ 1 s).
+  - Bars/Trades-Live laufen weiter.
+  - Nach `start` sind sie in ≈ 4–20 s wieder da (Start-Backoff nach Neustarts in Folge).
+
+Rollback:
+
+- `deploy/release.sh --rollback` (voriges Image). Die alte API kennt `ch` nicht und lehnt es mit 400
+  ab. Schon geladene Browser bekommen beim nächsten `/symbols` kein `live.channels` mehr. Sie fragen
+  dann ohne `ch` an; Trades-Live geht weiter, die neuen Ebenen zeigen „Server ohne Live-Buch".
+- Der Book-Recorder des alten Images lauscht wieder nur auf Loopback. Die neue `compose.prod.yml`
+  bleibt dabei harmlos: Die Variablen `OF_BOOK_LIVE*` und `OF_API_BOOK_LIVE_URL` kennt das alte Image
+  nicht und ignoriert sie.
+- Für einen sauberen Stand `compose.prod.yml` des vorigen Commits mit `install-server.sh` übertragen.
 
 ## Nach dem Rollout – wichtig
 

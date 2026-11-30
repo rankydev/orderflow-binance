@@ -1096,9 +1096,9 @@ Marktdaten-Weitergabe: Binance Vision hat eigene Nutzungsbedingungen (PDF auf da
 
 ---
 
-## 13. Orderbuch und Liquidationen (Etappe A: Aufzeichnung)
+## 13. Orderbuch und Liquidationen (Etappe A: Aufzeichnung, Etappe B: API und Anzeige)
 
-Stand 2026-11-29. Etappe A zeichnet nur auf (keine API, keine Anzeige). Etappe B (API, Liquidations-Ebene, Live-Tiefenleiste) baut darauf auf.
+Stand 2026-11-30. Etappe A zeichnet auf (§13.1–13.10), Etappe B liefert API, Liquidations-Ebene und Live-Tiefenleiste (§13.11).
 
 ### 13.1 Prozess und Abgrenzung
 
@@ -1339,4 +1339,111 @@ Alle Schwellen liegen über der Spool-Grenze des Trade-Recorders (5 GB) und der 
 - `book_gap` und `book_1m.complete` kennzeichnen fehlende bzw. unsichere Bereiche.
 - `liq_event` ist mit T auf aggTrades bezogen.
 
-Für eine Live-Tiefenleiste fehlt noch eine Live-Tap des Book-Recorders, analog `/live` des Trade-Recorders. Der Health-Port ist heute nur im Container erreichbar; die API bräuchte ihn im Compose-Netz.
+Für eine Live-Tiefenleiste fehlt noch eine Live-Tap des Book-Recorders, analog `/live` des Trade-Recorders. Der Health-Port ist heute nur im Container erreichbar; die API bräuchte ihn im Compose-Netz. (Erledigt in Etappe B, §13.11.)
+
+### 13.11 Etappe B: Liquidationen im Chart, Live-Tiefenleiste (2026-11-30)
+
+**Liquidations-API** `GET /api/v1/liquidations` (Vertrag: [`LIQUIDATIONS-API.md`](LIQUIDATIONS-API.md)):
+
+- Binärformat OFL1 mit zwei Teilen: Einzelereignisse ≥ Schwelle (ausgedünnt auf die k größten je Bar
+  und Position ab 20 000 Zeilen) und Summen je Bar über **alle** Ereignisse.
+- Seitenbedeutung ausdrücklich: Spalte `pos` 1 = Long liquidiert (Order SELL), 2 = Short liquidiert
+  (Order BUY).
+- Abdeckung aus `book_status`/`book_gap` (Strom `liq`): `not_recorded`, `gap`, `pending`.
+- `final` nur mit 120 s Abstand zu `last_written` und ohne offene Lücke davor.
+- Gelesen wird nur bis zum Rand „jetzt" (10-s-Raster); dahinter ergänzt der Live-Strom. Das ist die
+  Naht ohne Doppelzählung.
+- Grenzen: 5 000 Bars, 400 Tage, 1 Mio. gelesene Ereignisse (422 mit `suggestTo`).
+- Gemessen ≈ 1 µs je gelesene Zeile (Columnstore). Bei realen ≈ 100–120 Ereignissen/h ist eine
+  Anfrage über 1 000 Stundenbars ≈ 0,1 s.
+
+**Live-Tap des Book-Recorders** (`apps/book-recorder/src/booktap.ts`, `GET :7702/live`, nur im
+Compose-Netz):
+
+- Liquidationen sofort nach der Duplikatprüfung.
+- Tiefe als `dsnap` + `ddelta` mit 2 Hz je Symbol. Zeilenraster = Zeilenhöhe von `book_1m` (10 Ticks:
+  BTC 1 USDT, ETH 0,10 USDT).
+- Gesendet wird nur der **vollständig bekannte** Bereich (Coverage ∩ ±1 %). Außerhalb ist die Tiefe
+  unbekannt, nicht null.
+- Zustand `bstat` (Tiefen-/Liquidations-Strom, synchron).
+- Liest nur; Fehler bleiben in der Tap. Höchstens 2 Clients, Gegendruck 1 MB, abschaltbar mit
+  `OF_BOOK_LIVE=0`.
+- Adaptive Drossel: über 8 kB/s je Symbol halbiert sie den Takt bis auf 1 Hz.
+
+**Weg zum Browser** – keine zusätzliche Verbindung:
+
+- Der bestehende Strom `/api/v1/live` nimmt optional `ch=bars,liq,depth`. Ohne `ch` bleibt er
+  byte-gleich wie bisher.
+- Die API hält eine zweite Upstream-Verbindung (`OF_API_BOOK_LIVE_URL`) im `BookHub`. Er vergibt
+  eigene Folgenummern `dseq` und schreibt über dieselbe Client-Verbindung (eine Verbindung je Client
+  und Symbol, gemeinsamer Gegendruck, Keepalive, Grenze).
+- Kompatibilität:
+  - Alter Client, neuer Server: unverändert, da ohne `ch`.
+  - Neuer Client, alter Server: Der Client sendet `ch` nur, wenn `/symbols` `live.channels` meldet.
+    Lehnt ein Server `ch` dennoch ab (Rollback, zwei Versuche ohne Daten), geht der Client ohne `ch`
+    weiter.
+- Der Browser fragt nur die Kanäle an, die sichtbare Ebenen brauchen; die Vereinigung bildet er über
+  alle Panels eines Symbols. Ein Kanalwechsel bedeutet ein Neuverbinden nach 300 ms (EventSource kann
+  die URL nicht ändern).
+- Book-Recorder weg: `bstat {recorder:false}` (gemessen nach ≈ 1 s), die Ebenen melden „Book-Recorder
+  nicht erreichbar"; Trades-Live läuft auf seinem eigenen Upstream weiter.
+
+**Raster und Bandbreite (gemessen 2026-11-30, echte Streams, ohne Drossel, je 60 s):**
+
+| Raster | Takt | Tap gesamt (BTC + ETH) |
+|---|---|---|
+| 1 Tick | 2 Hz | 9,4 kB/s |
+| 10 Ticks | 2 Hz | 3,5 kB/s |
+| 10 Ticks | 4 Hz | 11,0 kB/s (lebhaftere Minute) |
+| 1 Tick | 4 Hz | 22,5 kB/s |
+
+- Im Browser kamen bei BTC, 10 Ticks und 2 Hz **2,0–2,1 kB/s** für Buch und Liquidationen an
+  (gemessen über 30 s).
+- **Gewählt: 10 Ticks, 2 Hz, Verdichtung im Browser** auf die Chart-Zeile (Vielfache des Rasters
+  exakt). Damit bleibt ein Client sicher unter dem Ziel 5–10 kB/s. Feinere Zeilen als das Raster
+  zeichnet die Leiste im Raster und beschriftet sie „Raster …".
+- Ein zweites, feines Band nahe am Kurs (1 Tick) wurde nicht gebaut: allein ≈ 2,7-fache Bandbreite
+  bei ±0,24 % bekanntem Bereich.
+
+**Abgleich mit Binance** (Ende-zu-Ende): Tiefenstand im Browser gegen eine zeitgleiche REST-Tiefe
+(`limit=1000`), gepaart nach Matching-Engine-Zeit T.
+
+| | Zeitversatz | Zeilen gleich | Stichprobe 12 Zeilen |
+|---|---|---|---|
+| BTC | 33 ms | 234/251 | 12/12 exakt |
+| ETH | 23 ms | 177/203 | 10/12 exakt, 2 knapp am Kurs abweichend |
+
+- Mit dem Versatz sinkt die Übereinstimmung (100–250 ms: 50–80 %). Das ist so groß wie die Änderung
+  zwischen zwei eigenen Ständen im Abstand 500 ms, also kein Fehler, sondern das Tempo des Buchs.
+- Toleranz: Takt 500 ms plus Abfragezeit. Exakt prüft weiterhin die Selbstprüfung des Recorders auf
+  derselben Update-ID (§13.2).
+
+**Web:**
+
+- **Ebene „Liquidationen":** Dreiecke am Durchschnittspreis, Long ▼ magenta, Short ▲ cyan. Die
+  Größe richtet sich nach dem Notional ab einer Schwelle (je Symbol gemerkt: BTC 10 000, ETH 5 000).
+  - Abdeckungsbänder „nicht aufgezeichnet"/„Lücke".
+  - Histogramm als Stats-Zeilen „Liq Long/Short"; die Chart-Höhe bleibt.
+  - Hover mit allen Werten, dauerhafter Hinweis auf die Unvollständigkeit.
+- **Ebene „Tiefe":** Overlay am rechten Rand innerhalb der Hauptpane, keine Layout-Änderung.
+  - Zeilen = Chart-Zeile, an `priceToCoordinate` ausgerichtet.
+  - Linear oder Wurzel relativ zum sichtbaren Maximum, Breite 60–200 px.
+  - Unbekannter Bereich schraffiert, Beschriftung „Tiefe jetzt".
+  - Zeichnen gemessen 0,1–0,6 ms je Frame.
+- Beide Ebenen sind in TPO nicht verfügbar (dort gibt das Panel die Live-Verbindung frei).
+- URL je Panel: `lq`, `lqmin`, `dp`, `dpw`, `dps`. Der Namensraum `lqz…` ist für Etappe B2
+  reserviert.
+
+**Für Etappe B2 (geschätzte Liquidationszonen):**
+
+- Das Menü der Liquidations-Ebene hat die Abschnitte „gemeldet" und „geschätzt" (heute Platzhalter).
+  Eine Ebene „Liq-Zonen (geschätzt)" passt als eigener Pane-Primitive darunter (Bänder halbtransparent
+  unter den kräftigen Dreiecken).
+- Die Farben magenta/cyan tragen schon die Long/Short-Bedeutung.
+
+**Für Etappe C (Heatmap aus `book_1m`):**
+
+- `depthView`/`DepthState` (core) und das Zeichnen je Zeile lassen sich für eine Spalte je Minute
+  wiederverwenden.
+- Die API hat noch keinen `book_1m`-Endpunkt. `of_api` liest die Tabelle bereits.
+- Zeilenhöhe `h` steht je Zeile, Vollständigkeit in `complete`.
