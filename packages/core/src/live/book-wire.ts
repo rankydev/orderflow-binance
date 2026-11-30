@@ -284,12 +284,12 @@ export function buildDepth(x: BuildDepthInput): DepthState {
   if (bidLo > bb || askHi < ba || loRow > hiRow) return d;
   d.loRow = loRow;
   d.hiRow = hiRow;
-  for (let i = x.bids.lowerBound(loRow * g); i < nb; i++) {
+  const lim = (hiRow + 1) * g;
+  for (let i = x.bids.lowerBound(loRow * g); i < nb && x.bids.px[i]! < lim; i++) {
     const r = Math.floor(x.bids.px[i]! / g);
     d.bids.set(r, (d.bids.get(r) ?? 0) + x.bids.q[i]!);
   }
-  const lim = (hiRow + 1) * g;
-  for (let i = 0; i < x.asks.px.length && x.asks.px[i]! < lim; i++) {
+  for (let i = x.asks.lowerBound(loRow * g); i < x.asks.px.length && x.asks.px[i]! < lim; i++) {
     const r = Math.floor(x.asks.px[i]! / g);
     d.asks.set(r, (d.asks.get(r) ?? 0) + x.asks.q[i]!);
   }
@@ -438,7 +438,7 @@ export interface DepthRow {
 export interface DepthView {
   /** tatsächliche Zeilenhöhe (price_unit): R, wenn R ein Vielfaches des Rasters ist, sonst das Raster bzw. das nächste Vielfache */
   h: number;
-  /** true: angefragte Zeile feiner als das Raster des Servers */
+  /** true: gezeichnete Zeile ≠ Chart-Zeile (feiner als das Raster oder kein Vielfaches davon) */
   coarser: boolean;
   /** bekannter Bereich in price_unit [lo, hi) oder null */
   lo: number | null;
@@ -457,7 +457,7 @@ export function depthView(d: DepthState, R: number): DepthView {
   const g = d.grid;
   const k = Math.max(1, Math.ceil(R / g));
   const h = k * g;
-  const v: DepthView = { h, coarser: R < g, lo: null, hi: null, rows: [], bb: d.bb, ba: d.ba };
+  const v: DepthView = { h, coarser: h !== R, lo: null, hi: null, rows: [], bb: d.bb, ba: d.ba };
   if (!d.synced || d.loRow === null || d.hiRow === null) return v;
   const lo = Math.ceil(d.loRow / k); // erste vollständige Anzeigezeile
   const hi = Math.floor((d.hiRow + 1) / k) - 1;

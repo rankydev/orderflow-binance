@@ -72,8 +72,8 @@ Liquidation". Ein `none`-Abschnitt heißt „unbekannt", mit einem dieser Gründ
 | Grund | Bedeutung |
 |---|---|
 | `not_recorded` | vor dem Beginn der Aufzeichnung (`book_status.recording_since`, auch `recordingSince` im Header) bzw. nie aufgezeichnet |
-| `gap` | Lücke des Liquidations-Stroms (`book_gap`, Strom `liq`: Verbindung weg, Stopp, Absturz, Notbremse, Rückstau); eine offene Lücke reicht bis „jetzt" |
-| `pending` | ab „jetzt" (auf 10 s abgerundet): noch nicht aufgezeichnet |
+| `gap` | Lücke des Liquidations-Stroms (`book_gap`, Strom `liq`: Verbindung weg, Stopp, Absturz, Notbremse, Rückstau); eine offene Lücke reicht bis „jetzt"; eine einzeln verworfene Liquidation (Lücke `[t, t]`) zählt als `[t, t + 1 ms)` |
+| `pending` | ab dem Rand „jetzt" = jetzt − 3 s (Schreibverzug), auf 10 s abgerundet: noch nicht (sicher) geschrieben |
 
 Ereignisse in `not_recorded`- und `gap`-Abschnitten werden trotzdem geliefert, falls die DB welche hat.
 Ab `pending` (Rand „jetzt") liest der Server nichts: Das ist die Naht zum Live-Strom. Der Client nimmt

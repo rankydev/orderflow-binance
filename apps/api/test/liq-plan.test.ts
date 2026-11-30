@@ -56,8 +56,20 @@ describe('liqPlan', () => {
       liqPlan(T, T + H, b, T + 9 * H).fingerprint,
     );
   });
-  it('liqEdge rundet auf 10 s', () => {
-    expect(liqEdge(T + 12_345)).toBe(T + 10_000);
+  it('liqEdge: 3 s Schreibverzug, auf 10 s abgerundet', () => {
+    expect(liqEdge(T + 12_345)).toBe(T);
+    expect(liqEdge(T + 13_000)).toBe(T + 10_000);
+  });
+  it('einzeln verworfene Liquidation (Lücke [t, t]) ist eine Lücke, nie final', () => {
+    const book = {
+      recordingSince: T,
+      lastWritten: T + 10 * H,
+      liqGaps: [{ from: T + 1000, to: T + 1000 }],
+    };
+    const p = liqPlan(T, T + H, book, T + 9 * H);
+    expect(p.spans.map((x) => x.reason)).toEqual([null, 'gap', null]);
+    expect(p.spans[1]).toMatchObject({ from: T + 1000, to: T + 1001 });
+    expect(p.final).toBe(false);
   });
 });
 

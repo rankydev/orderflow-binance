@@ -102,7 +102,7 @@ export class DepthLayer implements IPanePrimitive<Time> {
     const b = this.host.bookLive();
     if (!b || !b.depth.ready) return null;
     const R = Math.max(1, this.host.rowUnits());
-    const key = `${b.depthVersion}|${R}|${this.host.sym()?.name}`;
+    const key = `${b.id}|${b.depthVersion}|${R}|${this.host.sym()?.name}`;
     if (key !== this.viewKey) {
       this.viewKey = key;
       this.view = depthView(b.depth.state, R);

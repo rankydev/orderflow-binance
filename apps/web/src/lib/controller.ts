@@ -2576,7 +2576,11 @@ export class ChartController {
     // Buch/Liquidationen (Etappe B): nur die Ebenen neu zeichnen, die Bars bleiben unberührt
     if (kind === 'liq' || kind === 'bstat' || kind === 'dsnap' || kind === 'ddelta') {
       if (kind === 'liq' || kind === 'bstat')
-        this.liq.liveChanged(this.live.bookLive?.liqVersion ?? 0);
+        this.liq.liveChanged(
+          this.live.bookLive?.id ?? 0,
+          this.live.bookLive?.liqVersion ?? 0,
+          this.live.bookLive?.since ?? 0,
+        );
       if (kind !== 'liq' && this.depth.enabled) this.depth.redraw();
       return;
     }

@@ -67,6 +67,8 @@ export const LIQ_NONFINAL_TTL_MS = 60_000;
 export const LIQ_REJECT_TTL_MS = 5 * 60_000;
 export const LIQ_MAX_CHUNKS = 24;
 export const LIQ_MAX_PIECES = 16;
+/** Nach einer neuen Live-Verbindung den Live-Rand so viel später neu laden (Rand der API ≤ jetzt − 13 s). */
+export const LIQ_SEAM_RELOAD_MS = 15_000;
 const LIQ_CACHE_ENTRIES = 48;
 const HOLD_MS = 150;
 const MAX_HOLD_MS = 2_000;
@@ -204,12 +206,35 @@ export class LiqLayer implements IPanePrimitive<Time> {
     this.requestUpdate?.();
   }
 
-  /** Neue Live-Liquidationen (Version der Liste): nur dann neu sammeln. */
-  liveChanged(v: number): void {
-    if (v === this.liveVersion) return;
-    this.liveVersion = v;
+  /**
+   * Neue Live-Liquidationen (Verbindung `conn`, Version der Liste): nur dann neu sammeln. Eine neue
+   * Verbindung kennt Liquidationen erst ab ihrem Beginn: liegt der hinter dem Rand der jüngsten
+   * Antwort, wird der nicht finale Abschnitt kurz danach neu geladen (sonst fehlte [Rand, Beginn)).
+   */
+  liveChanged(conn: number, v: number, since: number): void {
+    const key = conn * 1e9 + v;
+    if (key === this.liveVersion) return;
+    if (conn !== this.liveConn) {
+      this.liveConn = conn;
+      this.liveSince = since;
+      this.expireNonFinal(LIQ_SEAM_RELOAD_MS);
+    }
+    this.liveVersion = key;
     this.redraw();
     queueMicrotask(() => this.onChange?.());
+  }
+  private liveConn = -1;
+  private liveSince = 0;
+  private seamFor = '';
+
+  /** Nicht finale Abschnitte in `ms` als veraltet behandeln und dann neu laden. */
+  private expireNonFinal(ms: number): void {
+    const now = performance.now();
+    for (const e of this.cache.values())
+      if (!e.final) e.loadedAt = Math.min(e.loadedAt, now - LIQ_NONFINAL_TTL_MS + ms);
+    if (this.holdTimer) clearTimeout(this.holdTimer);
+    this.holdTimer = null;
+    this.armRetry(ms + 50);
   }
 
   destroy(): void {
@@ -435,7 +460,14 @@ export class LiqLayer implements IPanePrimitive<Time> {
           else st.bands.push({ from: c.from, to: c.to, reason: c.reason ?? 'unknown' });
         }
     }
-    // Live ab dem Rand der jüngsten Antwort (ohne Antwort am Rand: nichts – sonst fehlte die Naht)
+    // Live ab dem Rand der jüngsten Antwort (ohne Antwort am Rand: nichts – sonst fehlte die Naht).
+    // Beginnt die Verbindung erst nach dem Rand, fehlt [Rand, Beginn): Abschnitt bald neu laden.
+    // je (Verbindung, Rand) höchstens einmal – sonst verschöbe jedes Zeichnen den Zeitpunkt
+    const seam = `${this.liveConn}|${lastEdge}`;
+    if (Number.isFinite(lastEdge) && this.liveSince > lastEdge + 1000 && seam !== this.seamFor) {
+      this.seamFor = seam;
+      queueMicrotask(() => this.expireNonFinal(LIQ_SEAM_RELOAD_MS));
+    }
     const live = this.host.liveLiqs();
     const tail =
       live && Number.isFinite(lastEdge) ? liveTailMarks(live, lastEdge, s.qtyDecimals) : [];

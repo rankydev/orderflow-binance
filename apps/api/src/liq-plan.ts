@@ -25,14 +25,23 @@ export interface LiqPlan {
   recordingSince: number | null;
 }
 
+/** So viel vor „jetzt" ist alles geschrieben (Schreibtakt 1 s plus Reserve). */
+export const LIQ_WRITE_DELAY_MS = 3_000;
+
 export function liqEdge(now: number): number {
-  return now - (now % LIQ_EDGE_STEP_MS);
+  const t = now - LIQ_WRITE_DELAY_MS;
+  return t - (t % LIQ_EDGE_STEP_MS);
 }
 
 export function liqPlan(from: number, to: number, book: BookInfo | null, edge: number): LiqPlan {
   const since = book?.recordingSince ?? null;
   const gaps = (book?.liqGaps ?? [])
-    .map((g) => ({ from: g.from, to: g.to ?? Number.MAX_SAFE_INTEGER, open: g.to === null }))
+    // eine einzeln verworfene Liquidation steht als Lücke [t, t] (to = from): als [t, t + 1) zählen
+    .map((g) => ({
+      from: g.from,
+      to: g.to === null ? Number.MAX_SAFE_INTEGER : Math.max(g.to, g.from + 1),
+      open: g.to === null,
+    }))
     .filter((g) => g.to > from && g.from < to && g.to > g.from);
   // Grenzen sammeln, dann je Teilstück klassifizieren
   const cuts = new Set<number>([from, to]);

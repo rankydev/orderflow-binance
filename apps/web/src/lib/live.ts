@@ -344,7 +344,13 @@ export const LIVE_CHANNEL_DEBOUNCE_MS = 300;
  * Buch/Liquidationen eines Live-Stroms (Etappe B, book-wire.ts): bstat, Tiefenstand (DepthBook) und die
  * zuletzt empfangenen Liquidationen. Gehört zu genau einer Verbindung; neu bei jedem Verbinden.
  */
+let bookLiveSeq = 0;
+
 export class BookLive {
+  /** Kennung dieser Instanz (je Verbindung neu): Teil der Zeichen-Schlüssel der Ebenen */
+  readonly id = ++bookLiveSeq;
+  /** Beginn der Verbindung (ms, Uhr des Browsers): Live-Liquidationen erst ab hier vollständig */
+  readonly since = Date.now();
   readonly depth: DepthBook;
   status: BookLiveStatus | null = null;
   /** Liquidationen aufsteigend nach Empfang (höchstens BOOK_LIVE_MAX_LIQS) */
@@ -430,8 +436,11 @@ export interface LiveClientOptions {
   /** Sichtbarkeit (Standard document); null = immer sichtbar */
   doc?: Pick<Document, 'visibilityState' | 'addEventListener' | 'removeEventListener'> | null;
   onChange: (kind: LiveMsg['t'] | BookLiveMsg['t'] | 'conn', m?: LiveMsg | BookLiveMsg) => void;
-  /** Verbindungen mit ch scheitern ohne Daten (älterer Server): Kanäle zurücknehmen */
-  onChannelsRejected?: () => void;
+  /**
+   * Zwei Verbindungen mit ch scheiterten ohne Daten: der Hub prüft, ob der Server ch ablehnt (400,
+   * älterer Server) – nur dann werden die Kanäle zurückgenommen (ein Netzfehler ist kein Grund).
+   */
+  onChannelsRejected?: (url: string) => void;
 }
 
 export class LiveClient {
@@ -470,7 +479,8 @@ export class LiveClient {
   private hiddenTimer: unknown = null;
   private watchdog: unknown = null;
   private closed = false;
-  private readonly o: Required<Omit<LiveClientOptions, 'doc'>> & Pick<LiveClientOptions, 'doc'>;
+  private readonly o: Required<Omit<LiveClientOptions, 'doc' | 'onChannelsRejected'>> &
+    Pick<LiveClientOptions, 'doc' | 'onChannelsRejected'>;
   private readonly onVis = () => this.visibility();
 
   constructor(o: LiveClientOptions) {
@@ -645,7 +655,7 @@ export class LiveClient {
         this.bookFails++;
         if (this.bookFails >= 2) {
           this.bookFails = 0;
-          this.o.onChannelsRejected?.();
+          this.o.onChannelsRejected?.(url);
         }
       }
       // eigenes Neuverbinden mit Backoff (der Browser-Automatismus kennt keinen Sequenzsprung)

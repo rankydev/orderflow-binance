@@ -157,6 +157,32 @@ describe('buildDepth', () => {
     expect(d.loRow).toBe(100); // 991 → erste ganze Zeile 100
     expect(d.hiRow).toBe(100); // 1010 → Zeile 100 endet bei 1009
   });
+  it('schmale Coverage: Zeilen nie außerhalb [loRow, hiRow] (Gebote bis hiRow, Angebote ab loRow)', () => {
+    // bb und askHi in derselben Zeile 100 (askHi endet nicht am Zeilenende) → hiRow 99
+    const b2 = side([
+      [1003, 1],
+      [995, 2],
+    ]);
+    const a2 = side([
+      [1004, 1],
+      [1006, 3],
+    ]);
+    const d = buildDepth({
+      bids: b2,
+      asks: a2,
+      coverage: { bidLo: 990, askHi: 1005 },
+      synced: true,
+      T: 1,
+      grid: 10,
+      bp: 10_000,
+    });
+    expect(d.loRow).toBe(99);
+    expect(d.hiRow).toBe(99);
+    for (const r of [...d.bids.keys(), ...d.asks.keys()]) {
+      expect(r).toBeGreaterThanOrEqual(d.loRow!);
+      expect(r).toBeLessThanOrEqual(d.hiRow!);
+    }
+  });
   it('nicht synchron bzw. ohne Coverage: keine Zeilen', () => {
     const d1 = buildDepth({
       bids,
@@ -301,10 +327,13 @@ describe('depthView: Verdichtung auf das Zeilenraster', () => {
       { px: 1020, bid: 0, ask: 6 },
     ]);
   });
-  it('R feiner als das Raster → Raster, coarser', () => {
+  it('R feiner als das Raster → Raster, coarser; kein Vielfaches → aufgerundet, coarser', () => {
     const v = depthView(d, 5);
     expect(v.h).toBe(10);
     expect(v.coarser).toBe(true);
+    expect(depthView(d, 15).h).toBe(20);
+    expect(depthView(d, 15).coarser).toBe(true);
+    expect(depthView(d, 20).coarser).toBe(false);
   });
   it('Summe bleibt (Eigenschaft): Σ verdichtet ≤ Σ Raster, gleich wenn alles in ganzen Zeilen', () => {
     fc.assert(

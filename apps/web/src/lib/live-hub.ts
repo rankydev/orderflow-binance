@@ -29,6 +29,8 @@ interface Entry {
 export type LiveHubOptions = Omit<LiveClientOptions, 'onChange' | 'onChannelsRejected'> & {
   /** Zahl offener SSE-Verbindungen kann sich geändert haben */
   onCount?: () => void;
+  /** Statusprüfung einer Live-URL (HEAD; Tests ersetzen sie) */
+  probe?: (url: string) => Promise<number>;
 };
 
 export class LiveHub {
@@ -46,6 +48,17 @@ export class LiveHub {
     if (next.join() === this.offered.join()) return;
     this.offered = next.length ? next : ['bars'];
     for (const sym of this.entries.keys()) this.updateChannels(sym);
+  }
+
+  /** Lehnt der Server ch ab (400)? Dann bis zum nächsten /symbols nur bars. Netzfehler: nichts. */
+  private checkRejected(url: string): void {
+    const f = this.o.probe ?? ((u: string) => fetch(u, { method: 'HEAD' }).then((r) => r.status));
+    f(url).then(
+      (status) => {
+        if (status === 400) this.setOffered(['bars']);
+      },
+      () => {},
+    );
   }
 
   offers(c: LiveChannel): boolean {
@@ -98,7 +111,7 @@ export class LiveHub {
           this.countChanged();
         },
         // älterer Server (z. B. nach einem Rollback): bis zum nächsten /symbols nur bars
-        onChannelsRejected: () => this.setOffered(['bars']),
+        onChannelsRejected: (url) => this.checkRejected(url),
       });
       e = { client, subs };
       this.entries.set(sym, e);
