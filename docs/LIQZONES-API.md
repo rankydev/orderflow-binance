@@ -136,8 +136,16 @@ stimmen Vorab-Version und Antwort wieder überein (`304` ohne Datenbank, geteste
   - `LzReadError`: Lesen geht nur zum Zeitpunkt des Zustands (`stateTime` = `processedTo`, in `onSample`
     der Abtastzeitpunkt). Eine Live-Abtastung hinter `processedTo` liest also `processedTo`.
 - **Prüfpunkte:** `engine.checkpoint()` liefert eine strukturiert klonbare Kopie (postMessage/IndexedDB,
-  nicht JSON). `LzEngine.restore(cp)` rechnet bitgleich weiter. Ein Worker hält z. B. einen Prüfpunkt je
-  Blockgrenze und rechnet nach einer Änderung ab dem letzten gültigen statt W Tage neu.
+  nicht JSON). `LzEngine.restore(cp, opt, expectedParams)` rechnet bitgleich weiter.
+  - Nur **nach `process()`** nehmen, nie in `onSample` (`LzCheckpointError`). Empfohlen: je Blockgrenze.
+  - Der Prüfpunkt enthält auch angehängte, noch nicht verarbeitete Minuten und OI-Punkte. Nach `restore`
+    hängt der Client genau so weiter an wie beim Original: Minuten ab `minutesTo`, OI hinter dem zuletzt
+    angehängten Punkt.
+  - `restore` lehnt ab (`LzCheckpointError`): anderes Format, Modell (`LZ_MODEL`) oder Kern-Revision
+    (`LZ_CORE_REVISION`, wird bei jeder Änderung der Rechenlogik erhöht), andere als die erwarteten
+    Parameter, kaputte Struktur. Dann neu rechnen.
+  - Nach einer Änderung (neue Version eines offenen Blocks, `LzInputChangedError`) rechnet der Worker ab
+    dem letzten gültigen Prüfpunkt statt W Tage neu.
 
 ## `/symbols`
 

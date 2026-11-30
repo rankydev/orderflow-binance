@@ -1861,7 +1861,9 @@ Worker in B2c). Keine Web-UI in dieser Etappe.
     derselben Stelle wie vorher; Ergebnisse sind unverändert bitgleich.
   - Eingaben werden geprüft (`LzInputError`). Ein geänderter Randpunkt wirft `LzInputChangedError`.
   - `Field.tot` wird beim täglichen Neuaufbau neu summiert (keine Drift).
-  - Prüfpunkte `checkpoint()`/`restore()` sind gebaut und getestet (bitgleich weiter).
+  - Prüfpunkte `checkpoint()`/`restore()` sind gebaut und getestet (bitgleich weiter). Sie gehen nur nach
+    `process()` und enthalten die gepufferten Eingaben. `restore` prüft Format, Modell, Kern-Revision
+    (`LZ_CORE_REVISION`), auf Wunsch die erwarteten Parameter, und die Struktur.
   - `final` verlangt für fehlende Slots zusätzlich, dass sie älter als der REST-Horizont (30 Tage) sind,
     und bei einem fehlenden 00:00-Slot auch die Bestätigung des Vortags.
   - Lückenminuten werden auch unter `pending` genullt. Der Katalog zählt OI-Tage neu, wenn die Route eine
