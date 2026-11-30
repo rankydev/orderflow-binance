@@ -230,3 +230,22 @@ describe('Kanäle beim ersten Verbinden', () => {
     expect(h.es[0]!.url).toBe('http://x/api/v1/live?sym=BTCUSDT&ch=bars,depth');
   });
 });
+
+describe('Rollback auf einen Server ohne Kanäle', () => {
+  it('zwei Fehlversuche mit ch ohne Daten → ohne ch weiter (Trades-Live läuft)', () => {
+    const h = harness();
+    h.hub.setOffered(['bars', 'liq', 'depth']);
+    const a = h.hub.subscribe(() => {});
+    a.setChannels(['depth']);
+    a.setSymbol('BTCUSDT');
+    h.es[0]!.onerror?.({});
+    h.advance(60_000);
+    expect(h.es.length).toBeGreaterThanOrEqual(2);
+    h.open()[0]!.onerror?.({});
+    h.advance(60_000);
+    h.advance(LIVE_CHANNEL_DEBOUNCE_MS);
+    const last = h.es[h.es.length - 1]!;
+    expect(last.url).toBe('http://x/api/v1/live?sym=BTCUSDT');
+    expect(a.offers('depth')).toBe(false);
+  });
+});

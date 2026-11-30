@@ -26,7 +26,7 @@ interface Entry {
   subs: Set<LiveSub>;
 }
 
-export type LiveHubOptions = Omit<LiveClientOptions, 'onChange'> & {
+export type LiveHubOptions = Omit<LiveClientOptions, 'onChange' | 'onChannelsRejected'> & {
   /** Zahl offener SSE-Verbindungen kann sich geändert haben */
   onCount?: () => void;
 };
@@ -97,6 +97,8 @@ export class LiveHub {
           for (const s of [...subs]) s.deliver(k, m);
           this.countChanged();
         },
+        // älterer Server (z. B. nach einem Rollback): bis zum nächsten /symbols nur bars
+        onChannelsRejected: () => this.setOffered(['bars']),
       });
       e = { client, subs };
       this.entries.set(sym, e);

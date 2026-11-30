@@ -430,6 +430,8 @@ export interface LiveClientOptions {
   /** Sichtbarkeit (Standard document); null = immer sichtbar */
   doc?: Pick<Document, 'visibilityState' | 'addEventListener' | 'removeEventListener'> | null;
   onChange: (kind: LiveMsg['t'] | BookLiveMsg['t'] | 'conn', m?: LiveMsg | BookLiveMsg) => void;
+  /** Verbindungen mit ch scheitern ohne Daten (älterer Server): Kanäle zurücknehmen */
+  onChannelsRejected?: () => void;
 }
 
 export class LiveClient {
@@ -440,6 +442,9 @@ export class LiveClient {
   private channels: readonly LiveChannel[] = ['bars'];
   /** Kanäle der offenen Verbindung (URL beim Verbinden) */
   private connectedCh: readonly LiveChannel[] = ['bars'];
+  /** seit dem Verbinden eine Nachricht empfangen? / Fehlversuche mit ch ohne Daten */
+  private gotData = false;
+  private bookFails = 0;
   private chanTimer: unknown = null;
   connected = false;
   /** Tab unsichtbar und getrennt (verbindet beim Sichtbarwerden). */
@@ -617,6 +622,7 @@ export class LiveClient {
     });
     this.book = new LiveBook(sym);
     this.bookLive = withBook ? new BookLive(sym) : null;
+    this.gotData = false;
     this.health.reset();
     this.lastMsgAt = this.o.now();
     this.lastTickAt = this.o.now();
@@ -633,6 +639,15 @@ export class LiveClient {
     };
     es.onerror = () => {
       if (this.es !== es) return;
+      // Kanäle abgelehnt? (älterer Server nach einem Rollback: ch → 400, kein einziges Byte). Nach
+      // zwei solchen Fehlversuchen ohne ch weiter, bis /symbols die Kanäle wieder anbietet.
+      if (withBook && !this.gotData) {
+        this.bookFails++;
+        if (this.bookFails >= 2) {
+          this.bookFails = 0;
+          this.o.onChannelsRejected?.();
+        }
+      }
       // eigenes Neuverbinden mit Backoff (der Browser-Automatismus kennt keinen Sequenzsprung)
       this.disconnect();
       this.o.onChange('conn');
@@ -662,6 +677,8 @@ export class LiveClient {
   private onMessage(data: string): void {
     this.lastMsgAt = this.o.now();
     this.connected = true;
+    this.gotData = true;
+    this.bookFails = 0;
     let raw: unknown;
     try {
       raw = JSON.parse(data);
