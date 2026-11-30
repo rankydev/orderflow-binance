@@ -128,7 +128,9 @@ export class BookHub {
       v: BOOK_WIRE_VERSION,
       t: 'bstat',
       sym,
-      serverMs: st.serverMs,
+      // Uhr der API beim Anmelden (nicht die Zeit der letzten Upstream-Nachricht, die alt sein kann):
+      // der Browser nimmt sie als Beginn seiner Live-Liquidationen (Naht)
+      serverMs: Date.now(),
       // Upstream da, aber das Symbol unbekannt (Book-Recorder zeichnet es nicht auf): erreichbar,
       // ohne Ströme – nie „nicht erreichbar"
       status: !this.stats.upstreamConnected

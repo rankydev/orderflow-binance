@@ -199,6 +199,11 @@ describe('BookHub über den LiveHub', () => {
     const cl = await reader(sLiq.url, ac);
     const ca = await reader(sAll.url, ac);
     await until(() => ca.book.length >= 2 && cl.book.length >= 1 && old.bars.length >= 1);
+    // bstat der Begrüßung trägt die Uhr der API beim Anmelden (nicht T0 der letzten Upstream-Nachricht)
+    const greet = ca.book[0]!;
+    expect(greet.t).toBe('bstat');
+    expect(Math.abs(greet.serverMs - Date.now())).toBeLessThan(10_000);
+    expect(greet.serverMs).toBeGreaterThan(T0 + 60_000);
     // Begrüßung: snap (+ bstat, + dsnap mit eigener Folgenummer 0)
     expect(ca.bars[0]!.t).toBe('snap');
     expect(ca.book.map((m) => m.t)).toEqual(['bstat', 'dsnap']);
