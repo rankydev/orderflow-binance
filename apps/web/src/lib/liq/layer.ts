@@ -30,7 +30,10 @@ import type { LiveLiq } from '@orderflow/core/browser';
 import { BOOK_UI_LABELS, type BookUiState } from '../live.ts';
 import {
   barSums,
+  clusterCell,
+  clusterMarks,
   edgeOf,
+  groupOf,
   fmtUsdtShort,
   LIQ_INCOMPLETE_NOTE,
   LIQ_LONG_COLOR,
@@ -40,6 +43,7 @@ import {
   liqRadius,
   liveTailMarks,
   marksOf,
+  type LiqGroup,
   type LiqMark,
 } from './model.ts';
 
@@ -99,9 +103,11 @@ export interface LiqReadout {
   enabled: boolean;
   sums: boolean;
   minUsdt: number;
-  /** Marker ≥ Schwelle im sichtbaren Bereich bzw. gezeichnet */
+  /** Marker ≥ Schwelle im sichtbaren Bereich bzw. gezeichnet (Kaskaden zählen einmal) */
   markers: number;
   drawn: number;
+  /** davon Kaskaden (gebündelt, ≥ 2 Ereignisse) */
+  clusters: number;
   /** davon live (noch nicht aus der Datenbank) */
   live: number;
   omitted: number;
@@ -132,7 +138,13 @@ interface State {
 
 interface Layout {
   key: string;
-  marks: LiqMark[];
+  /** gezeichnete Marker: Einzelereignis (n = 1) oder Kaskade (n ≥ 2) */
+  groups: LiqGroup[];
+  /** senkrechte Preisspanne einer Kaskade (y oben/unten, NaN = keine) */
+  ya: Float64Array;
+  yb: Float64Array;
+  /** Rasterzelle der Bündelung (Diagnose) */
+  cell: { kT: number; kP: number } | null;
   x: Float64Array;
   y: Float64Array;
   r: Float64Array;
@@ -145,6 +157,8 @@ export class LiqLayer implements IPanePrimitive<Time> {
   enabled = false;
   /** Summen je Bar gebraucht (Stats-Zeilen Liq Long/Short sichtbar) */
   sumsWanted = false;
+  /** Kaskaden bündeln (nur Darstellung; Standard an) */
+  cluster = true;
   minUsdt = 10_000;
   suspended = false;
   onChange: (() => void) | null = null;
@@ -417,7 +431,7 @@ export class LiqLayer implements IPanePrimitive<Time> {
     const s = this.host.sym();
     const vis = this.host.visibleTimeRange();
     const tf = this.host.tf();
-    const key = `${this.version}|${this.liveVersion}|${s?.name}|${tf}|${this.enabled}|${this.minUsdt}|${vis?.[0]}|${vis?.[1]}`;
+    const key = `${this.version}|${this.liveVersion}|${s?.name}|${tf}|${this.enabled}|${this.minUsdt}|${this.cluster}|${vis?.[0]}|${vis?.[1]}`;
     if (this.state?.key === key) return this.state;
     this.counters.collects++;
     const st: State = {
@@ -526,7 +540,8 @@ export class LiqLayer implements IPanePrimitive<Time> {
       sums: this.sumsWanted,
       minUsdt: this.minUsdt,
       markers: st.marks.length,
-      drawn: this.layout?.marks.length ?? 0,
+      drawn: this.layout?.groups.length ?? 0,
+      clusters: this.layout?.groups.filter((g) => g.members.length > 1).length ?? 0,
       live: st.live,
       omitted: st.omitted,
       loading: st.loading,
@@ -566,41 +581,59 @@ export class LiqLayer implements IPanePrimitive<Time> {
       if (z >= 0 && a <= W) bands.push({ a, z, reason: b.reason });
     }
     const vis = this.host.visibleTimeRange();
-    const fromMs = vis ? vis[0] * 1000 : -Infinity;
-    const toMs = vis ? (vis[1] + tfSec) * 1000 : Infinity;
-    let cand: LiqMark[] = [];
+    // Bündelraster (an Daten verankert): Zellgröße aus Bar-Abstand und px je USDT
+    const pRef = items[items.length - 1]!.close;
+    const yA = this.host.priceToY(pRef);
+    const yB = this.host.priceToY(pRef + 1);
+    const cell = this.cluster && yA !== null && yB !== null ? clusterCell(bs, yB - yA) : null;
+    // ganze Zeitzellen um den sichtbaren Bereich: ein Bündel am Rand bleibt beim Scrollen gleich
+    const span = (cell?.kT ?? 1) * tfSec;
+    const fromMs = vis ? Math.floor(vis[0] / span) * span * 1000 : -Infinity;
+    const toMs = vis ? (Math.floor((vis[1] + tfSec) / span) + 1) * span * 1000 : Infinity;
+    const cand: LiqMark[] = [];
     if (this.enabled)
       for (let i = lowerBound(st.markT, fromMs); i < st.marks.length; i++) {
         const m = st.marks[i]!;
         if (m.T >= toMs) break;
         cand.push(m);
       }
-    if (cand.length > LIQ_MAX_DRAWN)
-      cand = [...cand].sort((a, b) => b.notional - a.notional).slice(0, LIQ_MAX_DRAWN);
+    let groups = cell ? clusterMarks(cand, tfSec, cell) : cand.map((m) => groupOf([m]));
+    if (groups.length > LIQ_MAX_DRAWN)
+      groups = [...groups].sort((x, y) => y.sum - x.sum).slice(0, LIQ_MAX_DRAWN);
     // größte zuerst zeichnen, kleinere darüber
-    cand.sort((a, b) => b.notional - a.notional);
+    groups.sort((x, y) => y.sum - x.sum || x.T - y.T);
+    const n = groups.length;
     const L: Layout = {
       key,
-      marks: [],
-      x: new Float64Array(cand.length),
-      y: new Float64Array(cand.length),
-      r: new Float64Array(cand.length),
+      groups: [],
+      x: new Float64Array(n),
+      y: new Float64Array(n),
+      r: new Float64Array(n),
+      ya: new Float64Array(n),
+      yb: new Float64Array(n),
+      cell,
       bands,
       grid: new HitGrid(32),
     };
-    for (const m of cand) {
-      const y = this.host.priceToY(m.avgPx);
+    for (const g of groups) {
+      const y = this.host.priceToY(g.px);
       if (y === null || !Number.isFinite(y)) continue;
-      const x = xOfMs(m.T);
-      const r = liqRadius(m.notional, this.minUsdt);
+      const x = xOfMs(g.T);
+      const r = liqRadius(g.sum, this.minUsdt);
       if (x < -r || x > W + r || y < -r * 3 || y > H + r * 3) continue;
-      const q = L.marks.length;
+      const q = L.groups.length;
       // Long ▼ sitzt über dem Preis (Spitze am Preis), Short ▲ darunter
-      const cy = m.pos === 1 ? y - r : y + r;
-      L.marks.push(m);
+      const cy = g.pos === 1 ? y - r : y + r;
+      L.groups.push(g);
       L.x[q] = x;
       L.y[q] = cy;
       L.r[q] = r;
+      // Preisspanne einer Kaskade als dünner Strich, nur wenn sie über den Marker hinausreicht
+      const ya = g.members.length > 1 ? this.host.priceToY(g.pxMax) : null;
+      const yb = g.members.length > 1 ? this.host.priceToY(g.pxMin) : null;
+      const long = ya !== null && yb !== null && Math.abs(yb - ya) > 2 * r;
+      L.ya[q] = long ? ya : Number.NaN;
+      L.yb[q] = long ? yb : Number.NaN;
       L.grid.add(q, x, cy, r);
     }
     this.layout = L;
@@ -639,25 +672,61 @@ export class LiqLayer implements IPanePrimitive<Time> {
   private drawMarkers(scope: Scope): void {
     const t0 = performance.now();
     const L = this.arrange(scope.mediaSize.width, scope.mediaSize.height);
-    if (!L || L.marks.length === 0) return;
+    if (!L || L.groups.length === 0) return;
     this.counters.draws++;
     const ctx = scope.context;
     const hpr = scope.horizontalPixelRatio;
     const vpr = scope.verticalPixelRatio;
     ctx.save();
+    // Preisspannen der Kaskaden (unter den Dreiecken)
+    ctx.lineWidth = Math.max(1, Math.round(hpr));
+    for (const pos of [1, 2] as const) {
+      ctx.strokeStyle = pos === 1 ? 'rgba(214, 79, 214, 0.55)' : 'rgba(38, 198, 218, 0.55)';
+      ctx.beginPath();
+      for (let q = 0; q < L.groups.length; q++) {
+        if (L.groups[q]!.pos !== pos || Number.isNaN(L.ya[q]!)) continue;
+        const x = Math.round(L.x[q]! * hpr) + 0.5;
+        ctx.moveTo(x, L.ya[q]! * vpr);
+        ctx.lineTo(x, L.yb[q]! * vpr);
+      }
+      ctx.stroke();
+    }
     ctx.lineWidth = Math.max(1, Math.round(1.2 * hpr));
     ctx.strokeStyle = LIQ_OUTLINE;
     for (const pos of [1, 2] as const) {
       ctx.fillStyle = pos === 1 ? LIQ_LONG_COLOR : LIQ_SHORT_COLOR;
       ctx.beginPath();
-      for (let q = 0; q < L.marks.length; q++) {
-        if (L.marks[q]!.pos !== pos) continue;
+      for (let q = 0; q < L.groups.length; q++) {
+        if (L.groups[q]!.pos !== pos) continue;
         tri(ctx, L.x[q]! * hpr, L.y[q]! * vpr, L.r[q]! * hpr, L.r[q]! * vpr, pos === 1);
       }
       ctx.fill();
       ctx.stroke();
     }
-    if (this.hovered >= 0 && this.hovered < L.marks.length) {
+    // Kaskaden: zweite, helle Kontur innen und Anzahl „×n" daneben
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+    ctx.lineWidth = Math.max(1, Math.round(hpr));
+    ctx.beginPath();
+    for (let q = 0; q < L.groups.length; q++) {
+      if (L.groups[q]!.members.length < 2) continue;
+      const r = Math.max(2, L.r[q]! - 3);
+      tri(ctx, L.x[q]! * hpr, L.y[q]! * vpr, r * hpr, r * vpr, L.groups[q]!.pos === 1);
+    }
+    ctx.stroke();
+    ctx.font = `600 ${Math.round(10 * vpr)}px system-ui, sans-serif`;
+    ctx.textBaseline = 'middle';
+    for (let q = 0; q < L.groups.length; q++) {
+      const g = L.groups[q]!;
+      if (g.members.length < 2) continue;
+      const t = `×${g.members.length}`;
+      const tx = (L.x[q]! + L.r[q]! + 3) * hpr;
+      const ty = L.y[q]! * vpr;
+      ctx.fillStyle = 'rgba(15, 18, 23, 0.8)';
+      ctx.fillRect(tx - 2 * hpr, ty - 6 * vpr, ctx.measureText(t).width + 4 * hpr, 12 * vpr);
+      ctx.fillStyle = g.pos === 1 ? LIQ_LONG_COLOR : LIQ_SHORT_COLOR;
+      ctx.fillText(t, tx, ty);
+    }
+    if (this.hovered >= 0 && this.hovered < L.groups.length) {
       const q = this.hovered;
       ctx.strokeStyle = '#ffffff';
       ctx.lineWidth = Math.max(1, Math.round(2 * hpr));
@@ -668,7 +737,7 @@ export class LiqLayer implements IPanePrimitive<Time> {
         L.y[q]! * vpr,
         (L.r[q]! + 2) * hpr,
         (L.r[q]! + 2) * vpr,
-        L.marks[q]!.pos === 1,
+        L.groups[q]!.pos === 1,
       );
       ctx.stroke();
     }
@@ -677,7 +746,7 @@ export class LiqLayer implements IPanePrimitive<Time> {
   }
   lastDrawMs = 0;
 
-  /** Hover-Text über einem Marker ('' = keiner); NaN hebt die Hervorhebung auf. */
+  /** Hover-Text über einem Marker oder einer Kaskade ('' = keiner); NaN hebt die Hervorhebung auf. */
   hoverText(x: number, y: number): string {
     const L = this.layout;
     const s = this.host.sym();
@@ -687,9 +756,25 @@ export class LiqLayer implements IPanePrimitive<Time> {
       this.requestUpdate?.();
     }
     if (hit < 0 || !L || !s) return '';
-    const m = L.marks[hit]!;
+    const g = L.groups[hit]!;
+    const what = g.pos === 1 ? 'Long liquidiert (Zwangsverkauf)' : 'Short liquidiert (Zwangskauf)';
+    const z = (t: number) => `${fmtShown(t)} ${zoneLabel(t, displayZone())}`;
+    // Sekunden (Zonen sind ganze Minuten): hh:mm:ss
+    const hms = (t: number) =>
+      `${fmtShown(t).slice(11)}:${String(Math.floor(t / 1000) % 60).padStart(2, '0')}`;
+    if (g.members.length > 1) {
+      const m = g.max;
+      const n = (v: number) => groupDecimal(v.toFixed(0));
+      const p = (v: number) => groupDecimal(String(v));
+      return (
+        `Liquidations-Kaskade ${what} ×${g.members.length}: Σ ${n(g.sum)} USDT · Preis ${p(g.pxMin)}–${p(g.pxMax)}` +
+        ` (Ø ${groupDecimal(g.px.toFixed(s.priceDecimals))}) · Zeit ${fmtShown(g.t0).slice(0, 10)} ${hms(g.t0)}–${hms(g.t1)} ${zoneLabel(g.t0, displayZone())}` +
+        ` · größte ${n(m.notional)} USDT @ ${p(m.avgPx)} ${hms(m.T)}` +
+        `${g.members.some((x) => x.live) ? ' · enthält live' : ''} · ${LIQ_INCOMPLETE_NOTE}`
+      );
+    }
+    const m = g.max;
     const qd = s.qtyDecimals;
-    const what = m.pos === 1 ? 'Long liquidiert (Zwangsverkauf)' : 'Short liquidiert (Zwangskauf)';
     const filled =
       m.filled !== m.qty
         ? `${exactDecimal(m.filled, qd)} von ${exactDecimal(m.qty, qd)}`
@@ -697,7 +782,7 @@ export class LiqLayer implements IPanePrimitive<Time> {
     return (
       `Liquidation ${what}: ${groupDecimal(m.notional.toFixed(0))} USDT · Ø ${groupDecimal(String(m.avgPx))}` +
       ` · Order ${exactDecimal(m.px, s.priceDecimals)} · Menge ${filled} ${s.name.replace(/USDT$/, '')}` +
-      ` · ${fmtShown(m.T)} ${zoneLabel(m.T, displayZone())}${m.live ? ' · live' : ''} · ${LIQ_INCOMPLETE_NOTE}`
+      ` · ${z(m.T)}${m.live ? ' · live' : ''} · ${LIQ_INCOMPLETE_NOTE}`
     );
   }
 

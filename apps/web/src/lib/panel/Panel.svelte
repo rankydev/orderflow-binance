@@ -1119,7 +1119,7 @@
   }
   function applyLq(): void {
     if (!ctl || ps.lqMin === null) return;
-    ctl.setLiq(ps.lqOn, ps.lqMin);
+    ctl.setLiq(ps.lqOn, ps.lqMin, ps.lqCluster);
     ps.lro = ctl.liq.readout();
   }
   function setLqMin(v: number): void {
@@ -1277,6 +1277,11 @@
     },
     setLqMin,
     toggleLqRows,
+    toggleLqCluster() {
+      ps.lqCluster = !ps.lqCluster;
+      applyLq();
+      onurl();
+    },
     toggleDp() {
       setDp({ on: !ps.dp.on });
     },

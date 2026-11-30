@@ -1201,6 +1201,18 @@
     {/if}
     <label
       class="chk"
+      title="Marker derselben Position, die sich auf dem Bildschirm überlagern, als Kaskade zusammenfassen (Dreieck mit Doppelrand und Anzahl ×n, Größe nach Σ Notional); löst sich beim Hineinzoomen auf"
+    >
+      <input
+        type="checkbox"
+        data-testid="lq-cluster"
+        checked={ps.lqCluster}
+        onchange={() => act.toggleLqCluster()}
+      />
+      Kaskaden bündeln
+    </label>
+    <label
+      class="chk"
       title="Stats-Zeilen „Liq Long“ und „Liq Short“: Σ Notional je Bar (Untergrenze)"
     >
       <input

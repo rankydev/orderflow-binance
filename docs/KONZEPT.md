@@ -1433,6 +1433,19 @@ Compose-Netz):
   - Abdeckungsbänder „nicht aufgezeichnet"/„Lücke".
   - Histogramm als Stats-Zeilen „Liq Long/Short"; die Chart-Höhe bleibt.
   - Hover mit allen Werten, dauerhafter Hinweis auf die Unvollständigkeit.
+  - **Kaskaden bündeln** (Schalter im Abschnitt „gemeldet", Standard an, `lqc=0` schaltet ab), nur in
+    der Darstellung:
+    - Marker derselben Position in einer Rasterzelle von 16 px werden zusammengefasst. Die Zelle ist in
+      Daten verankert: Bar-Nummer seit der Epoche × USDT, beides auf Zweierpotenzen gerundet. Danach
+      werden Nachbarzellen mit nahen Schwerpunkten verbunden (Union-Find, reihenfolgeunabhängig).
+    - Scrollen ändert nichts; beim Zoomen lösen sich Bündel an Zweierpotenzen schrittweise auf. Ein
+      neues Ereignis ändert nur die eigene bzw. eine benachbarte Gruppe.
+    - Der Sammel-Marker hat Doppelrand und Anzahl „×n". Seine Größe richtet sich nach Σ Notional, er
+      sitzt am Durchschnittspreis (nach Notional gewichtet) und in der Bar des größten Ereignisses. Ein
+      dünner Strich zeigt die Preisspanne.
+    - Hover: Anzahl, Summe, Preis- und Zeitspanne, größtes Ereignis.
+    - Gemessen bei 377 Ereignissen (davon 300 synthetisch): 33 statt 377 Marker, Zeichnen der Ebene
+      0,1–0,2 ms statt 0,4–0,5 ms.
 - **Ebene „Tiefe":** Overlay am rechten Rand innerhalb der Hauptpane, keine Layout-Änderung.
   - Zeilen = Chart-Zeile, an `priceToCoordinate` ausgerichtet.
   - Linear oder Wurzel relativ zum sichtbaren Maximum, Breite 60–200 px.

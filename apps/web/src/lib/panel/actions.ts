@@ -30,6 +30,8 @@ export interface PanelActions {
   toggleLq(): void;
   setLqMin(v: number): void;
   toggleLqRows(): void;
+  /** Kaskaden bündeln an/aus (nur Darstellung) */
+  toggleLqCluster(): void;
   /** Tiefenleiste (Etappe B) */
   toggleDp(): void;
   setDp(patch: Partial<DepthParams>): void;

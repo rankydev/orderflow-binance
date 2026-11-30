@@ -29,7 +29,10 @@ import {
 } from '../src/lib/liq/layer.ts';
 import {
   barSums,
+  clusterCell,
+  clusterMarks,
   defaultLiqMin,
+  pow2Ceil,
   edgeOf,
   liqKey,
   liqParamsQuery,
@@ -63,26 +66,36 @@ describe('Liquidationen: URL und Schwelle', () => {
     expect(parseLiqParams(new URLSearchParams('lq=1&lqmin=20000'))).toEqual({
       on: true,
       min: 20000,
+      cluster: true,
     });
-    expect(parseLiqParams(new URLSearchParams('lq=0&lqmin=5'))).toEqual({ on: false, min: null });
-    expect(parseLiqParams(new URLSearchParams('lqmin=1e4'))).toEqual({ on: false, min: null });
-    expect(liqParamsQuery({ on: true, min: 20000 })).toBe('&lq=1&lqmin=20000');
-    expect(liqParamsQuery({ on: false, min: 20000 })).toBe('');
+    expect(parseLiqParams(new URLSearchParams('lq=0&lqmin=5'))).toEqual({
+      on: false,
+      min: null,
+      cluster: true,
+    });
+    expect(parseLiqParams(new URLSearchParams('lqmin=1e4&lqc=0')).cluster).toBe(false);
+    expect(liqParamsQuery({ on: true, min: 20000, cluster: true })).toBe('&lq=1&lqmin=20000');
+    expect(liqParamsQuery({ on: true, min: 20000, cluster: false })).toBe(
+      '&lq=1&lqmin=20000&lqc=0',
+    );
+    expect(liqParamsQuery({ on: false, min: 20000, cluster: false })).toBe('');
   });
   it('Panel-URL mit Präfix b.: lq/dp nur im eigenen Panel, Rundlauf exakt', () => {
     const q = new URLSearchParams(
-      'sym=BTCUSDT&tf=1m&type=fp&r=auto&lq=1&lqmin=50000&b.sym=ETHUSDT&b.tf=5m&b.dp=1&b.dpw=160&b.dps=lin',
+      'sym=BTCUSDT&tf=1m&type=fp&r=auto&lq=1&lqmin=50000&b.sym=ETHUSDT&b.tf=5m&b.dp=1&b.dpw=160&b.dps=lin&b.lq=1&b.lqc=0',
     );
     const a = parsePanelUrl(q, '');
     const b = parsePanelUrl(q, 'b.');
-    expect(a.lq).toEqual({ on: true, min: 50000 });
+    expect(a.lq).toEqual({ on: true, min: 50000, cluster: true });
+    expect(parsePanelUrl(q, 'b.').lq).toEqual({ on: true, min: null, cluster: false });
     expect(a.dp.on).toBe(false);
-    expect(b.lq.on).toBe(false);
     expect(b.dp).toEqual({ on: true, w: 160, scale: 'lin' });
     const out = (u: typeof a, p: string) =>
       panelQuery({ ...u, btFloor: null, lq: u.lq, dp: u.dp }, p);
     const back = new URLSearchParams(out(a, '') + out(b, 'b.'));
     expect(parsePanelUrl(back, '').lq).toEqual(a.lq);
+    expect(parsePanelUrl(back, 'b.').lq).toEqual(b.lq);
+    expect(out(b, 'b.')).toContain('&b.lq=1&b.lqc=0');
     expect(parsePanelUrl(back, 'b.').dp).toEqual(b.dp);
     expect(out(b, 'b.')).toContain('&b.dp=1&b.dpw=160&b.dps=lin');
   });
@@ -515,5 +528,75 @@ describe('Tiefenleiste: Zeichenkosten bei weit entferntem bekanntem Bereich', ()
     });
     expect(lines).toBeGreaterThan(0);
     expect(lines).toBeLessThan(200);
+  });
+});
+
+describe('Kaskaden bündeln (nur Darstellung)', () => {
+  const mk = (T: number, pos: 1 | 2, avgPx: number, n: number): LiqMark => ({
+    T,
+    pos,
+    px: Math.round(avgPx * 100),
+    avgPx,
+    qty: 1,
+    filled: 1,
+    notional: n,
+    live: false,
+  });
+  const T = Date.UTC(2026, 10, 30, 15, 0);
+  const cascade = [
+    mk(T + 1_000, 1, 59_000, 10_000),
+    mk(T + 2_000, 1, 58_998, 40_000),
+    mk(T + 61_000, 1, 58_990, 20_000), // nächste Minute
+    mk(T + 3_000, 2, 58_999, 5_000), // Short daneben: nie gemischt
+  ];
+  it('Raster an Daten verankert: Zweierpotenzen aus Bar-Abstand und px je USDT', () => {
+    expect(clusterCell(4, 2)).toEqual({ kT: 4, kP: 8 }); // 16 px: 4 Bars, 8 USDT
+    expect(clusterCell(40, 32)).toEqual({ kT: 1, kP: 0.5 });
+    expect(pow2Ceil(3)).toBe(4);
+    expect(pow2Ceil(0.3)).toBe(0.5);
+  });
+  it('Long und Short getrennt; Summe, Spannen, Position (größtes Ereignis, VWAP)', () => {
+    const g = clusterMarks(cascade, 60, { kT: 4, kP: 16 });
+    expect(g).toHaveLength(2);
+    const L = g.find((x) => x.pos === 1)!;
+    expect(L.members).toHaveLength(3);
+    expect(L.sum).toBe(70_000);
+    expect(L.T).toBe(T + 2_000);
+    expect(L.max.notional).toBe(40_000);
+    expect(L.px).toBeCloseTo((59_000 * 10_000 + 58_998 * 40_000 + 58_990 * 20_000) / 70_000, 6);
+    expect([L.pxMin, L.pxMax, L.t0, L.t1]).toEqual([58_990, 59_000, T + 1_000, T + 61_000]);
+    expect(g.find((x) => x.pos === 2)!.members).toHaveLength(1);
+  });
+  it('Hineinzoomen löst Bündel auf (kleinere Zellen)', () => {
+    const coarse = clusterMarks(cascade, 60, clusterCell(2, 1));
+    const fine = clusterMarks(cascade, 60, clusterCell(80, 40));
+    expect(coarse.filter((g) => g.pos === 1)).toHaveLength(1);
+    expect(fine.filter((g) => g.pos === 1)).toHaveLength(3);
+    // Summen bleiben: Σ der Bündel = Σ der Einzelnen
+    const sum = (gs: { sum: number }[]) => gs.reduce((a, g) => a + g.sum, 0);
+    expect(sum(coarse)).toBe(sum(fine));
+    expect(sum(coarse)).toBe(cascade.reduce((a, m) => a + m.notional, 0));
+  });
+  it('stabil: ein neues Ereignis ändert nur die eigene Zelle, Reihenfolge der Eingabe egal', () => {
+    const cell = { kT: 1, kP: 4 };
+    const a = clusterMarks(cascade, 60, cell);
+    const b = clusterMarks([...cascade].reverse(), 60, cell);
+    expect(b).toEqual(a);
+    const plus = clusterMarks([...cascade, mk(T + 300_000, 1, 58_500, 99_000)], 60, cell);
+    const key = (g: { pos: number; T: number; sum: number }) => `${g.pos}|${g.T}|${g.sum}`;
+    expect(plus.map(key).filter((k) => !a.map(key).includes(k))).toEqual([
+      `1|${T + 300_000}|99000`,
+    ]);
+  });
+  it('Kosten: 1 000 Ereignisse einer Kaskade in unter 5 ms gebündelt', () => {
+    const many: LiqMark[] = [];
+    for (let i = 0; i < 1000; i++)
+      many.push(mk(T + i * 120, i % 3 === 0 ? 2 : 1, 59_000 - i * 0.7, 1_000 + (i % 50) * 100));
+    const t0 = performance.now();
+    const g = clusterMarks(many, 60, clusterCell(8, 3));
+    const ms = performance.now() - t0;
+    expect(g.reduce((a, x) => a + x.members.length, 0)).toBe(1000);
+    expect(g.length).toBeLessThan(200);
+    expect(ms).toBeLessThan(5);
   });
 });

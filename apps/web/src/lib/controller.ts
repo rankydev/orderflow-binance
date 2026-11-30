@@ -706,7 +706,7 @@ export class ChartController {
     if (hp && this.depth.hits(hp.x)) return this.depth.hoverText(hp.x, hp.y);
     const t = this.hoverTextInner();
     const p = this.hoverParam;
-    if (!p || t.startsWith('Big Trade ') || t.startsWith('Liquidation ') || t.startsWith('Tiefe'))
+    if (!p || t.startsWith('Big Trade ') || t.startsWith('Liquidation') || t.startsWith('Tiefe'))
       return t;
     const notes = [this.bigTrades.barNote(p.t), this.liq.barNote(p.t)].filter(Boolean).join(' · ');
     return notes ? (t ? `${t} · ${notes}` : notes) : t;
@@ -2559,9 +2559,10 @@ export class ChartController {
   }
 
   /** Ebene Liquidationen: Marker an/aus und Schwelle (ganze USDT). */
-  setLiq(on: boolean, minUsdt: number): void {
+  setLiq(on: boolean, minUsdt: number, cluster = true): void {
     this.liq.enabled = on;
     this.liq.minUsdt = minUsdt;
+    this.liq.cluster = cluster;
     this.liq.changed();
     this.updateLiveChannels();
   }

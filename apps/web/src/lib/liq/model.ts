@@ -2,7 +2,7 @@
 // Summen je Bar, Abdeckung. Keine DOM-/Chart-Abhängigkeit (unit-getestet in test/liq.test.ts).
 //
 // Namensraum der URL: `lq…` gehört den Liquidations-Ebenen. Heute: lq=1 (gemeldete Liquidationen als
-// Marker), lqmin=<USDT>. Reserviert für Etappe B2 („Liq-Zonen (geschätzt)"): `lqz…` (z. B. lqz=1,
+// Marker), lqmin=<USDT>, lqc=0 (Kaskaden nicht bündeln). Reserviert für Etappe B2 („Liq-Zonen (geschätzt)"): `lqz…` (z. B. lqz=1,
 // lqzlev=10,25,50,100) – ein eigener Parser neben diesem, ohne Umbau.
 import type { DecodedLiq, LiqCoverageSpan, LiveLiq } from '@orderflow/core/browser';
 
@@ -37,6 +37,8 @@ export interface LiqParams {
   on: boolean;
   /** Schwelle in ganzen USDT (lqmin) oder null */
   min: number | null;
+  /** Kaskaden bündeln (Standard an; lqc=0 schaltet ab) */
+  cluster: boolean;
 }
 
 const MIN_RE = /^[1-9]\d{0,9}$/;
@@ -47,13 +49,17 @@ export function parseLiqParams(q: URLSearchParams): LiqParams {
   return {
     on: q.get('lq') === '1',
     min: n !== null && n >= LIQ_MIN_FLOOR && n <= LIQ_MAX_MIN ? n : null,
+    cluster: q.get('lqc') !== '0',
   };
 }
 
-/** Query-Teil (mit &): lq=1 wenn an, dann lqmin (geteilter Link zeigt dieselbe Schwelle). */
+/**
+ * Query-Teil (mit &): lq=1 wenn an, dann lqmin (geteilter Link zeigt dieselbe Schwelle) und lqc=0 nur
+ * bei ausgeschalteter Bündelung (Standard an, nicht in der URL).
+ */
 export function liqParamsQuery(p: LiqParams): string {
   if (!p.on) return '';
-  return `&lq=1${p.min !== null ? `&lqmin=${p.min}` : ''}`;
+  return `&lq=1${p.min !== null ? `&lqmin=${p.min}` : ''}${p.cluster === false ? '&lqc=0' : ''}`;
 }
 
 // ---------------------------------------------------------------- Schwelle je Symbol
@@ -236,4 +242,156 @@ export function fmtUsdtShort(v: number): string {
   if (a >= 1e6) return `${(v / 1e6).toFixed(a >= 1e7 ? 0 : 1)}M`;
   if (a >= 1e3) return `${(v / 1e3).toFixed(a >= 1e4 ? 0 : 1)}K`;
   return v.toFixed(0);
+}
+
+// ---------------------------------------------------------------- Kaskaden bündeln (Darstellung)
+
+/** Mindestabstand (CSS-px) zweier Marker derselben Position, unter dem sie gebündelt werden. */
+export const LIQ_CLUSTER_PX = 16;
+
+/** Sammel-Marker (bzw. Einzelmarker mit n = 1) einer Position. */
+export interface LiqGroup {
+  pos: 1 | 2;
+  members: LiqMark[];
+  /** Σ Notional (USDT) */
+  sum: number;
+  /** größtes Einzelereignis */
+  max: LiqMark;
+  /** Zeit des Markers: die des größten Ereignisses (ms) */
+  T: number;
+  /** Preis des Markers: nach Notional gewichteter Durchschnittspreis (USDT) */
+  px: number;
+  /** Spannen der Mitglieder */
+  pxMin: number;
+  pxMax: number;
+  t0: number;
+  t1: number;
+}
+
+/** Kleinste Zweierpotenz ≥ v (auch für Brüche, z. B. 0,125); v ≤ 0 → 1. */
+export function pow2Ceil(v: number): number {
+  if (!(v > 0) || !Number.isFinite(v)) return 1;
+  return 2 ** Math.ceil(Math.log2(v));
+}
+
+/**
+ * Rasterzellen der Bündelung, an DATEN verankert (Bar-Nummer seit der Epoche, Preis in USDT), nicht am
+ * Bildschirmrand: kT Bars × kP USDT, beides die nächste Zweierpotenz über „LIQ_CLUSTER_PX in Daten".
+ * Beim Scrollen ändert sich nichts; beim Zoomen springt das Raster nur an Zweierpotenzen (Bündel
+ * lösen sich dann schrittweise auf). Mindestens eine Bar breit.
+ */
+export function clusterCell(
+  barSpacingPx: number,
+  pxPerUsdt: number,
+  minPx = LIQ_CLUSTER_PX,
+): { kT: number; kP: number } {
+  return {
+    kT: Math.max(1, pow2Ceil(minPx / Math.max(1e-9, barSpacingPx))),
+    kP: pow2Ceil(minPx / Math.max(1e-12, Math.abs(pxPerUsdt))),
+  };
+}
+
+/**
+ * Marker je (Position, Zeitzelle, Preiszelle) bündeln; danach benachbarte Zellen derselben Position
+ * verbinden, wenn ihre Schwerpunkte (Bar des größten Ereignisses, gewichteter Preis) näher als eine
+ * Zelle beieinander liegen – sonst trennte eine Rastergrenze zwei sich überlagernde Marker. Die
+ * Verbindung ist eine transitive Hülle über Paare (Union-Find): das Ergebnis hängt nicht von der
+ * Reihenfolge ab und nur von den Ereignissen der beteiligten Zellen, nie vom Bildschirmrand.
+ * Long und Short werden nie gemischt. O(n). Ergebnis nach (T, pos) sortiert; ein Bündel mit einem
+ * Mitglied ist ein gewöhnlicher Marker.
+ */
+export function clusterMarks(
+  marks: readonly LiqMark[],
+  tfSec: number,
+  cell: { kT: number; kP: number },
+): LiqGroup[] {
+  const by = new Map<string, LiqMark[]>();
+  const coord = new Map<string, [number, number, 1 | 2]>();
+  for (const m of marks) {
+    const bar = Math.floor(m.T / 1000 / tfSec);
+    const ct = Math.floor(bar / cell.kT);
+    const cp = Math.floor(m.avgPx / cell.kP);
+    const k = `${m.pos}|${ct}|${cp}`;
+    const l = by.get(k);
+    if (l) l.push(m);
+    else {
+      by.set(k, [m]);
+      coord.set(k, [ct, cp, m.pos]);
+    }
+  }
+  const base = new Map<string, LiqGroup>();
+  for (const [k, ms] of by) base.set(k, groupOf(ms));
+  // Union-Find über Nachbarzellen mit nahen Schwerpunkten
+  const parent = new Map<string, string>();
+  const find = (k: string): string => {
+    let r = k;
+    while (parent.get(r) !== r) r = parent.get(r)!;
+    let c = k;
+    while (parent.get(c) !== r) {
+      const n = parent.get(c)!;
+      parent.set(c, r);
+      c = n;
+    }
+    return r;
+  };
+  for (const k of base.keys()) parent.set(k, k);
+  for (const [k, g] of base) {
+    const [ct, cp, pos] = coord.get(k)!;
+    const barG = Math.floor(g.T / 1000 / tfSec);
+    for (let dt = -1; dt <= 1; dt++)
+      for (let dp = -1; dp <= 1; dp++) {
+        if (dt === 0 && dp === 0) continue;
+        const nk = `${pos}|${ct + dt}|${cp + dp}`;
+        const h = base.get(nk);
+        if (!h) continue;
+        const barH = Math.floor(h.T / 1000 / tfSec);
+        if (Math.abs(barG - barH) < cell.kT && Math.abs(g.px - h.px) < cell.kP) {
+          const a = find(k);
+          const b = find(nk);
+          if (a !== b) parent.set(a < b ? b : a, a < b ? a : b);
+        }
+      }
+  }
+  const sets = new Map<string, LiqMark[]>();
+  for (const [k, ms] of by) {
+    const r = find(k);
+    const l = sets.get(r);
+    if (l) l.push(...ms);
+    else sets.set(r, [...ms]);
+  }
+  const out: LiqGroup[] = [];
+  for (const ms of sets.values()) out.push(groupOf(ms));
+  out.sort((a, b) => a.T - b.T || a.pos - b.pos || a.px - b.px);
+  return out;
+}
+
+export function groupOf(ms: readonly LiqMark[]): LiqGroup {
+  let sum = 0;
+  let w = 0;
+  let max = ms[0]!;
+  let pxMin = Infinity;
+  let pxMax = -Infinity;
+  let t0 = Infinity;
+  let t1 = -Infinity;
+  for (const m of ms) {
+    sum += m.notional;
+    w += m.avgPx * m.notional;
+    if (m.notional > max.notional || (m.notional === max.notional && m.T < max.T)) max = m;
+    pxMin = Math.min(pxMin, m.avgPx);
+    pxMax = Math.max(pxMax, m.avgPx);
+    t0 = Math.min(t0, m.T);
+    t1 = Math.max(t1, m.T);
+  }
+  return {
+    pos: max.pos,
+    members: [...ms].sort((a, b) => a.T - b.T),
+    sum,
+    max,
+    T: max.T,
+    px: sum > 0 ? w / sum : max.avgPx,
+    pxMin,
+    pxMax,
+    t0,
+    t1,
+  };
 }
