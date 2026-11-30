@@ -222,6 +222,41 @@ describe('classifyTimeRef (Zeitbezug aus dem Mark-Preis)', () => {
     expect(classifyTimeRef(mixed(58), BTC, within).ref).toBe('unclear'); // ≈ 20 %
     expect(classifyTimeRef(mixed(144), BTC, within).ref).toBe('unclear'); // halb/halb
   });
+  it('Zeilen ohne exakten Treffer: näher an der anderen Konvention zählen als fremd, näher an der eigenen nicht', () => {
+    const at = rowsAt(0);
+    const sh = rowsAt(300_000);
+    // Wert um 1e-5 relativ neben dem Stand – passt zu keiner exakt, liegt aber nahe an der jeweiligen Konvention
+    const nudge = (r: (typeof at)[number]) => ({
+      ...r,
+      oiVal: (Number(r.oiVal) * (1 + 1e-5)).toFixed(2),
+    });
+    const nearOwn = at.map((r, i) => (i % 2 === 1 ? nudge(r) : r)); // ≈ 50 % ungenau, aber 'at'-nah
+    expect(classifyTimeRef(nearOwn, BTC, within)).toMatchObject({ ref: 'at', other: 0 });
+    expect(classifyTimeRef(nearOwn, BTC, within).nearAt).toBeGreaterThan(140);
+    // 5 bzw. 6 von 287 ungenaue Zeilen nahe 'shifted' (Zeile 0 ist nicht vergleichbar)
+    const nearOther = (k: number) => at.map((r, i) => (i >= 1 && i <= k ? nudge(sh[i]!) : r));
+    expect(classifyTimeRef(nearOther(5), BTC, within)).toMatchObject({
+      ref: 'at',
+      nearShifted: 5,
+      other: 5,
+    });
+    expect(classifyTimeRef(nearOther(6), BTC, within)).toMatchObject({
+      ref: 'unclear',
+      nearShifted: 6,
+    });
+    // weiter als 0,2 bp von beiden entfernt: keine Zeitinformation, zählt nirgends
+    const far = (r: (typeof at)[number]) => ({
+      ...r,
+      oiVal: (Number(r.oiVal) * (1 + 1e-4)).toFixed(2),
+    });
+    const farOther = at.map((r, i) => (i >= 1 && i <= 20 ? far(sh[i]!) : r));
+    expect(classifyTimeRef(farOther, BTC, within)).toMatchObject({
+      ref: 'at',
+      nearShifted: 0,
+      other: 0,
+    });
+  });
+
   it('ruhiger Tag: Zeilen, die zu beiden passen, zählen nicht gegen die Konvention', () => {
     // in jeder 3. Zeile ist der Kurs nach 5 min unverändert → diese Zeilen passen zu beiden (≈ 33 %)
     const c = new Map<number, number>();

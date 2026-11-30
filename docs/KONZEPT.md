@@ -1650,6 +1650,15 @@ alle 30 s, nur solange gesund) statt je Prüfung einen zweiten Node-Prozess zu s
   Die Grenze 2 % liegt also weit über dem gemessenen Rauschen (0,35 %) und weit unter jeder echten
   Mischung (eine Datei mit 20 % fremder Konvention wird verworfen, Test). „Zu keiner" zählt bewusst nicht
   als fremd. Je Tag stehen die Zahlen in `oi_day.note`, je Lauf `timeRefOther` in der Zusammenfassung.
+- **Zweites Nachreview:** Zeilen ohne exakten Treffer zählen als fremd, wenn sie der anderen Konvention
+  näher sind **und** höchstens 0,2 bp von ihr abweichen. Ohne diese Grenze zählten auch Zeilen mit
+  mehreren bp Abstand zu beiden Kursen (keine Zeitinformation, z. B. BTCUSDT 2026-10-15 11:00 mit
+  150 bp) – gemessen bis 14 fremde Zeilen je Datei, drei echte Dateien (BTC 2025-02-08, 2026-10-15; ETH
+  2026-08-02) wären verworfen worden; mit 0,5 bp bis 5, mit **0,2 bp höchstens 3** (≈ 1 %, unter der
+  2-%-Grenze). Nachgemessen an allen 1 396 Dateien (erneut geladen, Stand 2026-11-30 spät): 0 verworfen,
+  `at` 165 / `shifted` 533 (Binance hat inzwischen auch 2025-06-17 neu erzeugt), BTC 200 980 / ETH 200 976
+  Zeilen, 44 / 48 fehlende Slots. Eine Obergrenze für „zu keiner passend" gibt es nicht: gültige Dateien
+  erreichen bis 49 %, ein klarer Abstand zu einer Fehlerklasse ist nicht messbar.
 - **Seit dem Nachmittag hat Binance vier weitere Tage neu erzeugt:** `at` jetzt 2025-01-01…03-14,
   2025-04-01…**06-16**, ab 2026-11-16 (164 Tage); `shifted` 2025-03-15…03-31 und **2025-06-17**…2026-11-15
   (534). Der Import ergibt unverändert BTC 200 980 / ETH 200 976 Zeilen, 0 verworfene Dateien, 44 bzw. 48

@@ -232,11 +232,25 @@ export interface TimeRefResult {
   shiftedOnly: number;
   both: number;
   neither: number;
-  /** Zeilen, die nur zur NICHT gewählten Konvention passen (bei 'unclear': max. beider) */
+  /** ohne exakten Treffer, aber näher an 'at' / an 'shifted' und höchstens 0,2 bp davon entfernt */
+  nearAt: number;
+  nearShifted: number;
+  /**
+   * fremde Zeilen der gewählten Konvention: passen nur zur anderen oder liegen ohne exakten Treffer
+   * näher an ihr (bei 'unclear': das Maximum beider Richtungen)
+   */
   other: number;
 }
 
 const EXACT = 1e-6;
+/**
+ * „nahe" (0,2 bp): eine Zeile ohne exakten Treffer zählt zu einer Konvention, wenn sie ihr näher ist und
+ * höchstens so weit von ihr abweicht. Weiter entfernte Zeilen tragen keine Zeitinformation (z. B.
+ * BTCUSDT 2026-10-15 11:00: 150 bp neben beiden Kursen). Gemessen an allen 1 396 Dateien (Stand
+ * 2026-11-30 abends): fremd (exakt + nahe) höchstens 3 Zeilen je Datei; ohne die 0,2-bp-Grenze bis 14
+ * (über 2 %, drei Dateien wären verworfen worden), mit 0,5 bp bis 5.
+ */
+const NEAR = 2e-5;
 
 /** Passt der Wert der Zeile zu OI × Mark-Schluss der Minute mit Öffnungszeit `openTime`? */
 function fits(r: OiRow, scale: number, close: number | undefined): boolean {
@@ -251,8 +265,10 @@ function fits(r: OiRow, scale: number, close: number | undefined): boolean {
  * „passt" heißt auf 0,01 bp genau. Eine Zeile passt nur zu 'at', nur zu 'shifted', zu beiden (Kurs in
  * den 5 min unverändert, an ruhigen Tagen gemessen bis 11,5 %) oder zu keiner (frühe Dateien: Wert um
  * 0,03–2 bp neben dem Mark-Schluss, gemessen bis 49 % der Zeilen, davon ≈ 98 % näher an der eigenen
- * Konvention). 'at', wenn mindestens ein Viertel der Zeilen NUR zu 'at' passt (gemessen min. 51 %) und
- * höchstens TIME_REF_MAX_OTHER (2 %) NUR zu 'shifted' (gemessen max. 0,35 %); 'shifted' umgekehrt;
+ * Konvention). Fremd sind Zeilen, die nur zur anderen Konvention exakt passen oder ohne exakten Treffer
+ * nahe (≤ 0,2 bp) und näher an ihr liegen. 'at', wenn mindestens ein Viertel der Zeilen NUR zu 'at'
+ * passt (gemessen min. 51 %) und höchstens TIME_REF_MAX_OTHER (2 %) fremd sind (gemessen max. 3 Zeilen
+ * ≈ 1 %); 'shifted' umgekehrt;
  * sonst 'unclear' – gemischte Datei, nicht entscheidbar (z. B. ganz flacher Kurs) oder weniger als 48
  * vergleichbare Zeilen. Geprüft an allen 1 396 Dateien (KONZEPT §13.12).
  */
@@ -262,7 +278,17 @@ export function classifyTimeRef(
   markClose: (openTime: number) => number | undefined,
 ): TimeRefResult {
   const scale = 10 ** spec.qtyDecimals;
-  const c = { n: 0, atExact: 0, shiftedExact: 0, atOnly: 0, shiftedOnly: 0, both: 0, neither: 0 };
+  const c = {
+    n: 0,
+    atExact: 0,
+    shiftedExact: 0,
+    atOnly: 0,
+    shiftedOnly: 0,
+    both: 0,
+    neither: 0,
+    nearAt: 0,
+    nearShifted: 0,
+  };
   for (const r of rows) {
     const a = markClose(r.ts - 60_000);
     const b = markClose(r.ts + 240_000);
@@ -275,14 +301,26 @@ export function classifyTimeRef(
     if (fa && fb) c.both++;
     else if (fa) c.atOnly++;
     else if (fb) c.shiftedOnly++;
-    else c.neither++;
+    else {
+      c.neither++;
+      // keine exakt: liegt sie nahe (≤ 0,2 bp) und näher an einer Konvention? (sonst keiner)
+      const v = Number(r.oiVal);
+      const q = r.oi / scale;
+      const ea = Math.abs(v - q * a);
+      const eb = Math.abs(v - q * b);
+      if (ea < eb && ea <= NEAR * v) c.nearAt++;
+      else if (eb < ea && eb <= NEAR * v) c.nearShifted++;
+    }
   }
   const max = c.n * TIME_REF_MAX_OTHER;
   let ref: OiTimeRef = 'unclear';
-  if (c.n >= 48 && c.atOnly >= c.n / 4 && c.shiftedOnly <= max) ref = 'at';
-  else if (c.n >= 48 && c.shiftedOnly >= c.n / 4 && c.atOnly <= max) ref = 'shifted';
+  // fremd = passt nur zur anderen Konvention oder liegt (ohne exakten Treffer) näher an ihr
+  const otherAt = c.shiftedOnly + c.nearShifted;
+  const otherShifted = c.atOnly + c.nearAt;
+  if (c.n >= 48 && c.atOnly >= c.n / 4 && otherAt <= max) ref = 'at';
+  else if (c.n >= 48 && c.shiftedOnly >= c.n / 4 && otherShifted <= max) ref = 'shifted';
   const other =
-    ref === 'at' ? c.shiftedOnly : ref === 'shifted' ? c.atOnly : Math.max(c.atOnly, c.shiftedOnly);
+    ref === 'at' ? otherAt : ref === 'shifted' ? otherShifted : Math.max(otherAt, otherShifted);
   return { ref, ...c, other };
 }
 
