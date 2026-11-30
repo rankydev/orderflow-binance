@@ -1,4 +1,4 @@
-// Download von Binance-Vision-Tagesdateien (aggTrades, 1m-Klines) in den gespiegelten Pfad,
+// Download von Binance-Vision-Tagesdateien (aggTrades, 1m-Klines, metrics) in den gespiegelten Pfad,
 // zusammen mit der .CHECKSUM. Schreibt zuerst *.part, prüft SHA256, benennt dann atomar um.
 // Vorhandene, geprüfte Dateien werden nie überschrieben. Bis zu 3 Versuche (KONZEPT §4.1).
 import { createHash } from 'node:crypto';
@@ -37,9 +37,19 @@ export function idleAbort(ms: number): {
   return { signal: ac.signal, touch, done: () => t && clearTimeout(t) };
 }
 
+/** HTTP-Fehler mit Status (z. B. 404 = Datei im Archiv nicht vorhanden); Meldung wie bisher. */
+export class HttpStatusError extends Error {
+  readonly status: number;
+  constructor(status: number, url: string) {
+    super(`HTTP ${status} für ${url}`);
+    this.name = 'HttpStatusError';
+    this.status = status;
+  }
+}
+
 async function fetchOk(url: string, signal?: AbortSignal): Promise<Response> {
   const r = await fetch(url, signal ? { signal } : {});
-  if (!r.ok || !r.body) throw new Error(`HTTP ${r.status} für ${url}`);
+  if (!r.ok || !r.body) throw new HttpStatusError(r.status, url);
   return r;
 }
 

@@ -5,7 +5,9 @@
 //            [--prefer auto|daily|monthly] [--no-neighbours] [--out datei.jsonl] [--resume]
 //            [--sidecar | --sidecar-dir DIR] [--data-dir DIR] [--quiet] [--backfill | --online] [--force] [--plan] [--verify-db]
 //            [--big-floor-n N]   (nur --dry-run: Untergrenze big_order; mit --db gilt symbol.big_floor_n)
-//   download --symbol S --kind aggTrades|klines (--day D | --from D --to D)
+//   download --symbol S --kind aggTrades|klines|metrics (--day D | --from D --to D)
+//   oi       --symbol S (--day D | --from D --to D) [--db] [--data-dir DIR] [--concurrency N] [--quiet]
+//            Open Interest aus futures/um/daily/metrics (Etappe B2a, oi.ts); Standard Probelauf
 // Standard ist --dry-run (schreibt nichts); --db schreibt in die Datenbank aus OF_DB_* (.env).
 import {
   DIGEST_VERSION,
@@ -21,6 +23,14 @@ import { parseArgs } from 'node:util';
 import { connect } from '@orderflow/db';
 import { downloadFile } from './download.ts';
 import { repairOpenChunks } from './maintenance.ts';
+import {
+  assembleDay,
+  oiDayLine,
+  OiDbWriter,
+  readMetricsDay,
+  type OiDayRead,
+  type OiDbResult,
+} from './oi.ts';
 import type { FileRef } from './files.ts';
 import { Importer, type DaySummary, type Prefer } from './pipeline.ts';
 import { DryRunWriter } from './writer/dryrun.ts';
@@ -46,7 +56,9 @@ export const USAGE = `Verwendung:
                   [--dry-run | --db] [--prefer auto|daily|monthly] [--no-neighbours]
                   [--out ergebnis.jsonl] [--resume] [--sidecar | --sidecar-dir DIR] [--data-dir DIR] [--quiet]
                   [--big-floor-n N (nur --dry-run)]
-  importer download --symbol BTCUSDT --kind aggTrades|klines (--day YYYY-MM-DD | --from … --to …)
+  importer download --symbol BTCUSDT --kind aggTrades|klines|metrics (--day YYYY-MM-DD | --from … --to …)
+  importer oi --symbol BTCUSDT (--day YYYY-MM-DD | --from YYYY-MM-DD --to YYYY-MM-DD) [--db]
+              [--data-dir DIR] [--concurrency 1…8] [--quiet]   (ohne --db: Probelauf, schreibt nichts in die DB)
   importer repair-open-chunks [--dry-run] [--lock-timeout-ms 500] [--attempts 30] [--ignore-open-transactions]`;
 
 export class UsageError extends Error {}
@@ -297,8 +309,8 @@ async function runDownload(argv: string[]): Promise<number> {
   });
   if (!v.symbol) throw new UsageError('--symbol fehlt');
   getSymbol(v.symbol);
-  if (v.kind !== 'aggTrades' && v.kind !== 'klines')
-    throw new UsageError('--kind aggTrades|klines');
+  if (v.kind !== 'aggTrades' && v.kind !== 'klines' && v.kind !== 'metrics')
+    throw new UsageError('--kind aggTrades|klines|metrics');
   const [a, b] = dayRange(v);
   const dataDir = v['data-dir'] ?? process.env.OF_DATA_DIR ?? 'data';
   for (let d = a; d <= b; d++) {
@@ -312,6 +324,128 @@ async function runDownload(argv: string[]): Promise<number> {
     console.log(`${r.skipped ? 'vorhanden' : 'neu'} ${r.path} ${r.sha256}`);
   }
   return 0;
+}
+
+/**
+ * Open Interest aus dem Archiv (Etappe B2a). Probelauf (Standard): laden, prüfen, parsen, berichten –
+ * nichts in die DB. --db: je Tag eine Transaktion (oi.ts). Fehlende Tage (404) und verworfene Dateien
+ * werden protokolliert, nicht abgebrochen; Exit 3, wenn eine Datei verworfen wurde.
+ */
+async function runOi(argv: string[]): Promise<number> {
+  const { values: v } = parseArgs({
+    args: argv,
+    options: {
+      symbol: { type: 'string' },
+      day: { type: 'string' },
+      from: { type: 'string' },
+      to: { type: 'string' },
+      db: { type: 'boolean' },
+      'dry-run': { type: 'boolean' },
+      'data-dir': { type: 'string' },
+      concurrency: { type: 'string' },
+      quiet: { type: 'boolean' },
+    },
+    strict: true,
+  });
+  if (!v.symbol) throw new UsageError('--symbol fehlt');
+  const spec = getSymbol(v.symbol);
+  if (v.db && v['dry-run']) throw new UsageError('--dry-run und --db schließen sich aus');
+  const [a, b] = dayRange(v);
+  if (a < parseDay(spec.dataFrom))
+    throw new UsageError(`--from vor dem Datenbeginn ${spec.dataFrom} von ${spec.name}`);
+  const today = Math.floor(Date.now() / 86_400_000);
+  if (b >= today)
+    throw new UsageError('--to muss vor heute (UTC) liegen: das Archiv erscheint am Folgetag');
+  const conc = v.concurrency === undefined ? 4 : Number(v.concurrency);
+  if (!Number.isInteger(conc) || conc < 1 || conc > 8) throw new UsageError('--concurrency 1…8');
+  const dataDir = v['data-dir'] ?? process.env.OF_DATA_DIR ?? 'data';
+  const log = (s: string) => {
+    if (!v.quiet) console.log(s);
+  };
+  const writer = v.db ? new OiDbWriter(parseConfig(process.env).db, IMPORTER_VERSION) : null;
+  const t0 = performance.now();
+  await writer?.open(spec);
+  const tot = {
+    days: 0,
+    ok: 0,
+    missingDays: [] as string[],
+    rejected: [] as string[],
+    rows: 0,
+    dupIdentical: 0,
+    dupConflict: 0,
+    invalidRows: 0,
+    refAt: 0,
+    refShifted: 0,
+    carried: 0,
+    carryConflict: 0,
+    missingSlots: 0,
+    slotGaps: [] as string[],
+    downloaded: 0,
+    bytes: 0,
+    inserted: 0,
+    updated: 0,
+    deleted: 0,
+    unchanged: 0,
+    restDiff: 0,
+    restFilled: 0,
+  };
+  try {
+    // Vortagsdatei: liefert bei Zeitbezug 'shifted' den Slot 00:00 des ersten Tages
+    let prev: OiDayRead | null = await readMetricsDay(dataDir, spec, a - 1, (s) => log(s));
+    for (let d = a; d <= b; d += conc) {
+      // Laden/Prüfen parallel, Schreiben in Tagesreihenfolge
+      const batch: Promise<OiDayRead>[] = [];
+      for (let x = d; x <= Math.min(b, d + conc - 1); x++)
+        batch.push(readMetricsDay(dataDir, spec, x, (s) => log(s)));
+      for (const r of await Promise.all(batch)) {
+        const day = r.status === 'ok' ? assembleDay(r.day, r, prev) : null;
+        prev = r;
+        let res: OiDbResult | null = null;
+        if (writer)
+          res = await writer.writeDay(
+            spec,
+            r,
+            day ?? { rows: [], missing: [], carried: 0, carryConflict: 0 },
+          );
+        log(oiDayLine(spec, r, day, res));
+        tot.days++;
+        tot.bytes += r.bytes;
+        if (r.downloaded) tot.downloaded++;
+        if (r.status === 'missing') tot.missingDays.push(formatDay(r.day));
+        if (r.status === 'rejected') tot.rejected.push(`${formatDay(r.day)}: ${r.note}`);
+        if (r.parse && day) {
+          tot.ok++;
+          tot.rows += day.rows.length;
+          tot.dupIdentical += r.parse.dupIdentical;
+          tot.dupConflict += r.parse.dupConflict;
+          tot.invalidRows += r.parse.invalid.length;
+          if (r.timeRef?.ref === 'at') tot.refAt++;
+          if (r.timeRef?.ref === 'shifted') tot.refShifted++;
+          tot.carried += day.carried;
+          tot.carryConflict += day.carryConflict;
+          tot.missingSlots += day.missing.length;
+          if (day.missing.length) tot.slotGaps.push(`${formatDay(r.day)}:${day.missing.length}`);
+        }
+        if (res) {
+          tot.inserted += res.inserted;
+          tot.updated += res.updated;
+          tot.deleted += res.deleted;
+          tot.unchanged += res.unchanged;
+          tot.restDiff += res.restDiff;
+          tot.restFilled += res.restFilled;
+          for (const x of res.restDiffSamples)
+            console.log(`OI ${spec.name} REST≠Archiv ${x.ts}: REST ${x.rest} Archiv ${x.archive}`);
+        }
+      }
+    }
+  } finally {
+    await writer?.close();
+  }
+  const wall = (performance.now() - t0) / 1000;
+  console.log(
+    `OI-SUMMARY ${JSON.stringify({ mode: v.db ? 'db' : 'dry-run', symbol: spec.name, from: formatDay(a), to: formatDay(b), wallS: Math.round(wall * 10) / 10, rssMb: Math.round(process.resourceUsage().maxRSS / 1024), ...tot })}`,
+  );
+  return tot.rejected.length ? 3 : 0;
 }
 
 /** Offene Chunks aus dem Columnstore zurückholen (Migration 0015, siehe maintenance.ts). */
@@ -354,6 +488,7 @@ export async function main(argv: string[]): Promise<number> {
     if (cmd === 'import') return await runImport(rest);
     if (cmd === 'download') return await runDownload(rest);
     if (cmd === 'repair-open-chunks') return await runRepairOpenChunks(rest);
+    if (cmd === 'oi') return await runOi(rest);
     console.error(USAGE);
     return 2;
   } catch (e) {

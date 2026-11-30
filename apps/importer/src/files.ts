@@ -9,12 +9,19 @@ export const VISION_ROOT = 'raw/binance-vision';
 export type FileRef =
   | { kind: 'aggTrades'; origin: 'daily'; symbol: string; period: string }
   | { kind: 'aggTrades'; origin: 'monthly'; symbol: string; period: string }
-  | { kind: 'klines'; origin: 'daily'; symbol: string; period: string };
+  | { kind: 'klines'; origin: 'daily'; symbol: string; period: string }
+  // Etappe B2a: Open Interest und Long/Short-Verhältnisse je 5 min (importer oi)
+  | { kind: 'metrics'; origin: 'daily'; symbol: string; period: string }
+  // nur für den Zeitbezug der metrics-Dateien (Mark-Preis 1m), nicht gespeichert
+  | { kind: 'markPriceKlines'; origin: 'daily'; symbol: string; period: string };
 
 /** Pfad relativ zu data/raw/binance-vision/ (Schlüssel in raw_file). */
 export function relPath(ref: FileRef): string {
   const { symbol: s, period: p } = ref;
   if (ref.kind === 'klines') return `futures/um/daily/klines/${s}/1m/${s}-1m-${p}.zip`;
+  if (ref.kind === 'metrics') return `futures/um/daily/metrics/${s}/${s}-metrics-${p}.zip`;
+  if (ref.kind === 'markPriceKlines')
+    return `futures/um/daily/markPriceKlines/${s}/1m/${s}-1m-${p}.zip`;
   return `futures/um/${ref.origin}/aggTrades/${s}/${s}-aggTrades-${p}.zip`;
 }
 
