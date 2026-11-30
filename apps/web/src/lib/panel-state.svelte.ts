@@ -14,6 +14,9 @@ import type { ColorMode, ColorScope, SymbolInfo } from './types.ts';
 import type { LiveInfo, Readout } from './controller.ts';
 import type { ProfileReadout, RangeSummary } from './profile/layer.ts';
 import type { BigTradesReadout } from './bigtrades/layer.ts';
+import type { LiqReadout } from './liq/layer.ts';
+import type { DepthReadout } from './depth/layer.ts';
+import type { DepthParams } from './depth/model.ts';
 import { MAX_MIN_USDT } from './bigtrades/model.ts';
 import type { TpoReadout } from './tpo/view.ts';
 import { loadProfileLastMode, storeProfileLastMode, type DataStand } from './ui-state.ts';
@@ -43,6 +46,11 @@ export class PanelState {
   tpo = $state<TpoOptions>() as TpoOptions;
   btOn = $state(false);
   btMin = $state<number | null>(null);
+  /** Liquidationen (Etappe B): Marker an, Schwelle (ganze USDT; je Symbol gemerkt) */
+  lqOn = $state(false);
+  lqMin = $state<number | null>(null);
+  /** Tiefenleiste (Etappe B) */
+  dp = $state<DepthParams>() as DepthParams;
   /** Färbung der Footprint-Zellen (nicht in der URL, wie bisher) */
   colorMode = $state<ColorMode>('gradient');
   colorScope = $state<ColorScope>('visible');
@@ -72,6 +80,8 @@ export class PanelState {
   pro = $state.raw<ProfileReadout | null>(null);
   tro = $state.raw<TpoReadout | null>(null);
   bro = $state.raw<BigTradesReadout | null>(null);
+  lro = $state.raw<LiqReadout | null>(null);
+  dro = $state.raw<DepthReadout | null>(null);
   summary = $state.raw<RangeSummary | null>(null);
   stand = $state.raw<DataStand | null>(null);
   atLiveEdge = $state(true);
@@ -101,6 +111,9 @@ export class PanelState {
     this.view = url.view;
     this.tpo = url.tpo;
     this.btOn = url.bt.on;
+    this.lqOn = url.lq.on;
+    this.lqMin = url.lq.min;
+    this.dp = { ...url.dp };
     // gemerkter Modus des Hauptklicks: aus der URL, sonst je Gerät (überlebt einen Reload)
     if (url.prof.mode !== 'off') this.lastProfileMode = url.prof.mode;
     else this.lastProfileMode = loadProfileLastMode(store) ?? 'daily';
@@ -248,6 +261,8 @@ export class PanelState {
         // vor dem Start: Schwelle der URL weitertragen (die Untergrenze ist noch unbekannt)
         bt: { on: this.btOn, min: this.ready ? this.btMin : (this.btMin ?? this.init.bt.min) },
         btFloor: this.btFloor,
+        lq: { on: this.lqOn, min: this.lqMin },
+        dp: this.dp,
         view: this.view,
         tpo: this.tpo,
       },

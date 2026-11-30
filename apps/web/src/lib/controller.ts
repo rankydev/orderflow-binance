@@ -69,6 +69,9 @@ import {
 import type { FootprintOptions } from './footprint-options.ts';
 import { ProfileLayer } from './profile/layer.ts';
 import { BigTradesLayer } from './bigtrades/layer.ts';
+import { DepthLayer } from './depth/layer.ts';
+import { LiqLayer } from './liq/layer.ts';
+import { bookUiState, type BookUiState } from './live.ts';
 import { DrawingAxisLabels, DrawingLayer, type LayerView } from './drawings/layer.ts';
 import type { DrawHost, DrawHostSource } from './drawings/host.ts';
 import { footprintSnap, type SnapBar } from './drawings/geometry.ts';
@@ -81,6 +84,7 @@ import {
   highLowRatio,
   ratioNotes,
   clampStatsHeight,
+  LIQ_STAT_ROWS,
   statsDragResult,
   StatsContext,
   statsPaneHeight,
@@ -244,6 +248,10 @@ export class ChartController {
   readonly profile: ProfileLayer;
   /** Big Trades (P5): Marker je Order als Pane-Primitive über den Kerzen/Zellen. */
   readonly bigTrades: BigTradesLayer;
+  /** Liquidationen (Etappe B): Marker, Abdeckung, Summen je Bar für die Stats-Zeilen. */
+  readonly liq: LiqLayer;
+  /** Tiefenleiste (Etappe B): aktueller L2-Stand am rechten Rand der Hauptpane. */
+  readonly depth: DepthLayer;
   /** Zeichnungen (Etappe 3): Pane-Primitive über allem, Achsenetiketten an beiden Serien. */
   readonly drawings: DrawingLayer;
   /** Was die Zeichnungs-Schicht zeichnet (vom Panel gesetzt: Store + Bedienung) */
@@ -505,6 +513,42 @@ export class ChartController {
       this.queueFetch((p) => p === 0),
     );
     this.chart.panes()[0]!.attachPrimitive(this.bigTrades);
+    this.liq = new LiqLayer(
+      {
+        chart: this.chart,
+        apiBase: api.base,
+        sym: () => this.sym ?? null,
+        tf: () => this.tf,
+        tfSec: () => this.tfSec,
+        items: () => this.items,
+        visibleTimeRange: () => this.visibleTimeRange(),
+        priceToY: (price) =>
+          (this.mode === 'footprint' ? this.fp : this.candle).priceToCoordinate(price),
+        gestureActive: () => this.gestureActive,
+        busy: () => {
+          const f = this.fpQueue.stats;
+          const b = this.barQueue.stats;
+          return f.inFlight + f.queued + b.inFlight + b.queued > 0;
+        },
+        liveLiqs: () => this.live.bookLive?.liqs ?? null,
+        liveState: () => this.bookState(false),
+      },
+      this.queueFetch((p) => p === 0),
+    );
+    this.chart.panes()[0]!.attachPrimitive(this.liq);
+    this.depth = new DepthLayer({
+      sym: () => this.sym ?? null,
+      priceToY: (price) =>
+        (this.mode === 'footprint' ? this.fp : this.candle).priceToCoordinate(price),
+      coordinateToPrice: (y) =>
+        (this.mode === 'footprint' ? this.fp : this.candle).coordinateToPrice(y),
+      rowUnits: () => (this.sym ? this.R * this.sym.tickRefUnits : 1),
+      bookLive: () => this.live.bookLive,
+      uiState: () => this.bookState(true),
+      atLiveEdge: () => this.liveEdgeVisible(),
+    });
+    this.chart.panes()[0]!.attachPrimitive(this.depth);
+    this.statsCtx.liq = (t) => this.liq.barSum(t);
     this.drawings = new DrawingLayer(this.drawSource, () => this.drawView());
     this.chart.panes()[0]!.attachPrimitive(this.drawings);
     this.candle.attachPrimitive(
@@ -657,9 +701,10 @@ export class ChartController {
   hoverText(): string {
     const t = this.hoverTextInner();
     const p = this.hoverParam;
-    if (!p || t.startsWith('Big Trade ')) return t;
-    const note = this.bigTrades.barNote(p.t);
-    return note ? (t ? `${t} · ${note}` : note) : t;
+    if (!p || t.startsWith('Big Trade ') || t.startsWith('Liquidation ') || t.startsWith('Tiefe'))
+      return t;
+    const notes = [this.bigTrades.barNote(p.t), this.liq.barNote(p.t)].filter(Boolean).join(' · ');
+    return notes ? (t ? `${t} · ${notes}` : notes) : t;
   }
 
   /** Text der Zelle unter dem Zeiger: Zeit, Zeilenintervall, Bid/Ask/Delta in Lots und Basiswährung. */
@@ -685,6 +730,10 @@ export class ChartController {
             const r = this.statsCtx.hlRatio?.(p.t);
             return r ? r[id === 'hiRatio' ? 0 : 1] : null;
           }
+          if (id === 'liqLong' || id === 'liqShort') {
+            const r = this.liq.barSum(p.t);
+            return r ? r[id === 'liqLong' ? 0 : 1] : null;
+          }
           return this.statsCtx.cols[id]?.[i] ?? null;
         },
         this.statsCtx.notes,
@@ -693,6 +742,12 @@ export class ChartController {
       );
       return txt ? `${txt} · ${time}` : time;
     }
+    // über der Tiefenleiste (rechter Rand der Hauptpane): Zeile, Mengen, kumuliert
+    const dep = p.pane === 0 ? this.depth.hoverText(p.x, p.y) : '';
+    if (dep) return dep;
+    // über einem Liquidations-Marker: dessen Werte
+    const lq = p.pane === 0 ? this.liq.hoverText(p.x, p.y) : '';
+    if (lq) return lq;
     // über einem Big-Trade-Marker (Hauptpane): dessen Werte (exakt)
     const big = p.pane === 0 ? this.bigTrades.hoverText(p.x, p.y) : '';
     if (big) return big;
@@ -893,6 +948,7 @@ export class ChartController {
     this.fpQueue.cancelAll();
     this.profile.destroy();
     this.bigTrades.destroy();
+    this.liq.destroy();
     for (const f of this.listeners) f();
     this.gesture.dispose();
     this.cancelRetry?.();
@@ -943,6 +999,8 @@ export class ChartController {
     this.blocked = ''; // erneuter Start nach einem Fehler (App wiederholt init)
     if (this.destroyed) return;
     this.symbols = r.symbols;
+    // Etappe B: Live-Kanäle nur, wenn der Server sie anbietet (sonst bliebe ch beim alten Server ein 400)
+    this.svc.live.setOffered(r.live?.channels);
     this.profileLimits = r.limits?.profile ?? null;
     this.bigTradesMaxMin = r.limits?.bigtrades?.maxMinUsdt ?? null;
     const s = this.symbols.find((x) => x.name === sym) ?? this.symbols[0];
@@ -1024,6 +1082,7 @@ export class ChartController {
     this.cancelSymbolsRefresh = this.svc.symbols.subscribe(
       (r) => {
         if (this.destroyed) return;
+        this.svc.live.setOffered(r.live?.channels);
         const s = r.symbols.find((x) => x.name === this.sym.name);
         if (s && tileConfigChanged(this.sym, s)) this.applyNewSymbols(r.symbols);
         else {
@@ -1065,6 +1124,8 @@ export class ChartController {
     this.profile.frame();
     this.bigTrades.suspended = true;
     this.bigTrades.frame();
+    this.liq.suspended = true;
+    this.liq.frame();
     // Etappe 6: die Live-Verbindung freigeben, solange das Panel TPO zeigt (spart eine Verbindung zum
     // Host und einen Platz im Begrenzer); das Symbol bleibt vorgemerkt
     this.live.detach();
@@ -1077,6 +1138,7 @@ export class ChartController {
     this.scheduleLiveApply();
     this.profile.suspended = false;
     this.bigTrades.suspended = false;
+    this.liq.suspended = false;
     const p = this.pending;
     this.pending = null;
     if (p && this.sym) {
@@ -1174,6 +1236,12 @@ export class ChartController {
   /** Stats-Grid in einer zweiten Pane (an/aus, Zeilen). */
   setStats(on: boolean, rows: StatRow[]): void {
     this.statsCtx.rows = [...rows];
+    const sums = on && rows.some((r) => LIQ_STAT_ROWS.includes(r));
+    if (sums !== this.liq.sumsWanted) {
+      this.liq.sumsWanted = sums;
+      this.liq.changed();
+      this.updateLiveChannels();
+    }
     if (on && !this.barsStats) {
       // einmal je Sitzung: Bars mit Stats-Spalten neu laden (Ansicht bleibt), danach immer mit stats=1
       this.barsStats = true;
@@ -1341,6 +1409,7 @@ export class ChartController {
     this.chart.applyOptions(timeScaleFormatters());
     this.profile.redraw();
     this.bigTrades.redraw();
+    this.liq.redraw();
   }
 
   availableR(tf = this.tf): number[] {
@@ -1448,6 +1517,7 @@ export class ChartController {
     if (symChanged) {
       this.profile.resetForSymbol();
       this.bigTrades.resetForSymbol();
+      this.liq.resetForSymbol();
     }
     this.rc.store = this.fpStore;
     this.rc.priceScale = 10 ** s.priceDecimals;
@@ -2071,6 +2141,7 @@ export class ChartController {
       if (this.profile.R === null) this.evaluateProfile();
       this.profile.frame();
       this.bigTrades.frame();
+      this.liq.frame();
     }
     if (this.mode === 'footprint') this.updateFootprintWants(vis);
     else if (this.wantedFp.size > 0) {
@@ -2461,10 +2532,55 @@ export class ChartController {
   }
   private profRetries = 0;
 
+  // ---------------------------------------------------------------- Buch/Liquidationen (Etappe B)
+
+  /** Zustand der Book-Ebenen (Tiefe: synchrones Buch nötig; Liquidationen: Strom genügt). */
+  bookState(depth: boolean): BookUiState {
+    return bookUiState(
+      this.live.offers(depth ? 'depth' : 'liq'),
+      this.live.connected,
+      this.live.bookLive,
+      depth,
+    );
+  }
+
+  /** Kanäle der Live-Verbindung nach den sichtbaren Ebenen (liq: Marker oder Stats-Zeilen; depth). */
+  private updateLiveChannels(): void {
+    const ch: ('liq' | 'depth')[] = [];
+    if (this.liq.active) ch.push('liq');
+    if (this.depth.enabled) ch.push('depth');
+    this.live.setChannels(ch);
+  }
+
+  /** Ebene Liquidationen: Marker an/aus und Schwelle (ganze USDT). */
+  setLiq(on: boolean, minUsdt: number): void {
+    this.liq.enabled = on;
+    this.liq.minUsdt = minUsdt;
+    this.liq.changed();
+    this.updateLiveChannels();
+  }
+
+  /** Tiefenleiste an/aus, Breite (CSS-px), Skalierung. */
+  setDepth(on: boolean, width: number, scale: 'lin' | 'sqrt'): void {
+    this.depth.enabled = on;
+    this.depth.width = width;
+    this.depth.scale = scale;
+    this.depth.redraw();
+    this.updateLiveChannels();
+  }
+
   // ---------------------------------------------------------------- Live (KONZEPT §5.7, Etappe 1)
 
   private onLive(kind: string, m?: unknown): void {
     if (this.destroyed) return;
+    // Buch/Liquidationen (Etappe B): nur die Ebenen neu zeichnen, die Bars bleiben unberührt
+    if (kind === 'liq' || kind === 'bstat' || kind === 'dsnap' || kind === 'ddelta') {
+      if (kind === 'liq' || kind === 'bstat')
+        this.liq.liveChanged(this.live.bookLive?.liqVersion ?? 0);
+      if (kind !== 'liq' && this.depth.enabled) this.depth.redraw();
+      return;
+    }
+    if (kind === 'conn' && this.depth.enabled) this.depth.redraw();
     if (kind === 'commit') this.scheduleReload((m as CommitMsg).committedTo);
     // neuer Stand (Verbindung, Neustart des Recorders): letzten vorläufigen Abschnitt auffrischen
     else if (kind === 'snap') this.scheduleReload(this.live.book?.committedTo ?? 0);

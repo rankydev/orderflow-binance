@@ -37,9 +37,14 @@ export type StatRow =
   | 'maxDelta'
   | 'minDelta'
   | 'cotHigh'
-  | 'cotLow';
+  | 'cotLow'
+  | 'liqLong'
+  | 'liqShort';
 
-type Unit = 'qty' | 'pct' | 'count' | 'ratio' | 'qtyPerSec';
+type Unit = 'qty' | 'pct' | 'count' | 'ratio' | 'qtyPerSec' | 'usdt';
+
+/** Zeilen aus der Liquidations-Ebene (Etappe B): Werte über StatsContext.liq, nicht aus /bars. */
+export const LIQ_STAT_ROWS: readonly StatRow[] = ['liqLong', 'liqShort'];
 
 export interface StatRowDef {
   id: StatRow;
@@ -163,6 +168,22 @@ export const STAT_ROWS: readonly StatRowDef[] = [
     signed: true,
     column: 'x.cotLow',
     title: 'COT Low: Delta seit Bildung des Highs',
+  },
+  {
+    id: 'liqLong',
+    label: 'Liq Long',
+    unit: 'usdt',
+    signed: false,
+    title:
+      'Liquidierte Long-Positionen je Bar (Σ Notional in USDT, Zwangsverkäufe). Unvollständig laut Börse: höchstens die größte Liquidation je Sekunde und Symbol – Untergrenze',
+  },
+  {
+    id: 'liqShort',
+    label: 'Liq Short',
+    unit: 'usdt',
+    signed: false,
+    title:
+      'Liquidierte Short-Positionen je Bar (Σ Notional in USDT, Zwangskäufe). Unvollständig laut Börse: höchstens die größte Liquidation je Sekunde und Symbol – Untergrenze',
   },
 ];
 
@@ -468,7 +489,9 @@ export function statsHoverText(
             ? groupDecimal(String(Math.round(v)), sg)
             : def.unit === 'qtyPerSec'
               ? `${groupDecimal(q(v))} ${base}/s`
-              : `${groupDecimal(q(v), sg)} ${base}`;
+              : def.unit === 'usdt'
+                ? `${groupDecimal(v.toFixed(0))} USDT (Untergrenze)`
+                : `${groupDecimal(q(v), sg)} ${base}`;
   }
   return `Stats ${def.label}: ${txt} · ${def.title}`;
 }
@@ -479,7 +502,7 @@ export function formatStat(v: number, unit: Unit, qtyDecimals: number): string {
   // Prozent: ab |x| ≥ 10 ganzzahlig, darunter eine Stelle (einheitlich mit der kompakten Form)
   if (unit === 'pct') return Math.abs(v) >= 9.95 ? `${Math.round(v)}%` : `${v.toFixed(1)}%`;
   if (unit === 'ratio') return v.toFixed(2);
-  const q = unit === 'count' ? v : v / 10 ** qtyDecimals;
+  const q = unit === 'count' || unit === 'usdt' ? v : v / 10 ** qtyDecimals;
   const a = Math.abs(q);
   const sign = q < 0 ? '-' : '';
   if (a >= 1e6) return `${sign}${(a / 1e6).toFixed(2)}M`;
@@ -509,7 +532,7 @@ export function formatStatCompact(v: number, unit: Unit, qtyDecimals: number): s
   if (!Number.isFinite(v)) return '–';
   if (unit === 'pct') return `${Math.round(v)}%`;
   if (unit === 'ratio') return v.toFixed(1);
-  const q = unit === 'count' ? v : v / 10 ** qtyDecimals;
+  const q = unit === 'count' || unit === 'usdt' ? v : v / 10 ** qtyDecimals;
   const a = Math.abs(q);
   const sign = q < 0 ? '-' : '';
   const short = (x: number, suffix: string) =>
@@ -561,6 +584,24 @@ export function statColor(v: number, signed: boolean, mean: number, sd: number):
   return v > mean ? 2 * STATS_STEPS + step : -1;
 }
 
+/**
+ * Farben der Liquidationszeilen: Long-Liquidationen magenta, Short cyan (wie die Marker), Stufe nach
+ * Höhe über dem Mittel; 0 bleibt leer.
+ */
+const LIQ_L = [214, 79, 214];
+const LIQ_S = [38, 198, 218];
+export const LIQ_PALETTE: readonly string[] = [LIQ_L, LIQ_S].flatMap((c) =>
+  Array.from({ length: STATS_STEPS }, (_, s) => rgba(c, 0.1 + (0.55 * (s + 1)) / STATS_STEPS)),
+);
+
+/** Farbindex einer Liquidationszelle in LIQ_PALETTE (+ STATS_PALETTE.length) oder −1. */
+export function liqColor(v: number, long: boolean, mean: number, sd: number): number {
+  if (!Number.isFinite(v) || v <= 0) return -1;
+  const t = sd > 0 ? Math.min(1, Math.max(0.15, (v - mean) / sd / 3 + 0.3)) : 0.5;
+  const step = Math.min(STATS_STEPS - 1, Math.floor(t * STATS_STEPS));
+  return STATS_PALETTE.length + (long ? 0 : STATS_STEPS) + step;
+}
+
 export type StatsItem = BarItem & CustomData<Time>;
 
 /** Vom Controller gesetzter Zustand des Grids (nicht reaktiv). */
@@ -570,6 +611,11 @@ export class StatsContext {
   qtyDecimals = 3;
   /** High/Low Ratio eines Bars (Footprint-Level der gezeichneten Zeilengröße) oder null */
   hlRatio: ((t: number) => [number, number] | null) | null = null;
+  /**
+   * Liquidationen eines Bars (Etappe B): [Long, Short] in USDT; null = unbekannt (nicht aufgezeichnet,
+   * nicht geladen). 0 = aufgezeichnet, keine gemeldete Liquidation.
+   */
+  liq: ((t: number) => [number, number] | null) | null = null;
   /** Hinweis statt Werten je Zeile (z. B. CVD bei nicht ausgerichteter Tagesgrenze) */
   notes: Partial<Record<StatRow, string>> = {};
   /** Zeilengröße, mit der Ratios (und Imbalances) gerechnet sind, z. B. „20 USDT" (H-4) */
@@ -682,6 +728,19 @@ class StatsRenderer implements ICustomSeriesPaneRenderer {
       const needHl = rows.some((r) => r.id === 'hiRatio' || r.id === 'loRatio');
       let hiCol: Float64Array | null = null;
       let loCol: Float64Array | null = null;
+      let lqL: Float64Array | null = null;
+      let lqS: Float64Array | null = null;
+      if (rows.some((r) => LIQ_STAT_ROWS.includes(r.id)) && sc.liq) {
+        lqL = new Float64Array(to - from).fill(Number.NaN);
+        lqS = new Float64Array(to - from).fill(Number.NaN);
+        for (let i = from; i < to; i++) {
+          const r = sc.liq(d.bars[i]!.originalData.t);
+          if (r) {
+            lqL[i - from] = r[0];
+            lqS[i - from] = r[1];
+          }
+        }
+      }
       if (needHl) {
         hiCol = new Float64Array(to - from).fill(Number.NaN);
         loCol = new Float64Array(to - from).fill(Number.NaN);
@@ -698,19 +757,35 @@ class StatsRenderer implements ICustomSeriesPaneRenderer {
       rows.forEach((def, ri) => {
         const y = ri * rh;
         const col =
-          def.id === 'hiRatio' ? hiCol : def.id === 'loRatio' ? loCol : (sc.cols[def.id] ?? null);
+          def.id === 'hiRatio'
+            ? hiCol
+            : def.id === 'loRatio'
+              ? loCol
+              : def.id === 'liqLong'
+                ? lqL
+                : def.id === 'liqShort'
+                  ? lqS
+                  : (sc.cols[def.id] ?? null);
         if (!col) return; // API-Spalte fehlt: nur das Etikett (unten)
-        const off = def.id === 'hiRatio' || def.id === 'loRatio' ? from : 0;
+        const off =
+          def.id === 'hiRatio' || def.id === 'loRatio' || LIQ_STAT_ROWS.includes(def.id) ? from : 0;
         const [mean, sd] = meanSd(col, from - off, to - off);
         // Füllungen je Farbe gebündelt
-        const buckets: number[][] = Array.from({ length: STATS_PALETTE.length }, () => []);
+        const buckets: number[][] = Array.from(
+          { length: STATS_PALETTE.length + LIQ_PALETTE.length },
+          () => [],
+        );
         for (let i = from; i < to; i++) {
-          const c = statColor(col[i - off]!, def.signed, mean, sd);
+          const c =
+            def.id === 'liqLong' || def.id === 'liqShort'
+              ? liqColor(col[i - off]!, def.id === 'liqLong', mean, sd)
+              : statColor(col[i - off]!, def.signed, mean, sd);
           if (c >= 0) buckets[c]!.push(Math.round(d.bars[i]!.x * hpr - colW / 2));
         }
         buckets.forEach((xs, c) => {
           if (xs.length === 0) return;
-          ctx.fillStyle = STATS_PALETTE[c]!;
+          ctx.fillStyle =
+            c < STATS_PALETTE.length ? STATS_PALETTE[c]! : LIQ_PALETTE[c - STATS_PALETTE.length]!;
           ctx.beginPath();
           for (const x of xs) ctx.rect(x, y + 1, colW, rh - 2);
           ctx.fill();

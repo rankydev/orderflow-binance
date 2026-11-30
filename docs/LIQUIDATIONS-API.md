@@ -75,7 +75,9 @@ Liquidation". Ein `none`-Abschnitt heißt „unbekannt", mit einem dieser Gründ
 | `gap` | Lücke des Liquidations-Stroms (`book_gap`, Strom `liq`: Verbindung weg, Stopp, Absturz, Notbremse, Rückstau); eine offene Lücke reicht bis „jetzt" |
 | `pending` | ab „jetzt" (auf 10 s abgerundet): noch nicht aufgezeichnet |
 
-Ereignisse innerhalb eines `none`-Abschnitts werden trotzdem geliefert, falls die DB welche hat.
+Ereignisse in `not_recorded`- und `gap`-Abschnitten werden trotzdem geliefert, falls die DB welche hat.
+Ab `pending` (Rand „jetzt") liest der Server nichts: Das ist die Naht zum Live-Strom. Der Client nimmt
+von dort nur Live-Ereignisse mit T ≥ Rand, so wird nichts doppelt gezählt.
 Ein Decoder akzeptiert künftige Gründe bei `none` (Kleinbuchstaben, Ziffern, `_`).
 
 ## Version, `final` und Cache

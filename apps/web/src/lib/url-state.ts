@@ -18,6 +18,8 @@ import {
   type BigTradesParams,
 } from './bigtrades/model.ts';
 import { parseTpoParams, tpoParamsQuery, type TpoOptions } from './tpo/model.ts';
+import { liqParamsQuery, parseLiqParams, type LiqParams } from './liq/model.ts';
+import { depthParamsQuery, parseDepthParams, type DepthParams } from './depth/model.ts';
 import { parseZoneSetting, zoneSettingQuery, type ZoneSetting } from './time-format.ts';
 
 /** Präfix des ersten (heutigen) Panels und eines späteren zweiten Panels. */
@@ -39,6 +41,10 @@ export interface PanelUrl {
   fpo: FootprintOptions;
   prof: ProfileParams;
   bt: BigTradesParams;
+  /** Liquidationen (Etappe B): lq, lqmin; Namensraum lq… (B2: lqz…) */
+  lq: LiqParams;
+  /** Tiefenleiste (Etappe B): dp, dpw, dps */
+  dp: DepthParams;
   view: PanelViewKind;
   tpo: TpoOptions;
   /** Zielzeit (s) aus at=… oder null; wird nur gelesen, nie geschrieben */
@@ -55,6 +61,8 @@ export interface PanelUrlOut {
   bt: BigTradesParams;
   /** Untergrenze der Big-Trades-Schwelle des Symbols (btmin wird bei „aus" nur abweichend geschrieben) */
   btFloor: number | null;
+  lq?: LiqParams;
+  dp?: DepthParams;
   view: PanelViewKind;
   tpo: TpoOptions;
 }
@@ -100,6 +108,8 @@ export function parsePanelUrl(q: URLSearchParams, prefix = ''): PanelUrl {
     fpo: parseFootprintParams(p),
     prof: parseProfileParams(p),
     bt: parseBigTradesParams(p),
+    lq: parseLiqParams(p),
+    dp: parseDepthParams(p),
     view: tpo.view,
     tpo: tpo.tpo,
     at,
@@ -125,6 +135,9 @@ export function panelQuery(s: PanelUrlOut, prefix = ''): string {
     footprintParamsQuery(s.fpo) +
     profileParamsQuery(s.prof) +
     bigTradesParamsQuery(s.bt, s.btFloor) +
+    // Etappe B: nur wenn an (alte Links und die Form ohne diese Ebenen bleiben unverändert)
+    (s.lq ? liqParamsQuery(s.lq) : '') +
+    (s.dp ? depthParamsQuery(s.dp) : '') +
     tpoParamsQuery(s.view, s.tpo);
   return prefixQuery(q, prefix);
 }

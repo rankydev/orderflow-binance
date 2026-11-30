@@ -29,7 +29,15 @@
     resolveThreshold,
     storeMin,
   } from '../bigtrades/model.ts';
-  import type { StatRow } from '../stats-grid.ts';
+  import { LIQ_STAT_ROWS, type StatRow } from '../stats-grid.ts';
+  import {
+    fmtUsdtShort,
+    LIQ_INCOMPLETE_NOTE,
+    loadLiqMin,
+    resolveLiqMin,
+    storeLiqMin,
+  } from '../liq/model.ts';
+  import { DEPTH_NOTE, type DepthParams } from '../depth/model.ts';
   import type { ColorMode, ColorScope } from '../types.ts';
   import type { PanelState, Tool } from '../panel-state.svelte.ts';
   import type { AppState } from '../app-state.svelte.ts';
@@ -300,6 +308,9 @@
     c.bigTrades.onChange = () => {
       ps.bro = c.bigTrades.readout();
     };
+    c.liq.onChange = () => {
+      ps.lro = c.liq.readout();
+    };
     // Start; ist die API (noch) nicht erreichbar, sichtbar melden und alle 10 s erneut versuchen
     const start = (): void => {
       if (ctl !== c) return;
@@ -317,6 +328,8 @@
           refreshLists();
           // URL-Schwelle gilt für das Symbol der URL; sonst die gespeicherte des Symbols
           resolveBt(ps.sym, !ps.init.symParam || ps.init.symParam === ps.sym);
+          resolveLq(ps.sym, !ps.init.symParam || ps.init.symParam === ps.sym);
+          applyDp();
           ps.ready = true;
           if (ps.view === 'tpo') showTpo();
           // Bereich aus der URL erst mit bekanntem Datenbereich setzen
@@ -341,6 +354,8 @@
       readAvoidBoxes();
       ps.pro = c.profile.readout();
       ps.bro = c.bigTrades.readout();
+      ps.lro = c.liq.readout();
+      ps.dro = c.depth.readout();
       ps.atLiveEdge = c.liveEdgeVisible();
       ps.stand = dataStand({
         dataToMs: c.dataTo(),
@@ -1091,6 +1106,45 @@
     onurl();
   }
 
+  // ---------------------------------------------------------------- Liquidationen, Tiefe (Etappe B)
+
+  /** Schwelle für ein Symbol: URL (nur beim Start), sonst gespeichert, sonst Standard des Symbols. */
+  function resolveLq(name: string, preferUrl: boolean): void {
+    ps.lqMin = resolveLiqMin(name, preferUrl ? ps.init.lq.min : null, loadLiqMin(name));
+    applyLq();
+  }
+  function applyLq(): void {
+    if (!ctl || ps.lqMin === null) return;
+    ctl.setLiq(ps.lqOn, ps.lqMin);
+    ps.lro = ctl.liq.readout();
+  }
+  function setLqMin(v: number): void {
+    ps.lqMin = v;
+    storeLiqMin(ps.sym, v);
+    applyLq();
+    onurl();
+  }
+  /** Histogramm je Bar: Stats-Zeilen „Liq Long/Short" an/aus (Stats-Grid wird dafür eingeschaltet). */
+  function toggleLqRows(): void {
+    const rest = ps.fpo.statsRows.filter((r) => !LIQ_STAT_ROWS.includes(r));
+    const has = ps.fpo.stats && LIQ_STAT_ROWS.every((r) => ps.fpo.statsRows.includes(r));
+    if (has) {
+      // ohne weitere Zeilen: Stats-Grid aus (die Zeilenliste bleibt nie leer)
+      if (rest.length > 0) setFp({ statsRows: rest });
+      else setFp({ stats: false });
+    } else setFp({ stats: true, statsRows: [...rest, ...LIQ_STAT_ROWS] });
+  }
+  function applyDp(): void {
+    if (!ctl) return;
+    ctl.setDepth(ps.dp.on, ps.dp.w, ps.dp.scale);
+    ps.dro = ctl.depth.readout();
+  }
+  function setDp(patch: Partial<DepthParams>): void {
+    ps.dp = { ...ps.dp, ...patch };
+    applyDp();
+    onurl();
+  }
+
   // ---------------------------------------------------------------- Serie und Ansicht
 
   /** Nach Symbol-/Zeitrahmen-/Ansichtswechsel: Hover leeren, Live-Knopf und Ladezustand sofort neu. */
@@ -1133,6 +1187,7 @@
       if (ctl) ctl.profile.manualR = null;
       refreshLists();
       resolveBt(v, false);
+      resolveLq(v, false);
       seriesChanged();
       onurl();
     },
@@ -1211,6 +1266,17 @@
       onurl();
     },
     setBtMin,
+    toggleLq() {
+      ps.lqOn = !ps.lqOn;
+      applyLq();
+      onurl();
+    },
+    setLqMin,
+    toggleLqRows,
+    toggleDp() {
+      setDp({ on: !ps.dp.on });
+    },
+    setDp,
     setTpo(patch: Partial<TpoOptions>) {
       ps.patchTpo(patch);
       showTpo();
@@ -1509,6 +1575,43 @@
     {/if}
   </div>
 
+  {#if ps.view === 'chart' && (ps.lqOn || ps.dp.on) && (ps.lro || ps.dro)}
+    <!-- Legende Liquidationen / Tiefe (Etappe B): Zustand und dauerhaft der Hinweis auf die Grenzen -->
+    <div class="lq-legend" class:below={ps.btOn} data-testid="lq-legend">
+      {#if ps.lqOn && ps.lro}
+        {@const lro = ps.lro}
+        {#if !lro.available}
+          <span class="hint">Liquidationen für {ps.sym} nicht aufgezeichnet</span>
+        {:else}
+          <span class="lq-info" title={LIQ_INCOMPLETE_NOTE}>
+            <b><span class="tri-l">▼</span><span class="tri-s">▲</span> Liquidationen</b>
+            ≥ {fmtUsdtShort(lro.minUsdt)} USDT · {lro.drawn}{lro.drawn < lro.markers
+              ? ` von ${lro.markers}`
+              : ''}{lro.live ? ` · ${lro.live} live` : ''}{lro.omitted > 0
+              ? ' · nur die größten je Bar'
+              : ''}
+          </span>
+          {#if lro.loading > 0}<span class="muted">· lädt …</span>{/if}
+          {#if lro.coverageNote}<span class="cov" data-testid="lq-coverage">
+              · {lro.coverageNote}
+            </span>{/if}
+          <span class="warn" data-testid="lq-incomplete">· {LIQ_INCOMPLETE_NOTE}</span>
+          {#if lro.liveState !== 'ok'}<span class="muted" data-testid="lq-state">
+              · live: {lro.liveLabel}
+            </span>{/if}
+          {#if lro.error}<span class="err">· {lro.error}</span>{/if}
+        {/if}
+      {/if}
+      {#if ps.dp.on && ps.dro}
+        {@const dro = ps.dro}
+        <span class="dp-info" data-testid="dp-legend" data-state={dro.state} title={DEPTH_NOTE}>
+          <b>Tiefe jetzt</b> · {dro.state === 'ok' ? `${dro.rows} Zeilen` : dro.label}{dro.coarser
+            ? ' · gröberes Raster'
+            : ''} · <span class="muted">{DEPTH_NOTE}</span>
+        </span>
+      {/if}
+    </div>
+  {/if}
   {#if drawings}
     <input
       class="file-in"
@@ -1704,8 +1807,49 @@
   .draw-note button {
     height: 22px;
   }
-  .tools-compact .bt-legend {
+  .tools-compact .bt-legend,
+  .tools-compact .lq-legend {
     left: 58px;
+  }
+  /* Etappe B: Legende Liquidationen/Tiefe (unter der Big-Trades-Legende, wenn beide an) */
+  .lq-legend {
+    position: absolute;
+    z-index: 3;
+    top: 6px;
+    left: 8px;
+    max-width: calc(100% - 200px);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 6px;
+    align-items: center;
+    padding: 2px 6px;
+    background: rgba(15, 18, 23, 0.82);
+    border: 1px solid #222934;
+    font:
+      11px/1.45 ui-monospace,
+      Menlo,
+      monospace;
+    pointer-events: none;
+  }
+  .lq-legend.below {
+    top: 34px;
+  }
+  .lq-legend .lq-info,
+  .lq-legend .dp-info {
+    pointer-events: auto;
+    cursor: help;
+  }
+  .lq-legend .warn {
+    color: #e0b0e0;
+  }
+  .lq-legend .cov {
+    color: #b3bac4;
+  }
+  .tri-l {
+    color: #d64fd6;
+  }
+  .tri-s {
+    color: #26c6da;
   }
   .chart {
     grid-area: chart;

@@ -6,6 +6,7 @@ import type { StatRow } from '../stats-grid.ts';
 import type { TpoOptions } from '../tpo/model.ts';
 import type { ZoneSetting } from '../time-format.ts';
 import type { ColorMode, ColorScope } from '../types.ts';
+import type { DepthParams } from '../depth/model.ts';
 
 export interface PanelActions {
   chooseSym(v: string): void;
@@ -25,6 +26,13 @@ export interface PanelActions {
   clearRange(): void;
   toggleBt(): void;
   setBtMin(v: number): void;
+  /** Liquidationen (Etappe B): Marker an/aus, Schwelle, Stats-Zeilen Liq Long/Short an/aus */
+  toggleLq(): void;
+  setLqMin(v: number): void;
+  toggleLqRows(): void;
+  /** Tiefenleiste (Etappe B) */
+  toggleDp(): void;
+  setDp(patch: Partial<DepthParams>): void;
   setTpo(patch: Partial<TpoOptions>): void;
   setZone(z: ZoneSetting): void;
   toggleTip(): void;

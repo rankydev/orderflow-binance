@@ -2,7 +2,7 @@
   Werkzeugleiste eines Panels (Etappe 2, UX-Review „Vorschlag neue Menüstruktur", P1-3, P2-2):
   Zeile 1: Symbol · Live-Preis · Zeitrahmen · Ansicht [Chart | TPO] · rechts Zeitzone ▾, „?", „⋯".
   Zeile 2 (Chart): DARSTELLUNG [Kerzen | Delta | Bid×Ask | Volumen | Δ+Vol] · Zeile ▾ · ⚙ Footprint-Marken ·
-  EBENEN [Imbalance ▾] [Profil ▾] [Big Trades ▾] [Stats ▾] · WERKZEUG ⟷ Bereichsprofil.
+  EBENEN [Imbalance ▾] [Profil ▾] [Big Trades ▾] [Liquidationen ▾] [Tiefe ▾] [Stats ▾] · WERKZEUG ⟷ Bereichsprofil.
   Zeile 2 (TPO): DARSTELLUNG [Buchstaben | Blöcke] [Split] · EBENEN [Volumen] · TPO ▾.
   Beide Zeilen haben eine feste Höhe (kein Umbruch): die Chart-Höhe hängt nie vom Inhalt ab. Unter
   ~1100 px Panelbreite klappt EBENEN in „Ebenen ▾", unter ~700 px auch DARSTELLUNG.
@@ -21,7 +21,9 @@
   import type { ChartStyle } from '../footprint-options.ts';
   import { rowLabel } from '../controller.ts';
   import { exactDecimal } from '../format.ts';
-  import { STAT_ROWS, type StatRow } from '../stats-grid.ts';
+  import { LIQ_STAT_ROWS, STAT_ROWS, type StatRow } from '../stats-grid.ts';
+  import { fmtUsdtShort, LIQ_INCOMPLETE_NOTE, LIQ_STEPS, liqStepAfter } from '../liq/model.ts';
+  import { DEPTH_NOTE, DEPTH_WIDTHS } from '../depth/model.ts';
   import type { ProfileMode, ProfileScaleMode, ProfileView } from '../profile/model.ts';
   import { TPO_BLOCK_MINUTES } from '../tpo/model.ts';
   import { browserZoneName } from '../time-format.ts';
@@ -299,6 +301,16 @@
       : stepsWith(thresholdSteps(ps.btFloor, ps.btMaxMin), ps.btMin ?? ps.btFloor),
   );
   const btUnavailable = $derived(ps.symInfo !== null && !ps.symInfo.bigTrades);
+  // Etappe B: Liquidationen nur mit Aufzeichnung (älterer Server: Feld fehlt → nicht verfügbar)
+  const lqUnavailable = $derived(ps.symInfo !== null && !ps.symInfo.liquidations?.available);
+  const lqRowsOn = $derived(
+    ps.fpo.stats && LIQ_STAT_ROWS.every((r) => ps.fpo.statsRows.includes(r)),
+  );
+  const lqSteps = $derived(
+    ps.lqMin !== null && !LIQ_STEPS.includes(ps.lqMin)
+      ? [...LIQ_STEPS, ps.lqMin].sort((a, b) => a - b)
+      : LIQ_STEPS,
+  );
 
   // Stats-Zeilen: Grundzeilen sichtbar, der Rest unter „Erweitert" (eingeklappt); verständliche Namen,
   // der API-Spaltenname nur im Tooltip (P2-2)
@@ -629,7 +641,7 @@
     {#if layersCollapsed}
       <Popover
         label="Ebenen"
-        title="Ebenen: Imbalance, Profil, Big Trades, Stats"
+        title="Ebenen: Imbalance, Profil, Big Trades, Liquidationen, Tiefe, Stats"
         testid="layers-menu"
       >
         {#snippet trigger()}Ebenen ({[fpo.imbalance, ps.profileOn, ps.btOn, fpo.stats].filter(
@@ -1131,6 +1143,121 @@
     {:else}
       <span class="hint-small">Schwelle wird geladen …</span>
     {/if}
+  </SplitButton>
+  <SplitButton
+    label="Liquidationen"
+    on={ps.lqOn}
+    {inline}
+    testid="lq-toggle"
+    disabled={!ps.lqOn && lqUnavailable}
+    title={lqUnavailable
+      ? `Liquidationen für ${ps.sym} nicht aufgezeichnet`
+      : 'Liquidationen (Binance): ▼ magenta = Long liquidiert (Zwangsverkauf), ▲ cyan = Short liquidiert (Zwangskauf); Größe nach Notional ab der Schwelle. Unvollständig laut Börse.'}
+    settingsTitle="Liquidationen: gemeldet / geschätzt"
+    ontoggle={() => act.toggleLq()}
+    align="end"
+  >
+    <span class="sec">Liquidationen – gemeldet</span>
+    <span class="sub">
+      <span style="color:#d64fd6">▼</span> Long liquidiert ·
+      <span style="color:#26c6da">▲</span> Short liquidiert
+    </span>
+    {#if ps.lqMin !== null}
+      <span class="sub">Schwelle der Marker (Notional)</span>
+      <div class="row">
+        <button
+          title="Schwelle eine Stufe niedriger"
+          aria-label="Schwelle niedriger"
+          data-testid="lq-down"
+          disabled={ps.lqMin <= LIQ_STEPS[0]!}
+          onclick={() => act.setLqMin(liqStepAfter(ps.lqMin!, -1))}
+        >
+          −
+        </button>
+        <select
+          aria-label="Liquidations-Schwelle"
+          data-testid="lq-min"
+          title="Marker ab diesem Notional (USDT); je Symbol gemerkt"
+          value={String(ps.lqMin)}
+          onchange={(e) => act.setLqMin(Number(e.currentTarget.value))}
+        >
+          {#each lqSteps as v (v)}<option value={String(v)}>≥ {fmtUsdtShort(v)}</option>{/each}
+        </select>
+        <button
+          title="Schwelle eine Stufe höher"
+          aria-label="Schwelle höher"
+          data-testid="lq-up"
+          disabled={ps.lqMin >= LIQ_STEPS[LIQ_STEPS.length - 1]!}
+          onclick={() => act.setLqMin(liqStepAfter(ps.lqMin!, 1))}
+        >
+          +
+        </button>
+      </div>
+    {/if}
+    <label
+      class="chk"
+      title="Stats-Zeilen „Liq Long“ und „Liq Short“: Σ Notional je Bar (Untergrenze)"
+    >
+      <input
+        type="checkbox"
+        data-testid="lq-rows"
+        checked={lqRowsOn}
+        onchange={() => act.toggleLqRows()}
+      />
+      Histogramm je Bar (Stats-Zeilen)
+    </label>
+    <span class="sec">Liquidationen – geschätzt</span>
+    <span class="hint-small" data-testid="lq-estimated">
+      Liq-Zonen (geschätzt) folgen in Etappe B2.
+    </span>
+    <span class="hint-small">{LIQ_INCOMPLETE_NOTE}.</span>
+  </SplitButton>
+  <SplitButton
+    label="Tiefe"
+    on={ps.dp.on}
+    {inline}
+    testid="dp-toggle"
+    title="Tiefe: aktuelle ruhende Limit-Orders (L2) je Preiszeile am rechten Rand – Bids grün, Asks rot; nur der vollständig bekannte Bereich, außerhalb „unbekannt“"
+    settingsTitle="Tiefe: Breite und Skalierung"
+    ontoggle={() => act.toggleDp()}
+    align="end"
+  >
+    <span class="sec">Tiefe (jetzt)</span>
+    <span class="sub">Breite</span>
+    <div class="row">
+      <select
+        aria-label="Breite der Tiefenleiste"
+        data-testid="dp-width"
+        value={String(ps.dp.w)}
+        onchange={(e) => act.setDp({ w: Number(e.currentTarget.value) })}
+      >
+        {#each DEPTH_WIDTHS.includes(ps.dp.w) ? DEPTH_WIDTHS : [...DEPTH_WIDTHS, ps.dp.w].sort((a, b) => a - b) as v (v)}<option
+            value={String(v)}
+          >
+            {v} px
+          </option>{/each}
+      </select>
+    </div>
+    <span class="sub">Skalierung (relativ zum sichtbaren Maximum)</span>
+    <div class="row">
+      <button
+        class:active={ps.dp.scale === 'sqrt'}
+        aria-pressed={ps.dp.scale === 'sqrt'}
+        data-testid="dp-sqrt"
+        onclick={() => act.setDp({ scale: 'sqrt' })}
+      >
+        Wurzel
+      </button>
+      <button
+        class:active={ps.dp.scale === 'lin'}
+        aria-pressed={ps.dp.scale === 'lin'}
+        data-testid="dp-lin"
+        onclick={() => act.setDp({ scale: 'lin' })}
+      >
+        linear
+      </button>
+    </div>
+    <span class="hint-small">{DEPTH_NOTE}; zeigt immer den aktuellen Stand (keine Historie).</span>
   </SplitButton>
   <SplitButton
     label="Stats"

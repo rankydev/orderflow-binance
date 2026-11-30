@@ -237,7 +237,13 @@ export function registerLiquidationRoutes(app: FastifyInstance, deps: Deps): voi
                   })),
                 };
           const plan = liqPlan(from, to, book, edge);
-          const agg = await queryLiqAgg(tx, s.symId, from, to, tfSec, s.qtyDecimals, minUsdt);
+          // Naht zum Live-Strom: gelesen wird nur bis zum Rand „jetzt" (edge, Abschnitt pending);
+          // Liquidationen ab edge liefert der Live-Strom (Client: T ≥ edge), ohne Doppelzählung
+          const readTo = Math.min(to, edge);
+          const agg =
+            readTo > from
+              ? await queryLiqAgg(tx, s.symId, from, readTo, tfSec, s.qtyDecimals, minUsdt)
+              : [];
           const scanned = agg.reduce((a, x) => a + x.count, 0);
           if (scanned > LIQ_MAX_SOURCE_ROWS) {
             // Vorschlag: größtes ausgerichtetes to, bis zu dem die Summe in der Grenze bleibt
@@ -264,16 +270,10 @@ export function registerLiquidationRoutes(app: FastifyInstance, deps: Deps): voi
           const k = thinK(counts, LIQ_MAX_ROWS);
           if (k !== null && k < 1)
             throw new Error('Ausdünnung ohne Ergebnis (Grenzen inkonsistent)');
-          const events = await queryLiqEvents(
-            tx,
-            s.symId,
-            from,
-            to,
-            tfSec,
-            s.qtyDecimals,
-            minUsdt,
-            k,
-          );
+          const events =
+            readTo > from
+              ? await queryLiqEvents(tx, s.symId, from, readTo, tfSec, s.qtyDecimals, minUsdt, k)
+              : [];
           return { plan, agg, events, total, k };
         },
         [{ table: 'liq_event', from, to }],
