@@ -1,6 +1,7 @@
 // GET /api/v1/symbols, /api/v1/bars, /api/v1/footprint – Vertrag in docs/TILE-FORMAT.md.
 import {
   encodeTile,
+  LIVE_CHANNELS,
   TILE_MAX_CELLS,
   TIMEFRAMES,
   type BarColumns,
@@ -39,6 +40,13 @@ import {
   BIGTRADES_MAX_ROWS,
   BIGTRADES_MAX_SOURCE_ROWS,
 } from './bigtrades.ts';
+import {
+  LIQ_MAX_BARS,
+  LIQ_MAX_MIN_USDT,
+  LIQ_MAX_ROWS,
+  LIQ_MAX_SOURCE_ROWS,
+  LIQ_MAX_SPAN_DAYS,
+} from './liquidations.ts';
 import { versionOf } from '../versions.ts';
 
 export const SYMBOLS_SCHEMA = 2;
@@ -72,13 +80,33 @@ export function apiLimits(cfg: Deps['cfg']) {
       maxMatchedRows: BIGTRADES_MAX_MATCHED_ROWS,
       maxMinUsdt: BIGTRADES_MAX_MIN_USDT,
     },
+    liquidations: {
+      maxBars: LIQ_MAX_BARS,
+      maxRows: LIQ_MAX_ROWS,
+      maxSourceRows: LIQ_MAX_SOURCE_ROWS,
+      maxSpanDays: LIQ_MAX_SPAN_DAYS,
+      maxMinUsdt: LIQ_MAX_MIN_USDT,
+    },
   };
 }
 
-export function symbolsBody(syms: SymbolState[], limits?: ReturnType<typeof apiLimits>): string {
+/**
+ * Live-Fähigkeiten (Etappe B): `channels` heißt „GET /api/v1/live versteht ch=…". Ein Client sendet `ch`
+ * nur, wenn das hier steht (ältere Server lehnen unbekannte Parameter mit 400 ab).
+ */
+export interface LiveCaps {
+  channels: readonly string[];
+}
+
+export function symbolsBody(
+  syms: SymbolState[],
+  limits?: ReturnType<typeof apiLimits>,
+  live?: LiveCaps | null,
+): string {
   return JSON.stringify({
     schema: SYMBOLS_SCHEMA,
     ...(limits ? { limits } : {}),
+    ...(live ? { live } : {}),
     symbols: syms.map((s) => ({
       name: s.name,
       priceDecimals: s.priceDecimals,
@@ -97,6 +125,11 @@ export function symbolsBody(syms: SymbolState[], limits?: ReturnType<typeof apiL
             notionalDecimals: s.big.notionalDecimals,
           }
         : null,
+      // Liquidationen (Book-Recorder, docs/LIQUIDATIONS-API.md): aufgezeichnet seit (ms) oder nie
+      liquidations: {
+        available: s.book?.recordingSince != null,
+        recordingSince: s.book?.recordingSince ?? null,
+      },
     })),
   });
 }
@@ -180,7 +213,13 @@ export function registerTileRoutes(app: FastifyInstance, deps: Deps): void {
   app.get('/api/v1/symbols', async (req, reply) => {
     new Params(req.query).done();
     assertFresh(deps);
-    const body = Buffer.from(symbolsBody(deps.catalog.symbols(), apiLimits(deps.cfg)));
+    const body = Buffer.from(
+      symbolsBody(
+        deps.catalog.symbols(),
+        apiLimits(deps.cfg),
+        deps.live ? { channels: LIVE_CHANNELS } : null,
+      ),
+    );
     const r = await makeResponse(
       body,
       'application/json',

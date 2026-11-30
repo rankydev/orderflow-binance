@@ -44,7 +44,7 @@ function dateLit(day: number): string {
 
 /** Zeitbereich einer Hypertable, den eine Anfrage liest. */
 export interface ReadRange {
-  table: FpTableName | BarTable | 'kline_1m' | 'big_order';
+  table: FpTableName | BarTable | 'kline_1m' | 'big_order' | 'liq_event';
   from: number;
   to: number;
 }
@@ -65,7 +65,7 @@ export async function chunkLockList(sql: Sql, ranges: ReadRange[]): Promise<stri
   if (ranges.length === 0) return [];
   const conds = ranges.map((r) => {
     const t =
-      r.table === 'kline_1m' || r.table === 'big_order'
+      r.table === 'kline_1m' || r.table === 'big_order' || r.table === 'liq_event'
         ? r.table
         : FP_SET.has(r.table)
           ? fpTable(r.table)

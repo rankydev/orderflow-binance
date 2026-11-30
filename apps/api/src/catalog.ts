@@ -116,6 +116,16 @@ export interface BigInfo {
   minUsdt: number;
 }
 
+/** Book-Recorder je Symbol (book_status, book_gap Strom liq; Migration 0018); null = nie gelaufen. */
+export interface BookInfo {
+  /** erste Synchronisation (Beginn der Aufzeichnung) in ms oder null. */
+  recordingSince: number | null;
+  /** T der zuletzt geschriebenen Buchdaten (ms) oder null. */
+  lastWritten: number | null;
+  /** Lücken des Liquidations-Stroms, aufsteigend; to = null: offen. */
+  liqGaps: { from: number; to: number | null }[];
+}
+
 export interface SymbolState {
   symId: number;
   name: string;
@@ -139,6 +149,8 @@ export interface SymbolState {
   /** Quelltabelle je angebotenem (tf, R) – dieselbe Wahl beim Anbieten und beim Ausliefern. */
   tileSrc: Map<string, FpTableName>;
   tileConfigVersion: number;
+  /** Book-Recorder (Liquidationen, Tiefe); null = keine book_status-Zeile. */
+  book: BookInfo | null;
 }
 
 export interface CatalogOptions {
@@ -395,6 +407,7 @@ export class Catalog extends EventEmitter {
         tiles: {},
         tileSrc: new Map(),
         tileConfigVersion: 0,
+        book: null,
       };
       out.set(name, s);
       byId.set(s.symId, s);
@@ -418,6 +431,28 @@ export class Catalog extends EventEmitter {
         floorN: r[9] === null ? null : int(r[9]),
         holes: int(r[10]),
       });
+    }
+    // Book-Recorder (Etappe B): Aufzeichnungsbeginn, zuletzt geschrieben, Lücken der Liquidationen
+    const ms = (c: string) => `(extract(epoch FROM ${c}) * 1000)::int8`;
+    for (const r of await tx.rows(
+      `SELECT sym_id, ${ms('recording_since')}, ${ms('last_written')} FROM book_status`,
+    )) {
+      const s = byId.get(int(r[0]));
+      if (s)
+        s.book = {
+          recordingSince: r[1] === null ? null : int(r[1]),
+          lastWritten: r[2] === null ? null : int(r[2]),
+          liqGaps: [],
+        };
+    }
+    for (const r of await tx.rows(
+      `SELECT sym_id, ${ms('from_ts')}, ${ms('to_ts')} FROM book_gap
+        WHERE stream = 'liq' ORDER BY sym_id, from_ts`,
+    )) {
+      const s = byId.get(int(r[0]));
+      if (!s) continue;
+      s.book ??= { recordingSince: null, lastWritten: null, liqGaps: [] };
+      s.book.liqGaps.push({ from: int(r[1]), to: r[2] === null ? null : int(r[2]) });
     }
     return out;
   }
