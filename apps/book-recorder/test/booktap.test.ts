@@ -248,6 +248,7 @@ describe('BookTap', () => {
     const x = setup();
     const d = await synced(x);
     const tap = new BookTap(x.rec, { grid: { BTCUSDT: 100 }, hz: 4, kbps: 0.05, now: x.clock.get });
+    tap.attach({} as never, res(new FakeRes())); // Drossel nur mit Client
     for (let i = 0; i < 200; i++) {
       d.send('btcusdt@depth@100ms', rawDepth(x.mkt.next()));
       x.clock.set(x.clock.get() + 125);
@@ -338,5 +339,49 @@ describe('Konfiguration der Live-Tap', () => {
     expect(() => bookConfig({ OF_BOOK_LIVE_HZ: '50' })).toThrow();
     expect(() => bookConfig({ OF_BOOK_LIVE_BP: '9999' })).toThrow();
     expect(() => bookConfig({ OF_BOOK_LIVE_ROW_TICKS: 'x' })).toThrow();
+  });
+});
+
+describe('Tap ohne Clients', () => {
+  it('baut keine Tiefe und führt keine Drossel; beim Verbinden frisch gebaut, dann dsnap', async () => {
+    const x = setup();
+    const d = await synced(x);
+    const tap = new BookTap(x.rec, {
+      grid: { BTCUSDT: 1000 },
+      hz: 4,
+      kbps: 0.05,
+      now: x.clock.get,
+    });
+    for (let i = 0; i < 40; i++) {
+      d.send('btcusdt@depth@100ms', rawDepth(x.mkt.next()));
+      x.clock.set(x.clock.get() + 250);
+      tap.poll();
+    }
+    expect(tap.stats.builds).toBe(0);
+    expect(tap.rates().BTCUSDT!.periodMs).toBe(250);
+    expect(tap.rates().BTCUSDT!.bytesPerS).toBe(0);
+    const r = new FakeRes();
+    tap.attach({} as never, res(r));
+    expect(tap.stats.builds).toBe(1);
+    const snap = r.msgs().find((m) => m.t === 'dsnap') as DsnapMsg;
+    const sync = x.rec.sym.get('BTCUSDT')!.book.sync;
+    const ref = buildDepth({
+      bids: sync.bids,
+      asks: sync.asks,
+      coverage: sync.coverage,
+      synced: true,
+      T: sync.lastT,
+      grid: 1000,
+      bp: 100,
+    });
+    const rx = new DepthBook('BTCUSDT');
+    expect(rx.apply(snap)).toBe('ok');
+    expect(rx.state.bids).toEqual(ref.bids);
+    expect(rx.state.asks).toEqual(ref.asks);
+    // danach Deltas wie gewohnt
+    d.send('btcusdt@depth@100ms', rawDepth(x.mkt.next()));
+    x.clock.set(x.clock.get() + 1000);
+    tap.poll();
+    for (const m of r.msgs()) if (m.t === 'ddelta') expect(rx.apply(m)).toBe('ok');
   });
 });

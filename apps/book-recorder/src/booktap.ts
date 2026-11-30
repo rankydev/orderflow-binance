@@ -82,6 +82,8 @@ export class BookTap {
     bytes: 0,
     snaps: 0,
     deltas: 0,
+    /** gebaute Tiefenstände (ohne Clients keine) */
+    builds: 0,
     liqs: 0,
     rejected: 0,
     dropped: 0,
@@ -174,6 +176,13 @@ export class BookTap {
             serverMs: now,
             status,
           });
+          // erster Client: Stand frisch bauen (ohne Clients wurde nichts gebaut); mit weiteren
+          // Clients den zuletzt gesendeten Stand (deren Deltas bauen darauf auf)
+          if (this.clients.size === 0) {
+            st.last = this.build(st);
+            st.dseq++;
+            st.nextAt = now + st.periodMs;
+          }
           out += this.sse(depthSnapMsg(st.name, st.last, st.dseq, now));
           this.stats.snaps++;
         } catch (e) {
@@ -258,11 +267,29 @@ export class BookTap {
         false,
       );
     }
+    // ohne Clients keine Tiefe bauen und keine Drossel führen (beim Verbinden frisch, attach)
+    if (this.clients.size === 0) {
+      st.sent.length = 0;
+      st.periodMs = this.basePeriodMs;
+      return;
+    }
     if (now < st.nextAt) return;
     this.adapt(st, now);
     st.nextAt = now + st.periodMs;
+    const next = this.build(st);
+    const m = depthDeltaMsg(st.name, st.last, next, st.dseq + 1, now);
+    if (!m) return;
+    st.dseq++;
+    st.last = next;
+    this.stats.deltas++;
+    this.emit(st, m, true);
+  }
+
+  /** Tiefenstand aus dem lokalen Buch (nur lesend). */
+  private build(st: SymTap): DepthState {
     const sync = this.rec.sym.get(st.name)!.book.sync;
-    const next = buildDepth({
+    this.stats.builds++;
+    return buildDepth({
       bids: sync.bids,
       asks: sync.asks,
       coverage: sync.coverage,
@@ -271,12 +298,6 @@ export class BookTap {
       grid: st.grid,
       bp: this.o.bp,
     });
-    const m = depthDeltaMsg(st.name, st.last, next, st.dseq + 1, now);
-    if (!m) return;
-    st.dseq++;
-    st.last = next;
-    this.stats.deltas++;
-    this.emit(st, m, true);
   }
 
   /** Takt anpassen: gleitende Bytes/s der Tiefe gegen das Budget. */
