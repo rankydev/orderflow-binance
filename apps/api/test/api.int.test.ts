@@ -340,10 +340,12 @@ describe('Katalogstart: Budget unabhängig von der Zahl der Tage, nie ein Footpr
       expect(syms.length).toBeGreaterThan(0);
       const days = syms.reduce((n, s) => n + s.days.size, 0);
       expect(days).toBeGreaterThanOrEqual(LAST_DAY - FIRST_DAY + 1);
-      // symbol + data_day + book_status + book_gap (Etappe B, je eine kleine Abfrage), je Symbol: LOCK der Bar-Chunks, Tagesstände, 2 Statistik-Abfragen – bis
+      // symbol + data_day + book_status + book_gap (Etappe B, je eine kleine Abfrage) + Open Interest
+      // (B2b: erster/jüngster Punkt und oi_day in einer Abfrage; Punkte je Tag nur bei OI-Zeilen, hier
+      // keine), je Symbol: LOCK der Bar-Chunks, Tagesstände, 2 Statistik-Abfragen – bis
       // STATS_RUN_DAYS zusammenhängende Tage je Lauf, also unabhängig von der Zahl der Tage
       expect(STATS_RUN_DAYS).toBeGreaterThanOrEqual(366);
-      expect(texts.length).toBe(4 + 4 * syms.length);
+      expect(texts.length).toBe(5 + 4 * syms.length);
       // alle Anweisungen des Pools: dieselben plus je Lauf die Chunk-Liste (autocommit) und je
       // Transaktion BEGIN/COMMIT – und keine liest eine Footprint-Tabelle (≈ 2,7 GB je Symbol bei
       // 167 Tagen, der alte Start); die Chunk-Liste fragt nur Bar-Hypertables ab
@@ -358,8 +360,8 @@ describe('Katalogstart: Budget unabhängig von der Zahl der Tage, nie ein Footpr
       texts.length = 0;
       all.length = 0;
       await cat.refresh();
-      expect(texts.length).toBe(4);
-      expect(all.filter((t) => !ctl(t))).toHaveLength(4);
+      expect(texts.length).toBe(5);
+      expect(all.filter((t) => !ctl(t))).toHaveLength(5);
       // Zeilen: Bars exakt, Footprint als obere Schranke; Minutenmaske = gespeicherte Minuten
       const s = syms[0]!;
       for (const [d, st] of s.stats) {

@@ -399,7 +399,8 @@ export class Catalog extends EventEmitter {
                 WHERE h.sym_id = s.sym_id ORDER BY h.day DESC LIMIT 1),
               s.big_floor_n::text,
               s.price_unit * s.qty_unit * power(10::numeric, s.price_decimals + s.qty_decimals) = 1,
-              (s.data_from - DATE '1970-01-01')::int
+              (s.data_from - DATE '1970-01-01')::int,
+              to_regclass('public.oi_5m') IS NOT NULL AND to_regclass('public.oi_day') IS NOT NULL
          FROM symbol s WHERE s.active ORDER BY s.sym_id`,
     );
     const dayRows = await tx.rows(
@@ -483,7 +484,7 @@ export class Catalog extends EventEmitter {
       s.book ??= { recordingSince: null, lastWritten: null, liqGaps: [], liqWritten: null };
       s.book.liqGaps.push({ from: int(r[1]), to: r[2] === null ? null : int(r[2]) });
     }
-    await this.loadOi(tx, out);
+    if (symRows[0]?.[9] === true) await this.loadOi(tx, out);
     return out;
   }
 
@@ -494,38 +495,36 @@ export class Catalog extends EventEmitter {
    * (Archivimport); beim ersten Laden alles (gemessen ≈ 0,4 Mio. Zeilen, einmalig).
    */
   private async loadOi(tx: ReadTx, out: Map<string, SymbolState>): Promise<void> {
-    const t = await tx.rows(
-      `SELECT to_regclass('public.oi_5m') IS NOT NULL AND to_regclass('public.oi_day') IS NOT NULL`,
-    );
-    if (t[0]?.[0] !== true) return;
     const ms = (c: string) => `(extract(epoch FROM ${c}) * 1000)::int8`;
     const byId = new Map([...out.values()].map((s) => [s.symId, s]));
+    for (const s of out.values())
+      s.oi = { since: null, last: null, days: new Map(), counts: new Map() };
+    // eine Abfrage: je Symbol erster/jüngster Punkt (Index), dazu das Manifest oi_day
     for (const r of await tx.rows(
-      `SELECT s.sym_id,
+      `SELECT 'p'::text, s.sym_id::int8,
               (SELECT ${ms('min(o.ts)')} FROM oi_5m o WHERE o.sym_id = s.sym_id),
-              (SELECT ${ms('max(o.ts)')} FROM oi_5m o WHERE o.sym_id = s.sym_id)
-         FROM symbol s WHERE s.active`,
-    )) {
-      const s = byId.get(int(r[0]));
-      if (s)
-        s.oi = {
-          since: r[1] === null ? null : int(r[1]),
-          last: r[2] === null ? null : int(r[2]),
-          days: new Map(),
-          counts: new Map(),
-        };
-    }
-    for (const r of await tx.rows(
-      `SELECT sym_id, (day - DATE '1970-01-01')::int, status,
+              (SELECT ${ms('max(o.ts)')} FROM oi_5m o WHERE o.sym_id = s.sym_id), NULL::text
+         FROM symbol s WHERE s.active
+       UNION ALL
+       SELECT 'd'::text, sym_id::int8, (day - DATE '1970-01-01')::int8, NULL::int8,
               status || '|' || coalesce(sha256, '') || '|' || ${ms('imported_at')}
-         FROM oi_day ORDER BY sym_id, day`,
+         FROM oi_day`,
     )) {
-      const s = byId.get(int(r[0]));
-      s?.oi?.days.set(int(r[1]), { status: String(r[2]), fp: String(r[3]) });
+      const oi = byId.get(int(r[1]))?.oi;
+      if (!oi) continue;
+      if (r[0] === 'p') {
+        oi.since = r[2] === null ? null : int(r[2]);
+        oi.last = r[3] === null ? null : int(r[3]);
+      } else {
+        const fp = String(r[4]);
+        oi.days.set(int(r[2]), { status: fp.slice(0, fp.indexOf('|')), fp });
+      }
     }
+    // Punkte je Tag, eine Abfrage für alle Symbole ab ihrem jeweils ersten neu zu zählenden Tag
+    const conds: string[] = [];
     for (const s of out.values()) {
-      const oi = s.oi;
-      if (!oi || oi.since === null || oi.last === null) continue;
+      const oi = s.oi!;
+      if (oi.since === null || oi.last === null) continue;
       const old = this.syms.get(s.name)?.oi;
       let from = Math.floor(oi.since / DAY_MS);
       if (old && old.last !== null && old.since === oi.since) {
@@ -534,14 +533,16 @@ export class Catalog extends EventEmitter {
         for (const d of old.days.keys()) if (!oi.days.has(d)) from = Math.min(from, d);
         for (const [d, c] of old.counts) if (d < from) oi.counts.set(d, c);
       }
-      for (const r of await tx.rows(
-        `SELECT (extract(epoch FROM ts)::int8 / 86400)::int, count(*)::int,
-                bool_or(extract(epoch FROM ts)::int8 % 86400 = 0)
-           FROM oi_5m WHERE sym_id = $1 AND ts >= ${tsLit(from * DAY_MS)} GROUP BY 1`,
-        [s.symId],
-      ))
-        oi.counts.set(int(r[0]), { n: int(r[1]), first: r[2] === true });
+      if (!Number.isSafeInteger(s.symId)) throw new Error('sym_id');
+      conds.push(`(sym_id = ${s.symId} AND ts >= ${tsLit(from * DAY_MS)})`);
     }
+    if (conds.length === 0) return;
+    for (const r of await tx.rows(
+      `SELECT sym_id, (extract(epoch FROM ts)::int8 / 86400)::int, count(*)::int,
+              bool_or(extract(epoch FROM ts)::int8 % 86400 = 0)
+         FROM oi_5m WHERE ${conds.join(' OR ')} GROUP BY 1, 2`,
+    ))
+      byId.get(int(r[0]))?.oi?.counts.set(int(r[1]), { n: int(r[2]), first: r[3] === true });
   }
 
   /**
