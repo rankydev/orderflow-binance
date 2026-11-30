@@ -1678,3 +1678,181 @@ alle 30 s, nur solange gesund) statt je Prüfung einen zweiten Node-Prozess zu s
   höchstens 6 h nach der Entdeckung, nie jenseits des REST-Horizonts; nachgelieferte Punkte werden
   eingefügt (`holeRefilled`), der Rest bleibt für den Archivimport (`holeGivenUp`, Health `openHoles`).
   `deploy/book.sh oi-report` zeigt alle fehlenden Slots der letzten 30 Tage als Bereiche (`oi_hole|…`).
+
+### 13.13 Etappe B2b: Modellkern LZ1 und Eingabe-API der geschätzten Liquidationszonen (2026-11-30)
+
+**Was das ist – ehrlich:** eine **Schätzung**, keine Börsendaten. Binance veröffentlicht weder Positionen
+noch Hebel noch Einstiegspreise. LZ1 nimmt an, dass jeder OI-Zuwachs neue Positionen beider Seiten mit
+bestimmten Hebeln am Preis der Minute sind, und rechnet daraus, wo diese Positionen liquidiert würden. Die
+Kennzahl „erklärt" (unten) zeigt, wie viel des OI das Modell gerade als offen führt. Vertrag der API:
+[`LIQZONES-API.md`](LIQZONES-API.md). Kern: `packages/core/src/liqzone/` (ohne Node-APIs, für einen Web
+Worker in B2c). Keine Web-UI in dieser Etappe.
+
+**Modell LZ1** (Raster G = 100 Referenz-Ticks: BTCUSDT 10 USDT, ETHUSDT 1 USDT; Preise als ganze Zeilen):
+
+1. **OI-Fenster** (a, b] zwischen zwei bekannten Punkten (Minuten [a, b)), ΔOI = oi(b) − oi(a); `oi_5m.ts` ist
+   der Stand zum Zeitpunkt ts (§13.12). Abstand 5 min normal; > 5 und ≤ 30 min `oi_interp` (ΔOI über das
+   ganze Fenster verteilt); > 30 min `oi_gap` (keine Zugänge, ein Netto-Rückgang wird angewandt).
+2. **Zugang** bei ΔOI > 0: ΔOI Long **und** ΔOI Short (jeder Kontrakt hat beide Seiten, 50/50). Optional α
+   (nur zur Validierung, Standard 0): Anteil Long = (1 − α)/2 + α · buyQ/(buyQ + sellQ) der Minute, Summe
+   2 · ΔOI. Verteilung auf die Minuten des Fensters nach Minutenvolumen, innerhalb der Minute gleichmäßig
+   über [Low, High]: je Rasterzeile Anteil = überdeckte Länge / (High − Low), Einstieg E = Mitte des
+   überdeckten Stücks.
+3. **Hebelstufen:** immer alle acht, L ∈ {5, 10, 20, 25, 50, 75, 100, 125}. Jede Stufe bekommt die
+   **volle** Menge, der Zustand ist je Stufe getrennt. Gewichte g_L (Standard 10/25/50/100× je 25 %)
+   gelten erst beim Auslesen; das Ergebnis ist linear in ihnen (getestet).
+4. **Liquidationspreis:** Long `LP = E·(1 − 1/L)/(1 − mmr)`, Short `LP = E·(1 + 1/L)/(1 + mmr)`. Die Annahmen
+   dahinter: isolierte Marge, ohne Gebühren, Finanzierung und Maintenance-Betrag, unterste Stufe.
+   - **mmr:** BTCUSDT **0,40 %**, ETHUSDT **0,40 %** (nicht 0,5 %, wie vorab angenommen).
+   - Quelle: Binance-Leverage-Brackets, öffentlicher Endpunkt der Seite „Leverage & Margin"
+     (`bapi/futures/v1/friendly/future/common/brackets`), abgerufen 2026-11-30, `updateTime` 2025-08-19.
+     Stufe 1 ist Notional 0 – 300 000 USDT, Hebel bis 150×; darüber gelten 0,5 / 0,65 / 1 % …
+   - Die Konstante liegt im Kern (`LZ_MMR`). Dass alle Positionen in Stufe 1 liegen, ist eine Annahme.
+5. **Kern:** Dreieck um die Zeile von LP mit Halbbreite h = round(0,1 · |LP − E| / G) Zeilen, Gewichte
+   (h + 1 − |k|)/(h + 1)². Abschaltbar („scharf", h = 0). Bei breitem, zusammenhängendem Träger wird der Kern
+   über zweite Differenzen in O(Zeilen) addiert, sonst direkt.
+6. **Abbau** bei ΔOI < 0 nach dem Fenster: Faktor oi(b)/oi(a) auf **alle** offenen Mengen beider Seiten.
+7. **Abräumen** je Minute **vor** ihren Zugängen: Long-Zeilen r ≥ ⌊Low/G⌋ und Short-Zeilen r ≤ ⌊High/G⌋
+   verschwinden ganz (Last-Preis; „Kurs berührt die Zeile"). Zugänge einer Minute räumt erst die nächste
+   Minute ab (die Reihenfolge innerhalb der Minute ist unbekannt). Minuten ohne Kerze räumen nicht ab.
+8. **Halbwertszeit** optional (aus/1/3/7/30 Tage): Faktor 2^(−Δt/H).
+9. **Rückblick W** ∈ {7, 30, 90, 180} Tage (Standard 30) als **Alterskappe nach UTC-Entstehungstag**.
+   **Einschwingen** heißt: die ersten W Tage nach Datenbeginn (`oiSince`). Dort fehlt älterer Bestand,
+   der Client kennzeichnet sie.
+10. **Kennzahl „erklärt"** = Σ_L g_L · offene Menge_L / OI, je Seite.
+
+**Lücken:**
+
+- OI fehlt ≤ 30 min: `oi_interp`.
+- OI fehlt länger: `oi_gap`.
+- Kerzen fehlen (Tag ohne Stand, Live-Tag vor dem Aufzeichnungsbeginn, `data_minute_issue` gap/missing):
+  `bars_missing`. Die API nullt diese Kerzen, der Kern verteilt und räumt dort nicht.
+- Fenster ganz ohne Umsatz: ΔOI bleibt unverteilt (`stats.unplaced`).
+
+**Zustand und Determinismus:**
+
+- **Felder je UTC-Entstehungstag** (nur die Zugänge dieses Tages), darin je Seite und Stufe ein dichtes
+  Float64Array über einen Zeilenbereich. Gespeichert wird in Feldeinheiten: Menge / P(t_zugang) ·
+  2^((t_zugang − Tagesbeginn)/H). Gelesen wird gespeichert · P(t) · 2^(−(t − Tagesbeginn)/H), mit P =
+  Produkt der Rückgangsfaktoren **seit dem ersten Zugang des Felds**.
+- Ein Feld hängt damit nur von seinen Zugängen und den Daten danach ab. Daraus folgt eine harte Eigenschaft:
+  Der Zustand zum Zeitpunkt t ist **bitgleich unabhängig vom Rechenbeginn S**, sobald S ≤ Tagesbeginn(Tag(t)
+  − W) − 30 min gilt.
+  - Die 30 min: Ein `oi_interp`-Fenster mit Zugängen beginnt höchstens 30 min vor seinem Tag. Liegt der
+    OI-Punkt um Tagesbeginn(Tag(t) − W) vor, genügt S ≤ Tagesbeginn(Tag(t) − W). Mit tagesgenauem Laden
+    heißt das praktisch **W + 1 Tage Vorlauf**.
+  - Getestet: synthetisch, mit Gegenprobe (zu kurzer Vorlauf weicht ab). Gemessen: echte Daten, unten.
+- Damit eignen sich (Seite, Zeile, Entstehungstag) als stabile Zonen-ID.
+- **Tagessumme** über alle Felder je (Seite, Stufe, Zeile): Sie wird zu jedem Tagesbeginn aus den Feldern
+  (aufsteigend) neu gebildet und danach mit denselben Zugängen und Abräumungen fortgeschrieben. Dazu kommen
+  ein Rückgangsprodukt seit Tagesbeginn und die Halbwertszeit ab Tagesbeginn.
+  - Auslesen kostet so nur die Zeilen, nicht Felder × Zeilen (`levels`, `weighted`).
+  - Die Unabhängigkeit vom Rechenbeginn bleibt erhalten, gemessen (unten).
+- Ganzzahlen für Preise und Zeilen, feste Summationsreihenfolge, kein Zufall. Gleiche Eingabe gibt
+  bitgleiche Ausgabe in derselben JS-Engine. Zwischen Engines ist nur `Math.pow` (Halbwertszeit) nicht
+  garantiert bitgleich.
+- **Inkrementell:** `pushMinutes`/`pushOi`/`process` rechnet ein Fenster, sobald sein Endpunkt und alle
+  seine Minuten da sind (`processedTo`). Blöcke und Live-Minuten können angehängt werden; inkrementell =
+  am Stück, bitgleich (getestet).
+
+**Ausgabe für das Chart (Entscheidung, gemessen):**
+
+- `levels(side, t)`: offene Mengen je Zeile und Stufe.
+- `weighted(side, g, t, rowMin, rowMax)`: gewichtet, auf ein Zeilenfenster begrenzt.
+- Abräum-Ereignisse (Minute, Seite, Zeile, Menge je Stufe).
+- `LzColumnRecorder`: Heatmap-Spalten im Chart-Raster.
+- Ein Band „von Entstehung bis Abräumen" ist die Folge gleicher Zeilen über die Spalten. Sein Ende steht
+  minutengenau in den Ereignissen. Gespeichert werden **nur Spalten im Raster des Charts und nur das
+  sichtbare Zeilenfenster**, nicht der Zustand je Minute. Gemessen (BTC):
+  - Spalten 5 min, ±5 % um den Kurs: 739 Zellen/Spalte, 1,6–1,7 MB je Tag (Int32 Zeile + Float32 Menge).
+  - Der volle gewichtete Zustand je Minute wären ≈ 4 300 Zellen · 1 440 · 8 B ≈ 49 MB je Tag; je Stufe
+    getrennt das Achtfache.
+  - Eine Gewichtsänderung rechnet die Spalten neu. Das kostet bei 30 Tagen Vorlauf ≈ 0,1–0,2 s (unten).
+- Alternative für B2c, nicht gebaut: Änderungspunkte je Band (Mengen ändern sich zwischen Zugängen nur um
+  globale Faktoren). Kleiner, aber aufwendiger zu zeichnen.
+
+**API** `GET /api/v1/liqzones/input` (nur Eingaben, keine Zonenrechnung auf dem Server):
+
+- Binärformat OFZ1, dichte Minutenspalten `lo/hi/buyQ/sellQ`, OI `oiTs/oi` in [from, to].
+- Abdeckung je Minute: `not_available`, `pending`, `bars_missing`, `oi_gap`, `oi_interp`,
+  `bars_provisional`.
+- `final`: alle Tage unveränderlich, jeder OI-Slot vorhanden oder per `oi_day` als fehlend bestätigt, kein
+  `pending`. Cache wie bei den anderen Routen.
+- Liest als `of_api` mit denselben Statement-Limits. Der Katalog hält den OI-Stand je Symbol (zwei kleine
+  Abfragen je Aktualisierung), damit `304` ohne Datenbankabfrage geht.
+- `/symbols`: `liqZones` je Symbol, `limits.liqzones`.
+
+**Messung (2026-11-30, Mac, Node 24, Wegwerf-DB, echte Daten; `apps/api/bench/liqzones.ts`):**
+
+- Daten:
+  - `bar_1m` über den Importer (`import --backfill --prefer monthly`) aus den lokal vorhandenen,
+    checksum-geprüften Monatsdateien 2026-08 … 10, beide Symbole, 92 Tage. 90 Tage sind unveränderlich,
+    2026-10-31 hat eine offene Randminute.
+  - OI per `importer oi` 2026-03-01 … 11-29 (je 274 Tage, 192 s bzw. 176 s, Download-gebunden; fehlende
+    Slots nur 2026-10-15, BTC 14, ETH 19).
+  - Für die Kernmessung über 180 Tage dienen die Binance-**1m-Klines** (lokal, `daily/klines`) als
+    Minutenquelle (Taker-Kauf = `taker_buy_volume`), weil `bar_1m` dafür einen Import über 7 Monate
+    gebraucht hätte.
+  - Klines gegen `bar_1m` auf den 92 Tagen (132 480 Minuten je Symbol): Low/High gleich in 99,7 %
+    (BTC 132 074, ETH 132 006 von 132 453), alle vier Werte in 90,1 % bzw. 89,8 %. 27 Minuten haben nur
+    Klines; das sind die `bars_missing`-Minuten.
+
+| Messung | BTCUSDT | ETHUSDT |
+|---|---|---|
+| 7-Tage-Antwort roh | 274 832 B | 274 832 B |
+| … gzip 6 (wie der Server) | 121–135 kB | 131–144 kB |
+| … brotli q5 / q11 | 107–119 / 91–102 kB | 119–128 / 103–110 kB |
+| Antwortzeit 7 Tage, ohne Server-Cache (lokal, inkl. DB) | 36–70 ms (Median ≈ 44) | 36–47 ms (Median ≈ 43) |
+| … aus dem Server-Cache | 1,2–2,2 ms (erste Anfrage 6 ms) | 1,1–1,4 ms |
+| Kern 30 Tage (Standard: W 30, Kern an) | 74–121 ms | 66–71 ms |
+| Kern 180 Tage, W 30 / W 180 / scharf | 438–599 / 503–715 / 156–217 ms | 326 / 431 / 168 ms |
+| Zustand (Felder + Tagessumme) W 30 / W 180 | 1,5–1,9 / 8,9 MB | 0,8–0,9 / 4,4 MB |
+| Auslesen eines Zeitpunkts (`levels`, beide Seiten) | 0,7–1,6 ms | 0,3–0,6 ms |
+| gleichzeitig offene Zeilen Long, Median / P95 / Max (180 Tage) | 1 113 / 2 283 / 2 547 | 378 / 835 / 969 |
+| … Short | 1 270 / 2 954 / 3 720 | 427 / 997 / 1 177 |
+| „erklärt" Long, P5 / Median / P95 (180 Tage) | 0,14 / 0,44 / 0,58 | 0,09 / 0,43 / 0,55 |
+| … Short | 0,17 / 0,45 / 0,62 | 0,16 / 0,37 / 0,56 |
+| Abräum-Ereignisse je Tag (Zeilen mit Menge) | 630–740 | 380–400 |
+| Heatmap-Spalten 5 min ±5 % / 15 min ±5 % / 1 h voll, je Tag | 1,6–1,7 / 0,53–0,57 / 0,82–0,84 MB | 0,48–0,53 / 0,16–0,18 / 0,27–0,28 MB |
+| Kern + 5-min-Spalten über 210 Tage | 2,3 s | 0,9 s |
+| Unabhängigkeit vom Rechenbeginn (S und S + 20 Tage, W 30, ohne und mit Halbwertszeit 7 Tage) | 3 817/3 817 Stundenstände ab der Grenze bitgleich; davor 719/719 verschieden | ebenso |
+
+- Zeiten schwanken zwischen zwei Läufen um bis zu ≈ 40 % (der Mac war nicht leer). Speicher: Zustand aus
+  den Arrays gezählt (`stateBytes`); die Minutenpuffer kommen mit 24 B je Minute hinzu.
+- **„erklärt" über die Zeit** (W 30, BTC Long/Short, je Woche): meist 0,3–0,6.
+  - Nach Abverkäufen fällt die Long-Seite stark, weil die Long-Zonen abgeräumt sind: 2026-11-15 0,07 /
+    0,62, 2026-06-07 0,15 / 0,66. Nach Anstiegen fällt entsprechend die Short-Seite: 2026-08-23 0,59 /
+    0,10.
+  - Das Modell erklärt also typischerweise **weniger als die Hälfte des OI**. Den Rest hält es für älter
+    als W, für schon liquidiert (als Berührung gezählt) oder für abgebaut.
+- **Plausibilität** (stärkste Zeile je Seite um 00:00 UTC, gewichtet, relativ zum Kurs):
+  - BTC Long Median −3,2 % (P10 −9,2 %, P90 −1,3 %), Short +3,9 % (P10 +1,2 %, P90 +9,6 %).
+  - ETH Long −4,2 %, Short +4,8 %.
+  - Innerhalb von 7 Tagen erreicht: BTC Long 90/181, Short 80/181; ETH 77/181 bzw. 74/181.
+  - Das zeigt nur, dass die Zonen in einem plausiblen Abstand liegen (Hebel 10–100× → 1–10 %). Es ist
+    **kein** Nachweis, dass dort tatsächlich liquidiert wird. Den Abgleich mit den gemeldeten
+    Liquidationen (§13.11) kann B2c zeigen.
+
+**Grenzen und offene Punkte:**
+
+- Annahmen ohne Beleg:
+  - 50/50 je Seite.
+  - Die Hebelverteilung (Gewichte).
+  - Alle Positionen in mmr-Stufe 1, isolierte Marge.
+  - Einstieg gleichmäßig über die Minutenspanne.
+  - OI-Rückgang gleichmäßig über alle offenen Positionen. Tatsächlich schließen eher junge oder
+    gewinnbringende Positionen.
+  - Liquidierte Positionen senken das OI auch selbst; das Modell zieht sie beim Abräumen ab und
+    zusätzlich über den Rückgangsfaktor. Das ist eine Doppelzählung, die das Modell bewusst nicht
+    korrigiert.
+  - Abräumen beim ersten Berühren der Zeile (Last- statt Mark-Preis, ganze Zeile).
+- Ein Rückgang innerhalb eines Fensters wirkt erst an seinem Ende. Abräum-Ereignisse im Fenster tragen
+  deshalb die Menge vor dem Rückgang.
+- `final` vertraut darauf, dass vorhandene OI-Zeilen sich nicht ändern. Ein Archivimport von Hand mit
+  abweichenden Werten (gemessen nie) ändert die Version, eine im Browser gecachte finale Antwort aber erst
+  nach max-age.
+- Live: Neue OI-Punkte kommen nur durch erneutes Laden des offenen Blocks (≤ 5 min Takt, Verzug 1–3 min).
+  Einen OI-Kanal im Live-Strom gibt es nicht.
+- B2c: Worker-Anbindung, Zeichnen (Bänder halbtransparent unter den gemeldeten Liquidationen, §13.11),
+  Kennzeichnung von Einschwingen und Abdeckung, URL-Namensraum `lqz…`. Prüfpunkte für den Worker
+  (Zustand sichern statt W Tage neu zu rechnen) sind nicht gebaut.
