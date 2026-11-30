@@ -129,7 +129,13 @@ export class BookHub {
       t: 'bstat',
       sym,
       serverMs: st.serverMs,
-      status: this.stats.upstreamConnected ? st.status : { ...BOOK_STATUS_DOWN },
+      // Upstream da, aber das Symbol unbekannt (Book-Recorder zeichnet es nicht auf): erreichbar,
+      // ohne Ströme – nie „nicht erreichbar"
+      status: !this.stats.upstreamConnected
+        ? { ...BOOK_STATUS_DOWN }
+        : st.serverMs > 0
+          ? st.status
+          : { recorder: true, depthWs: false, synced: false, liqWs: false },
     });
     if (sub.depth) out += this.sse(depthSnapMsg(sym, st.up.state, st.outSeq, st.serverMs));
     write(out);

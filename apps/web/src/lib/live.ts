@@ -399,15 +399,21 @@ export class BookLive {
  * Zustand der Book-Ebenen für die Anzeige: 'off' (Server ohne Kanäle), 'connecting', 'down' (Book-Recorder
  * nicht erreichbar), 'nosync' (Buch nicht synchron), 'ok'.
  */
-export type BookUiState = 'off' | 'connecting' | 'down' | 'nosync' | 'ok';
+export type BookUiState = 'off' | 'unrecorded' | 'connecting' | 'down' | 'nosync' | 'ok';
 
+/**
+ * `recorded`: der Book-Recorder zeichnet das Symbol auf (/symbols liquidations.available). Ein
+ * Symbol ohne Aufzeichnung ist „nicht aufgezeichnet", nie „Book-Recorder nicht erreichbar".
+ */
 export function bookUiState(
   offered: boolean,
   connected: boolean,
   b: BookLive | null,
   needDepth: boolean,
+  recorded = true,
 ): BookUiState {
   if (!offered) return 'off';
+  if (!recorded) return 'unrecorded';
   if (!connected || !b || !b.status) return 'connecting';
   if (!b.status.recorder) return 'down';
   if (needDepth && (!b.status.synced || !b.status.depthWs || !b.depth.state.synced))
@@ -418,6 +424,7 @@ export function bookUiState(
 
 export const BOOK_UI_LABELS: Record<BookUiState, string> = {
   off: 'Server ohne Live-Buch',
+  unrecorded: 'nicht aufgezeichnet',
   connecting: 'verbindet …',
   down: 'Book-Recorder nicht erreichbar',
   nosync: 'nicht synchron',

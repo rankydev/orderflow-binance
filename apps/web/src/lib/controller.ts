@@ -2546,6 +2546,7 @@ export class ChartController {
       this.live.connected,
       this.live.bookLive,
       depth,
+      this.sym?.liquidations?.available !== false,
     );
   }
 

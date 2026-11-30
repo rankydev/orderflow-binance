@@ -196,9 +196,14 @@ describe('Live-Kanäle', () => {
 });
 
 describe('BookLive / bookUiState', () => {
-  it('Zustände: off, connecting, down, nosync, ok', () => {
+  it('Zustände: off, unrecorded, connecting, down, nosync, ok', () => {
     const b = new BookLive('BTCUSDT');
     expect(bookUiState(false, true, b, true)).toBe('off');
+    // Symbol ohne Aufzeichnung: „nicht aufgezeichnet", auch wenn der Upstream fehlt
+    b.apply(bstat('BTCUSDT', false, false), 0);
+    expect(bookUiState(true, true, b, true, false)).toBe('unrecorded');
+    expect(bookUiState(true, true, b, false, false)).toBe('unrecorded');
+    b.status = null;
     expect(bookUiState(true, true, b, true)).toBe('connecting');
     b.apply(bstat('BTCUSDT', false, false), 0);
     expect(bookUiState(true, true, b, true)).toBe('down');

@@ -222,6 +222,17 @@ describe('BookHub über den LiveHub', () => {
     bk.send(sse(depthSnapMsg('BTCUSDT', st([[9, 5]]), 0, T0)));
     await until(() => ca.depth.state.bids.get(9) === 5);
     expect(ca.results.every((r) => r === 'ok')).toBe(true);
+    // Symbol, das der Book-Recorder nicht aufzeichnet (kein Zustand): erreichbar, ohne Ströme
+    const other: string[] = [];
+    book.add('XRPUSDT', {} as ServerResponse, ['bars', 'depth'], (x) => other.push(x));
+    const ob = parseBookLiveMsg(JSON.parse(other[0]!.split('\n')[0]!.slice(6)));
+    expect(ob?.t === 'bstat' && ob.status).toEqual({
+      recorder: true,
+      depthWs: false,
+      synced: false,
+      liqWs: false,
+    });
+    book.remove('XRPUSDT', {} as ServerResponse);
     // Book-Recorder weg → bstat recorder:false (wiederholt); Bars laufen weiter
     bk.drop();
     await until(() =>
