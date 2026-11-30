@@ -28,16 +28,35 @@ function docker(...args: string[]) {
 }
 
 /** harden_check aus release.sh in einer Hülle mit say/dbq wie im Server-Skript. */
-function harden(label: string): { status: number | null; out: string } {
-  const src = readFileSync(join(REPO, 'deploy/release.sh'), 'utf8');
+/**
+ * Schreiber, der Zeile für Zeile mit Pausen liefert (wie ein ausgelasteter Server, der den Schreiber
+ * zwischen zwei write()s nicht einplant): überschreibt das Builtin `printf` nur für `printf '%s\n' TEXT`.
+ * Mit dem früheren Muster `printf '%s\n' "$h" | grep -q …` endet grep beim ersten Treffer, der nächste
+ * write bekommt SIGPIPE, unter pipefail scheitert die Bedingung – obwohl die Zeile da ist.
+ */
+/**
+ * GNU-grep-Verhalten von `grep -q` (Ende beim ersten Treffer, Rest der Eingabe ungelesen) auch auf
+ * macOS (BSD grep liest bei -q bis zum Ende): zeilenweise prüfen und beim ersten Treffer zurückkehren.
+ */
+const EARLY_GREP = `grep() { local a q=0 l; for a in "$@"; do case "$a" in -*q*) q=1 ;; esac; done; if [ "$q" = 0 ]; then command grep "$@"; return; fi; while IFS= read -r l; do if command grep "$@" <<<"$l"; then return 0; fi; done; return 1; }`;
+const SLOW_WRITER = `printf() { if [ "$#" = 2 ] && [ "$1" = '%s\\n' ]; then local l; while IFS= read -r l; do builtin printf '%s\\n' "$l" || return; sleep 0.02; done <<<"$2"; else builtin printf "$@"; fi; }`;
+
+function harden(
+  label: string,
+  o: { slowWriter?: boolean; source?: string } = {},
+): { status: number | null; out: string } {
+  const src = o.source ?? readFileSync(join(REPO, 'deploy/release.sh'), 'utf8');
   const fn = /^harden_check\(\) \{[\s\S]*?^\}$/m.exec(src)?.[0];
   if (!fn) throw new Error('harden_check nicht gefunden');
   const script = [
     'set -euo pipefail',
     `R=${work}`,
     `say() { printf '[release] %s\\n' "$*" >&2; }`,
+    `false_dbq() { return 2; }`,
+    `odd_dbq() { echo x; }`,
     `dbq() { docker exec ${NAME} psql -X -At -v ON_ERROR_STOP=1 -U of_admin -d orderflow -c "$1" </dev/null; }`,
     fn.replaceAll('orderflow-db', NAME),
+    ...(o.slowWriter ? [SLOW_WRITER, EARLY_GREP] : []),
     `harden_check '${label}'`,
     'echo HARDEN_OK',
   ].join('\n');
@@ -114,6 +133,22 @@ suite('release.sh harden_check: Release mit Migration 0020 (neue Rolle of_oi)', 
     expect(r.status).toBe(0);
   });
 
+  it('SIGPIPE-Race deterministisch: zeilenweise liefernder Schreiber – das frühere Pipe-Muster scheitert, das jetzige nicht', () => {
+    const old = spawnSync('git', ['show', 'bd9cb5a:deploy/release.sh'], {
+      cwd: REPO,
+      encoding: 'utf8',
+    });
+    if (old.status === 0) {
+      const r = harden('vor den Migrationen', { slowWriter: true, source: old.stdout });
+      expect(r.status, r.out).toBe(1);
+      expect(r.out).toMatch(
+        /nicht wie erwartet: Produktionsmarker fehlt; of_api ohne genau CONNECT/,
+      );
+    }
+    const now = harden('vor den Migrationen', { slowWriter: true });
+    expect(now.out).toContain('HARDEN_OK');
+  });
+
   it('0020 anwenden, danach streng: of_oi mit genau CONNECT → bestanden', async () => {
     await migrateUp(sql);
     const r = harden('nach den Migrationen');
@@ -138,6 +173,18 @@ suite('release.sh harden_check: Release mit Migration 0020 (neue Rolle of_oi)', 
     await sql`REVOKE CONNECT ON DATABASE orderflow FROM of_oi`;
     expect(harden('vor den Migrationen').out).toMatch(/of_oi \(Migration 0020: 0, Rolle: 1\)/);
     await sql`GRANT CONNECT ON DATABASE orderflow TO of_oi`;
+  });
+
+  it('dbq-Fehler und unerwartete Antworten brechen ausdrücklich ab', () => {
+    const src = readFileSync(join(REPO, 'deploy/release.sh'), 'utf8');
+    // dbq-Aufrufe der Funktion auf scheiternde bzw. unsinnig antwortende Varianten umlenken
+    const r = harden('vor den Migrationen', { source: src.replace(/\$\(dbq /g, '$(false_dbq ') });
+    expect(r.status).toBe(1);
+    expect(r.out).toMatch(/Abfrage schema_migrations \(0013\) fehlgeschlagen/);
+    const odd = src.replace(/\$\(dbq /g, '$(odd_dbq ');
+    const r2 = harden('vor den Migrationen', { source: odd });
+    expect(r2.status).toBe(1);
+    expect(r2.out).toMatch(/unerwartete Antwort für of_recorder\/0013: 'x'/);
   });
 
   it('Migration angewendet, Rolle fehlt → Abbruch mit klarer Meldung', async () => {

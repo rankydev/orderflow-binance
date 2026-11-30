@@ -61,7 +61,7 @@ case "$cmd" in
     [ -f /etc/orderflow-binance/book.env ] || [ -n "${OF_ROOT:-}" ] || { say "book.env fehlt – zuerst install-server.sh"; exit 1; }
     migrated || { say "Migration 0018 fehlt – zuerst release.sh … --migrate 0018"; exit 1; }
     wait_min=${1:-5}
-    printf '%s' "$wait_min" | grep -qE '^[0-9]+$' && [ "$wait_min" -ge 1 ] || { say "start [MIN]: MIN ≥ 1"; exit 2; }
+    grep -qE '^[0-9]+$' <<<"$wait_min" && [ "$wait_min" -ge 1 ] || { say "start [MIN]: MIN ≥ 1"; exit 2; }
     rm -f "$R/book.stopped"
     $C --profile book up -d --no-deps book-recorder </dev/null
     st=missing
@@ -144,7 +144,7 @@ SQL
     [ -f /etc/orderflow-binance/oi.env ] || [ -n "${OF_ROOT:-}" ] || { say "oi.env fehlt – zuerst install-server.sh"; exit 1; }
     migrated 0020 || { say "Migration 0020 fehlt – zuerst release.sh … --migrate 0020"; exit 1; }
     wait_min=${1:-5}
-    printf '%s' "$wait_min" | grep -qE '^[0-9]+$' && [ "$wait_min" -ge 1 ] || { say "oi-start [MIN]: MIN ≥ 1"; exit 2; }
+    grep -qE '^[0-9]+$' <<<"$wait_min" && [ "$wait_min" -ge 1 ] || { say "oi-start [MIN]: MIN ≥ 1"; exit 2; }
     rm -f "$R/oi.stopped"
     $C --profile oi up -d --no-deps oi-recorder </dev/null
     st=missing

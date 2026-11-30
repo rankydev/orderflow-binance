@@ -54,7 +54,7 @@ require_zero() {
   local out
   out=$(importer repair-open-chunks --dry-run)
   printf '%s\n' "$out"
-  printf '%s\n' "$out" | grep -q 'repair-open-chunks: 0 Chunks gefunden' || { say "Probelauf meldet nicht 0"; exit 1; }
+  grep -q 'repair-open-chunks: 0 Chunks gefunden' <<<"$out" || { say "Probelauf meldet nicht 0"; exit 1; }
   OF_HOT_SQL="$R/sql/hot-chunks.sql" OF_DB_CONTAINER="$DBC" "$R/bin/hot-chunks.sh" --require-zero
 }
 
@@ -86,7 +86,7 @@ case "$cmd" in
     ;;
   catchup-range)
     from=${1:-} to=${2:-}
-    printf '%s\n%s\n' "$from" "$to" | grep -qvE '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' && { say "catchup-range FROM TO (YYYY-MM-DD)"; exit 2; }
+    grep -qvE '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' <<<"$from"$'\n'"$to" && { say "catchup-range FROM TO (YYYY-MM-DD)"; exit 2; }
     [ "$(date -u +%F)" \> "$to" ] || { say "TO muss vor heute (UTC) liegen – heutige Daten holt der Recorder"; exit 2; }
     for sym in ${OF_SYMBOLS:-BTCUSDT ETHUSDT}; do
       for kind in aggTrades klines; do
@@ -98,7 +98,7 @@ case "$cmd" in
   start)
     [ -d "$DATA/live" ] || { say "zuerst prepare"; exit 1; }
     wait_min=${1:-150}
-    printf '%s' "$wait_min" | grep -qE '^[0-9]+$' && [ "$wait_min" -ge 1 ] || { say "start [MIN]: MIN muss eine ganze Zahl ≥ 1 sein"; exit 2; }
+    grep -qE '^[0-9]+$' <<<"$wait_min" && [ "$wait_min" -ge 1 ] || { say "start [MIN]: MIN muss eine ganze Zahl ≥ 1 sein"; exit 2; }
     say "Vorbedingung: keine offenen komprimierten Chunks"
     require_zero
     rm -f "$R/recorder.stopped"

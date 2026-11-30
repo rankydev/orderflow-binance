@@ -46,14 +46,14 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] || die "--migrate braucht die erwartete Liste, z. B. 0013,0014,0015,0016"
       MIGRATE="$2"
       shift
-      printf '%s' "$MIGRATE" | grep -qE '^[0-9]{4}(,[0-9]{4})*$' || die "Liste ungültig: $MIGRATE (Form 0013,0014)"
+      grep -qE '^[0-9]{4}(,[0-9]{4})*$' <<<"$MIGRATE" || die "Liste ungültig: $MIGRATE (Form 0013,0014)"
       ;;
     --rollback) ROLLBACK=1 ;;
     --allow-pending-migrations)
       [ $# -ge 2 ] || die "--allow-pending-migrations braucht eine Liste, z. B. 0013,0014"
       ALLOW="$2"
       shift
-      printf '%s' "$ALLOW" | grep -qE '^[0-9]{4}(,[0-9]{4})*$' || die "Liste ungültig: $ALLOW (Form 0013,0014)"
+      grep -qE '^[0-9]{4}(,[0-9]{4})*$' <<<"$ALLOW" || die "Liste ungültig: $ALLOW (Form 0013,0014)"
       ;;
     -*) die "unbekanntes Argument: $1" ;;
     *) ID="$1" ;;
@@ -142,7 +142,7 @@ printf 'target|hash|%s\n' "$(OF_RELEASE=$ID $C --profile recorder config --hash 
 env=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' orderflow-recorder 2>/dev/null) || env=
 syms=$(printf '%s\n' "$env" | sed -n 's/^OF_RECORDER_SYMBOLS=//p' | head -1)
 [ -n "$env" ] && [ -z "$syms" ] && syms=BTCUSDT,ETHUSDT # Standard des Recorders (main.ts)
-printf '%s' "$syms" | grep -qE '^[A-Z0-9]+(,[A-Z0-9]+)*$' || syms= # unlesbar → alle Symbole
+grep -qE '^[A-Z0-9]+(,[A-Z0-9]+)*$' <<<"$syms" || syms= # unlesbar → alle Symbole
 if [ -n "$env" ] && [ "$(printf '%s\n' "$env" | sed -n 's/^OF_RECORDER_FINALISE=//p' | head -1)" = 0 ]; then
   fin='0|'
 else
@@ -280,28 +280,36 @@ marker_ok() { [ "$(dbq "SELECT coalesce(shobj_description(oid, 'pg_database') LI
 # (sonst darf sie fehlen – vor den Migrationen eines Releases). Jede verletzte Bedingung wird einzeln
 # mit den gelesenen Werten gemeldet, damit ein Abbruch ohne Nachfragen erklärbar ist.
 harden_check() { # $1 = Bezeichnung (vor/nach den Migrationen)
-  local h bad role ver applied exists line
+  # Keine Pipes in `grep -q` (unter pipefail könnte der Schreiber SIGPIPE bekommen, wenn grep beim ersten
+  # Treffer endet): grep liest aus Here-Strings bzw. Zwischenvariablen.
+  local h bad role ver applied exists line other
   say "Härtung ($1): sql/harden-db.sql"
-  h=$(docker exec -i orderflow-db psql -X -At -v ON_ERROR_STOP=1 -U of_admin -d orderflow < "$R/sql/harden-db.sql")
+  h=$(docker exec -i orderflow-db psql -X -At -v ON_ERROR_STOP=1 -U of_admin -d orderflow < "$R/sql/harden-db.sql") \
+    || { say "Härtung ($1): harden-db.sql fehlgeschlagen – Abbruch, API bleibt auf dem bisherigen Release"; exit 1; }
   printf '%s\n' "$h" >&2
   bad=
-  printf '%s\n' "$h" | grep -qx 'prodmarker|true' || bad="$bad; Produktionsmarker fehlt"
-  printf '%s\n' "$h" | grep -qx 'dbpriv|orderflow|of_api_connect=true|of_api_temp=false|of_api_create=false' \
+  grep -qx 'prodmarker|true' <<<"$h" || bad="$bad; Produktionsmarker fehlt"
+  grep -qx 'dbpriv|orderflow|of_api_connect=true|of_api_temp=false|of_api_create=false' <<<"$h" \
     || bad="$bad; of_api ohne genau CONNECT auf orderflow"
-  ! printf '%s\n' "$h" | grep -E '^dbpriv[|]' | grep -v '^dbpriv|orderflow|' | grep -q 'connect=true' \
-    || bad="$bad; Anwendungsrolle darf sich mit einer anderen Datenbank verbinden"
-  ! printf '%s\n' "$h" | grep -q '_temp=true' || bad="$bad; TEMPORARY für eine Anwendungsrolle"
-  ! printf '%s\n' "$h" | grep -q '_create=true' || bad="$bad; CREATE für eine Anwendungsrolle"
-  printf '%s\n' "$h" | grep -q '^public_connect|false|public_temp|false|' || bad="$bad; PUBLIC darf verbinden"
+  # dbpriv-Zeilen anderer Datenbanken (grep -v ohne Treffer = Status 1, daher || true)
+  other=$(grep -E '^dbpriv[|]' <<<"$h" | grep -v '^dbpriv|orderflow|' || true)
+  ! grep -q 'connect=true' <<<"$other" || bad="$bad; Anwendungsrolle darf sich mit einer anderen Datenbank verbinden"
+  ! grep -q '_temp=true' <<<"$h" || bad="$bad; TEMPORARY für eine Anwendungsrolle"
+  ! grep -q '_create=true' <<<"$h" || bad="$bad; CREATE für eine Anwendungsrolle"
+  grep -q '^public_connect|false|public_temp|false|' <<<"$h" || bad="$bad; PUBLIC darf verbinden"
   for role in of_recorder:0013 of_book:0018 of_oi:0020; do
     ver=${role#*:} role=${role%%:*}
-    applied=$(dbq "SELECT count(*) FROM schema_migrations WHERE version = '$ver'")
-    exists=$(dbq "SELECT count(*) FROM pg_roles WHERE rolname = '$role'")
+    applied=$(dbq "SELECT count(*) FROM schema_migrations WHERE version = '$ver'") \
+      || { say "Härtung ($1): Abfrage schema_migrations ($ver) fehlgeschlagen – Abbruch"; exit 1; }
+    exists=$(dbq "SELECT count(*) FROM pg_roles WHERE rolname = '$role'") \
+      || { say "Härtung ($1): Abfrage pg_roles ($role) fehlgeschlagen – Abbruch"; exit 1; }
+    [[ $applied =~ ^[0-9]+$ && $exists =~ ^[0-9]+$ ]] \
+      || { say "Härtung ($1): unerwartete Antwort für $role/$ver: '$applied' / '$exists' – Abbruch"; exit 1; }
     line="dbpriv|orderflow|${role}_connect=true|${role}_temp=false|${role}_create=false"
     if [ "$applied" = 0 ] && [ "$exists" = 0 ]; then continue; fi
     if [ "$applied" != 0 ] && [ "$exists" = 0 ]; then
       bad="$bad; Migration $ver angewendet, aber Rolle $role fehlt"
-    elif ! printf '%s\n' "$h" | grep -qx "$line"; then
+    elif ! grep -qx "$line" <<<"$h"; then
       bad="$bad; $role (Migration $ver: $applied, Rolle: $exists) ohne genau CONNECT auf orderflow"
     fi
   done
@@ -480,7 +488,7 @@ fi
 # Aufräumen: letzte 3 Release-Verzeichnisse und ihre Images behalten (nie das laufende)
 keep=$(ls -1 | grep -E '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]+$' | sort | tail -3)
 for d in $(ls -1 | grep -E '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]+$'); do
-  if ! printf '%s\n' "$keep" | grep -qx "$d" && [ "$d" != "$ID" ]; then
+  if ! grep -qx "$d" <<<"$keep" && [ "$d" != "$ID" ]; then
     rm -rf -- "$R/releases/$d"
     docker image rm "orderflow-api:$d" >/dev/null 2>&1 || true
     say "entfernt: $d"

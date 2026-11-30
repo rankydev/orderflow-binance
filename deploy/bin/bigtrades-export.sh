@@ -25,7 +25,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 for d in "$FROM" "$TO"; do
-  printf '%s' "$d" | grep -qE '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' || { echo "Datum YYYY-MM-DD: $d" >&2; exit 2; }
+  grep -qE '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' <<<"$d" || { echo "Datum YYYY-MM-DD: $d" >&2; exit 2; }
 done
 SRC=${OF_SRC_CONTAINER:-orderflow-db}
 DB=${OF_SRC_DB:-orderflow}

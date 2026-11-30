@@ -34,7 +34,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-printf '%s' "$WAIT" | grep -qE '^[0-9]+$' || { echo "--lock-wait: ganze Sekunden" >&2; exit 3; }
+grep -qE '^[0-9]+$' <<<"$WAIT" || { echo "--lock-wait: ganze Sekunden" >&2; exit 3; }
 DBC=${OF_DB_CONTAINER:-orderflow-db}
 DBN=${OF_BT_DB:-orderflow}
 for f in payload.sql.gz bigtrades-stage.sql bigtrades-run.sql; do
@@ -57,7 +57,7 @@ out="$tmp/out"
 stop_session() {
   local pid
   pid=$(sed -n 's/^info|backend|//p' "$out" 2>/dev/null | head -1)
-  printf '%s' "$pid" | grep -qE '^[0-9]+$' || return 0
+  grep -qE '^[0-9]+$' <<<"$pid" || return 0
   docker exec "$DBC" psql -X -At -q -U of_admin -d "$DBN" -c \
     "SELECT pg_terminate_backend($pid) FROM pg_stat_activity WHERE pid = $pid AND application_name = 'orderflow-bigtrades'" \
     </dev/null >/dev/null 2>&1 || true
