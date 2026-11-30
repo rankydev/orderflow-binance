@@ -91,23 +91,67 @@ describe('lzCodes/lzSpans', () => {
 
 describe('oiSlotsFinal und Version', () => {
   const full: OiDayState = { n: 288, first: true, status: null, fp: null };
+  const OLD = T + 40 * DAY; // „jetzt" weit hinter dem REST-Horizont
   it('vollständig oder bestätigt; Slot `to` nötig', () => {
     const m = new Map<number, OiDayState>([
       [D, full],
       [D + 1, { n: 1, first: true, status: null, fp: null }],
     ]);
-    expect(oiSlotsFinal(T, T + DAY, (d) => m.get(d))).toBe(true);
+    const f = (now = OLD) => oiSlotsFinal(T, T + DAY, (d) => m.get(d), now);
+    expect(f()).toBe(true);
     m.set(D, { ...full, n: 287 });
-    expect(oiSlotsFinal(T, T + DAY, (d) => m.get(d))).toBe(false);
+    expect(f()).toBe(false);
     m.set(D, { ...full, n: 287, status: 'ok' });
-    expect(oiSlotsFinal(T, T + DAY, (d) => m.get(d))).toBe(true);
+    expect(f()).toBe(true);
     m.set(D, { ...full, n: 287, status: 'rejected' });
-    expect(oiSlotsFinal(T, T + DAY, (d) => m.get(d))).toBe(false);
+    expect(f()).toBe(false);
     m.set(D, full);
     m.set(D + 1, { n: 5, first: false, status: null, fp: null });
-    expect(oiSlotsFinal(T, T + DAY, (d) => m.get(d))).toBe(false);
+    expect(f()).toBe(false);
+    // 00:00 des Folgetags fehlt: Folgetag UND Tag D (Datei von D kann den Slot liefern) bestätigt
     m.set(D + 1, { n: 5, first: false, status: 'missing', fp: null });
-    expect(oiSlotsFinal(T, T + DAY, (d) => m.get(d))).toBe(true);
+    expect(f()).toBe(false);
+    m.set(D, { ...full, status: 'ok' });
+    expect(f()).toBe(true);
+  });
+
+  it('bestätigt erst jenseits des REST-Horizonts (30 Tage), sonst kann REST noch nachfüllen', () => {
+    const m = new Map<number, OiDayState>([
+      [D, { ...full, n: 287, status: 'ok' }],
+      [D + 1, { n: 1, first: true, status: null, fp: null }],
+    ]);
+    const slotMax = T + DAY - 5 * MIN;
+    expect(oiSlotsFinal(T, T + DAY, (d) => m.get(d), slotMax + 30 * DAY)).toBe(false);
+    expect(oiSlotsFinal(T, T + DAY, (d) => m.get(d), slotMax + 30 * DAY + 1)).toBe(true);
+  });
+
+  it('fehlender 00:00-Slot am Anfang braucht auch die Bestätigung von d0 − 1', () => {
+    const m = new Map<number, OiDayState>([
+      [D, { n: 287, first: false, status: 'ok', fp: null }],
+      [D + 1, { n: 1, first: true, status: null, fp: null }],
+    ]);
+    expect(oiSlotsFinal(T, T + DAY, (d) => m.get(d), OLD)).toBe(false);
+    m.set(D - 1, { ...full, status: 'ok' });
+    expect(oiSlotsFinal(T, T + DAY, (d) => m.get(d), OLD)).toBe(true);
+  });
+
+  it('fehlende Kerzen werden unabhängig vom Rang gemerkt (auch unter pending)', () => {
+    const missing = new Uint8Array(1440);
+    const c = lzCodes(
+      {
+        from: T,
+        to: T + DAY,
+        dataFrom: 0,
+        committedTo: T + 10 * MIN,
+        day,
+        holes: [T + 20 * MIN],
+        oiTs: slots(T - 5 * MIN, T + DAY + 5 * MIN),
+      },
+      missing,
+    );
+    expect(c[20]).toBe(5); // pending
+    expect(missing[20]).toBe(1);
+    expect(missing.reduce((a, b) => a + b, 0)).toBe(1);
   });
 
   it('Version: final unabhängig von „jetzt", nicht final je Minute neu', () => {

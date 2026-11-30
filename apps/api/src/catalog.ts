@@ -302,6 +302,19 @@ export class Catalog extends EventEmitter {
     await this.running?.catch(() => {});
   }
 
+  /**
+   * OI-Tage, ab denen die Punkte je Tag neu zu zählen sind (je Symbol der früheste; von der Route
+   * gemeldet, wenn ihr Snapshot vom Katalog abweicht). Entfernt erst nach einer erfolgreichen
+   * Aktualisierung, die ihn verwendet hat.
+   */
+  private readonly oiDirty = new Map<string, number>();
+  private oiDirtyUsed = new Map<string, number>();
+
+  markOiDirty(sym: string, day: number): void {
+    const d = this.oiDirty.get(sym);
+    if (d === undefined || day < d) this.oiDirty.set(sym, day);
+  }
+
   /** Eine Aktualisierung wurde angestoßen, während eine lief (die vielleicht zu früh begann). */
   private again = false;
 
@@ -375,6 +388,7 @@ export class Catalog extends EventEmitter {
   }
 
   private async doRefresh(): Promise<void> {
+    this.oiDirtyUsed = new Map();
     const { value: next } = await readTx(
       this.sql,
       { signal: this.ac.signal, lockRetries: this.opt.lockRetries },
@@ -394,6 +408,8 @@ export class Catalog extends EventEmitter {
           if (!s.days.has(d)) events.push({ sym: s.name, day: d, version: null });
     }
     this.syms = next;
+    for (const [sym, d] of this.oiDirtyUsed)
+      if (this.oiDirty.get(sym) === d) this.oiDirty.delete(sym);
     // Beim ersten Laden keine Ereignisflut
     if (this.lastRefresh > 0) for (const ev of events) this.emit('dayChanged', ev);
   }
@@ -534,10 +550,13 @@ export class Catalog extends EventEmitter {
       if (oi.since === null || oi.last === null) continue;
       const old = this.syms.get(s.name)?.oi;
       let from = Math.floor(oi.since / DAY_MS);
+      const dirty = this.oiDirty.get(s.name);
+      if (dirty !== undefined) this.oiDirtyUsed.set(s.name, dirty);
       if (old && old.last !== null && old.since === oi.since) {
         from = Math.floor(old.last / DAY_MS) - OI_RECOUNT_DAYS;
         for (const [d, v] of oi.days) if (old.days.get(d)?.fp !== v.fp) from = Math.min(from, d);
         for (const d of old.days.keys()) if (!oi.days.has(d)) from = Math.min(from, d);
+        if (dirty !== undefined) from = Math.min(from, dirty);
         for (const [d, c] of old.counts) if (d < from) oi.counts.set(d, c);
       }
       if (!Number.isSafeInteger(s.symId)) throw new Error('sym_id');

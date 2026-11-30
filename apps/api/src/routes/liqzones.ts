@@ -97,7 +97,7 @@ export function registerLiqZoneRoutes(app: FastifyInstance, deps: Deps): void {
     // vorab aus dem Katalog (für 304 ohne Datenbankabfrage)
     let barsFinal = true;
     for (let d = d0; d <= d1; d++) if (s.days.get(d)?.immutable !== true) barsFinal = false;
-    const final0 = barsFinal && oiSlotsFinal(from, to, (d) => catalogOiDay(oi, d));
+    const final0 = barsFinal && oiSlotsFinal(from, to, (d) => catalogOiDay(oi, d), now);
     const pre = {
       dataVersion: lzVersion({
         parts,
@@ -117,17 +117,22 @@ export function registerLiqZoneRoutes(app: FastifyInstance, deps: Deps): void {
       const r = await guardedRead(deps, ctx, (tx) => readInputs(tx, s, from, to, d0, d1), [
         { table: 'bar_1m', from, to },
       ]);
-      const codes = lzCodes({
-        from,
-        to,
-        dataFrom: s.dataFromDay * DAY_MS,
-        committedTo: r.committedTo,
-        day: (d) => r.barDays.get(d),
-        holes: r.holes,
-        oiTs: r.oiAll,
-      });
-      // fehlende Kerzen nullen (weder Abräumen noch Verteilung im Modell)
       const n = (to - from) / MINUTE_MS;
+      const missing = new Uint8Array(n);
+      const codes = lzCodes(
+        {
+          from,
+          to,
+          dataFrom: s.dataFromDay * DAY_MS,
+          committedTo: r.committedTo,
+          day: (d) => r.barDays.get(d),
+          holes: r.holes,
+          oiTs: r.oiAll,
+        },
+        missing,
+      );
+      // fehlende Kerzen nullen (weder Abräumen noch Verteilung im Modell) – auch unter pending, damit
+      // eine Lückenminute nie als Kerze beim Client ankommt
       const lo = new Int32Array(n);
       const hi = new Int32Array(n);
       const buyQ = new Float64Array(n);
@@ -135,7 +140,7 @@ export function registerLiqZoneRoutes(app: FastifyInstance, deps: Deps): void {
       for (const b of r.bars) {
         const i = (b.t - from) / MINUTE_MS;
         const c = codes[i]!;
-        if (c === LZ_CODE.bars_missing || c === LZ_CODE.not_available) continue;
+        if (missing[i] === 1 || c === LZ_CODE.not_available) continue;
         if (b.buy + b.sell === 0) continue;
         lo[i] = b.lo;
         hi[i] = b.hi;
@@ -146,7 +151,7 @@ export function registerLiqZoneRoutes(app: FastifyInstance, deps: Deps): void {
       const pending = codes.includes(LZ_CODE.pending);
       let bf = true;
       for (let d = d0; d <= d1; d++) if (r.versions.get(d)?.immutable !== true) bf = false;
-      const final = bf && !pending && oiSlotsFinal(from, to, (d) => r.oiDays.get(d));
+      const final = bf && !pending && oiSlotsFinal(from, to, (d) => r.oiDays.get(d), now);
       const dataVersion = lzVersion({
         parts,
         d0,
@@ -157,7 +162,19 @@ export function registerLiqZoneRoutes(app: FastifyInstance, deps: Deps): void {
         nowMinute,
         oiLast: r.oiLast,
       });
-      if (dataVersion !== pre.dataVersion) void deps.catalog.refresh();
+      if (dataVersion !== pre.dataVersion) {
+        // OI-Punkte je Tag im Katalog veraltet (z. B. nachgefüllte ältere REST-Punkte): ab dem frühesten
+        // abweichenden Tag neu zählen lassen, sonst bliebe die Vorab-Version dauerhaft falsch (nie 304)
+        for (let d = d0 - 1; d <= d1 + 1; d++) {
+          const c = oi.counts.get(d);
+          const x = r.oiDays.get(d);
+          if ((c?.n ?? 0) !== (x?.n ?? 0) || (c?.first ?? false) !== (x?.first ?? false)) {
+            deps.catalog.markOiDirty(s.name, d);
+            break;
+          }
+        }
+        void deps.catalog.refresh();
+      }
       const inRange = r.oiPoints.filter((x) => x.t >= from && x.t <= to);
       const meta: LzInputMeta = {
         kind: 'liqzone-input',

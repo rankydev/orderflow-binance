@@ -95,6 +95,13 @@ beforeAll(async () => {
                                     interval '1 minute') t) x`,
     [iso(D0 - DAY), iso(D0 + 3 * DAY + 12 * H)],
   );
+  // Kerze im pending-Bereich (DD+3 13:00, hinter live_until) mit Lückenminute: muss genullt ankommen
+  await admin.unsafe(
+    `INSERT INTO bar_1m VALUES (1, $1::timestamptz, 9000000, 9000100, 9000000, 9000050, 5, 5, 1, 1, 1, 1, 1, 0,
+                                0, 0, 0, 0, 0, 1, 0)`,
+    [iso(D0 + 3 * DAY + 13 * H)],
+  );
+  await admin`INSERT INTO data_minute_issue (sym_id, ts, kind) VALUES (1, ${new Date(D0 + 3 * DAY + 13 * H)}, 'gap')`;
   // Lückenminute (missing) DD+1 05:00 – die Kerze dort wird genullt; mismatch DD+1 06:00 bleibt
   await admin`INSERT INTO data_minute_issue (sym_id, ts, kind, d_q) VALUES
     (1, ${new Date(D0 + DAY + 5 * H)}, 'missing', 5), (1, ${new Date(D0 + DAY + 6 * H)}, 'mismatch', 7)`;
@@ -223,6 +230,9 @@ describe('GET /api/v1/liqzones/input', () => {
     expect(cov[cov.length - 1]).toEqual(span(D0 + 3 * DAY + 12 * H, to, 'pending'));
     // keine Kerzen in not_available
     expect(d.minutes.buyQ[0]).toBe(0);
+    // Lückenminute unter pending: genullt, obwohl pending den höheren Rang hat
+    const ig = (D0 + 3 * DAY + 13 * H - from) / MIN;
+    expect([d.minutes.lo[ig], d.minutes.buyQ[ig]]).toEqual([0, 0]);
     // Kern: rechnet bis zum letzten OI-Punkt, dessen Fenster vollständig ist
     const e = new LzEngine(defaultParams('BTCUSDT', 10));
     e.pushMinutes(from, d.minutes.lo, d.minutes.hi, d.minutes.buyQ, d.minutes.sellQ);
@@ -243,6 +253,27 @@ describe('GET /api/v1/liqzones/input', () => {
     const eth = await get(url(D0, D0 + DAY, 'ETHUSDT'));
     expect(eth.res.status).toBe(422);
     expect(eth.json().reason).toBe('liqzones_unavailable');
+  });
+
+  it('nachgefüllter älterer OI-Punkt: Katalog zählt neu, danach wieder 304 ohne Datenbank', async () => {
+    const u = url(D0 - DAY, D0 + DAY);
+    await get(u);
+    // REST füllt das Loch DD 10:05 nach (Tag DD liegt mehr als 2 Tage vor dem jüngsten Punkt)
+    await admin`INSERT INTO oi_5m (sym_id, ts, oi, oi_val, src)
+                VALUES (1, ${new Date(D0 + 10 * H + 5 * MIN)}, 8000123, 1, 2)`;
+    const d = (await get(url(D0, D0 + 2 * DAY))).decode(); // neuer Schlüssel: Abweichung bemerkt
+    expect(d.oi.oiTs).toContain(D0 + 10 * H + 5 * MIN);
+    let revalidated = false;
+    for (let k = 0; k < 50 && !revalidated; k++) {
+      await new Promise((r) => setTimeout(r, 100));
+      const a = await get(u);
+      // nur eine Antwort MIT dem nachgefüllten Punkt zählt (eine alte aus dem Server-Cache nicht)
+      if (!a.decode().oi.oiTs.includes(D0 + 10 * H + 5 * MIN)) continue;
+      const b = await get(u, { headers: { 'if-none-match': a.res.headers.get('etag')! } });
+      revalidated = b.res.status === 304 && b.res.headers.get('x-cache') === 'revalidated';
+    }
+    expect(revalidated).toBe(true);
+    await admin`DELETE FROM oi_5m WHERE sym_id = 1 AND ts = ${new Date(D0 + 10 * H + 5 * MIN)}`;
   });
 
   it('/symbols: liqZones und limits.liqzones', async () => {

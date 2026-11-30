@@ -74,14 +74,21 @@ export interface LzPlanInput {
   oiTs: readonly number[];
 }
 
-/** Grund je Minute als Code (Index i = Minute from + i·60 000). */
-export function lzCodes(x: LzPlanInput): Uint8Array {
+/**
+ * Grund je Minute als Code (Index i = Minute from + i·60 000). `missing` (Länge n) bekommt 1 für jede
+ * Minute ohne verlässliche Kerze, unabhängig vom Rang des Grundes.
+ */
+export function lzCodes(x: LzPlanInput, missing?: Uint8Array): Uint8Array {
   const n = (x.to - x.from) / MINUTE_MS;
   const c = new Uint8Array(n);
   const mark = (a: number, b: number, code: number) => {
     const i0 = Math.max(0, Math.ceil((a - x.from) / MINUTE_MS));
     const i1 = Math.min(n, Math.ceil((b - x.from) / MINUTE_MS));
-    for (let i = i0; i < i1; i++) if (c[i]! < code) c[i] = code;
+    for (let i = i0; i < i1; i++) {
+      if (c[i]! < code) c[i] = code;
+      // fehlende Kerzen unabhängig vom Rang (auch unter pending/not_available) für das Nullen merken
+      if (missing && code === LZ_CODE.bars_missing) missing[i] = 1;
+    }
   };
   // Kerzen je Tag
   for (let d = Math.floor(x.from / DAY_MS); d * DAY_MS < x.to; d++) {
@@ -146,25 +153,43 @@ export interface OiDayState {
   fp: string | null;
 }
 
-const confirmed = (s: OiDayState | undefined) => s?.status === 'ok' || s?.status === 'missing';
+/**
+ * REST-Horizont: openInterestHist liefert nur die letzten 30 Tage; nur so alte Slots kann der
+ * oi-recorder nicht mehr nachfüllen (§13.12).
+ */
+export const OI_REST_HORIZON_MS = 30 * DAY_MS;
+
+/**
+ * Fehlende Slots eines Tages bis `slotMax` gelten als bestätigt, wenn das Archiv den Tag kennt (oi_day
+ * ok = Archiv ohne den Slot, missing = Archiv 404) UND der Slot älter als der REST-Horizont ist.
+ */
+const confirmed = (s: OiDayState | undefined, slotMax: number, now: number) =>
+  (s?.status === 'ok' || s?.status === 'missing') && slotMax < now - OI_REST_HORIZON_MS;
 
 /**
  * Alle OI-Slots in [from, to] vorhanden oder als fehlend bestätigt: Tage d0 … d1 vollständig (288) bzw.
- * bestätigt, dazu der Slot `to` (00:00 des Folgetags) vorhanden bzw. bestätigt.
+ * bestätigt, dazu der Slot `to` (00:00 des Folgetags). Ein fehlender 00:00-Slot eines Tages D kann aus
+ * der Archivdatei von D − 1 kommen (Zeitbezug `shifted`, §13.12): dann muss auch D − 1 bestätigt sein.
  */
 export function oiSlotsFinal(
   from: number,
   to: number,
   day: (d: number) => OiDayState | undefined,
+  now: number,
 ): boolean {
   const d0 = Math.floor(from / DAY_MS);
   const d1 = Math.floor((to - 1) / DAY_MS);
+  const midnight = (d: number) => {
+    const t = d * DAY_MS;
+    return confirmed(day(d), t, now) && confirmed(day(d - 1), t, now);
+  };
   for (let d = d0; d <= d1; d++) {
     const s = day(d);
-    if (!(s && s.n === DAY_MS / OI_STEP_MS) && !confirmed(s)) return false;
+    if (s && s.n === DAY_MS / OI_STEP_MS) continue;
+    if (!confirmed(s, (d + 1) * DAY_MS - OI_STEP_MS, now)) return false;
+    if (!s?.first && !midnight(d)) return false;
   }
-  const e = day(d1 + 1);
-  return e?.first === true || confirmed(e);
+  return day(d1 + 1)?.first === true || midnight(d1 + 1);
 }
 
 export interface LzVersionInput {
