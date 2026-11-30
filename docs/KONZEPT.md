@@ -1230,6 +1230,12 @@ Entscheidung (vorläufig, Koordinator): 10 Ticks bleiben. Ein späterer Rollup a
 - Chunk 1 Tag. Geschrieben wird nur die abgeschlossene Minute, gelesen über Zeitbereiche.
 - Columnstore nach 4 Tagen wie bei allen Projekttabellen. Eine kürzere Frist würde die Marge offener Chunks (`of_hot_margin()` = 3 Tage) unterschreiten: Der Trade-Recorder meldet jeden komprimierten Chunk eines public-Hypertables innerhalb der Marge als Alarm.
 - Roh liegen damit höchstens ≈ 5 Tage ≈ 2,2 GB statt 11 Tage bei 7-Tage-Chunks.
+- **Nie in komprimierte Book-Chunks schreiben.** Schon ein wirkungsloser `INSERT … ON CONFLICT DO NOTHING` macht einen komprimierten Chunk „teilweise komprimiert"; die Policy verdichtet nicht nach.
+  - Der Schreiber sendet deshalb keine Minuten oder Liquidationen, die älter als 3 Tage sind (Columnstore-Frist 4 Tage minus 1 Tag Marge). Er vermerkt stattdessen eine Lücke.
+  - Teilweise komprimierte `book_1m`-/`liq_event`-Chunks meldet der Book-Recorder in seiner Health (`partialBookChunks`, dann `unhealthy`).
+  - `deploy/book.sh recompress --apply` verdichtet sie unter kurzer Sperre (`lock_timeout` 2 s) vollständig neu; nur kalte Chunks, nur diese beiden Tabellen.
+  - Ein Rollup muss die betroffenen Chunks ebenso unter Sperre vollständig neu komprimieren.
+- Trade-Recorder, `repair-open-chunks`, `hot-chunks.sql` und `bigtrades` betrachten nur die Tabellen des Trade-Datenmodells (`DATA_HYPERTABLES`). Book-Chunks lösen dort keinen Alarm aus; ihre Aufsicht liegt beim Book-Recorder.
 
 ### 13.6 Messung des Probelaufs (2026-11-29, 22:52–23:16 UTC, 24 min, beide Symbole, Wegwerf-DB)
 

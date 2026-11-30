@@ -76,6 +76,8 @@ export class BookRecorder {
   private readonly freeBytes: () => number;
   private timers: ReturnType<typeof setInterval>[] = [];
   private abortStartWait: (() => void) | null = null;
+  /** teilweise komprimierte eigene Chunks (book_1m, liq_event), alle 5 min geprüft */
+  partialBookChunks: string[] = [];
   private startsReset = false;
   private stopping = false;
   private readonly liqSeen = new Map<string, number>();
@@ -240,6 +242,17 @@ export class BookRecorder {
     this.liqFeed.start();
     this.timers.push(setInterval(() => this.tick(), 1000));
     this.timers.push(setInterval(() => this.checkDisk(), 15_000));
+    const checkPartial = () =>
+      this.writer
+        .partialBookChunks()
+        .then((p) => {
+          if (p.length && p.join() !== this.partialBookChunks.join())
+            this.log('PARTIAL BOOK CHUNKS (deploy/book.sh recompress)', { chunks: p });
+          this.partialBookChunks = p;
+        })
+        .catch((e: unknown) => this.log('partial chunk check failed', { error: String(e) }));
+    void checkPartial();
+    this.timers.push(setInterval(() => void checkPartial(), 300_000));
     this.timers.push(
       setInterval(() => {
         for (const s of this.sym.values())
@@ -545,6 +558,10 @@ export class BookRecorder {
     if (this.brake.diff || this.brake.minute || this.brake.liq)
       reasons.push('Notbremse Platte aktiv');
     const ve = [...this.sym.values()].reduce((a, s) => a + s.book.stats.viewErrors, 0);
+    if (this.partialBookChunks.length)
+      reasons.push(
+        `teilweise komprimierte Book-Chunks: ${this.partialBookChunks.length} (book.sh recompress)`,
+      );
     if (ve) reasons.push(`Fensterstrom-Fehler: ${ve} Stufen (siehe lastViewError)`);
     if (mem.rss > 450 * 2 ** 20) reasons.push(`RSS ${Math.round(mem.rss / 2 ** 20)} MB > 450 MB`);
     return {
@@ -555,6 +572,7 @@ export class BookRecorder {
       rssMb: Math.round(mem.rss / 2 ** 20),
       heapUsedMb: Math.round(mem.heapUsed / 2 ** 20),
       diskFreeGb: +(this.freeBytesLast / GB).toFixed(2),
+      partialBookChunks: this.partialBookChunks,
       brake: this.brake,
       depthWs: {
         up: this.depth.up,

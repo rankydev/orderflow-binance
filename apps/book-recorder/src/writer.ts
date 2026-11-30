@@ -43,7 +43,16 @@ export interface WriterOptions {
   onLiqDropped?: (symId: number, fromMs: number, toMs: number) => void;
   /** Zeilenhöhe (price_unit) je sym_id, für book_1m.h */
   rowPx: (symId: number) => number;
+  /**
+   * Höchstalter für Minuten und Liquidationen (Standard 3 Tage = Columnstore-Frist 4 Tage − 1 Tag
+   * Marge): ältere werden nie gesendet, sondern als Lücke gemeldet – ein (auch wirkungsloser)
+   * INSERT in einen komprimierten Chunk machte ihn „teilweise komprimiert".
+   */
+  maxRowAgeMs?: number;
+  now?: () => number;
 }
+
+export const MAX_ROW_AGE_MS = 3 * 86_400_000;
 
 const ms = (t: number) => new Date(t);
 
@@ -64,7 +73,7 @@ export class BookWriter implements BookSink {
   lastError: string | null = null;
   lastErrorAt = 0;
   lastOkAt = 0;
-  dropped = { diff: 0, snap: 0, min: 0, liq: 0, poison: 0 };
+  dropped = { diff: 0, snap: 0, min: 0, liq: 0, poison: 0, stale: 0 };
   rows = { diff: 0, snap: 0, min: 0, liq: 0, gap: 0 };
   queueMaxBytes = 0;
 
@@ -164,6 +173,19 @@ export class BookWriter implements BookSink {
     };
   }
 
+  /** Teilweise komprimierte Chunks der eigenen Tabellen (book_1m, liq_event) – nie normal. */
+  async partialBookChunks(): Promise<string[]> {
+    const rows = await this.db`
+      SELECT format('%I.%I', c.chunk_schema, c.chunk_name) AS c
+        FROM timescaledb_information.chunks c
+        JOIN _timescaledb_catalog.chunk k
+          ON k.relid = format('%I.%I', c.chunk_schema, c.chunk_name)::regclass
+       WHERE c.hypertable_schema = 'public' AND c.hypertable_name IN ('book_1m', 'liq_event')
+         AND (k.status & 8) <> 0
+       ORDER BY 1`;
+    return rows.map((r) => r.c as string);
+  }
+
   /** Start zählen (Absturzschleife): liefert die Starts in Folge mit < 10 min Abstand. */
   async registerStart(symId: number): Promise<number> {
     const [r] = await this.db`
@@ -208,8 +230,17 @@ export class BookWriter implements BookSink {
   snapshot(s: SnapRow): void {
     this.push({ k: 'snap', symId: s.symId, t: s.snap.T, bytes: s.data.length + 200, row: s });
   }
+  private stale(t: number): boolean {
+    return t < (this.o.now ?? Date.now)() - (this.o.maxRowAgeMs ?? MAX_ROW_AGE_MS);
+  }
+
   minuteRows(symId: number, ts: number, rows: MinuteRow[]): void {
     if (!rows.length) return;
+    if (this.stale(ts)) {
+      this.dropped.stale++;
+      this.o.onMinuteDropped?.(symId, ts, ts + 60_000);
+      return;
+    }
     this.push({
       k: 'min',
       symId,
@@ -220,6 +251,11 @@ export class BookWriter implements BookSink {
     });
   }
   liq(symId: number, ev: LiqEvent): void {
+    if (this.stale(ev.T)) {
+      this.dropped.stale++;
+      this.o.onLiqDropped?.(symId, ev.T, ev.T);
+      return;
+    }
     this.push({ k: 'liq', symId, t: ev.T, bytes: 300, ev });
   }
   gapOpen(
@@ -303,6 +339,18 @@ export class BookWriter implements BookSink {
   /** Alles Eingereihte schreiben (eine Transaktion). Fehler → Einträge bleiben, Backoff. */
   async flush(): Promise<void> {
     if (!this.queue.length || !this.sql) return;
+    // Wiederholung nach langem Ausfall: zu alte Minuten/Liquidationen nie schreiben (s. maxRowAgeMs)
+    const fresh: Item[] = [];
+    for (const it of this.queue) {
+      if ((it.k === 'min' || it.k === 'liq') && this.stale(it.t)) {
+        this.dropped.stale++;
+        if (it.k === 'min') this.o.onMinuteDropped?.(it.symId, it.t, it.t + 60_000);
+        else this.o.onLiqDropped?.(it.symId, it.t, it.t);
+        this.queueBytes -= it.bytes;
+      } else fresh.push(it);
+    }
+    this.queue = fresh;
+    if (!this.queue.length) return;
     const batch = this.queue;
     const bytes = this.queueBytes;
     this.queue = [];

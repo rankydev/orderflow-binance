@@ -79,6 +79,12 @@ CREATE TABLE book_1m (
 -- (of_hot_margin() = 3 Tage) zu unterschreiten – der Trade-Recorder meldet jeden komprimierten
 -- Chunk eines public-Hypertables innerhalb der Marge als Alarm (hotCompressedChunks). Roh liegen
 -- damit höchstens ≈ 5 Tage (statt 11 bei 7-Tage-Chunks).
+-- Nie in komprimierte Book-Chunks schreiben: schon ein wirkungsloser INSERT … ON CONFLICT DO NOTHING
+-- macht den Chunk „teilweise komprimiert" (Status-Bit 8), und die Policy verdichtet nicht nach
+-- (recompress false). Der Book-Recorder sendet daher keine Minuten/Liquidationen, die älter als
+-- 3 Tage sind (Lücke statt INSERT), meldet teilweise komprimierte Chunks in seiner Health, und
+-- deploy/book.sh recompress verdichtet sie unter kurzer Sperre neu. Ein späterer Rollup muss die
+-- betroffenen Chunks ebenso unter Sperre vollständig neu komprimieren.
 SELECT create_hypertable('book_1m', by_range('ts', INTERVAL '1 day'), create_default_indexes => false);
 ALTER TABLE book_1m SET (
   timescaledb.enable_columnstore = true,

@@ -9,18 +9,26 @@
 #   health           [liest]    Health-Auszug (Synchronität, Alter, Lücken, Rückstand, RSS, Platte)
 #   report           [liest]    Status je Symbol, offene/letzte Lücken, Größen je Tabelle,
 #                               Zeilen je Tag, Aufbewahrung, Speicher des Containers
+#   recompress [--apply]
+#                    [liest | mit --apply schreibt] teilweise komprimierte Chunks von book_1m und
+#                               liq_event (dürfen nie entstehen; Health partialBookChunks) auflisten bzw.
+#                               je Chunk unter kurzer Sperre (lock_timeout 2 s) vollständig neu
+#                               komprimieren – nur kalte Chunks (range_end ≤ now() − of_hot_margin()),
+#                               nur diese beiden Tabellen, als of_admin
 #   verify FROM TO [SYM]
 #                    [liest]    book-check verify (book_1m aus book_diff nachrechnen, Schnappschuss-
 #                               und Ketten-Probe) im ops-Container; FROM/TO ISO-UTC, Standard beide Symbole
 #
-# Pfade/Namen für lokale Tests überschreibbar: OF_ROOT, OF_COMPOSE, OF_DB_CONTAINER, OF_BOOK_CONTAINER.
+# Pfade/Namen für lokale Tests überschreibbar: OF_ROOT, OF_COMPOSE, OF_DB_CONTAINER, OF_DB_NAME,
+# OF_BOOK_CONTAINER.
 set -euo pipefail
 R=${OF_ROOT:-/opt/orderflow-binance}
 C=${OF_COMPOSE:-docker compose -p orderflow-binance -f $R/compose.prod.yml --env-file $R/.env}
 DBC=${OF_DB_CONTAINER:-orderflow-db}
+DBN=${OF_DB_NAME:-orderflow}
 BKC=${OF_BOOK_CONTAINER:-orderflow-book-recorder}
 say() { printf '[book-ctl %s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
-psql_admin() { docker exec -i "$DBC" psql -X -At -v ON_ERROR_STOP=1 -U of_admin -d orderflow "$@"; }
+psql_admin() { docker exec -i "$DBC" psql -X -At -v ON_ERROR_STOP=1 -U of_admin -d "$DBN" "$@"; }
 book_health() {
   docker exec "$BKC" node -e "fetch('http://127.0.0.1:7702/health').then(async r=>{const j=await r.json();const s={};for(const[k,v]of Object.entries(j.symbols||{}))s[k]={state:v.state,lastEventAgeMs:v.lastEventAgeMs,eventLagMs:v.eventLagMs,gapOpenSince:v.bookGapOpenSince,resyncs:v.sync.resyncs,gaps:v.sync.gaps,checksPassed:v.sync.checksPassed,checksFailed:v.sync.checksFailed,lastCheck:v.out.lastCheck&&v.out.lastCheck.status,windowLevels:v.windowLevels,bookLevels:v.bookLevels,liq:v.liq.count};console.log(JSON.stringify({status:r.status,healthy:j.healthy,reasons:j.reasons,diffEnabled:j.diffEnabled,rssMb:j.rssMb,heapUsedMb:j.heapUsedMb,diskFreeGb:j.diskFreeGb,brake:j.brake,depthWs:j.depthWs,liqWs:j.liqWs,rest:j.rest,writer:{queued:j.writer.queued,queueBytes:j.writer.queueBytes,oldestQueuedAgeMs:j.writer.oldestQueuedAgeMs,errors:j.writer.errors,lastError:j.writer.lastError,dropped:j.writer.dropped},symbols:s}))},e=>{console.log(JSON.stringify({status:0,error:String(e)}));process.exit(1)})" </dev/null
 }
@@ -73,6 +81,31 @@ SELECT 'retention|' || hypertable_name || '|' || (config->>'drop_after')
   FROM timescaledb_information.jobs WHERE proc_name = 'policy_retention' ORDER BY 1;
 SQL
     docker stats --no-stream --format 'mem|{{.Name}}|{{.MemUsage}}|cpu {{.CPUPerc}}' "$BKC" 2>/dev/null || echo "mem|$BKC|nicht laufend"
+    ;;
+  recompress)
+    list=$(psql_admin -c "SELECT format('%I.%I', c.chunk_schema, c.chunk_name) || '|' || c.hypertable_name || '|'
+                                || CASE WHEN c.range_end <= now() - of_hot_margin() THEN 'cold' ELSE 'hot' END
+                            FROM timescaledb_information.chunks c
+                            JOIN _timescaledb_catalog.chunk k ON k.relid = format('%I.%I', c.chunk_schema, c.chunk_name)::regclass
+                           WHERE c.hypertable_schema = 'public' AND c.hypertable_name IN ('book_1m', 'liq_event')
+                             AND (k.status & 8) <> 0 AND (k.status & 4) = 0 AND NOT k.osm_chunk
+                           ORDER BY 1" </dev/null)
+    n=$(printf '%s' "$list" | grep -c . || true)
+    printf 'partial_count|%s\n' "$n"
+    [ -z "$list" ] || printf '%s\n' "$list" | sed 's/^/partial|/'
+    [ "${1:-}" = --apply ] || exit 0
+    rc=0
+    for line in $list; do
+      ch=${line%%|*}
+      case "$line" in *'|hot') say "$ch ist noch offen (Marge) – übersprungen"; rc=1; continue ;; esac
+      if psql_admin -c "BEGIN" -c "SET LOCAL lock_timeout = '2s'" -c "LOCK TABLE $ch IN ACCESS EXCLUSIVE MODE" \
+           -c "CALL convert_to_columnstore('$ch'::regclass, if_not_columnstore => true, recompress => true)" -c "COMMIT" </dev/null >/dev/null; then
+        say "neu komprimiert: $ch"
+      else
+        say "$ch: Sperre nicht erhalten oder Fehler – später erneut"; rc=1
+      fi
+    done
+    exit $rc
     ;;
   verify)
     from=${1:?verify FROM TO [SYM]} to=${2:?verify FROM TO [SYM]}

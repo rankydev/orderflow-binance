@@ -713,6 +713,37 @@ describe('Recorder-Rolle und eingefrorene Tage (Abnahme 8, Review K1, W2, W4, W5
     }
   });
 
+  it('Chunks des Orderbuchs (0018) zählen weder als offen komprimiert noch als teilweise komprimiert', async () => {
+    const lw = new LiveWriter(roleCfg);
+    await lw.open();
+    const row = (ts: string, px: number) =>
+      sql`INSERT INTO book_1m (sym_id, ts, side, px, h, qms, q_max, q_end, q_inc, q_dec, cover_ms, complete)
+          VALUES (1, ${ts}::timestamptz, 1, ${px}, 100, 1, 1, 1, 0, 0, 60000, true) ON CONFLICT DO NOTHING`;
+    try {
+      const hot0 = await lw.hotCompressedChunks();
+      const part0 = await lw.partialChunks();
+      // offener (heutiger) und alter Chunk, beide komprimiert; danach ein Wiederholungs-INSERT
+      // in den alten (INSERT 0 0) – das macht ihn „teilweise komprimiert"
+      await row(new Date().toISOString(), 100);
+      await row('2026-01-05 10:00:00+00', 100);
+      for (const c of await sql`SELECT format('%I.%I', chunk_schema, chunk_name) AS c FROM timescaledb_information.chunks WHERE hypertable_name = 'book_1m'`)
+        await sql.unsafe('CALL convert_to_columnstore($1::regclass)', [c.c as string]);
+      await row('2026-01-05 10:00:00+00', 100);
+      await row('2026-01-05 10:00:00+00', 200);
+      const [st] = await sql`
+        SELECT count(*) FILTER (WHERE (k.status & 8) <> 0)::int AS partial, count(*) FILTER (WHERE (k.status & 1) <> 0)::int AS compressed
+          FROM timescaledb_information.chunks c
+          JOIN _timescaledb_catalog.chunk k ON k.relid = format('%I.%I', c.chunk_schema, c.chunk_name)::regclass
+         WHERE c.hypertable_name = 'book_1m'`;
+      expect(st).toEqual({ partial: 1, compressed: 2 }); // Vorbedingung: der Fall ist hergestellt
+      expect(await lw.hotCompressedChunks()).toEqual(hot0);
+      expect(await lw.partialChunks()).toEqual(part0);
+    } finally {
+      await sql`SELECT drop_chunks('book_1m', older_than => now() + interval '100 years')`;
+      await lw.close();
+    }
+  });
+
   it('Konvertierungsfehler nach dem Festschreiben: Tag ist final, finaliseDay meldet ihn getrennt (H3)', async () => {
     const day = parseDay(H3_DAY);
     expect(

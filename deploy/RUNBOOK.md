@@ -672,6 +672,11 @@ Abschalten / Einstellungen (ohne Release):
   (`of_book_set_retention`), ältere Chunks löscht die Policy beim nächsten Lauf.
 - Wer von Hand auf dem Server ändert, braucht beim nächsten Release `OF_ALLOW_COMPOSE_DIFF=1` oder
   überträgt die Änderung ins Repo.
+- Teilweise komprimierte Book-Chunks (Health `partialBookChunks`, Grund „teilweise komprimierte
+  Book-Chunks"): dürfen nicht entstehen (der Prozess schreibt nie in Chunks, die älter als 3 Tage
+  sind). Falls doch: `deploy/book.sh recompress` (nur auflisten), dann `deploy/book.sh recompress
+--apply` (je Chunk kurze Sperre, `lock_timeout` 2 s; bei „Sperre nicht erhalten" später erneut).
+  Der Trade-Recorder zählt Book-Chunks seit diesem Release nicht mehr mit (nur Trade-Tabellen).
 - Absturzschleife: der Prozess wartet ab dem zweiten Start binnen 10 min selbst (10 s, 20 s … höchstens
   5 min, Log `start backoff`), Docker startet ihn neu (`restart: unless-stopped`). Ursache im Journal
   (`docker logs orderflow-book-recorder`), notfalls `deploy/book.sh stop`.

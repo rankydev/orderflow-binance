@@ -6,6 +6,7 @@
 // nicht. Eigener Advisory-Lock (ein Recorder je Datenbank), unabhängig vom Importer-Lock; die
 // Reihenfolge „data_day-Zeile zuerst" in Recorder und Importer verhindert Deadlocks.
 import {
+  DATA_HYPERTABLES,
   DAY_MS,
   formatDay,
   initialBigFloorN,
@@ -344,26 +345,35 @@ export class LiveWriter {
     return null;
   }
 
-  /** Teilweise komprimierte Chunks (Status-Bit 8) der Projekttabellen (Review H2). */
+  /**
+   * Teilweise komprimierte Chunks (Status-Bit 8) der Projekttabellen (Review H2). Nur die Tabellen
+   * des Trade-Datenmodells (DATA_HYPERTABLES, wie hot-chunks.sql und repair-open-chunks): Chunks
+   * anderer Hypertables (Orderbuch, Migration 0018) beaufsichtigt deren eigener Prozess.
+   */
   async partialChunks(): Promise<string[]> {
     const rows = await this.db`
       SELECT format('%I.%I', c.chunk_schema, c.chunk_name) AS c
         FROM timescaledb_information.chunks c
         JOIN _timescaledb_catalog.chunk k
           ON k.relid = format('%I.%I', c.chunk_schema, c.chunk_name)::regclass
-       WHERE c.hypertable_schema = 'public' AND (k.status & 8) <> 0
+       WHERE c.hypertable_schema = 'public' AND c.hypertable_name = ANY(${[...DATA_HYPERTABLES]}::text[])
+         AND (k.status & 8) <> 0
        ORDER BY 1`;
     return rows.map((r) => r.c as string);
   }
 
-  /** Offene Chunks (range_end > now() - of_hot_margin()) der Projekttabellen im Columnstore (Migration 0015). */
+  /**
+   * Offene Chunks (range_end > now() - of_hot_margin()) der Projekttabellen im Columnstore
+   * (Migration 0015); gleicher Tabellenfilter wie partialChunks.
+   */
   async hotCompressedChunks(): Promise<string[]> {
     const rows = await this.db`
       SELECT format('%I.%I', c.chunk_schema, c.chunk_name) AS c
         FROM timescaledb_information.chunks c
         JOIN _timescaledb_catalog.chunk k
           ON k.relid = format('%I.%I', c.chunk_schema, c.chunk_name)::regclass
-       WHERE c.hypertable_schema = 'public' AND (k.status & 1) <> 0
+       WHERE c.hypertable_schema = 'public' AND c.hypertable_name = ANY(${[...DATA_HYPERTABLES]}::text[])
+         AND (k.status & 1) <> 0
          AND c.range_end > now() - of_hot_margin()
        ORDER BY 1`;
     return rows.map((r) => r.c as string);

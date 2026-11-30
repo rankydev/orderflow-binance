@@ -3,7 +3,7 @@
 // Columnstore, Ende-zu-Ende: synthetischer Markt → BookWriter → DB → Nachrechnen und Rekonstruktion.
 import { getSymbol, parseConfig, unitString, type DbConfig } from '@orderflow/core';
 import { connect, dropAndCreateDatabase, migrateUp, type Sql } from '@orderflow/db';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { reconstructAt } from '../src/replay.ts';
@@ -45,7 +45,13 @@ afterAll(async () => {
 });
 
 const writer = (o: Partial<ConstructorParameters<typeof BookWriter>[1]> = {}) =>
-  new BookWriter(bookCfg, { maxQueueBytes: 32 * 1024 ** 2, rowPx: () => 100, ...o });
+  // Testdaten liegen in der Vergangenheit: Altersgrenze aus (eigener Test unten)
+  new BookWriter(bookCfg, {
+    maxQueueBytes: 32 * 1024 ** 2,
+    rowPx: () => 100,
+    maxRowAgeMs: Number.MAX_SAFE_INTEGER,
+    ...o,
+  });
 
 describe('Rollen und Rechte (0018)', () => {
   it('of_book: nur die eigenen Tabellen, nichts an Trade-/Footprint-/Recorder-Tabellen, kein DDL', async () => {
@@ -235,6 +241,49 @@ describe('Schreiben, Idempotenz, Kompression', () => {
       await w.close();
     }
   });
+
+  it.skipIf(!process.env.OF_TEST_DB_CONTAINER)(
+    'teilweise komprimierter book_1m-Chunk: Health-Abfrage findet ihn, book-ctl recompress repariert ihn unter Sperre',
+    async () => {
+      const w = writer();
+      await w.open();
+      const ctl = (args: string[]) =>
+        execFileSync(new URL('../../../deploy/bin/book-ctl.sh', import.meta.url).pathname, args, {
+          env: {
+            ...process.env,
+            OF_ROOT: '/nonexistent',
+            OF_DB_CONTAINER: process.env.OF_TEST_DB_CONTAINER,
+            OF_DB_NAME: cfg.database,
+          },
+        }).toString();
+      try {
+        await sql`SELECT drop_chunks('book_1m', older_than => now() + interval '100 years')`;
+        const ins = (px: number) =>
+          sql`INSERT INTO book_1m (sym_id, ts, side, px, h, qms, q_max, q_end, q_inc, q_dec, cover_ms, complete)
+              VALUES (1, '2026-01-05 10:00:00+00', 1, ${px}, 100, 7, 1, 1, 0, 0, 60000, true) ON CONFLICT DO NOTHING`;
+        await ins(100);
+        const [ch] =
+          await sql`SELECT format('%I.%I', chunk_schema, chunk_name) AS c FROM timescaledb_information.chunks WHERE hypertable_name = 'book_1m'`;
+        await sql.unsafe('CALL convert_to_columnstore($1::regclass)', [ch!.c as string]);
+        expect(await w.partialBookChunks()).toEqual([]);
+        await ins(100); // wirkungslose Wiederholung (INSERT 0 0) …
+        await ins(200);
+        expect(await w.partialBookChunks()).toEqual([ch!.c]); // … macht den Chunk teilweise komprimiert
+        expect(ctl(['recompress'])).toContain('partial_count|1');
+        ctl(['recompress', '--apply']);
+        expect(await w.partialBookChunks()).toEqual([]);
+        const rows = await sql`SELECT px, qms FROM book_1m ORDER BY px`;
+        expect(rows.map((r) => [r.px, Number(r.qms)])).toEqual([
+          [100, 7],
+          [200, 7],
+        ]);
+        expect(ctl(['recompress'])).toContain('partial_count|0');
+      } finally {
+        await sql`SELECT drop_chunks('book_1m', older_than => now() + interval '100 years')`;
+        await w.close();
+      }
+    },
+  );
 
   it('Datenfehler blockiert die Warteschlange nicht: Eintrag verworfen, als Lücke gemeldet', async () => {
     const dropped: string[] = [];

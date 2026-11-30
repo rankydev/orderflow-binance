@@ -239,7 +239,8 @@ EOF
   rsync -a --partial -e "ssh ${SSH_OPTS[*]}" "$SRC/" "$DEPLOY_HOST:$SRV_ROOT/releases/$ID/"
 fi
 
-remote "$ID" "$MIGRATE" "$ROLLBACK" "$ALLOW" <<'EOF'
+rc=0
+remote "$ID" "$MIGRATE" "$ROLLBACK" "$ALLOW" <<'EOF' || rc=$?
 set -euo pipefail
 ID=$1 MIGRATE=$2 ROLLBACK=$3 ALLOW=$4
 R=/opt/orderflow-binance
@@ -417,4 +418,11 @@ if [ -n "${BOOK_WARN:-}" ]; then
 fi
 say "Release $ID aktiv"
 EOF
+# Exit 2 = Release aktiv, nur der optionale Book-Recorder ist ungesund (Meldung oben); sonst Fehler
+if [ "$rc" = 2 ]; then
+  warn "Release aktiv, Book-Recorder ungesund (siehe oben) – deploy/book.sh health"
+  log "fertig (Exit 2)"
+  exit 2
+fi
+[ "$rc" = 0 ] || exit "$rc"
 log "fertig"

@@ -91,6 +91,7 @@ function setup(extra: Record<string, string> = {}, free = () => 100 * 1024 ** 3)
     { host: 'x', port: 1, user: 'u', password: 'p', database: 'd' },
     {
       maxQueueBytes: cfg.queueBytes,
+      maxRowAgeMs: Number.MAX_SAFE_INTEGER, // synthetische Zeiten (1970)
       rowPx: () => 100,
     },
   );
@@ -287,6 +288,55 @@ describe('Schreib-Warteschlange (ohne DB)', () => {
     }));
     w.minuteRows(1, 60_000, rows);
     expect(drops.at(-1)).toMatch(/^(diff|min):1:/);
+  });
+});
+
+describe('Schreibpfad: nie in komprimierte Chunks', () => {
+  it('Minuten und Liquidationen älter als 3 Tage werden nicht gesendet, sondern als Lücke gemeldet', () => {
+    const now = Date.parse('2026-11-30T12:00:00Z');
+    const drops: string[] = [];
+    const w = new BookWriter(
+      { host: 'x', port: 1, user: 'u', password: 'p', database: 'd' },
+      {
+        maxQueueBytes: 1e9,
+        rowPx: () => 100,
+        now: () => now,
+        onMinuteDropped: (s, f, t) => drops.push(`min:${s}:${f}:${t}`),
+        onLiqDropped: (s, f) => drops.push(`liq:${s}:${f}`),
+      },
+    );
+    const old = now - 3 * 86_400_000 - 60_000;
+    const row = {
+      side: 1 as const,
+      px: 1,
+      qms: 1,
+      qMax: 1,
+      qEnd: 1,
+      inc: 0,
+      dec: 0,
+      coverMs: 60_000,
+      complete: true,
+    };
+    w.minuteRows(1, old, [{ ...row, ts: old }]);
+    w.minuteRows(1, now - 60_000, [{ ...row, ts: now - 60_000 }]);
+    const liq = {
+      symbol: 'BTCUSDT',
+      E: 0,
+      side: 1 as const,
+      px: 1,
+      avgPx: '1',
+      qty: 1,
+      filled: 1,
+      lastQ: 1,
+      status: 'FILLED',
+      orderType: 'LIMIT',
+      tif: 'IOC',
+    };
+    w.liq(1, { ...liq, T: old });
+    w.liq(1, { ...liq, T: now - 1000 });
+    expect(w.queued).toBe(2);
+    expect(w.dropped.stale).toBe(2);
+    expect(drops).toEqual([`min:1:${old}:${old + 60_000}`, `liq:1:${old}`]);
   });
 });
 
