@@ -21,6 +21,8 @@
 // Tag). Gewichte der Hebelstufen werden erst beim Auslesen angewandt (Ergebnis linear in ihnen).
 import {
   checkParams,
+  LZ_CORE_REVISION,
+  LZ_MODEL,
   LZ_DAY_MS,
   LZ_LEVELS,
   LZ_MINUTE_MS,
@@ -34,6 +36,7 @@ import {
 } from './model.ts';
 
 const NK = 2 * LZ_NL;
+const I32_MAX = 2 ** 31 - 1;
 const EMPTY_LO = 2 ** 31 - 1;
 const EMPTY_HI = -(2 ** 31);
 
@@ -88,6 +91,14 @@ export class LzInputChangedError extends LzInputError {
     super(message);
     this.name = 'LzInputChangedError';
     this.t = t;
+  }
+}
+
+/** Prüfpunkt nicht möglich (während der Verarbeitung) bzw. unbrauchbar (Revision, Parameter, Struktur). */
+export class LzCheckpointError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'LzCheckpointError';
   }
 }
 
@@ -305,7 +316,7 @@ export class LzEngine {
       if (b + s > 0) {
         const l = lo[i]!;
         const h = hi[i]!;
-        if (!Number.isSafeInteger(l) || !Number.isSafeInteger(h) || l <= 0 || h < l)
+        if (!Number.isInteger(l) || !Number.isInteger(h) || l <= 0 || h < l || h > I32_MAX)
           throw new LzInputError(`Minute ${t}: Low/High ungültig`);
       }
     }
@@ -366,8 +377,21 @@ export class LzEngine {
       this.oiV.push(oi[i]!);
     }
   }
+  /** true während process() (auch in onSample): kein Prüfpunkt. */
+  private busy = false;
+
   /** Rechnet so weit wie möglich; liefert processedTo. */
   process(): number {
+    if (this.busy) throw new LzCheckpointError('process() ist nicht wiedereintrittsfähig');
+    this.busy = true;
+    try {
+      return this.processInner();
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private processInner(): number {
     if (Number.isNaN(this.mStart)) return this.cursor;
     if (Number.isNaN(this.cursor)) {
       // erstes Fenster: erster OI-Punkt ab dem Minutenbeginn
@@ -737,16 +761,28 @@ export class LzEngine {
   }
 
   /**
-   * Prüfpunkt des Zustands (Kopie, strukturiert klonbar: postMessage/IndexedDB, nicht JSON). Enthält
-   * Felder, Tagessumme, Zähler und die noch nicht verarbeiteten Minuten und OI-Punkte, nicht die
-   * Abräum-Ereignisse (vorher takeEvents()). LzEngine.restore() rechnet bitgleich weiter.
+   * Prüfpunkt des Zustands (Kopie, strukturiert klonbar: postMessage/IndexedDB, nicht JSON).
+   * - Nur außerhalb der Verarbeitung (nach process(), nie in onSample: dort ist ein Fenster halb
+   *   verbucht) – sonst LzCheckpointError. Empfohlen: nach process() an einer Blockgrenze.
+   * - Enthält Felder, Tagessumme, Zähler und ALLE schon angehängten, noch nicht verarbeiteten Minuten und
+   *   OI-Punkte (Entscheidung: der wiederhergestellte Kern ist in jeder Hinsicht derselbe; der Client hängt
+   *   danach genau so weiter an wie beim Original – Minuten ab minutesTo, OI hinter dem zuletzt
+   *   angehängten Punkt – und muss sich nicht merken, was verworfen wurde).
+   * - Nicht enthalten: die Abräum-Ereignisse (vorher takeEvents()).
+   * LzEngine.restore() rechnet bitgleich weiter.
    */
   checkpoint(): LzCheckpoint {
+    if (this.busy)
+      throw new LzCheckpointError(
+        'Prüfpunkt nur außerhalb der Verarbeitung (nach process(), nicht in onSample)',
+      );
     const from = Number.isNaN(this.cursor)
       ? 0
       : Math.max(0, Math.min(this.mLen, (this.cursor - this.mStart) / LZ_MINUTE_MS));
     return {
       v: LZ_CHECKPOINT_VERSION,
+      model: LZ_MODEL,
+      rev: LZ_CORE_REVISION,
       params: { ...this.p },
       fields: this.fields.map(fieldState),
       agg: fieldState(this.agg),
@@ -768,10 +804,13 @@ export class LzEngine {
     };
   }
 
-  /** Kern aus einem Prüfpunkt (Optionen wie beim Konstruktor; die Parameter kommen aus dem Prüfpunkt). */
-  static restore(cp: LzCheckpoint, opt: LzEngineOptions = {}): LzEngine {
-    if (cp.v !== LZ_CHECKPOINT_VERSION)
-      throw new LzInputError(`Prüfpunkt-Version ${cp.v} unbekannt`);
+  /**
+   * Kern aus einem Prüfpunkt (Optionen wie beim Konstruktor; die Parameter kommen aus dem Prüfpunkt).
+   * Mit `expected` muss der Prüfpunkt genau diese Parameter haben. Format, Modell, Kern-Revision und
+   * Struktur werden geprüft; ein unbrauchbarer Prüfpunkt wirft LzCheckpointError (dann neu rechnen).
+   */
+  static restore(cp: LzCheckpoint, opt: LzEngineOptions = {}, expected?: LzParams): LzEngine {
+    checkCheckpoint(cp, expected);
     const e = new LzEngine(cp.params, opt);
     for (const f of cp.fields) e.fields.push(fieldFrom(f));
     e.agg = fieldFrom(cp.agg);
@@ -943,6 +982,9 @@ export interface LzFieldState {
 
 export interface LzCheckpoint {
   v: number;
+  /** LZ_MODEL und LZ_CORE_REVISION beim Erzeugen */
+  model: string;
+  rev: number;
   params: LzParams;
   fields: LzFieldState[];
   agg: LzFieldState;
@@ -975,6 +1017,88 @@ function fieldState(f: Field): LzFieldState {
     tot: f.tot.slice(),
     arr: f.arr.map((a) => (a ? a.slice() : null)),
   };
+}
+
+const PARAM_KEYS: readonly (keyof LzParams)[] = [
+  'gridUnits',
+  'mmr',
+  'lookbackDays',
+  'halfLifeDays',
+  'sharp',
+  'alpha',
+];
+
+/** Prüft Format, Modell, Revision, Parameter und Struktur eines Prüfpunkts. */
+function checkCheckpoint(cp: LzCheckpoint, expected?: LzParams): void {
+  const fail = (m: string): never => {
+    throw new LzCheckpointError(`Prüfpunkt: ${m}`);
+  };
+  if (typeof cp !== 'object' || cp === null) fail('kein Objekt');
+  if (cp.v !== LZ_CHECKPOINT_VERSION) fail(`Format ${String(cp.v)} unbekannt`);
+  if (cp.model !== LZ_MODEL) fail(`Modell ${String(cp.model)} statt ${LZ_MODEL}`);
+  if (cp.rev !== LZ_CORE_REVISION)
+    fail(`Kern-Revision ${String(cp.rev)} statt ${LZ_CORE_REVISION}`);
+  if (typeof cp.params !== 'object' || cp.params === null) fail('Parameter fehlen');
+  try {
+    checkParams(cp.params);
+  } catch (e) {
+    fail(`Parameter ungültig (${e instanceof Error ? e.message : String(e)})`);
+  }
+  if (expected)
+    for (const k of PARAM_KEYS)
+      if (cp.params[k] !== expected[k])
+        fail(`Parameter ${k} ${String(cp.params[k])} statt ${String(expected[k])}`);
+  const num = (x: unknown, name: string) => {
+    if (typeof x !== 'number' || !Number.isFinite(x)) fail(`${name} ungültig`);
+  };
+
+  const field = (f: LzFieldState, name: string) => {
+    if (typeof f !== 'object' || f === null) fail(`${name} fehlt`);
+    num(f.day, `${name}.day`);
+    num(f.P, `${name}.P`);
+    if (!(f.base instanceof Int32Array) || f.base.length !== NK) fail(`${name}.base`);
+    if (!(f.lo instanceof Int32Array) || f.lo.length !== NK) fail(`${name}.lo`);
+    if (!(f.hi instanceof Int32Array) || f.hi.length !== NK) fail(`${name}.hi`);
+    if (!(f.tot instanceof Float64Array) || f.tot.length !== NK) fail(`${name}.tot`);
+    if (!Array.isArray(f.arr) || f.arr.length !== NK) fail(`${name}.arr`);
+    for (let k = 0; k < NK; k++) {
+      const a = f.arr[k];
+      if (a !== null && !(a instanceof Float64Array)) fail(`${name}.arr[${k}]`);
+      if (f.lo[k]! > f.hi[k]!) continue;
+      if (!a || f.lo[k]! < f.base[k]! || f.hi[k]! >= f.base[k]! + a.length)
+        fail(`${name}: Zeilenbereich ${k} außerhalb des Arrays`);
+    }
+  };
+  if (!Array.isArray(cp.fields)) fail('fields fehlen');
+  cp.fields.forEach((f, i) => {
+    field(f, `fields[${i}]`);
+    if (i > 0 && !(f.day > cp.fields[i - 1]!.day)) fail('Felder nicht aufsteigend');
+  });
+  field(cp.agg, 'agg');
+  num(cp.gC, 'gC');
+  for (const k of ['curDay', 'cursor', 'stateT', 'lastOiT', 'lastOiV', 'mStart'] as const)
+    if (typeof cp[k] !== 'number') fail(`${k} ungültig`);
+  if (cp.oiNow !== null) num(cp.oiNow, 'oiNow');
+  if (!Array.isArray(cp.oiT) || !Array.isArray(cp.oiV) || cp.oiT.length !== cp.oiV.length)
+    fail('OI-Puffer');
+  for (let i = 0; i < cp.oiT.length; i++) {
+    num(cp.oiT[i], 'oiT');
+    num(cp.oiV[i], 'oiV');
+    if (i > 0 && !(cp.oiT[i]! > cp.oiT[i - 1]!)) fail('OI-Puffer nicht aufsteigend');
+  }
+  const n = cp.lo?.length;
+  if (
+    !(cp.lo instanceof Int32Array) ||
+    !(cp.hi instanceof Int32Array) ||
+    !(cp.buy instanceof Float64Array) ||
+    !(cp.sell instanceof Float64Array) ||
+    cp.hi.length !== n ||
+    cp.buy.length !== n ||
+    cp.sell.length !== n
+  )
+    fail('Minutenpuffer');
+  if (typeof cp.stats !== 'object' || cp.stats === null || typeof cp.stats.windows !== 'object')
+    fail('stats');
 }
 
 function fieldFrom(x: LzFieldState): Field {

@@ -7,6 +7,13 @@
 /** Kennung des Modells (Header der Eingabe-Antwort `modelHint`). */
 export const LZ_MODEL = 'LZ1';
 
+/**
+ * Revision der Rechenlogik des Kerns. ERHÖHEN bei jeder Änderung, die bei gleicher Eingabe andere Zahlen
+ * (auch nur in der letzten Stelle) oder einen anderen Zustandsaufbau ergibt: Prüfpunkte älterer
+ * Revisionen lehnt LzEngine.restore() ab (der Client rechnet dann neu).
+ */
+export const LZ_CORE_REVISION = 1;
+
 /** Hebelstufen, die immer gerechnet werden (Zustand je Stufe getrennt). */
 export const LZ_LEVELS: readonly number[] = [5, 10, 20, 25, 50, 75, 100, 125];
 /** Anzahl der Hebelstufen. */

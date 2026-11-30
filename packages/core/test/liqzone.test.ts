@@ -7,6 +7,8 @@ import {
   LZ_DEFAULT_WEIGHTS,
   LZ_LEVELS,
   LZ_NL,
+  LZ_CORE_REVISION,
+  LzCheckpointError,
   LzColumnRecorder,
   LzEngine,
   LzInputChangedError,
@@ -17,6 +19,7 @@ import {
   oiWindowKind,
   weightLevels,
   weightSum,
+  type LzCheckpoint,
   type LzClearEvents,
   type LzParams,
   type LzSide,
@@ -861,5 +864,67 @@ describe('Lesen ohne Seiteneffekt, Eingabeprüfung, Prüfpunkte', () => {
       ),
     ).toBe(true);
     expect(r.stats).toEqual(ref.stats);
+  });
+
+  it('Prüfpunkt nicht während der Verarbeitung (onSample): typisierter Fehler', () => {
+    let err: unknown = null;
+    const e: LzEngine = new LzEngine(p, {
+      sampleStepMs: 3_600_000,
+      onSample: () => {
+        if (err === null)
+          try {
+            e.checkpoint();
+            err = 'kein Fehler';
+          } catch (x) {
+            err = x;
+          }
+      },
+    });
+    feedUpTo(e, 1440, 1440);
+    expect(err).toBeInstanceOf(LzCheckpointError);
+    expect(() => e.checkpoint()).not.toThrow(); // nach process() erlaubt
+  });
+
+  it('Prüfpunkt mit gepufferten Eingaben: weiter anhängen wie beim Original', () => {
+    const ref = new LzEngine(p);
+    feedUpTo(ref, 3 * 1440, 3 * 1440);
+    const e = new LzEngine(p);
+    feedUpTo(e, 1440 + 900, 1440 + 300); // 600 Minuten und OI-Punkte gepuffert, nicht verarbeitet
+    expect(e.minutesTo).toBeGreaterThan(e.processedTo);
+    const r = LzEngine.restore(structuredClone(e.checkpoint()), {}, p);
+    expect(r.minutesTo).toBe(e.minutesTo);
+    expect(r.processedTo).toBe(e.processedTo);
+    feedUpTo(r, 3 * 1440, 3 * 1440, 1440 + 900, 1440 + 300);
+    expect(bytes(r).equals(bytes(ref))).toBe(true);
+  });
+
+  it('restore prüft Format, Modell, Revision, Parameter und Struktur', () => {
+    const e = new LzEngine(p);
+    feedUpTo(e, 1440, 1440);
+    const ok = e.checkpoint();
+    const bad = (f: (c: LzCheckpoint) => void, expected?: LzParams) => {
+      const c = structuredClone(ok);
+      f(c);
+      return () => LzEngine.restore(c, {}, expected);
+    };
+    expect(bad(() => {})).not.toThrow();
+    expect(bad((c) => (c.v = 2))).toThrow(LzCheckpointError);
+    expect(bad((c) => (c.model = 'LZ2'))).toThrow(/Modell/);
+    expect(bad((c) => (c.rev = LZ_CORE_REVISION + 1))).toThrow(/Revision/);
+    expect(bad(() => {}, { ...p, lookbackDays: 7 })).toThrow(/lookbackDays/);
+    expect(bad(() => {}, { ...p, sharp: !p.sharp })).toThrow(/sharp/);
+    expect(bad((c) => (c.params.mmr = -1))).toThrow(/Parameter ungültig/);
+    expect(bad((c) => (c.fields[0]!.lo = new Int32Array(3)))).toThrow(/lo/);
+    expect(bad((c) => (c.fields[0]!.arr[0] = new Float64Array(1)))).toThrow(/außerhalb/);
+    expect(bad((c) => (c.agg.P = Number.NaN))).toThrow(/agg\.P/);
+    expect(bad((c) => (c.buy = new Float64Array(c.lo.length + 1)))).toThrow(/Minutenpuffer/);
+    expect(bad((c) => c.oiT.push(0))).toThrow(/OI-Puffer/);
+    expect(bad((c) => c.fields.push(c.fields[0]!))).toThrow(/aufsteigend/);
+  });
+
+  it('pushMinutes: Low/High außerhalb des i32-Bereichs abgelehnt', () => {
+    const e = new LzEngine(p);
+    expect(() => e.pushMinutes(T0, [2 ** 31 - 2], [2 ** 31], [1], [1])).toThrow(/Low\/High/);
+    expect(() => e.pushMinutes(T0, [1], [2 ** 31 - 1], [1], [1])).not.toThrow();
   });
 });
