@@ -31,6 +31,7 @@ import { BOOK_UI_LABELS, type BookUiState } from '../live.ts';
 import {
   barSums,
   clusterCell,
+  clusterCellHyst,
   clusterMarks,
   edgeOf,
   groupOf,
@@ -159,6 +160,10 @@ export class LiqLayer implements IPanePrimitive<Time> {
   sumsWanted = false;
   /** Kaskaden bündeln (nur Darstellung; Standard an) */
   cluster = true;
+  private cellPrev: { kT: number; kP: number } | null = null;
+  private cellFor = '';
+  /** Rasterzelle ohne Hysterese (Diagnose/Messung) */
+  cellRaw: { kT: number; kP: number } | null = null;
   minUsdt = 10_000;
   suspended = false;
   onChange: (() => void) | null = null;
@@ -585,7 +590,19 @@ export class LiqLayer implements IPanePrimitive<Time> {
     const pRef = items[items.length - 1]!.close;
     const yA = this.host.priceToY(pRef);
     const yB = this.host.priceToY(pRef + 1);
-    const cell = this.cluster && yA !== null && yB !== null ? clusterCell(bs, yB - yA) : null;
+    // Stufe mit Hysterese (je Symbol/Zeitrahmen): kleine Autoskalierungen der Preisachse beim Scrollen
+    // lassen das Raster stehen; ohne Vorgänger wie clusterCell
+    const ck = `${s.name}|${this.host.tf()}`;
+    if (this.cellFor !== ck) {
+      this.cellFor = ck;
+      this.cellPrev = null;
+    }
+    const cell =
+      this.cluster && yA !== null && yB !== null
+        ? clusterCellHyst(this.cellPrev, bs, yB - yA)
+        : null;
+    if (cell) this.cellPrev = cell;
+    this.cellRaw = yA !== null && yB !== null ? clusterCell(bs, yB - yA) : null;
     // ganze Zeitzellen um den sichtbaren Bereich: ein Bündel am Rand bleibt beim Scrollen gleich
     const span = (cell?.kT ?? 1) * tfSec;
     const fromMs = vis ? Math.floor(vis[0] / span) * span * 1000 : -Infinity;
@@ -762,13 +779,20 @@ export class LiqLayer implements IPanePrimitive<Time> {
     // Sekunden (Zonen sind ganze Minuten): hh:mm:ss
     const hms = (t: number) =>
       `${fmtShown(t).slice(11)}:${String(Math.floor(t / 1000) % 60).padStart(2, '0')}`;
+    // gleicher Anzeigetag: Datum einmal; sonst Datum an Anfang und Ende
+    const span = (a: number, b: number) =>
+      fmtShown(a).slice(0, 10) === fmtShown(b).slice(0, 10)
+        ? `${fmtShown(a).slice(0, 10)} ${hms(a)}–${hms(b)}`
+        : `${fmtShown(a).slice(0, 10)} ${hms(a)} – ${fmtShown(b).slice(0, 10)} ${hms(b)}`;
     if (g.members.length > 1) {
       const m = g.max;
       const n = (v: number) => groupDecimal(v.toFixed(0));
       const p = (v: number) => groupDecimal(String(v));
       return (
-        `Liquidations-Kaskade ${what} ×${g.members.length}: Σ ${n(g.sum)} USDT · Preis ${p(g.pxMin)}–${p(g.pxMax)}` +
-        ` (Ø ${groupDecimal(g.px.toFixed(s.priceDecimals))}) · Zeit ${fmtShown(g.t0).slice(0, 10)} ${hms(g.t0)}–${hms(g.t1)} ${zoneLabel(g.t0, displayZone())}` +
+        // Σ nur über die gezeichneten Ereignisse ≥ Schwelle (die Stats-Zeilen summieren alle)
+        `Liquidations-Kaskade ${what} ×${g.members.length}: Σ ≥ ${fmtUsdtShort(this.minUsdt)} ${n(g.sum)} USDT` +
+        ` · Preis ${p(g.pxMin)}–${p(g.pxMax)} (Ø ${groupDecimal(g.px.toFixed(s.priceDecimals))})` +
+        ` · Zeit ${span(g.t0, g.t1)} ${zoneLabel(g.t0, displayZone())}` +
         ` · größte ${n(m.notional)} USDT @ ${p(m.avgPx)} ${hms(m.T)}` +
         `${g.members.some((x) => x.live) ? ' · enthält live' : ''} · ${LIQ_INCOMPLETE_NOTE}`
       );

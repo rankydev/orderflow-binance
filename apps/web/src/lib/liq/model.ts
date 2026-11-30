@@ -395,3 +395,30 @@ export function groupOf(ms: readonly LiqMark[]): LiqGroup {
     t1,
   };
 }
+
+/** Hysterese der Rasterstufe: erst wechseln, wenn die nötige Größe die Stufe um ≥ 15 % verlässt. */
+export const LIQ_CLUSTER_HYST = 0.15;
+
+/** Stufe (Zweierpotenz) mit Hysterese: bleibt bei kleinen Änderungen (z. B. Autoskalierung) stehen. */
+export function stepHyst(prev: number | null, need: number, min = 0, h = LIQ_CLUSTER_HYST): number {
+  const raw = Math.max(min, pow2Ceil(need));
+  if (prev === null) return raw;
+  if (need > prev * (1 + h)) return raw;
+  if (need < prev / 2 / (1 + h)) return raw;
+  return Math.max(min, prev);
+}
+
+/** clusterCell mit Hysterese gegenüber der vorigen Zelle (null = ohne Vorgänger). */
+export function clusterCellHyst(
+  prev: { kT: number; kP: number } | null,
+  barSpacingPx: number,
+  pxPerUsdt: number,
+  minPx = LIQ_CLUSTER_PX,
+): { kT: number; kP: number } {
+  const needT = minPx / Math.max(1e-9, barSpacingPx);
+  const needP = minPx / Math.max(1e-12, Math.abs(pxPerUsdt));
+  return {
+    kT: stepHyst(prev?.kT ?? null, needT, 1),
+    kP: stepHyst(prev?.kP ?? null, needP),
+  };
+}

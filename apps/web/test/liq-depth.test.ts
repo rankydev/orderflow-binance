@@ -30,8 +30,11 @@ import {
 import {
   barSums,
   clusterCell,
+  clusterCellHyst,
   clusterMarks,
   defaultLiqMin,
+  groupOf,
+  stepHyst,
   pow2Ceil,
   edgeOf,
   liqKey,
@@ -47,6 +50,7 @@ import {
   type LiqMark,
 } from '../src/lib/liq/model.ts';
 import { BookLive } from '../src/lib/live.ts';
+import { HitGrid } from '../src/lib/bigtrades/model.ts';
 import { panelQuery, parsePanelUrl } from '../src/lib/url-state.ts';
 import type { BarItem, SymbolInfo } from '../src/lib/types.ts';
 
@@ -598,5 +602,75 @@ describe('Kaskaden bündeln (nur Darstellung)', () => {
     expect(g.reduce((a, x) => a + x.members.length, 0)).toBe(1000);
     expect(g.length).toBeLessThan(200);
     expect(ms).toBeLessThan(5);
+  });
+  it('Hysterese: Stufe wechselt erst ≥ 15 % jenseits der Grenze (Autoskalierung springt nicht)', () => {
+    expect(stepHyst(null, 3)).toBe(4);
+    expect(stepHyst(4, 4.5)).toBe(4); // 12,5 % über 4: bleibt
+    expect(stepHyst(4, 4.7)).toBe(8); // 17,5 % über: wechselt
+    expect(stepHyst(4, 1.8)).toBe(4); // knapp unter 2: bleibt
+    expect(stepHyst(4, 1.7)).toBe(2); // < 2 / 1,15: wechselt
+    expect(stepHyst(1, 0.2, 1)).toBe(1); // Zeit: mindestens eine Bar
+    // kleine Änderung der px je USDT (Autoskalierung beim Scrollen): Zelle bleibt
+    const a = clusterCellHyst(null, 10, 2);
+    expect(clusterCellHyst(a, 10, 1.9)).toEqual(a);
+    expect(clusterCellHyst(a, 10, 2.1)).toEqual(a);
+    expect(clusterCell(10, 2.1)).not.toEqual(clusterCell(10, 1.9)); // ohne Hysterese: Sprung
+  });
+  it('Kosten bei 5 000 sichtbaren Markern (Kappung vor dem Bündeln würde Summen verfälschen)', () => {
+    const many: LiqMark[] = [];
+    for (let i = 0; i < 5000; i++)
+      many.push(
+        mk(T + i * 700, i % 4 === 0 ? 2 : 1, 59_000 - (i % 400) * 1.3, 500 + (i % 97) * 300),
+      );
+    const t0 = performance.now();
+    const g = clusterMarks(many, 60, clusterCell(6, 2));
+    const ms = performance.now() - t0;
+    expect(g.reduce((a, x) => a + x.members.length, 0)).toBe(5000);
+    expect(ms).toBeLessThan(25);
+  });
+});
+
+describe('Kaskaden: Hover', () => {
+  const mk = (T: number, n: number, avgPx: number): LiqMark => ({
+    T,
+    pos: 1,
+    px: Math.round(avgPx * 100),
+    avgPx,
+    qty: 1,
+    filled: 1,
+    notional: n,
+    live: false,
+  });
+  function hoverOf(g: ReturnType<typeof groupOf>, minUsdt: number): string {
+    const layer = new LiqLayer({
+      sym: () => SYM,
+      tf: () => '1m',
+      tfSec: () => 60,
+    } as unknown as LiqHost);
+    layer.minUsdt = minUsdt;
+    const grid = new HitGrid(32);
+    grid.add(0, 100, 100, 10);
+    (layer as unknown as { layout: unknown }).layout = {
+      groups: [g],
+      x: Float64Array.of(100),
+      y: Float64Array.of(100),
+      r: Float64Array.of(10),
+      grid,
+    };
+    return layer.hoverText(100, 100);
+  }
+  it('Σ ≥ Schwelle; gleicher Tag: Datum einmal; über Tagesgrenze: Datum an Anfang und Ende', () => {
+    const t = Date.UTC(2026, 10, 30, 12, 0, 5);
+    const one = hoverOf(groupOf([mk(t, 20_000, 59_000), mk(t + 65_000, 30_000, 58_990)]), 10_000);
+    expect(one).toMatch(
+      /^Liquidations-Kaskade Long liquidiert \(Zwangsverkauf\) ×2: Σ ≥ 10K 50\s000 USDT/,
+    );
+    expect(one).toMatch(/Zeit 2026-11-30 \d\d:00:05–\d\d:01:10 /);
+    expect(one).toMatch(/unvollständig laut Börse/);
+    const two = hoverOf(
+      groupOf([mk(t, 20_000, 59_000), mk(t + 86_400_000 * 2, 30_000, 58_990)]),
+      10_000,
+    );
+    expect(two).toMatch(/Zeit 2026-11-30 \d\d:00:05 – 2026-12-02 \d\d:00:05 /);
   });
 });
