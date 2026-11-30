@@ -9,6 +9,7 @@ import { Catalog } from './catalog.ts';
 import { parseApiConfig, type ApiConfig } from './config.ts';
 import { createPool } from './db.ts';
 import { Limiter } from './limiter.ts';
+import { BookHub } from './book-hub.ts';
 import { LiveHub } from './live-hub.ts';
 import { RecorderEvents } from './recorder-events.ts';
 
@@ -46,12 +47,21 @@ export async function startApi(
   const events = cfg.recorderEventsUrl
     ? new RecorderEvents(cfg.recorderEventsUrl, () => catalog.poke())
     : null;
-  // Live-Verteiler (§5.7): eine Upstream-Verbindung zum Recorder, keine Datenbank
+  // Live-Verteiler (§5.7): eine Upstream-Verbindung zum Recorder, keine Datenbank; dazu (Etappe B,
+  // §13.11) eine zum Book-Recorder für Liquidationen und Tiefe über dieselben Client-Verbindungen
+  const book =
+    cfg.recorderLiveUrl && cfg.bookLiveUrl
+      ? new BookHub({
+          url: cfg.bookLiveUrl,
+          log: (level, msg, obj) => app?.log[level](obj ?? {}, msg),
+        })
+      : null;
   const live = cfg.recorderLiveUrl
     ? new LiveHub({
         url: cfg.recorderLiveUrl,
         maxClients: cfg.liveMaxClients,
         log: (level, msg, obj) => app?.log[level](obj ?? {}, msg),
+        book,
       })
     : null;
   const deps: Deps = { cfg, sql, catalog, cache, limiter, events, live };
@@ -60,6 +70,7 @@ export async function startApi(
   await catalog.start();
   events?.start();
   live?.start();
+  book?.start();
   if (!catalog.ready) app.log.warn({ err: catalog.lastError }, 'Katalog beim Start nicht geladen');
   else
     app.log.info(
@@ -79,6 +90,7 @@ export async function startApi(
     await admin?.close();
     await events?.stop();
     await live?.stop();
+    await book?.stop();
     await catalog.stop();
     await Promise.all([sql.end({ timeout: 5 }), catSql.end({ timeout: 5 })]);
   };

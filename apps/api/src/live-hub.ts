@@ -12,7 +12,9 @@
 //  - Stummer Upstream (Verbindung offen, aber keine Bytes – z. B. hängender Recorder, halb offene
 //    TCP-Verbindung): nach idleMs (10 s; die Tap sendet ≥ 1 tick/s je Symbol) abbrechen → wie Ausfall.
 import type { ServerResponse } from 'node:http';
+import type { BookHub } from './book-hub.ts';
 import {
+  type LiveChannel,
   LIVE_WIRE_VERSION,
   LiveBook,
   parseLiveMsg,
@@ -38,6 +40,11 @@ export interface LiveHubOptions {
   idleMs?: number;
   fetchFn?: typeof fetch;
   log?: (level: 'info' | 'warn', msg: string, obj?: Record<string, unknown>) => void;
+  /**
+   * Verteiler für Buch/Liquidationen (Etappe B, OF_API_BOOK_LIVE_URL). Clients mit `ch` liq/depth
+   * bekommen dessen Nachrichten über DIESELBE Verbindung; ohne `ch` bleibt der Strom exakt wie bisher.
+   */
+  book?: BookHub | null;
 }
 
 export interface LiveHubStats {
@@ -72,7 +79,8 @@ export class LiveHub {
     messagesOut: 0,
     bytesOut: 0,
   };
-  private readonly o: Required<Omit<LiveHubOptions, 'log'>> & Pick<LiveHubOptions, 'log'>;
+  private readonly o: Required<Omit<LiveHubOptions, 'log' | 'book'>> &
+    Pick<LiveHubOptions, 'log' | 'book'>;
   private readonly books = new Map<string, LiveBook>();
   private readonly outSeq = new Map<string, number>();
   private readonly clients = new Map<string, Set<ServerResponse>>();
@@ -135,11 +143,26 @@ export class LiveHub {
     return this.books.has(sym);
   }
 
+  /** Kanäle, die dieser Verteiler anbietet (/symbols live.channels). */
+  get channels(): LiveChannel[] {
+    return this.o.book ? ['bars', 'liq', 'depth'] : ['bars'];
+  }
+
+  get bookHub(): BookHub | null {
+    return this.o.book ?? null;
+  }
+
   /**
    * Client übernehmen (nach reply.hijack()): Kopfzeilen, sofort snap, dann alle Nachrichten. `headers`:
-   * schon gesetzte Kopfzeilen der Anfrage (CORS, nosniff).
+   * schon gesetzte Kopfzeilen der Anfrage (CORS, nosniff). `ch`: angefragte Kanäle (ohne Angabe nur
+   * bars – exakt der bisherige Strom); liq/depth meldet der Hub beim Book-Verteiler an.
    */
-  attach(sym: string, res: ServerResponse, headers: Record<string, unknown> = {}): boolean {
+  attach(
+    sym: string,
+    res: ServerResponse,
+    headers: Record<string, unknown> = {},
+    ch: readonly LiveChannel[] = ['bars'],
+  ): boolean {
     res.on('error', () => this.remove(sym, res));
     if (this.full) {
       this.stats.rejected++;
@@ -167,11 +190,14 @@ export class LiveHub {
     this.stats.accepted++;
     this.stats.clients = this.size;
     res.on('close', () => this.remove(sym, res));
+    if (this.o.book && (ch.includes('liq') || ch.includes('depth')))
+      this.o.book.add(sym, res, ch, (s) => this.write(sym, res, s));
     return true;
   }
 
   private remove(sym: string, res: ServerResponse): void {
     this.clients.get(sym)?.delete(res);
+    this.o.book?.remove(sym, res);
     this.stats.clients = this.size;
   }
 
@@ -240,6 +266,8 @@ export class LiveHub {
   }
 
   private write(sym: string, c: ServerResponse, s: string): void {
+    // schon getrennt (Gegendruck) – auch für Schreibaufrufe des Book-Verteilers
+    if (!this.clients.get(sym)?.has(c)) return;
     // Gegendruck: ein Client, der nicht liest, puffert sonst unbegrenzt im Prozess
     if (c.writableLength > this.o.maxBuffer) {
       this.remove(sym, c);

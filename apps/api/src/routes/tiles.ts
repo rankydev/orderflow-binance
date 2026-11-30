@@ -1,7 +1,6 @@
 // GET /api/v1/symbols, /api/v1/bars, /api/v1/footprint – Vertrag in docs/TILE-FORMAT.md.
 import {
   encodeTile,
-  LIVE_CHANNELS,
   TILE_MAX_CELLS,
   TIMEFRAMES,
   type BarColumns,
@@ -217,7 +216,7 @@ export function registerTileRoutes(app: FastifyInstance, deps: Deps): void {
       symbolsBody(
         deps.catalog.symbols(),
         apiLimits(deps.cfg),
-        deps.live ? { channels: LIVE_CHANNELS } : null,
+        deps.live ? { channels: deps.live.channels } : null,
       ),
     );
     const r = await makeResponse(

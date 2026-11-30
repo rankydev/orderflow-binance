@@ -42,6 +42,14 @@ export class Params {
     return v;
   }
 
+  /** Optionale Zeichenkette (fehlt → null); vorhanden, aber ungültig → 400. */
+  strOpt(name: string, re: RegExp): string | null {
+    const v = this.raw(name, false);
+    if (v === undefined) return null;
+    if (!re.test(v)) throw badRequest(`Parameter ${name} ungültig`);
+    return v;
+  }
+
   int(name: string, min: number, max: number): number;
   int(name: string, min: number, max: number, def: number): number;
   int(name: string, min: number, max: number, def?: number): number {

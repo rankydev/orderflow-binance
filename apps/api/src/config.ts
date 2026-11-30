@@ -43,6 +43,12 @@ export interface ApiConfig {
    * genau eine Verbindung und verteilt an GET /api/v1/live. null = aus (/api/v1/live antwortet 503).
    */
   recorderLiveUrl: string | null;
+  /**
+   * Live-Tap des Book-Recorders (Etappe B, SSE GET /live), z. B. http://book-recorder:7702/live: die API
+   * hält genau eine Verbindung und verteilt Liquidationen und Tiefe über GET /api/v1/live?…&ch=…. null =
+   * aus (dann bietet /symbols live.channels nur bars an). Ohne recorderLiveUrl wirkungslos.
+   */
+  bookLiveUrl: string | null;
   /** Höchstzahl gleichzeitiger Live-Clients (GET /api/v1/live). */
   liveMaxClients: number;
   /** Höchstzahl geschätzter Quellzeilen je Anfrage (KONZEPT §1.4). */
@@ -159,6 +165,7 @@ export function parseApiConfig(env: Env): ApiConfig {
     pollMs: intIn(problems, env, 'OF_API_POLL_MS', 1_000, 100, 600_000),
     recorderEventsUrl: eventsUrl(problems, env.OF_API_RECORDER_EVENTS_URL),
     recorderLiveUrl: eventsUrl(problems, env.OF_API_RECORDER_LIVE_URL, 'OF_API_RECORDER_LIVE_URL'),
+    bookLiveUrl: eventsUrl(problems, env.OF_API_BOOK_LIVE_URL, 'OF_API_BOOK_LIVE_URL'),
     liveMaxClients: intIn(problems, env, 'OF_API_LIVE_MAX', 150, 1, 10_000),
     maxSourceRows: intIn(problems, env, 'OF_API_MAX_SOURCE_ROWS', 1_500_000, 1, 1e9),
     maxTileSourceRows: intIn(problems, env, 'OF_API_MAX_TILE_SOURCE_ROWS', 300_000, 1, 1e9),

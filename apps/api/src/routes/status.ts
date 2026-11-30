@@ -76,6 +76,7 @@ export function healthDetail(deps: Deps, startedAt: number, reply: FastifyReply)
     },
     recorderEvents: deps.events ? { ...deps.events.status } : null,
     live: deps.live ? { ...deps.live.stats } : null,
+    book: deps.live?.bookHub ? { ...deps.live.bookHub.stats } : null,
     symbols: cat.symbols().map((x) => ({
       name: x.name,
       dataFrom: x.dataFrom,
