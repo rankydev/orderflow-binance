@@ -100,8 +100,13 @@ Warum sich eine finale Antwort nicht mehr ändert:
   einer Woche hält. Danach wird per ETag revalidiert.
 
 Die `dataVersion` hängt **nur vom Inhalt** ab, nie von der Uhrzeit. Gehasht werden: Parameter,
-Tagesstände der Kerzen (Version, unveränderlich, Lückenminuten), OI-Tagesstände `d0 − 1 … d1 + 1`
-(Punkte je Tag, Punkt um 00:00, Manifest-Status/SHA256/Importzeit) und `final`. Nicht finale Antworten
+Tagesstände der Kerzen `d0 … d1` (Version, unveränderlich, Lückenminuten) und `d0 − 1` (Version,
+unveränderlich: dessen `last_agg_id` entscheidet, ob ein Live-Tag `d0` ab 00:00 als aufgezeichnet gilt; jede
+Änderung von `last_agg_id` erhöht die Tagesversion), OI-Tagesstände `d0 − 1 … d1` (Punkte je Tag, Punkt um
+00:00, Manifest-Status/SHA256/Importzeit), von `d1 + 1` nur der Punkt um 00:00 (= `to`), der erste Punkt
+danach bis 00:30 (Nachbar nach `to`) und das Manifest, und `final`. Weitere Punkte von `d1 + 1` ändern den
+Inhalt nicht; sonst bekäme der Block vor dem offenen am ersten Tag mit jedem neuen OI-Punkt eine neue
+Version (Nachreview N3). Nicht finale Antworten
 hashen zusätzlich den jüngsten OI-Punkt, soweit er den Inhalt bestimmen kann (bis `to + 30 min`: Punkt im
 Bereich, Beginn von `pending`, Nachbar nach `to`; ein späterer zählt nur als „danach").
 
@@ -112,13 +117,25 @@ Bereich, Beginn von `pending`, Nachbar nach `to`; ein späterer zählt nur als �
   REST-Horizonts, ein Block ohne neue OI-Punkte), behält seine Version: Revalidierung gibt `304`.
 - Bis 2026-12-01 hashten nicht finale Antworten die Minute „jetzt" (jede Minute eine neue Version, Review
   B2c H1). Das Format der Version ist unverändert (undurchsichtige Zeichenkette); ältere Clients
-  revalidieren nur einmal mit `200`.
+  revalidieren nur einmal mit `200`. Dasselbe gilt einmalig für die Änderungen N2/N3 (Nachreview).
+- Getestet (DB-Integrationstest, Antwort aus dem Snapshot): Eine neue Live-Minute, eine OI-Nachfüllung, ein
+  Archiv-Neuimport (anderer Wert, `oi_day` neu), eine Reparatur von `d0 − 1` und provisorisch → final ändern
+  je Inhalt **und** Version; Zurücksetzen stellt beide wieder her.
 
 Die Version vorab (für `304` ohne Datenbankabfrage) kommt aus dem Katalog: Der hält je Symbol den ersten und
-jüngsten Punkt, `oi_day` und die Punkte je Tag. Fortgeschrieben wird ab 2 Tagen vor dem bisher jüngsten
-Punkt und ab dem Tag eines geänderten Manifests. Findet die Route in ihrem Snapshot andere Punktzahlen
-als der Katalog (z. B. ein älterer nachgefüllter Punkt), zählt der Katalog ab diesem Tag neu. Danach
-stimmen Vorab-Version und Antwort wieder überein (`304` ohne Datenbank, getestet).
+jüngsten Punkt, `oi_day` und je Tag die Punkte, den Punkt um 00:00 und den ersten Punkt bis 00:30.
+Fortgeschrieben wird ab 2 Tagen vor dem bisher jüngsten Punkt und ab dem Tag eines geänderten Manifests.
+Findet die Route in ihrem Snapshot andere Punktzahlen als der Katalog (z. B. ein älterer nachgefüllter
+Punkt), zählt der Katalog ab diesem Tag neu. Danach stimmen Vorab-Version und Antwort wieder überein (`304`
+ohne Datenbank, getestet).
+
+Damit diese Prüfung auch stattfindet, wenn Clients nur revalidieren (Nachreview N1): Eine **nicht finale**
+Vorab-Version gibt `304` ohne Datenbank nur, solange eine Berechnung unter dieser Version im Server-Cache
+liegt (höchstens `nonFinalTtlMs`, Standard 10 s). Danach rechnet die nächste Anfrage einmal aus der
+Datenbank (gemeinsam für alle Wartenden; `304`, wenn die Version stimmt, sonst `200` mit dem neuen Inhalt
+und Neuzählung im Katalog). Kosten: höchstens eine Berechnung je Block und `nonFinalTtlMs`. Restrisiko: Bis
+zu `nonFinalTtlMs` lang kann ein veralteter Katalogstand noch `304` geben (getestet). Finale Antworten
+bleiben bei `304` aus dem Katalog.
 
 | Fall | `Cache-Control` | Server-Cache |
 |---|---|---|
@@ -136,8 +153,11 @@ Umgesetzt in `apps/web/src/lib/liqzone/worker-core.ts` (Web Worker, KONZEPT §13
   Bereich.
 - **Live:** Der Client schiebt **keine** Live-Minuten in den Kern. Der Kern rechnet nur mit den Blöcken und
   ein Fenster erst, wenn sein Endpunkt da ist (`processedTo`). Neue OI-Punkte kommen höchstens alle 5 min
-  (Verzug ≈ 1–3 min, §13.12) durch erneutes Laden des offenen Blocks (ETag). Nach `processedTo` zeigt die
-  Ebene nur das Abräumen, mit den Minuten aus den Blöcken und dem Live-Strom.
+  (Verzug ≈ 1–3 min, §13.12) durch erneutes Laden des offenen Blocks (ETag). Ohne neuen Punkt wird seltener
+  geprüft (nach 5, dann alle 10 min): Ein wieder eintreffender Punkt erscheint spätestens ≈ 10 min + 60 s
+  später. Ältere nicht finale Blöcke höchstens alle 30 min, der Block vor dem offenen jede Runde nur am
+  ersten Tag des offenen Blocks. Nach `processedTo` zeigt die Ebene nur das Abräumen, mit den Minuten aus
+  den Blöcken und dem Live-Strom.
 - **Neue Version eines nicht finalen Blocks:** Die Version hängt nur vom Inhalt ab (oben). Der Client
   vergleicht den neuen Inhalt mit dem alten und rechnet ab der ersten Abweichung neu (Minute bzw. OI-Punkt
   t → ab t − 1 ms). Inhalte können sich ändern (nachgefüllte OI-Punkte, provisorische Kerzen, nachträglich

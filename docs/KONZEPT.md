@@ -1917,13 +1917,16 @@ Ebene „Liq-Zonen (geschätzt)" im Menü „Liquidationen" (Abschnitt „gesch�
   des Kerns teilt keine Zone); Label an der Zeile des Gipfels, Wert = Summe der Zone. Je Seite die N
   stärksten (0–10, Standard 3), ohne Überlappung (Gruppen um den Mittelwert ihrer Wünsche, bei Platzmangel
   fallen die schwächsten), unterhalb der Legenden-Box und oberhalb von „aktuell »". Zustand: rechter Rand
-  des Ausschnitts bzw. live.
+  des Ausschnitts bzw. live. Ist über den Live-Rand hinaus gescrollt (Zukunft sichtbar), enden die Labels
+  am Ende der Zonen statt am Chartrand; liegen die Zonen ganz außerhalb, gibt es keine (Nachreview D3).
 - **Hover:** Notional der Zeile, Anteile je Hebelstufe, Entstehungszeitraum (UTC-Tage, mit dem Tag der
   größten Menge; asynchron aus dem Worker, `LzEngine.rowOrigins`), Stand. Über einem Label zusätzlich die
   Zone und ihre Summe.
 - **Legende:** Farbskala, W/H, „erklärt" L/S (Σ g_L · offene Menge / OI bei processedTo), „gerechnet bis",
   Raster-Hinweis, Einschwingen (erste W Tage ab Datenbeginn = max(oiSince, dataFrom); im Chart schraffiert),
-  Abdeckung (`oi_gap`, `bars_missing`, `not_available`: Band unten, Hinweis, Hover).
+  Abdeckung (`oi_gap`, `bars_missing`, `not_available`: Band unten, Hinweis, Hover). In schmalen Panels
+  (< 1 100 px, Split View) nur „W … T · bis HH:MM", der Langtext steht im Tooltip (D4). Der Text an der
+  Linie „gerechnet bis" steht im Chartbereich links der Tiefenleiste (D2).
 - In TPO aus (wie die anderen Liquidations-Ebenen). Ohne `liqZones` in `/symbols` (älterer Server) bleibt
   die Ebene aus („Server ohne Liq-Zonen"), ohne OI-Daten ebenfalls.
 - **URL je Panel:** `lqz=1`, `lqzlev=10:25,25:25,50:25,100:25`, `lqzlb=30`, `lqzmin=10`, `lqzs=sqrt|lin`,
@@ -1937,9 +1940,14 @@ Ebene „Liq-Zonen (geschätzt)" im Menü „Liquidationen" (Abschnitt „gesch�
   2 Anfragen gleichzeitig, dekodierte Blöcke im Speicher (LRU 64 MB).
 - Abfragen laufen über den globalen Begrenzer des Hauptthreads (6 Verbindungen − SSE − 1 Reserve): Der
   Worker schickt sie als Nachricht an den Hub, der sie über `FetchLimiter` ausführt und den ArrayBuffer
-  überträgt (für eine Sicht dringend, Prüfen im Hintergrund nicht). Zeitgrenze 30 s je Abfrage, abbrechbar:
-  Eine überholte Sicht (Scrollen, Symbolwechsel, Freigabe) bricht ihre Abrufe ab, ein gemeinsamer Abruf erst,
-  wenn niemand mehr wartet. Eine 422 (keine OI-Daten) gilt 10 min, ohne erneute Abfrage.
+  überträgt (für eine Sicht dringend, Prüfen im Hintergrund nicht). Zeitgrenze 30 s je Abfrage, abbrechbar.
+  Jede neue Sicht einer Ebene (Scrollen, Zoomen, Symbolwechsel) und die Freigabe brechen den Lauf der alten
+  ab; sie wartet nie auf deren Abrufe (Nachreview M1, getestet mit zwei hängenden Blöcken). Ein Abruf ohne
+  Abnehmer gibt seinen Platz sofort frei und läuft noch 1 s weiter: Braucht die neue Sicht denselben Block,
+  übernimmt sie ihn (kein zweiter Abruf), sonst bricht er ab; ohne Sicht des Symbols sofort. Die zwei
+  Plätze gehen zuerst an Abrufe für Sichten, dann an Prüfungen und Herkunft (N5). Hängt sich eine Sicht an
+  eine laufende Prüfung, stellt der Hub dieselbe Abfrage dringend in den Begrenzer; er bündelt sie mit der
+  wartenden und vergibt so den Rang der Sicht. Eine 422 (keine OI-Daten) gilt 10 min, ohne erneute Abfrage.
 - Ablauf eines Laufs: erst alle Blöcke holen (ohne Sperre), dann unter einer Rechensperre rechnen, zwischen
   den Blöcken kurz unterbrechen (neue Nachrichten, Abbruch). Ein hängender Abruf hält so keine andere Sicht
   auf (getestet). Sichten haben Vorrang vor der Herkunft (Hover); eine laufende Herkunft gibt die Sperre an
@@ -1952,7 +1960,8 @@ Ebene „Liq-Zonen (geschätzt)" im Menü „Liquidationen" (Abschnitt „gesch�
   Höhe), **je Hebelstufe** (8 × Float32 je Zelle). Die Gewichte wendet die Ebene an: Profil, Skala,
   Schwelle, Deckkraft und Labels rechnen nichts neu (getestet: keine Anfrage), nur W und H. Höchstens
   1 Mio. Zellen je Ergebnis (≈ 36 MB); darüber fragt die Ebene mit gröberen Zeilen neu (Legende „Raster …
-  gröber"). Abräum-Ereignisse rechnet und überträgt der Worker nur auf Wunsch (`debugEvents`, Diagnose).
+  gröber"). Sie merkt sich die Fläche (Bars × Zeilen), bei der das Budget riss, und wird wieder feiner,
+  sobald die feinere Anfrage höchstens die Hälfte davon umfasst (kein Pendeln; N6). Abräum-Ereignisse rechnet und überträgt der Worker nur auf Wunsch (`debugEvents`, Diagnose).
 - **Prüfpunkte** nach `process()` an jeder vollständigen Blockgrenze, mit dem Beginn ihrer Rechenkette.
   Eine Sicht nimmt den jüngsten Prüfpunkt ≤ from, ab dem sie exakt ist (Kette ab Datenbeginn bzw. from ≥
   Kettenbeginn + W + 1 Tage). Gespeichert werden nur Prüfpunkte ab zwei Blöcken vor der Sicht (frühere wären
@@ -1977,13 +1986,17 @@ Ebene „Liq-Zonen (geschätzt)" im Menü „Liquidationen" (Abschnitt „gesch�
   Workers (neue Minuten eines Blocks ohne Neurechnung) und aus dem Live-Strom (`LiveBook`, ≤ 4 h). Der
   Client schiebt keine Live-Minuten in den Kern. Neue Zugänge erst mit neuen OI-Punkten: Der offene
   Block wird 60 s nach jeder 5-min-Grenze neu geprüft (ETag/304), ohne neuen Punkt erneut nach
-  100/150/210 s. Kommt an einer Grenze kein Punkt, wird seltener geprüft (nach 5, 10, 20, dann alle 30 min),
-  bis wieder einer kommt. Ältere nicht finale Blöcke höchstens alle 30 min. Ehrlich gekennzeichnet:
+  100/150/210 s. Kommt an einer Grenze kein Punkt, wird seltener geprüft (nach 5, dann alle 10 min), bis
+  wieder einer kommt; ein neuer Punkt erscheint so spätestens ≈ 10 min + 60 s später (N4; ein billigeres
+  Signal für den OI-Stand gibt es ohne neue API nicht). Ältere nicht finale Blöcke höchstens alle 30 min;
+  der Block vor dem offenen jede Runde nur am ersten Tag des offenen Blocks (Tagesabschluss, Randpunkt,
+  erster OI-Punkt danach; N7, getestet). Ehrlich gekennzeichnet:
   Legende „gerechnet bis …", gestrichelte Linie im Chart, Hover „Stand … (gerechnet bis; danach nur
   Abräumen)".
 - **Endstück im Hauptthread:** Je Zeile die erste abgeräumte Halbspalte (laufendes Min/Max der Minuten,
   Binärsuche), das Bild zeilenweise in Läufen gefüllt; ändern sich nur die jüngsten Minuten (neues
-  Hoch/Tief), wird nur ab deren Halbspalte neu gemalt. Die Live-Minuten holt die Ebene nur bei neuem Stand
+  Hoch/Tief), wird nur ab deren Halbspalte neu gemalt. Eine neue Kerze erweitert das Bild nach rechts (die
+  Leinwand hat Vorrat), statt es neu aufzubauen (Nachreview M2, Bild = Vollaufbau getestet). Die Live-Minuten holt die Ebene nur bei neuem Stand
   des Live-Buchs (kein Sortieren je Frame). Bild = Werte je Halbspalte, auch nach einem Teil-Neumalen
   (getestet).
 - Kern-Nacharbeiten (§13.13 Review): `pushMinutes`/`pushOi` in `onSample` → `LzBusyError`; Prüfpunkt
@@ -2051,15 +2064,19 @@ API, echte Daten):**
 - „Jetzt" des Kerns ist processedTo. Auf dem öffentlichen Server endeten die OI-Punkte am 2026-11-29 23:55
   UTC (zum Zeitpunkt der Messung ≈ 30 h alt): Die Ebene rechnete bis dahin und zeigte danach nur das
   Abräumen. Das ist eine Frage des oi-recorders auf dem Server, nicht des Clients.
-- Die Profil-Ebene zeichnet ihre Tageskästen über den Zonen (sie liegt darüber); wer die Zonen ohne
-  Unterbrechung sehen will, schaltet das Profil aus.
+- Die Profil-Ebene liegt über den Zonen. Mit Zonen zeichnet sie keinen Kastenhintergrund der Value Area
+  (D1); ihre Balken (Deckkraft 0,4–0,55) und Linien liegen weiter darüber. Wer die Zonen ohne Profil sehen
+  will, schaltet das Profil aus. Die dunklen Flächen in der Preisspanne vergangener Tage sind Abräumen
+  (der Kurs hat die Zonen dort berührt), kein Kasten.
 - Die gemeldeten Liquidationen (Pane-Primitive) liegen wie bisher unter den Kerzen, aber über den Zonen.
 - Screenshots: `docs/ux-review/b2c/`.
 
 **Nachbesserung nach dem Review (2026-12-01).** Gemessen mit einem Fake-Server mit der echten
 Versionssemantik (Version = Inhalt, ETag/304, OI-Verzug 90 s, nicht final innerhalb von 30 Tagen) und
-nachgebildetem Browser-Cache; synthetischer Markt, Sicht 4 Tage auf 5m. Das Messskript liegt außerhalb des
-Repos, die Abläufe sind in `apps/web/test/liqzone-worker.test.ts` getestet. „Vorher" ist der alte Client
+nachgebildetem Browser-Cache; synthetischer Markt, Sicht 4 Tage auf 5m. Die Abläufe sind in
+`apps/web/test/liqzone-worker.test.ts` getestet. Die Messungen „nachher" (Szenarien A–C und Endstück)
+wiederholt `apps/web/test/liqzone-bench.test.ts` (Fake-Server `liqzone-fake.ts`):
+`LZ_BENCH=1 npx vitest run --project unit apps/web/test/liqzone-bench.test.ts --silent=false`. „Vorher" ist der alte Client
 gegen die alte Versionssemantik (Minute „jetzt" in der Version), „nachher" der neue Client gegen die neue.
 
 | Szenario (Zeitraum) | Neurechnungen vorher | nachher | Downloads 200 / 304 vorher | nachher |
@@ -2072,3 +2089,10 @@ gegen die alte Versionssemantik (Minute „jetzt" in der Version), „nachher" d
 - Endstück im Hauptthread, 30 h auf 1m (1 801 Minuten, 1 800 Zeilen, 3 602 Halbspalten; Node, Canvas als
   Attrappe, also ohne die Kosten von `putImageData`): neues Hoch/Tief 126 → 0,65 ms (Median), Frame ohne
   Änderung 0,38 → 0,11 ms, erstes Bild 257 → 128 ms.
+- Nachreview M2 (gleiches Skript, Median über 30 neue Kerzen): neue Kerze 2,9 → 0,34 ms, Vollaufbauten
+  des Endstück-Bilds 30 → 0 von 30. Im Browser kommt hinzu, dass vorher jede Minute ein ImageData über
+  das ganze Endstück (hier 3 662 × 1 801 px ≈ 26 MB) neu angelegt und ganz übertragen wurde; jetzt nur die
+  geänderten Halbspalten.
+- Szenarien nach dem Nachreview (Skript oben): A 6 Neurechnungen (nur Endstück, 0,02 Tage), 12 × 200
+  (2,9 MB); B 0 Neurechnungen, 7 Prüfrunden, 6 × 200 / 1 × 304; C 8 Neurechnungen (0,03 Tage), 16 × 200 /
+  4 × 304. Die 200er sind der offene Block (neue Minuten).
