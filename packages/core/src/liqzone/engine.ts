@@ -1196,6 +1196,16 @@ function checkCheckpoint(cp: LzCheckpoint, expected?: LzParams): void {
     fail('Minutenpuffer');
   if (typeof cp.stats !== 'object' || cp.stats === null || typeof cp.stats.windows !== 'object')
     fail('stats');
+  // minutesTo/oiTo entscheiden über die Gültigkeit nach einer Änderung (lzCheckpointUsable): sie müssen
+  // zum Zustand passen, sonst würde ein Prüfpunkt mit Eingaben ab t als „ohne" gelten (Review B2c L9)
+  const same = (a: number, b: number) => a === b || (Number.isNaN(a) && Number.isNaN(b));
+  const mTo = Number.isNaN(cp.mStart) ? Number.NaN : cp.mStart + n * LZ_MINUTE_MS;
+  if (Number.isNaN(cp.mStart) && n !== 0) fail('Minutenpuffer ohne Beginn');
+  if (!same(cp.minutesTo, mTo)) fail(`minutesTo ${cp.minutesTo} passt nicht zum Minutenpuffer`);
+  const oTo = cp.oiT.length ? cp.oiT[cp.oiT.length - 1]! : cp.lastOiT;
+  if (!same(cp.oiTo, oTo)) fail(`oiTo ${cp.oiTo} passt nicht zu den OI-Punkten`);
+  if (cp.oiT.length && !Number.isNaN(cp.lastOiT) && !(cp.oiT[0]! > cp.lastOiT))
+    fail('OI-Puffer vor dem zuletzt verarbeiteten Punkt');
 }
 
 function fieldFrom(x: LzFieldState): Field {

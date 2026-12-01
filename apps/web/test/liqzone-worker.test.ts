@@ -22,6 +22,7 @@ import {
 import type {
   LzFromWorker,
   LzOriginResult,
+  LzTailUpdate,
   LzViewRequest,
   LzViewResult,
 } from '../src/lib/liqzone/protocol.ts';
@@ -467,13 +468,20 @@ describe('H1: echte Versionssemantik (Version = Inhalt, ETag/304)', { timeout: 6
 
   it('OI steht: seltener prüfen (Backoff), keine Neurechnung; neuer Punkt beendet den Backoff', async () => {
     const srv = new RealServer(market(40, 11, NOW - 30 * 3_600_000), NOW);
-    const { core, views, run, sync } = makeCore(srv);
+    const { core, views, run, sync, out } = makeCore(srv);
     core.handle(view({}));
     await core.idle();
+    const r0 = views()[0]!;
     await run(NOW + 60 * MIN);
     expect(views().length).toBe(1);
     // ohne Backoff wären es 4 Prüfungen je 5 min (48); so: 4 + 5/10/20/30-min-Abstände
     expect(core.session.refreshes).toBeLessThanOrEqual(8);
+    // neue Minuten ohne Neurechnung kommen als Endstück-Nachtrag (Abräumen bleibt vollständig)
+    const tails = out.filter((m): m is LzTailUpdate => m.type === 'tail');
+    expect(tails.length).toBeGreaterThan(0);
+    const lastT = tails.at(-1)!.t;
+    expect(lastT[lastT.length - 1]).toBeGreaterThan(r0.tailT[r0.tailT.length - 1]!);
+    expect(tails.at(-1)!.from).toBeGreaterThanOrEqual(r0.processedTo);
     // OI kommt wieder (Recorder holt auf): nächste Prüfung findet ihn, die Sicht rechnet weiter
     srv.mk = market(40, 11);
     await run(NOW + 100 * MIN);

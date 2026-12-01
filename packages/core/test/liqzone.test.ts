@@ -923,6 +923,21 @@ describe('Lesen ohne Seiteneffekt, Eingabeprüfung, Prüfpunkte', () => {
     expect(bad((c) => (c.buy = new Float64Array(c.lo.length + 1)))).toThrow(/Minutenpuffer/);
     expect(bad((c) => c.oiT.push(0))).toThrow(/OI-Puffer/);
     expect(bad((c) => c.fields.push(c.fields[0]!))).toThrow(/aufsteigend/);
+    // minutesTo/oiTo müssen zum Zustand passen (sonst entschiede lzCheckpointUsable falsch)
+    expect(bad((c) => (c.minutesTo -= 60_000))).toThrow(/minutesTo/);
+    expect(bad((c) => (c.oiTo = c.oiTo - 300_000))).toThrow(/oiTo/);
+    expect(bad((c) => (c.oiTo = Number.NaN))).toThrow(/oiTo/);
+  });
+
+  it('restore: minutesTo/oiTo auch mit gepufferten Eingaben und ohne Minuten stimmig', () => {
+    const e = new LzEngine(p);
+    expect(() => LzEngine.restore(e.checkpoint())).not.toThrow(); // leer: NaN/NaN
+    feedUpTo(e, 1440 + 7, 1440 + 30); // Minuten und OI über processedTo hinaus gepuffert
+    const c = e.checkpoint();
+    expect(c.minutesTo).toBe(e.minutesTo);
+    expect(c.oiTo).toBe(e.oiTo);
+    const r = LzEngine.restore(c);
+    expect([r.minutesTo, r.oiTo]).toEqual([e.minutesTo, e.oiTo]);
   });
 
   it('pushMinutes: Low/High außerhalb des i32-Bereichs abgelehnt', () => {
@@ -1013,9 +1028,14 @@ describe('Lesen ohne Seiteneffekt, Eingabeprüfung, Prüfpunkte', () => {
 
 /**
  * Feste Prüfsumme eines Referenzlaufs (synthetischer Markt, ohne Halbwertszeit: Math.pow ist zwischen
- * Engines nicht garantiert bitgleich). Ändert sich die Rechenlogik, ändert sich die Summe: dann MUSS
- * LZ_CORE_REVISION erhöht werden (Prüfpunkte älterer Revisionen lehnt restore ab) und hier die neue Summe
- * unter der neuen Revision eingetragen werden. Die Summe allein zu ersetzen, deckt dieser Test auf.
+ * Engines nicht garantiert bitgleich). Ändert sich die Rechenlogik, ändert sich die Summe und der Test
+ * schlägt fehl: dann MUSS LZ_CORE_REVISION erhöht werden (Prüfpunkte älterer Revisionen lehnt restore ab)
+ * und hier die neue Summe unter der neuen Revision eingetragen werden.
+ *
+ * Grenzen (ehrlich, Review B2c L10): Der Test erkennt eine Rechenänderung nur, wenn die Summe NICHT
+ * mitgeändert wird. Wer die Summe unter derselben Revision ersetzt, besteht ihn – das fällt nur im Diff
+ * auf (eine geänderte Zeile dieser Tabelle ohne neue Revision). Er deckt nur, was der Referenzlauf
+ * berührt (4 Tage, W 2, scharf/Kern, ohne Halbwertszeit, Stundenabtastung, Ereignisse, Zähler).
  */
 const REFERENCE_SUMS: Readonly<Record<number, string>> = {
   1: '3645036a920672273a1b83366104d6eb',
