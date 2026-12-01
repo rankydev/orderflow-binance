@@ -93,7 +93,6 @@ export function registerLiqZoneRoutes(app: FastifyInstance, deps: Deps): void {
     const gridUnits = LZ_GRID_TICKS * s.tickRefUnits;
     const parts = ['lzin', LZ_BUILD_VERSION, s.name, from, to, gridUnits, oi.since, s.dataFromDay];
     const now = Date.now();
-    const nowMinute = now - (now % MINUTE_MS);
     // vorab aus dem Katalog (für 304 ohne Datenbankabfrage)
     let barsFinal = true;
     for (let d = d0; d <= d1; d++) if (s.days.get(d)?.immutable !== true) barsFinal = false;
@@ -105,8 +104,8 @@ export function registerLiqZoneRoutes(app: FastifyInstance, deps: Deps): void {
         d1,
         barDay: (d) => s.days.get(d),
         oiDay: (d) => catalogOiDay(oi, d),
+        to,
         final: final0,
-        nowMinute,
         oiLast: oi.last,
       }),
       final: final0,
@@ -158,8 +157,8 @@ export function registerLiqZoneRoutes(app: FastifyInstance, deps: Deps): void {
         d1,
         barDay: (d) => r.versions.get(d),
         oiDay: (d) => r.oiDays.get(d),
+        to,
         final,
-        nowMinute,
         oiLast: r.oiLast,
       });
       if (dataVersion !== pre.dataVersion) {

@@ -154,20 +154,36 @@ describe('oiSlotsFinal und Version', () => {
     expect(missing.reduce((a, b) => a + b, 0)).toBe(1);
   });
 
-  it('Version: final unabhängig von „jetzt", nicht final je Minute neu', () => {
-    const v = (final: boolean, nowMinute: number, fp: string | null = null) =>
+  it('Version hängt nur vom Inhalt ab: keine Uhrzeit, jüngster OI-Punkt nur bis to + 30 min', () => {
+    const to = (D + 1) * DAY;
+    const v = (
+      final: boolean,
+      oiLast: number | null,
+      fp: string | null = null,
+      version = 1,
+      n = full.n,
+    ) =>
       lzVersion({
         parts: ['x'],
         d0: D,
         d1: D,
-        barDay: () => ({ version: 1, immutable: true }),
-        oiDay: () => ({ ...full, fp }),
+        to,
+        barDay: () => ({ version, immutable: final }),
+        oiDay: () => ({ ...full, n, fp }),
         final,
-        nowMinute,
-        oiLast: 5,
+        oiLast,
       });
+    // gleicher Inhalt → gleiche Version (die Funktion kennt keine Uhrzeit mehr)
+    expect(v(false, to - 5 * MIN)).toBe(v(false, to - 5 * MIN));
     expect(v(true, 1)).toBe(v(true, 2));
-    expect(v(false, 1)).not.toBe(v(false, 2));
     expect(v(true, 1, 'ok|a|1')).not.toBe(v(true, 1, 'ok|a|2'));
+    // neue Minuten des Live-Tages (Tagesversion), neue OI-Punkte (Punkte je Tag) → neue Version
+    expect(v(false, to - 5 * MIN, null, 2)).not.toBe(v(false, to - 5 * MIN));
+    expect(v(false, to - 5 * MIN, null, 1, 100)).not.toBe(v(false, to - 5 * MIN));
+    // jüngster Punkt: im Bereich und als Nachbar bis to + 30 min Teil des Inhalts, danach nicht mehr
+    expect(v(false, to - 5 * MIN)).not.toBe(v(false, to - 10 * MIN));
+    expect(v(false, to + 30 * MIN)).not.toBe(v(false, to + 25 * MIN));
+    expect(v(false, to + 35 * MIN)).toBe(v(false, to + 3 * DAY));
+    expect(v(false, null)).not.toBe(v(false, to + 35 * MIN));
   });
 });

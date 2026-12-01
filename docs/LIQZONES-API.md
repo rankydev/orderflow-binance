@@ -99,10 +99,20 @@ Warum sich eine finale Antwort nicht mehr ändert:
 - **Restrisiko:** Ein solcher Ersatz ändert den Inhalt unter einer finalen Antwort, die ein Browser bis zu
   einer Woche hält. Danach wird per ETag revalidiert.
 
-Was die `dataVersion` hasht: Parameter, Tagesstände der Kerzen (Version, unveränderlich, Lückenminuten),
-OI-Tagesstände `d0 − 1 … d1 + 1` (Punkte je Tag, Punkt um 00:00, Manifest-Status/SHA256/Importzeit).
-Nicht finale Antworten hashen zusätzlich die Minute „jetzt" und den jüngsten OI-Punkt. Neue Minuten und
-neue Punkte geben so innerhalb einer Minute eine neue Version.
+Die `dataVersion` hängt **nur vom Inhalt** ab, nie von der Uhrzeit. Gehasht werden: Parameter,
+Tagesstände der Kerzen (Version, unveränderlich, Lückenminuten), OI-Tagesstände `d0 − 1 … d1 + 1`
+(Punkte je Tag, Punkt um 00:00, Manifest-Status/SHA256/Importzeit) und `final`. Nicht finale Antworten
+hashen zusätzlich den jüngsten OI-Punkt, soweit er den Inhalt bestimmen kann (bis `to + 30 min`: Punkt im
+Bereich, Beginn von `pending`, Nachbar nach `to`; ein späterer zählt nur als „danach").
+
+- Neue Minuten des Live-Tages ändern dessen Tagesversion (der Recorder erhöht `data_day.version` mit
+  `live_until` je geschriebener Minute), neue oder nachgefüllte OI-Punkte die Punkte je Tag. Beides gibt
+  eine neue Version, sobald der Katalog es kennt (≤ `pollMs`).
+- Ein nicht finaler Zeitraum, an dem sich nichts ändert (z. B. ein älterer Block innerhalb des
+  REST-Horizonts, ein Block ohne neue OI-Punkte), behält seine Version: Revalidierung gibt `304`.
+- Bis 2026-12-01 hashten nicht finale Antworten die Minute „jetzt" (jede Minute eine neue Version, Review
+  B2c H1). Das Format der Version ist unverändert (undurchsichtige Zeichenkette); ältere Clients
+  revalidieren nur einmal mit `200`.
 
 Die Version vorab (für `304` ohne Datenbankabfrage) kommt aus dem Katalog: Der hält je Symbol den ersten und
 jüngsten Punkt, `oi_day` und die Punkte je Tag. Fortgeschrieben wird ab 2 Tagen vor dem bisher jüngsten

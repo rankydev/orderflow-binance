@@ -196,16 +196,30 @@ export interface LzVersionInput {
   parts: (string | number)[];
   d0: number;
   d1: number;
+  /** Ende des Zeitraums (ms, = (d1 + 1) Tage) */
+  to: number;
   /** Tagesstand der Kerzen: Version, unveränderlich, Lückenminuten. */
   barDay: (d: number) => { version: number; immutable: boolean; holes?: number } | null | undefined;
   oiDay: (d: number) => OiDayState | undefined;
   final: boolean;
-  /** Nicht final: Minute „jetzt" und jüngster OI-Punkt (neue Minuten/Punkte → neue Version). */
-  nowMinute: number;
+  /** jüngster OI-Punkt des Symbols (ms) oder null */
   oiLast: number | null;
 }
 
-/** dataVersion: Hash über Parameter, Tagesstände (Kerzen) und OI-Tagesstände d0 − 1 … d1 + 1. */
+/**
+ * Bis hierhin kann der jüngste OI-Punkt den Inhalt eines Zeitraums [from, to) bestimmen: als Punkt im
+ * Bereich, als Beginn von `pending` (auch vor `from`) oder als Nachbar nach `to`, dessen Abstand die Art
+ * des letzten Fensters festlegt (oiWindowKind: > 30 min ist immer `oi_gap`).
+ */
+export const LZ_OI_NEIGHBOR_MS = 30 * MINUTE_MS;
+
+/**
+ * dataVersion: Hash über den INHALT – Parameter, Tagesstände (Kerzen), OI-Tagesstände d0 − 1 … d1 + 1,
+ * `final` und den jüngsten OI-Punkt, soweit er den Inhalt bestimmen kann (bis to + 30 min; ein späterer
+ * ist für den Bereich nur „danach"). Keine Uhrzeit: Ein unveränderter nicht finaler Zeitraum behält seine
+ * Version (304), Review B2c H1. Neue Minuten des Live-Tages ändern dessen Tagesversion (der Recorder
+ * erhöht data_day.version mit live_until je Minute), neue oder nachgefüllte OI-Punkte die Punkte je Tag.
+ */
 export function lzVersion(x: LzVersionInput): string {
   const h = createHash('sha256');
   h.update(`lz1|${x.parts.join('|')}|${x.d0}..${x.d1}|`);
@@ -217,6 +231,11 @@ export function lzVersion(x: LzVersionInput): string {
     const o = x.oiDay(d);
     h.update(o ? `${o.n}${o.first ? 'f' : ''}:${o.fp ?? '-'};` : '-;');
   }
-  h.update(x.final ? 'final' : `open|${x.nowMinute}|${x.oiLast ?? '-'}`);
+  if (x.final) h.update('final');
+  else {
+    const last =
+      x.oiLast === null ? '-' : x.oiLast <= x.to + LZ_OI_NEIGHBOR_MS ? String(x.oiLast) : 'after';
+    h.update(`open|${last}`);
+  }
   return h.digest('base64url').slice(0, 27);
 }

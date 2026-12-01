@@ -17,7 +17,7 @@ import {
 } from '@orderflow/core';
 import { connect, dropAndCreateDatabase, migrateUp, type Sql } from '@orderflow/db';
 import { randomBytes } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Catalog } from '../src/catalog.ts';
 import { parseApiConfig, type ApiConfig } from '../src/config.ts';
 import { createPool } from '../src/db.ts';
@@ -276,6 +276,37 @@ describe('GET /api/v1/liqzones/input', () => {
     }
     expect(revalidated).toBe(true);
     await admin`DELETE FROM oi_5m WHERE sym_id = 1 AND ts = ${new Date(D0 + 10 * H + 5 * MIN)}`;
+  });
+
+  it('nicht final: Version nur aus dem Inhalt – Minuten später 304, neue Live-Minute neue Version', async () => {
+    const u = url(D0 + 2 * DAY, D0 + 9 * DAY);
+    const a = await get(u);
+    expect(a.decode().meta.final).toBe(false);
+    const etag = a.res.headers.get('etag')!;
+    const realNow = Date.now.bind(Date);
+    // die Uhr läuft über eine Minutengrenze weiter (75 s; unter der Katalog-Frische 3 × 30 s), der Inhalt
+    // bleibt: 304 ohne Datenbank (vorher hashte die Version die Minute „jetzt“)
+    const spy = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + 75_000);
+    try {
+      const b = await get(u, { headers: { 'if-none-match': etag } });
+      expect(b.res.status).toBe(304);
+      expect(b.res.headers.get('x-cache')).toBe('revalidated');
+    } finally {
+      spy.mockRestore();
+    }
+    // der Recorder schreibt eine Minute (Tagesversion + 1): neue Version, sobald der Katalog sie kennt
+    await admin`UPDATE data_day SET version = version + 1 WHERE sym_id = 1 AND day = ${date(DD + 3)}::date`;
+    try {
+      let changed = false;
+      for (let k = 0; k < 50 && !changed; k++) {
+        await new Promise((r) => setTimeout(r, 100));
+        const c = await get(u, { headers: { 'if-none-match': etag } });
+        changed = c.res.status === 200 && c.res.headers.get('etag') !== etag;
+      }
+      expect(changed).toBe(true);
+    } finally {
+      await admin`UPDATE data_day SET version = version - 1 WHERE sym_id = 1 AND day = ${date(DD + 3)}::date`;
+    }
   });
 
   it('Katalog: Neuzähl-Marke wird auch bei zwei parallelen Aktualisierungen verbraucht, Zählung stimmt', async () => {
