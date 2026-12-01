@@ -759,6 +759,8 @@ export class PostgresWriter implements DayWriter {
           throw new Error(`Digest-Abweichung DB ↔ Importer für ${dayStr}: ${diff.join(', ')}`);
         }
         const c = recon.counts;
+        // last_agg_id und version müssen im selben UPDATE steigen – die liqzones-Version (N2) verlässt sich
+        // darauf (Anschluss des Folgetags hängt an last_agg_id, die Version hasht nur data_day.version).
         const [v] = await tx`
           UPDATE data_day SET state = ${state}, version = version + 1, source = 'vision',
                  raw_sha256 = ${w.aggFile.sha256}, rows = ${w.aggManifest.rows},

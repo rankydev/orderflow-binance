@@ -274,6 +274,8 @@ export class LiveWriter {
       );
       const source = d.viaRest || row?.source === 'live+rest' ? 'live+rest' : 'live';
       const day = d.bars.find((b) => b.table === 'bar_1d')!.bars[0]!;
+      // last_agg_id und version müssen im selben UPDATE steigen – die liqzones-Version (N2) verlässt sich
+      // darauf (Anschluss des Folgetags hängt an last_agg_id, die Version hasht nur data_day.version).
       await tx`
         UPDATE data_day SET version = version + 1, source = ${source},
                first_agg_id = ${day.firstAggId}, last_agg_id = ${day.lastAggId},
