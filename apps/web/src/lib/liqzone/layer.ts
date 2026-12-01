@@ -113,6 +113,8 @@ const ORIGIN_DEBOUNCE_MS = 150;
 /** Herkunft: höchstens so viele gemerkt; eine Anfrage ohne Antwort nach so langer Zeit vergessen */
 const ORIGIN_CACHE = 256;
 const ORIGIN_TIMEOUT_MS = 60_000;
+/** Vorrat des Endstück-Bilds für neue Kerzen (Halbspalten, mindestens; sonst ein Viertel der Breite) */
+const TAIL_RESERVE = 128;
 /** gröbere Zeilen höchstens um diesen Faktor (Zellbudget, Review L1) */
 const COARSEN_MAX = 64;
 const BG = BACKGROUND_RGB;
@@ -311,7 +313,8 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
   lastDrawMs = 0;
   maxDrawMs = 0;
   imageMs = 0;
-  readonly counters = { requests: 0, results: 0, images: 0, tails: 0, draws: 0 };
+  /** tails: Endstück-Aufbauten, tailFull: davon Vollaufbauten (Nachreview M2) */
+  readonly counters = { requests: 0, results: 0, images: 0, tails: 0, tailFull: 0, draws: 0 };
   /** Dauer des letzten Endstück-Aufbaus (ms) */
   tailMs = 0;
 
@@ -811,7 +814,9 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
    * Endstück ab jTail: Stand bei processedTo, abgeräumt durch die Minuten danach. Je Zeile die erste
    * abgeräumte Halbspalte (laufendes Min/Max, Binärsuche); das Bild wird zeilenweise in Läufen gefüllt.
    * Ändern sich nur die jüngsten Minuten (neues Hoch/Tief, neue Minute), nur ab der Halbspalte der ersten
-   * geänderten Minute neu (Review M4).
+   * geänderten Minute neu (Review M4). Eine neue Kerze (jEnd wächst, jFuture rückt) erweitert das Bild
+   * nach rechts: die Leinwand hat Vorrat (TAIL_RESERVE), gemalt wird nur ab der ersten betroffenen
+   * Halbspalte (Nachreview M2: vorher jede Minute ein Vollaufbau).
    */
   private buildTail(jTail: number, jEnd: number, ref: number): void {
     const d = this.data!;
@@ -824,44 +829,48 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
     const wallNow = Date.now();
     // erste Halbspalte in der Zukunft (τ > jetzt): dort zählen alle bekannten Minuten
     const jFuture = Math.max(jTail, 2 * (Math.floor((wallNow - d.t0) / step) + 1) - 1);
-    const geo = `${this.dataRev}|${this.p.lev.join(',')}|${ref}|${this.p.scale}|${this.p.min}|${jTail}|${jEnd}|${jFuture}`;
+    // Bild-Schlüssel ohne jEnd/jFuture: die ändern sich mit jeder Kerze (Erweiterung statt Neuaufbau)
+    const geo = `${this.dataRev}|${this.p.lev.join(',')}|${ref}|${this.p.scale}|${this.p.min}|${jTail}`;
     const t = this.tail;
-    if (t && t.key === geo && t.tm === tm) return;
+    if (t && t.key === geo && t.tm === tm && t.j1 === jEnd && t.jFuture === jFuture) return;
     const t0 = performance.now();
     const G = d.req.meta.gridUnits;
     const k = d.req.D / G;
     const h = d.req.rowHi - d.req.rowLo + 1;
     const n = d.tailRows.length;
-    const jOf = (i: number) =>
-      i >= tm.t.length
-        ? jEnd
-        : Math.min(jFuture, jAtOrAfter(tm.t[i]! + LZ_MINUTE_MS, d.t0, step, jTail));
+    const jOfAt = (i: number, a: TailMin, jF: number, jE: number) =>
+      i >= a.t.length ? jE : Math.min(jF, jAtOrAfter(a.t[i]! + LZ_MINUTE_MS, d.t0, step, jTail));
+    const jOf = (i: number) => jOfAt(i, tm, jFuture, jEnd);
     const clearJ = (row: number, side: number) =>
       side === 0 ? jOf(firstAtMost(tm.minLow, row)) : jOf(firstAtLeast(tm.maxHigh, row));
     let img: TailImg;
     let ja: number;
-    if (t && t.key === geo) {
-      // nur die Minuten haben sich geändert: ab der ersten abweichenden neu
+    if (t && t.key === geo && jEnd - t.j0 <= t.canvas.width) {
+      // gleiche Zeilen und Werte: nur ab der ersten betroffenen Halbspalte neu
       let i0 = 0;
       const a = t.tm;
-      const m = Math.min(a.t.length, tm.t.length);
-      while (
-        i0 < m &&
-        a.t[i0] === tm.t[i0] &&
-        a.minLow[i0] === tm.minLow[i0] &&
-        a.maxHigh[i0] === tm.maxHigh[i0]
-      )
-        i0++;
-      // frühere Fassung dieser Minute (eine Minute kann auch wegfallen, z. B. durch einen Nachtrag)
-      const jOld =
-        i0 < a.t.length
-          ? Math.min(jFuture, jAtOrAfter(a.t[i0]! + LZ_MINUTE_MS, d.t0, step, jTail))
-          : jEnd;
-      ja = Math.min(jOf(i0), jOld);
+      if (a !== tm) {
+        const m = Math.min(a.t.length, tm.t.length);
+        while (
+          i0 < m &&
+          a.t[i0] === tm.t[i0] &&
+          a.minLow[i0] === tm.minLow[i0] &&
+          a.maxHigh[i0] === tm.maxHigh[i0]
+        )
+          i0++;
+      } else i0 = tm.t.length;
+      // frühere bzw. neue Halbspalte der ersten geänderten Minute (eine kann auch wegfallen)
+      ja = Math.min(jOf(i0), jOfAt(i0, a, t.jFuture, t.j1));
+      // Rand der Zukunft verschoben: Zeilen, die dort abgeräumt wurden, ab dem früheren Rand neu
+      if (jFuture !== t.jFuture) ja = Math.min(ja, t.jFuture, jFuture);
+      // neue Kerze: Halbspalten ab dem alten Ende (bzw. geschrumpft: nur das Ende verschieben)
+      ja = Math.min(ja, t.j1, jEnd);
       img = t;
       for (let i = 0; i < n; i++)
         if (img.ys[i]! >= 0 && img.jc[i]! >= ja) img.jc[i] = clearJ(d.tailRows[i]!, d.tailSide[i]!);
       img.tm = tm;
+      img.j1 = jEnd;
+      img.jFuture = jFuture;
     } else {
       // ganz neu: Zeilen, Werte, Bildband nur über Zeilen mit Endstück-Werten
       const ys = new Int32Array(n);
@@ -888,12 +897,14 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
         return;
       }
       const W = jEnd - jTail;
+      // Vorrat für neue Kerzen (je Kerze 2 Halbspalten)
+      const cap = W + Math.max(TAIL_RESERVE, Math.ceil(W / 4));
       const hb = yMax - yMin + 1;
-      const cv = makeCanvas(W, hb);
+      const cv = makeCanvas(cap, hb);
       if (!cv) return;
       const ctx = cv.getContext('2d') as Ctx2D | null;
       if (!ctx) return;
-      const im = ctx.createImageData(W, hb);
+      const im = ctx.createImageData(cap, hb);
       img = {
         key: geo,
         canvas: cv,
@@ -911,6 +922,7 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
         jFuture,
       };
       ja = jTail;
+      this.counters.tailFull++;
     }
     if (ja < jEnd) this.paintTail(img, ja, ref);
     this.tail = img;
@@ -922,7 +934,7 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
   private paintTail(img: TailImg, ja: number, ref: number): void {
     const L = lut32();
     const thr = this.p.min / 100;
-    const W = img.j1 - img.j0;
+    const W = img.canvas.width;
     const hb = img.h;
     const alive = new Float64Array(hb);
     const aliveN = new Int32Array(hb);

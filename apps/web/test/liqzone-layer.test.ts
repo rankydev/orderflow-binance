@@ -301,7 +301,13 @@ type LayerPriv = {
   colValues(j: number, rv: [number, number]): { long: Float64Array; short: Float64Array } | null;
   drawHeat(s: unknown): void;
   drawLabels(s: unknown): void;
-  tail: { canvas: { ctx: FakeCtx }; j0: number; j1: number; y0: number; h: number } | null;
+  tail: {
+    canvas: { ctx: FakeCtx; width: number };
+    j0: number;
+    j1: number;
+    y0: number;
+    h: number;
+  } | null;
   labelPlan: unknown[];
   labelsOut: unknown[];
   ref: number | null;
@@ -368,7 +374,7 @@ describe('Endstück (Review M4)', () => {
       const im = L.tail!;
       const img = im.canvas.ctx.last!;
       const px = new Uint32Array(img.data.buffer);
-      const W = im.j1 - im.j0;
+      const W = img.width; // Zeilenlänge der Leinwand (mit Vorrat für neue Kerzen)
       let bad = 0;
       for (let j = im.j0; j < im.j1; j++) {
         const v = L.colValues(j, [sc.rowLo, sc.rowHi])!;
@@ -416,6 +422,71 @@ describe('Endstück (Review M4)', () => {
     setLive([...bars]);
     expect(check()).toBe(0);
     expect(L.tail).toBe(tailBefore); // gleiches Bild, nur ab der Änderung neu gemalt
+  });
+
+  it('Nachreview M2: neue Kerze erweitert das Endstück-Bild nach rechts, Bild = Vollaufbau', () => {
+    const sc = scenario();
+    const live = (until: number): LiveBar[] => {
+      const bars: LiveBar[] = [];
+      for (let t = sc.end; t < until; t += MIN) {
+        const i = (t - T0) / MIN;
+        bars.push({
+          ts: t,
+          open: 0,
+          high: sc.mk.hi[i]! + (t === until - MIN ? 200_000 : 0),
+          low: sc.mk.lo[i]!,
+          close: 0,
+          buyQ: 1,
+          sellQ: 1,
+          buyA: 1,
+          sellA: 1,
+          firstAgg: 0,
+          lastAgg: 0,
+        });
+      }
+      return bars;
+    };
+    const pixels = (L: LayerPriv) => {
+      const im = L.tail!;
+      const img = im.canvas.ctx.last!;
+      const px = new Uint32Array(img.data.buffer);
+      const out: number[] = [];
+      for (let y = 0; y < im.h; y++)
+        for (let j = im.j0; j < im.j1; j++) out.push(px[y * img.width + (j - im.j0)]!);
+      return { j0: im.j0, j1: im.j1, y0: im.y0, out };
+    };
+    let now = sc.end + 3 * MIN + 20_000;
+    vi.useFakeTimers({ toFake: ['Date'], now });
+    const { host: h, setLive } = host(sc.data);
+    const layer = new LiqZoneLayer(h);
+    layer.set({ ...LQZ_DEFAULT, on: true });
+    const L = layer as unknown as LayerPriv;
+    L.sentAt = performance.now() + 1e9;
+    L.data = sc.data;
+    setLive(live(sc.end + 3 * MIN));
+    L.drawHeat(scope());
+    expect(layer.counters.tailFull).toBe(1);
+    const img0 = L.tail;
+    for (let k = 4; k <= 9; k++) {
+      // eine Minute später: neue Kerze (jEnd + 2, jFuture + 2), neue Live-Minute mit neuem Hoch
+      now = sc.end + k * MIN + 20_000;
+      vi.setSystemTime(now);
+      setLive(live(sc.end + k * MIN));
+      L.drawHeat(scope());
+      expect(L.tail).toBe(img0);
+      expect(layer.counters.tailFull).toBe(1);
+      // Vergleich: neue Ebene, Vollaufbau beim selben Stand
+      const { host: h2, setLive: setLive2 } = host(sc.data);
+      const full = new LiqZoneLayer(h2);
+      full.set({ ...LQZ_DEFAULT, on: true });
+      const F = full as unknown as LayerPriv;
+      F.sentAt = performance.now() + 1e9;
+      F.data = sc.data;
+      setLive2(live(sc.end + k * MIN));
+      F.drawHeat(scope());
+      expect(F.ref).toBe(L.ref);
+      expect(pixels(L)).toEqual(pixels(F));
+    }
   });
 });
 
