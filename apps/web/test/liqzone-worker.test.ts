@@ -1,7 +1,7 @@
 // Review B2c (H1, M1, M2, M3, L2, L3, L7, L8): Rechen-Worker der geschätzten Liquidationszonen gegen einen
 // Fake-Server mit der echten Versionssemantik der API (Version = Inhalt, ETag/304, OI-Verzug, Abdeckung)
 // und einem nachgebildeten Browser-Cache (final: max-age, sonst bedingte Anfrage).
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { decodeLzInput } from '@orderflow/core/browser';
 import { blockOf } from '../src/lib/liqzone/model.ts';
 import {
@@ -712,5 +712,21 @@ describe('Nachreview N5: Vorrang der Sichten bei den Worker-Plätzen und im Begr
     net[2]!.go();
     await other;
     expect(net.length).toBe(3);
+  });
+
+  it('Review 3: lzFetchUpgrading entfernt seinen abort-Listener nach Abschluss', async () => {
+    const ac = new AbortController();
+    const add = vi.spyOn(ac.signal, 'addEventListener');
+    const remove = vi.spyOn(ac.signal, 'removeEventListener');
+    const r = lzFetchUpgrading(
+      async () => new Response('x'),
+      'http://x/bg',
+      { cache: 'no-cache', signal: ac.signal, urgent: false },
+      new Promise<void>(() => undefined),
+    );
+    await r;
+    await new Promise((res) => setTimeout(res, 0));
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(remove).toHaveBeenCalledWith('abort', add.mock.calls[0]![1]);
   });
 });

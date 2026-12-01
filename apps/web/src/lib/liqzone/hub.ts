@@ -47,7 +47,10 @@ export function lzFetchUpgrading(
   const pac = new AbortController();
   let settled = false;
   const end = () => {
+    if (settled) return;
     settled = true;
+    // Listener am (oft langlebigen) Signal des Aufrufers nicht liegen lassen
+    init.signal.removeEventListener('abort', end);
     pac.abort();
   };
   main.then(end, end);
