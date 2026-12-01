@@ -35,6 +35,12 @@ export interface SymbolInfo {
   bigTrades?: { floorN: number; minUsdt: number; notionalDecimals: number } | null;
   /** Liquidationen (docs/LIQUIDATIONS-API.md, Etappe B); fehlt bei älteren Servern. */
   liquidations?: { available: boolean; recordingSince: number | null };
+  /**
+   * Geschätzte Liquidationszonen (docs/LIQZONES-API.md, Etappe B2b/c): available = es gibt OI-Punkte;
+   * oiSince = erster OI-Punkt (ms); gridUnits = Modellraster G (price_unit). Fehlt bei älteren Servern
+   * (dann bleibt die Ebene aus).
+   */
+  liqZones?: { available: boolean; oiSince: number | null; gridUnits: number };
 }
 
 export interface SymbolsResponse {
@@ -57,6 +63,7 @@ export interface SymbolsResponse {
       maxSpanDays: number;
       maxMinUsdt: number;
     };
+    liqzones?: { maxSpanDays: number; blockDays: number; gridTicks: number; model: string };
   };
   /** Live-Fähigkeiten (Etappe B): Kanäle von /api/v1/live (`ch`); fehlt = nur bars */
   live?: { channels: string[] };

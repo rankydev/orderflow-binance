@@ -4,6 +4,7 @@
 import { ApiClient } from './api.ts';
 import { FetchLimiter, limiterCapacity } from './fetch-limiter.ts';
 import { LiveHub } from './live-hub.ts';
+import { LiqZoneHub } from './liqzone/hub.ts';
 import { plainFetch, type FetchFn } from './request-queue.ts';
 import { SymbolsHub } from './symbols-hub.ts';
 import { STATS_HEIGHT_KEY } from './ui-state.ts';
@@ -12,6 +13,8 @@ export interface PanelServices {
   live: LiveHub;
   symbols: SymbolsHub;
   limiter: FetchLimiter | null;
+  /** Geschätzte Liquidationszonen (Etappe B2c): ein Rechen-Worker app-weit */
+  liqZones: LiqZoneHub;
   /** Kennung des Panels (Vorrang des aktiven Panels im Begrenzer) */
   panel: string;
   /** localStorage-Schlüssel der Stats-Höhe dieses Panels */
@@ -40,6 +43,7 @@ export function standaloneServices(api: ApiClient): PanelServices {
     live: new LiveHub({ base: api.base }),
     symbols: new SymbolsHub(api),
     limiter: null,
+    liqZones: LiqZoneHub.browser(),
     panel: 'a',
     statsKey: STATS_HEIGHT_KEY,
   };
@@ -50,6 +54,8 @@ export class AppServices {
   readonly live: LiveHub;
   readonly limiter: FetchLimiter;
   readonly symbols: SymbolsHub;
+  /** Geschätzte Liquidationszonen: ein Worker für alle Panels/Symbole (startet beim ersten Bedarf) */
+  readonly liqZones = LiqZoneHub.browser();
   private activePanel: string | null = null;
   private expectedLive = 0;
 
@@ -93,6 +99,7 @@ export class AppServices {
       live: this.live,
       symbols: this.symbols,
       limiter: this.limiter,
+      liqZones: this.liqZones,
       panel,
       statsKey,
     };
