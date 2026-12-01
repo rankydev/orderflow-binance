@@ -309,6 +309,38 @@ describe('GET /api/v1/liqzones/input', () => {
     }
   });
 
+  /** Warten, bis der Katalog den neuen Stand kennt: Revalidierung mit `etag` gibt nicht mehr 304. */
+  async function revalidateUntilChanged(u: string, etag: string, tries = 50) {
+    for (let k = 0; k < tries; k++) {
+      await new Promise((r) => setTimeout(r, 100));
+      const c = await get(u, { headers: { 'if-none-match': etag } });
+      if (c.res.status === 200) return c;
+    }
+    return null;
+  }
+
+  it('Nachreview N2: Reparatur des Vortags d0 − 1 (last_agg_id) ändert Inhalt und Version des Blocks', async () => {
+    // DD+3 ist ein Live-Tag, der an DD+2 anschließt (first_agg_id = last_agg_id(DD+2) + 1)
+    const u = url(D0 + 3 * DAY, D0 + 4 * DAY);
+    const a = await get(u);
+    const etag = a.res.headers.get('etag')!;
+    const covA = a.decode().meta.coverage;
+    expect(covA[0]!.reason).toBe('bars_provisional');
+    // Neuimport von DD+2 mit anderem Ende (Version + 1): kein Anschluss mehr, DD+3 ab seiner ersten
+    // gespeicherten Minute (angeschnitten) → bars_missing am Tagesbeginn
+    await admin`UPDATE data_day SET version = version + 1, last_agg_id = last_agg_id - 10
+                 WHERE sym_id = 1 AND day = ${date(DD + 2)}::date`;
+    try {
+      const b = await revalidateUntilChanged(u, etag);
+      expect(b).not.toBeNull();
+      expect(b!.res.headers.get('etag')).not.toBe(etag);
+      expect(b!.decode().meta.coverage[0]!.reason).toBe('bars_missing');
+    } finally {
+      await admin`UPDATE data_day SET version = version - 1, last_agg_id = last_agg_id + 10
+                   WHERE sym_id = 1 AND day = ${date(DD + 2)}::date`;
+    }
+  });
+
   it('Katalog: Neuzähl-Marke wird auch bei zwei parallelen Aktualisierungen verbraucht, Zählung stimmt', async () => {
     const sql = createPool(apiCfg());
     const cat = new Catalog(sql, {

@@ -186,4 +186,27 @@ describe('oiSlotsFinal und Version', () => {
     expect(v(false, to + 35 * MIN)).toBe(v(false, to + 3 * DAY));
     expect(v(false, null)).not.toBe(v(false, to + 35 * MIN));
   });
+
+  it('Nachreview N2: Tagesstand des Vortags d0 − 1 (Anschluss des ersten Tages) geht in die Version ein', () => {
+    const to = (D + 1) * DAY;
+    const v = (prev: number | null) =>
+      lzVersion({
+        parts: ['x'],
+        d0: D,
+        d1: D,
+        to,
+        barDay: (d) =>
+          d === D - 1
+            ? prev === null
+              ? null
+              : { version: prev, immutable: true }
+            : { version: 1, immutable: false },
+        oiDay: () => full,
+        final: false,
+        oiLast: to - 5 * MIN,
+      });
+    expect(v(3)).toBe(v(3));
+    expect(v(3)).not.toBe(v(4));
+    expect(v(null)).not.toBe(v(3));
+  });
 });

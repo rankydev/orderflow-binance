@@ -215,8 +215,9 @@ async function readInputs(
 ) {
   // Tagesstände ab dem Vortag (Anschluss der ersten aggId eines Live-Tages, wie /bigtrades)
   const days = await readOrderDays(tx, s.symId, d0 - 1, d1);
+  // Tagesstände d0 − 1 … d1 (d0 − 1 für die Version: Anschluss des ersten Tages, Nachreview N2)
   const versions = new Map<number, { version: number; immutable: boolean; holes: number }>();
-  for (let d = d0; d <= d1; d++) {
+  for (let d = d0 - 1; d <= d1; d++) {
     const x = days.get(d);
     if (x) versions.set(d, { version: x.version, immutable: x.immutable, holes: x.holes });
   }

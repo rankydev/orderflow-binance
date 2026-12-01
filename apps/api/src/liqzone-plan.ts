@@ -198,7 +198,7 @@ export interface LzVersionInput {
   d1: number;
   /** Ende des Zeitraums (ms, = (d1 + 1) Tage) */
   to: number;
-  /** Tagesstand der Kerzen: Version, unveränderlich, Lückenminuten. */
+  /** Tagesstand der Kerzen (d0 − 1 … d1): Version, unveränderlich, Lückenminuten. */
   barDay: (d: number) => { version: number; immutable: boolean; holes?: number } | null | undefined;
   oiDay: (d: number) => OiDayState | undefined;
   final: boolean;
@@ -214,7 +214,7 @@ export interface LzVersionInput {
 export const LZ_OI_NEIGHBOR_MS = 30 * MINUTE_MS;
 
 /**
- * dataVersion: Hash über den INHALT – Parameter, Tagesstände (Kerzen), OI-Tagesstände d0 − 1 … d1 + 1,
+ * dataVersion: Hash über den INHALT – Parameter, Tagesstände (Kerzen) d0 − 1 … d1, OI-Tagesstände d0 − 1 … d1 + 1,
  * `final` und den jüngsten OI-Punkt, soweit er den Inhalt bestimmen kann (bis to + 30 min; ein späterer
  * ist für den Bereich nur „danach"). Keine Uhrzeit: Ein unveränderter nicht finaler Zeitraum behält seine
  * Version (304), Review B2c H1. Neue Minuten des Live-Tages ändern dessen Tagesversion (der Recorder
@@ -223,6 +223,10 @@ export const LZ_OI_NEIGHBOR_MS = 30 * MINUTE_MS;
 export function lzVersion(x: LzVersionInput): string {
   const h = createHash('sha256');
   h.update(`lz1|${x.parts.join('|')}|${x.d0}..${x.d1}|`);
+  // d0 − 1: dessen last_agg_id entscheidet, ob ein Live-Tag d0 ab 00:00 aufgezeichnet ist (Anschluss);
+  // jede Änderung von last_agg_id erhöht data_day.version (Recorder, Importer), Nachreview N2
+  const pv = x.barDay(x.d0 - 1);
+  h.update(pv ? `p${pv.version}${pv.immutable ? 'i' : 'm'},` : 'p-,');
   for (let d = x.d0; d <= x.d1; d++) {
     const v = x.barDay(d);
     h.update(v ? `${v.version}${v.immutable ? 'i' : 'm'}${v.holes ?? 0},` : '-,');
