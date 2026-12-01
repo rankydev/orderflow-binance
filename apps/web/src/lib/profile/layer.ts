@@ -82,6 +82,11 @@ export interface ProfileHost {
   footprintActive(): boolean;
   /** Laden gerade Kacheln oder Bars (laufend oder wartend)? Dann stehen Profile zurück (W-4). */
   busy(): boolean;
+  /**
+   * Liegt die Ebene „Liq-Zonen (geschätzt)" darunter? Dann ohne Kastenhintergrund der Value Area (der
+   * graue Kasten deckte die Zonen ab, B2c D1); Balken und Linien bleiben.
+   */
+  zonesBelow?(): boolean;
   /** Läuft gerade eine Geste? Dann keine neuen Profilanfragen (Bedarf erst am Gestenende). */
   gestureActive(): boolean;
   /** Grenzen aus `/symbols` (falls die API sie liefert) */
@@ -1135,7 +1140,7 @@ export class ProfileLayer implements IPanePrimitive<Time> {
     const gap = rowPx >= 4 * vpr ? Math.max(1, Math.floor(vpr)) : 0;
     const bx = Math.round(x0 * hpr);
     const bw = maxW * hpr;
-    if (full && this.showVa && p.val !== null && p.vah !== null) {
+    if (full && this.showVa && p.val !== null && p.vah !== null && !this.host.zonesBelow?.()) {
       const yt = Math.round(yU((p.vah + 1) * p.width));
       const yb = Math.round(yU(p.val * p.width));
       ctx.fillStyle = VA_FILL;
