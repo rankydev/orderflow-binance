@@ -204,6 +204,7 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
   private core: Img | null = null;
   private tail: Img | null = null;
   private tailAt = 0;
+  private tailTimer: ReturnType<typeof setTimeout> | null = null;
   private requestUpdate: (() => void) | null = null;
   private readonly views: IPanePrimitivePaneView[];
   private enabledAt = 0;
@@ -321,6 +322,7 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
 
   destroy(): void {
     if (this.retryTimer) clearTimeout(this.retryTimer);
+    if (this.tailTimer) clearTimeout(this.tailTimer);
     if (this.id) this.host.hub.unregister(this.id);
     this.id = 0;
   }
@@ -583,7 +585,11 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
     }
     const now = performance.now();
     if (this.tail && now - this.tailAt < TAIL_REBUILD_MS) {
-      setTimeout(() => this.redraw(), TAIL_REBUILD_MS);
+      if (!this.tailTimer)
+        this.tailTimer = setTimeout(() => {
+          this.tailTimer = null;
+          this.redraw();
+        }, TAIL_REBUILD_MS);
       return;
     }
     this.tailAt = now;
