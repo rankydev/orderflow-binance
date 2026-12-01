@@ -102,6 +102,17 @@ export class LzCheckpointError extends Error {
   }
 }
 
+/**
+ * Eingabe während der Verarbeitung (in onSample): pushMinutes/pushOi sind dort verboten wie checkpoint()
+ * – ein Fenster ist halb verbucht, angehängte Daten würden still in dasselbe process() hineingezogen.
+ */
+export class LzBusyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'LzBusyError';
+  }
+}
+
 /** Auslesen zu einem Zeitpunkt, zu dem der Kern keinen Zustand hat. */
 export class LzReadError extends Error {
   constructor(message: string) {
@@ -272,6 +283,14 @@ export class LzEngine {
     return this.stateT;
   }
 
+  /**
+   * Zeitpunkt des zuletzt angehängten OI-Punkts (gepuffert oder schon verbraucht, ms); NaN ohne Punkt.
+   * Mit minutesTo die Gültigkeit eines Prüfpunkts nach einer Änderung (lzCheckpointUsable).
+   */
+  get oiTo(): number {
+    return this.oiT.length ? this.oiT[this.oiT.length - 1]! : this.lastOiT;
+  }
+
   /** Zuletzt verarbeiteter OI-Stand (Lots) oder null. */
   get oi(): number | null {
     return this.oiNow;
@@ -300,6 +319,8 @@ export class LzEngine {
     buyQ: ArrayLike<number>,
     sellQ: ArrayLike<number>,
   ): void {
+    if (this.busy)
+      throw new LzBusyError('pushMinutes nur außerhalb der Verarbeitung (nicht in onSample)');
     const n = lo.length;
     if (hi.length !== n || buyQ.length !== n || sellQ.length !== n)
       throw new LzInputError('Minutenspalten unterschiedlich lang');
@@ -352,6 +373,8 @@ export class LzEngine {
    * Punkte werden vorab geprüft; bei einem Fehler bleibt der Kern unverändert.
    */
   pushOi(ts: ArrayLike<number>, oi: ArrayLike<number>): void {
+    if (this.busy)
+      throw new LzBusyError('pushOi nur außerhalb der Verarbeitung (nicht in onSample)');
     if (ts.length !== oi.length) throw new LzInputError('OI-Spalten unterschiedlich lang');
     let last = this.oiT.length ? this.oiT[this.oiT.length - 1]! : this.lastOiT;
     let lastV = this.oiT.length ? this.oiV[this.oiV.length - 1]! : this.lastOiV;
@@ -801,6 +824,8 @@ export class LzEngine {
       buy: this.buy.slice(from, this.mLen),
       sell: this.sell.slice(from, this.mLen),
       stats: { ...this.stats, windows: { ...this.stats.windows } },
+      minutesTo: this.minutesTo,
+      oiTo: this.oiTo,
     };
   }
 
@@ -951,6 +976,45 @@ export class LzEngine {
     return { rows, w };
   }
 
+  /**
+   * Herkunft der offenen Menge in den Zeilen [rowMin, rowMax] einer Seite zum Zeitpunkt t: je
+   * Entstehungstag (UTC-Tag, Felder aufsteigend) die Menge je Stufe (Lots, Index i·8 + l). Nur Lesen
+   * (für den Hover „Entstehungszeitraum"); Tage ohne offene Menge in den Zeilen fehlen.
+   */
+  rowOrigins(
+    side: LzSide,
+    rowMin: number,
+    rowMax: number,
+    t: number = this.stateT,
+  ): { days: Int32Array; q: Float64Array } {
+    this.readAt(t);
+    const days: number[] = [];
+    const q: number[] = [];
+    for (const f of this.fields) {
+      const sc = this.scaleOf(f, t);
+      const row = new Float64Array(LZ_NL);
+      let any = false;
+      for (let l = 0; l < LZ_NL; l++) {
+        const k = side * LZ_NL + l;
+        const a = Math.max(f.lo[k]!, rowMin);
+        const b = Math.min(f.hi[k]!, rowMax);
+        if (a > b) continue;
+        const arr = f.arr[k]!;
+        const base = f.base[k]!;
+        let s = 0;
+        for (let r = a; r <= b; r++) s += arr[r - base]!;
+        if (s !== 0) {
+          row[l] = s * sc;
+          any = true;
+        }
+      }
+      if (!any) continue;
+      days.push(f.day);
+      for (let l = 0; l < LZ_NL; l++) q.push(row[l]!);
+    }
+    return { days: Int32Array.from(days), q: Float64Array.from(q) };
+  }
+
   /** Offene Menge je Stufe einer Seite (Lots) zum Zeitpunkt t, Felder aufsteigend summiert. */
   openByLevel(side: LzSide, t: number = this.stateT): Float64Array {
     this.readAt(t);
@@ -966,7 +1030,8 @@ export class LzEngine {
   }
 }
 
-export const LZ_CHECKPOINT_VERSION = 1;
+/** Format der Prüfpunkte (2: mit minutesTo/oiTo). */
+export const LZ_CHECKPOINT_VERSION = 2;
 
 export interface LzFieldState {
   day: number;
@@ -1003,6 +1068,29 @@ export interface LzCheckpoint {
   buy: Float64Array;
   sell: Float64Array;
   stats: LzStats;
+  /**
+   * Ende der angehängten Minuten (ms, exklusiv) und Zeitpunkt des zuletzt angehängten OI-Punkts (NaN:
+   * keiner) beim Erzeugen. Der Prüfpunkt enthält alle Eingaben davor; nach einer Änderung ab `t` ist er
+   * nur gültig, wenn beide ≤ t sind (lzCheckpointUsable).
+   */
+  minutesTo: number;
+  oiTo: number;
+}
+
+/**
+ * Darf ein Prüfpunkt nach einer Änderung der Eingaben ab `changedFrom` (ms; z. B. Beginn eines Blocks mit
+ * neuer Version) weiterverwendet werden? Ja, wenn er keine Eingabe ab dort enthält: minutesTo ≤
+ * changedFrom und oiTo ≤ changedFrom. Der Punkt GENAU bei changedFrom gehört beiden Blöcken (gemeinsamer
+ * Rand); er darf im Prüfpunkt stecken, solange er selbst unverändert ist – bei LzInputChangedError(t) ist
+ * deshalb der Block VOR t zu nehmen (changedFrom < t).
+ */
+export function lzCheckpointUsable(
+  cp: Pick<LzCheckpoint, 'minutesTo' | 'oiTo'>,
+  changedFrom: number,
+): boolean {
+  const m = Number.isNaN(cp.minutesTo) || cp.minutesTo <= changedFrom;
+  const o = Number.isNaN(cp.oiTo) || cp.oiTo <= changedFrom;
+  return m && o;
 }
 
 function fieldState(f: Field): LzFieldState {
@@ -1076,7 +1164,16 @@ function checkCheckpoint(cp: LzCheckpoint, expected?: LzParams): void {
   });
   field(cp.agg, 'agg');
   num(cp.gC, 'gC');
-  for (const k of ['curDay', 'cursor', 'stateT', 'lastOiT', 'lastOiV', 'mStart'] as const)
+  for (const k of [
+    'curDay',
+    'cursor',
+    'stateT',
+    'lastOiT',
+    'lastOiV',
+    'mStart',
+    'minutesTo',
+    'oiTo',
+  ] as const)
     if (typeof cp[k] !== 'number') fail(`${k} ungültig`);
   if (cp.oiNow !== null) num(cp.oiNow, 'oiNow');
   if (!Array.isArray(cp.oiT) || !Array.isArray(cp.oiV) || cp.oiT.length !== cp.oiV.length)

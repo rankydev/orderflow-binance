@@ -144,8 +144,16 @@ stimmen Vorab-Version und Antwort wieder überein (`304` ohne Datenbank, geteste
   - `restore` lehnt ab (`LzCheckpointError`): anderes Format, Modell (`LZ_MODEL`) oder Kern-Revision
     (`LZ_CORE_REVISION`, wird bei jeder Änderung der Rechenlogik erhöht), andere als die erwarteten
     Parameter, kaputte Struktur. Dann neu rechnen.
-  - Nach einer Änderung (neue Version eines offenen Blocks, `LzInputChangedError`) rechnet der Worker ab
-    dem letzten gültigen Prüfpunkt statt W Tage neu.
+  - Der Prüfpunkt weist `minutesTo` (Ende der angehängten Minuten) und `oiTo` (zuletzt angehängter
+    OI-Punkt) aus (Format 2). **Gültig nach einer Änderung ab t**, wenn beide ≤ t sind
+    (`lzCheckpointUsable(cp, t)`): Er enthält dann keine Eingabe ab t. Der Randpunkt genau bei t gehört
+    beiden Blöcken und darf enthalten sein, solange er sich nicht selbst geändert hat.
+  - Nach einer Änderung rechnet der Worker ab dem letzten gültigen Prüfpunkt statt W Tage neu:
+    - neue Version eines nicht finalen Blocks ab B: Prüfpunkte mit `minutesTo, oiTo ≤ B`;
+    - `LzInputChangedError(t)`: Der Punkt t selbst ist anders, also gilt die Änderung ab dem Block **vor**
+      t (beide Blöcke um t werden neu geladen).
+- **Während der Verarbeitung** (in `onSample`) lehnt der Kern `pushMinutes`/`pushOi` ab (`LzBusyError`),
+  wie `checkpoint()` (`LzCheckpointError`).
 
 ## `/symbols`
 

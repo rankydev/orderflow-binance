@@ -1,6 +1,7 @@
 // Modellkern LZ1 (geschätzte Liquidationszonen): Formeln (Handrechnung), Verteilung, Kern, Abbau,
 // Abräumen, Lückenregeln, Alterskappe und Unabhängigkeit vom Rechenbeginn, Halbwertszeit, Linearität in
 // den Gewichten, inkrementell = am Stück.
+import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
   defaultParams,
@@ -8,6 +9,7 @@ import {
   LZ_LEVELS,
   LZ_NL,
   LZ_CORE_REVISION,
+  LzBusyError,
   LzCheckpointError,
   LzColumnRecorder,
   LzEngine,
@@ -16,6 +18,7 @@ import {
   LzReadError,
   liqFactor,
   liqPrice,
+  lzCheckpointUsable,
   oiWindowKind,
   weightLevels,
   weightSum,
@@ -908,7 +911,7 @@ describe('Lesen ohne Seiteneffekt, Eingabeprüfung, Prüfpunkte', () => {
       return () => LzEngine.restore(c, {}, expected);
     };
     expect(bad(() => {})).not.toThrow();
-    expect(bad((c) => (c.v = 2))).toThrow(LzCheckpointError);
+    expect(bad((c) => (c.v = 1))).toThrow(LzCheckpointError); // Format 1 (ohne minutesTo/oiTo)
     expect(bad((c) => (c.model = 'LZ2'))).toThrow(/Modell/);
     expect(bad((c) => (c.rev = LZ_CORE_REVISION + 1))).toThrow(/Revision/);
     expect(bad(() => {}, { ...p, lookbackDays: 7 })).toThrow(/lookbackDays/);
@@ -926,5 +929,125 @@ describe('Lesen ohne Seiteneffekt, Eingabeprüfung, Prüfpunkte', () => {
     const e = new LzEngine(p);
     expect(() => e.pushMinutes(T0, [2 ** 31 - 2], [2 ** 31], [1], [1])).toThrow(/Low\/High/);
     expect(() => e.pushMinutes(T0, [1], [2 ** 31 - 1], [1], [1])).not.toThrow();
+  });
+
+  it('Eingaben in onSample abgelehnt (wie checkpoint), Zustand danach wie ohne den Versuch', () => {
+    const ref = new LzEngine(p);
+    feedUpTo(ref, 2 * 1440, 2 * 1440);
+    const errs: unknown[] = [];
+    const e: LzEngine = new LzEngine(p, {
+      sampleStepMs: 3_600_000,
+      onSample: () => {
+        for (const f of [
+          () => e.pushMinutes(e.minutesTo, [1], [1], [1], [1]),
+          () => e.pushOi([e.oiTo + 5 * MIN], [1]),
+        ])
+          try {
+            f();
+            errs.push('kein Fehler');
+          } catch (x) {
+            errs.push(x);
+          }
+      },
+    });
+    feedUpTo(e, 2 * 1440, 2 * 1440);
+    expect(errs.length).toBeGreaterThan(0);
+    for (const x of errs) expect(x).toBeInstanceOf(LzBusyError);
+    expect(bytes(e).equals(bytes(ref))).toBe(true);
+    expect(e.minutesTo).toBe(ref.minutesTo);
+    expect(e.oiTo).toBe(ref.oiTo);
+  });
+
+  it('Prüfpunkt weist minutesTo/oiTo aus; gültig nur, wenn beide ≤ Beginn der Änderung', () => {
+    const e = new LzEngine(p);
+    expect(Number.isNaN(e.oiTo)).toBe(true);
+    feedUpTo(e, 1440 + 900, 1440 + 300);
+    const cp = e.checkpoint();
+    expect(cp.minutesTo).toBe(T0 + (1440 + 900) * MIN);
+    expect(cp.minutesTo).toBe(e.minutesTo);
+    expect(cp.oiTo).toBe(e.oiTo);
+    expect(cp.oiTo).toBeLessThanOrEqual(T0 + (1440 + 300) * MIN);
+    expect(cp.oiTo).toBeGreaterThan(T0 + (1440 + 290) * MIN);
+    // Änderung ab der Blockgrenze 1440 + 900 (Minutenende): Minuten bis dort, OI davor → gültig
+    expect(lzCheckpointUsable(cp, cp.minutesTo)).toBe(true);
+    // Änderung früher: der Prüfpunkt enthält schon geänderte Minuten bzw. Punkte → ungültig
+    expect(lzCheckpointUsable(cp, cp.minutesTo - MIN)).toBe(false);
+    expect(lzCheckpointUsable({ minutesTo: cp.oiTo, oiTo: cp.oiTo }, cp.oiTo - 5 * MIN)).toBe(
+      false,
+    );
+    expect(lzCheckpointUsable({ minutesTo: Number.NaN, oiTo: Number.NaN }, T0)).toBe(true);
+    // Blockweise: Prüfpunkt an der Grenze B (Rand-OI-Punkt B enthalten) ist für eine Änderung ab B gültig
+    const b = new LzEngine(p);
+    feedUpTo(b, 1440, 1440);
+    const cb = b.checkpoint();
+    expect(cb.minutesTo).toBe(T0 + DAY);
+    expect(cb.oiTo).toBe(T0 + DAY);
+    expect(lzCheckpointUsable(cb, T0 + DAY)).toBe(true);
+    // Fehlt eines der Felder, lehnt restore den Prüfpunkt ab (Format 2)
+    const c2 = structuredClone(cb) as Partial<LzCheckpoint>;
+    delete c2.oiTo;
+    expect(() => LzEngine.restore(c2 as LzCheckpoint)).toThrow(/oiTo/);
+  });
+
+  it('rowOrigins: Herkunft je Entstehungstag summiert sich zu levels()', () => {
+    const e = new LzEngine({ ...p, lookbackDays: 3, halfLifeDays: 0 });
+    feedUpTo(e, 3 * 1440, 3 * 1440);
+    for (const side of [0, 1] as LzSide[]) {
+      const lv = e.levels(side);
+      expect(lv.rows.length).toBeGreaterThan(0);
+      const r0 = lv.rows[0]!;
+      const r1 = lv.rows[Math.min(lv.rows.length - 1, 40)]!;
+      const o = e.rowOrigins(side, r0, r1);
+      expect(o.days.length).toBeGreaterThan(0);
+      for (let l = 0; l < LZ_NL; l++) {
+        let a = 0;
+        for (let i = 0; i < lv.rows.length; i++) if (lv.rows[i]! <= r1) a += lv.q[i * LZ_NL + l]!;
+        let b = 0;
+        for (let i = 0; i < o.days.length; i++) b += o.q[i * LZ_NL + l]!;
+        expect(b).toBeCloseTo(a, 6);
+      }
+      expect(() => e.rowOrigins(side, r0, r1, e.stateTime - MIN)).toThrow(LzReadError);
+    }
+  });
+});
+
+/**
+ * Feste Prüfsumme eines Referenzlaufs (synthetischer Markt, ohne Halbwertszeit: Math.pow ist zwischen
+ * Engines nicht garantiert bitgleich). Ändert sich die Rechenlogik, ändert sich die Summe: dann MUSS
+ * LZ_CORE_REVISION erhöht werden (Prüfpunkte älterer Revisionen lehnt restore ab) und hier die neue Summe
+ * unter der neuen Revision eingetragen werden. Die Summe allein zu ersetzen, deckt dieser Test auf.
+ */
+const REFERENCE_SUMS: Readonly<Record<number, string>> = {
+  1: '3645036a920672273a1b83366104d6eb',
+};
+
+describe('Kern-Revision', () => {
+  it('Referenzlauf hat die zur LZ_CORE_REVISION eingetragene Prüfsumme', () => {
+    const mk = market(4, 99);
+    const h = createHash('sha256');
+    for (const sharp of [true, false]) {
+      const p = params({ lookbackDays: 2, sharp, halfLifeDays: 0 });
+      const e: LzEngine = new LzEngine(p, {
+        sampleStepMs: 3_600_000,
+        onSample: (t) => {
+          for (const side of [0, 1] as LzSide[]) {
+            const x = e.levels(side, t);
+            h.update(Buffer.from(x.rows.buffer));
+            h.update(Buffer.from(x.q.buffer));
+          }
+        },
+      });
+      e.pushMinutes(T0, mk.lo, mk.hi, mk.b, mk.s);
+      e.pushOi(mk.oiT, mk.oiV);
+      e.process();
+      const ev = e.takeEvents();
+      for (const a of [ev.t, ev.side, ev.row, ev.q]) h.update(Buffer.from(a.buffer));
+      h.update(JSON.stringify(e.stats));
+    }
+    const sum = h.digest('hex').slice(0, 32);
+    expect(
+      { rev: LZ_CORE_REVISION, sum },
+      'Rechenlogik geändert? LZ_CORE_REVISION erhöhen und die neue Summe unter der neuen Revision eintragen',
+    ).toEqual({ rev: LZ_CORE_REVISION, sum: REFERENCE_SUMS[LZ_CORE_REVISION] });
   });
 });
