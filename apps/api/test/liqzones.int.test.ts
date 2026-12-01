@@ -394,6 +394,110 @@ describe('GET /api/v1/liqzones/input', () => {
     }
   });
 
+  it('jede Inhaltsänderung ändert die Version (aus der Datenbank, ohne Server-Cache)', async () => {
+    // eigene Instanz ohne Cache für nicht finale Antworten: jede Antwort kommt aus einem Snapshot
+    const api2 = await startApi(apiCfg({ nonFinalTtlMs: 0 }), { logger: false });
+    const g = async (u: string) => {
+      const res = await fetch(api2.url + u);
+      return { etag: res.headers.get('etag')!, body: new Uint8Array(await res.arrayBuffer()) };
+    };
+    const same = (a: Uint8Array, b: Uint8Array) =>
+      a.length === b.length && a.every((x, i) => x === b[i]);
+    type Step = () => Promise<unknown>;
+    const cases: { name: string; u: string; on: Step; off: Step; pre?: Step; post?: Step }[] = [
+      {
+        name: 'neue Live-Minute (Recorder: Kerze, live_until, Tagesversion)',
+        u: url(D0 + DAY, D0 + 4 * DAY),
+        on: async () => {
+          await admin.unsafe(
+            `INSERT INTO bar_1m VALUES (1, $1::timestamptz, 9000000, 9000100, 9000000, 9000050, 5, 5, 1, 1, 1,
+                                          1, 1, 0, 0, 0, 0, 0, 0, 1, 0)`,
+            [iso(D0 + 3 * DAY + 12 * H)],
+          );
+          await admin`UPDATE data_day SET version = version + 1, live_until = ${new Date(D0 + 3 * DAY + 12 * H + MIN)}
+                         WHERE sym_id = 1 AND day = ${date(DD + 3)}::date`;
+        },
+        off: async () => {
+          await admin`UPDATE data_day SET version = version - 1, live_until = ${new Date(D0 + 3 * DAY + 12 * H)}
+                         WHERE sym_id = 1 AND day = ${date(DD + 3)}::date`;
+          await admin`DELETE FROM bar_1m WHERE sym_id = 1 AND ts = ${new Date(D0 + 3 * DAY + 12 * H)}`;
+        },
+      },
+      {
+        name: 'OI-Nachfüllung (REST, im Neuzählfenster)',
+        u: url(D0 + DAY, D0 + 4 * DAY),
+        on: () =>
+          admin`INSERT INTO oi_5m (sym_id, ts, oi, oi_val, src)
+                  VALUES (1, ${new Date(D0 + 2 * DAY + 8 * H)}, 8000999, 1, 2)`,
+        off: () =>
+          admin`DELETE FROM oi_5m WHERE sym_id = 1 AND ts = ${new Date(D0 + 2 * DAY + 8 * H)}`,
+      },
+      {
+        name: 'Archiv-Neuimport (anderer OI-Wert, oi_day neu geschrieben)',
+        u: url(D0 + DAY, D0 + 4 * DAY),
+        on: async () => {
+          await admin`UPDATE oi_5m SET oi = oi + 1 WHERE sym_id = 1 AND ts = ${new Date(D0 + 2 * DAY + 9 * H)}`;
+          await admin`UPDATE oi_day SET sha256 = 'abd', imported_at = imported_at + interval '1 hour'
+                         WHERE sym_id = 1 AND day = ${date(DD + 2)}::date`;
+        },
+        off: async () => {
+          await admin`UPDATE oi_5m SET oi = oi - 1 WHERE sym_id = 1 AND ts = ${new Date(D0 + 2 * DAY + 9 * H)}`;
+          await admin`UPDATE oi_day SET sha256 = 'abc', imported_at = imported_at - interval '1 hour'
+                         WHERE sym_id = 1 AND day = ${date(DD + 2)}::date`;
+        },
+      },
+      {
+        name: 'Reparatur des Vortags d0 − 1 (last_agg_id, Version)',
+        u: url(D0 + 3 * DAY, D0 + 4 * DAY),
+        on: () =>
+          admin`UPDATE data_day SET version = version + 1, last_agg_id = last_agg_id - 10
+                   WHERE sym_id = 1 AND day = ${date(DD + 2)}::date`,
+        off: () =>
+          admin`UPDATE data_day SET version = version - 1, last_agg_id = last_agg_id + 10
+                   WHERE sym_id = 1 AND day = ${date(DD + 2)}::date`,
+      },
+      {
+        // Tag DD+2 vorher provisorisch, dann vom Importer abgeschlossen (unveränderlich)
+        name: 'provisional → final (Tagesstand unveränderlich)',
+        u: url(D0 + 2 * DAY, D0 + 3 * DAY),
+        pre: () =>
+          admin`UPDATE data_day SET state = 'provisional' WHERE sym_id = 1 AND day = ${date(DD + 2)}::date`,
+        on: () =>
+          admin`UPDATE data_day SET state = 'final_ok' WHERE sym_id = 1 AND day = ${date(DD + 2)}::date`,
+        off: () =>
+          admin`UPDATE data_day SET state = 'provisional' WHERE sym_id = 1 AND day = ${date(DD + 2)}::date`,
+        post: () =>
+          admin`UPDATE data_day SET state = 'final_ok' WHERE sym_id = 1 AND day = ${date(DD + 2)}::date`,
+      },
+    ];
+    try {
+      for (const c of cases) {
+        if (c.pre) {
+          await c.pre();
+          await new Promise((r) => setTimeout(r, 300)); // Katalog-Lauf (s. unten)
+        }
+        const a = await g(c.u);
+        await c.on();
+        try {
+          const b = await g(c.u);
+          expect(same(a.body, b.body), c.name).toBe(false);
+          expect(b.etag, c.name).not.toBe(a.etag);
+        } finally {
+          await c.off();
+        }
+        // zurückgesetzt: wieder derselbe Inhalt und dieselbe Version (nach einem Katalog-Lauf: eine finale
+        // Antwort liegt unter der Vorab-Version im Cache, final → provisorisch gibt es nur im Test)
+        await new Promise((r) => setTimeout(r, 300));
+        const z = await g(c.u);
+        expect(same(a.body, z.body), c.name).toBe(true);
+        expect(z.etag, c.name).toBe(a.etag);
+        await c.post?.();
+      }
+    } finally {
+      await api2.close();
+    }
+  });
+
   it('Katalog: Neuzähl-Marke wird auch bei zwei parallelen Aktualisierungen verbraucht, Zählung stimmt', async () => {
     const sql = createPool(apiCfg());
     const cat = new Catalog(sql, {
