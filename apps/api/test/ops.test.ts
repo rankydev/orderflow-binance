@@ -49,6 +49,7 @@ describe('Konfiguration (W2, W3, Diagnose)', () => {
     expect(c.adminPort).toBe(8781);
     expect(c.diagHeaders).toBe(false);
     expect(c.nonFinalTtlMs).toBe(10_000);
+    expect(c.nonFinalVerifyMs).toBe(60_000);
     expect(c.maxTileSourceRows).toBe(300_000);
     expect(c.maxSourceRows).toBe(1_500_000);
     expect(parseApiConfig({ ...env, OF_API_DIAG_HEADERS: '1' }).diagHeaders).toBe(true);

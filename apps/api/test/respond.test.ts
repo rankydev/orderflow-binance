@@ -1,13 +1,16 @@
 // Gemeinsame Berechnung gleicher Anfragen (respond.ts) und Cache-Aufteilung final/nicht final:
 // die Fälle, die das Review von Hand prüfen musste, als Unit-Tests.
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ResponseCache, type CachedResponse } from '../src/cache.ts';
 import { newCtx, type Deps } from '../src/context.ts';
-import { inflightCount, serveVersioned } from '../src/respond.ts';
+import { inflightCount, serveVersioned, VERIFIED_MAX } from '../src/respond.ts';
 
 function deps(): Deps {
-  return { cfg: { nonFinalTtlMs: 10_000 }, cache: new ResponseCache(1_000_000) } as unknown as Deps;
+  return {
+    cfg: { nonFinalTtlMs: 10_000, nonFinalVerifyMs: 60_000 },
+    cache: new ResponseCache(1_000_000),
+  } as unknown as Deps;
 }
 function req(inm?: string): FastifyRequest {
   return {
@@ -174,6 +177,100 @@ describe('serveVersioned: gemeinsame Berechnung', () => {
     await serveVersioned(d, q, rep(), 'k', { dataVersion: 'V', final: true }, compute);
     expect(calls).toBe(1);
     expect(q.ctx.cache).toBe('hit');
+  });
+});
+
+describe('serveVersioned: Prüfung nicht finaler Vorab-Versionen (verify, liqzones N1)', () => {
+  /** zählt Prüfungen (Metadaten) und Berechnungen (Block) */
+  function counting(version: string | null = 'V', delay = 5) {
+    const n = { verify: 0, compute: 0 };
+    const verify = async () => {
+      n.verify++;
+      await tick(delay);
+      return version;
+    };
+    const compute = async () => {
+      n.compute++;
+      return resp(version ?? 'V');
+    };
+    return { n, verify, compute };
+  }
+
+  it('viele Revalidierungen im Intervall: höchstens eine Prüfung, kein Rechnen – auch ohne Body-Cache', async () => {
+    const d = deps();
+    d.cfg.nonFinalTtlMs = 0; // Body-Cache läuft sofort ab: die Prüfung hängt nicht an ihm
+    const { n, verify, compute } = counting();
+    const go = async () => {
+      const q = req('"V"');
+      const r = rep();
+      await serveVersioned(d, q, r, 'k', PRE, compute, { verify });
+      return { status: r.status, cache: q.ctx.cache };
+    };
+    // gleichzeitig: eine gemeinsame Prüfung, alle 304
+    const first = await Promise.all(Array.from({ length: 20 }, go));
+    expect(first.every((x) => x.status === 304 && x.cache === 'verified')).toBe(true);
+    expect(n).toEqual({ verify: 1, compute: 0 });
+    // danach im Intervall: 304 ohne Prüfung
+    for (let k = 0; k < 50; k++) expect(await go()).toEqual({ status: 304, cache: 'revalidated' });
+    expect(n).toEqual({ verify: 1, compute: 0 });
+    // nach Ablauf des Intervalls: wieder genau eine Prüfung
+    const realNow = Date.now.bind(Date);
+    const spy = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + 61_000);
+    try {
+      const again = await Promise.all(Array.from({ length: 10 }, go));
+      expect(again.every((x) => x.status === 304)).toBe(true);
+      expect(n).toEqual({ verify: 2, compute: 0 });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('eine Berechnung zählt als Prüfung; abweichende oder unbestimmte Version → rechnen', async () => {
+    const d = deps();
+    const c = counting();
+    // ohne If-None-Match: rechnen (Version V) → danach 304 ohne Prüfung
+    await serveVersioned(d, req(), rep(), 'k', PRE, c.compute, { verify: c.verify });
+    const r = rep();
+    await serveVersioned(d, req('"V"'), r, 'k', PRE, c.compute, { verify: c.verify });
+    expect(r.status).toBe(304);
+    expect(c.n).toEqual({ verify: 0, compute: 1 });
+    // Prüfung findet eine andere Version: kein 304, die Anfrage rechnet (Body-Cache abgelaufen)
+    const d2 = deps();
+    d2.cfg.nonFinalTtlMs = 0;
+    const c2 = counting('NEU');
+    const r2 = rep();
+    await serveVersioned(d2, req('"V"'), r2, 'k', PRE, c2.compute, { verify: c2.verify });
+    expect(r2.status).toBe(200);
+    expect(r2.headers.etag).toBe('"NEU"');
+    expect(c2.n).toEqual({ verify: 1, compute: 1 });
+    // unbestimmt (null) oder gescheitert: ebenfalls rechnen (die Berechnung bestätigt V → 304)
+    for (const verify of [async () => null, async () => Promise.reject(new Error('db'))]) {
+      const c3 = counting();
+      const q = req('"V"');
+      const r3 = rep();
+      await serveVersioned(deps(), q, r3, 'k', PRE, c3.compute, { verify });
+      expect([r3.status, q.ctx.cache, c3.n.compute]).toEqual([304, 'miss', 1]);
+    }
+  });
+
+  it('die Tabelle der Prüfungen bleibt begrenzt', async () => {
+    const d = deps();
+    const verify = async () => 'V';
+    const compute = async () => resp('V');
+    for (let k = 0; k < VERIFIED_MAX + 10; k++)
+      await serveVersioned(d, req('"V"'), rep(), `k${k}`, PRE, compute, { verify });
+    // die ältesten sind verdrängt: k0 prüft erneut, der jüngste nicht
+    let n = 0;
+    const counted = async () => {
+      n++;
+      return 'V';
+    };
+    await serveVersioned(d, req('"V"'), rep(), `k${VERIFIED_MAX + 9}`, PRE, compute, {
+      verify: counted,
+    });
+    expect(n).toBe(0);
+    await serveVersioned(d, req('"V"'), rep(), 'k0', PRE, compute, { verify: counted });
+    expect(n).toBe(1);
   });
 });
 

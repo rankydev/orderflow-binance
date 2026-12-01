@@ -34,7 +34,7 @@ Suiten anderer Pakete auf `<OF_DB_NAME>_test` sie nicht stören). Benchmark:
 `OF_API_HOST=127.0.0.1`, `OF_API_PORT=8780`, `OF_API_ADMIN_PORT=8781`, `OF_API_CORS_ORIGINS=loopback`
 (`*` oder Liste), `OF_API_DB_POOL=4`, `OF_API_MAX_QUEUE=64`, `OF_API_QUEUE_TIMEOUT_MS=10000`,
 `OF_API_STATEMENT_TIMEOUT_MS=5000`, `OF_API_CATALOG_STATEMENT_TIMEOUT_MS=30000` (eigener Katalog-Pool: Statistik bis 1 Jahr bar_1m je Abfrage; ein wiederholt scheiternder Start wird als Fehler geloggt und unter `/health` mit Grund und Zahl der Versuche gemeldet), `OF_API_LOCK_TIMEOUT_MS=1000`, `OF_API_LOCK_RETRIES=3`, `OF_API_CACHE_MB=200`,
-`OF_API_NONFINAL_TTL_MS=10000`, `OF_API_POLL_MS=1000`, `OF_API_MAX_SOURCE_ROWS=1500000` (Profile, `/bars`), `OF_API_MAX_TILE_SOURCE_ROWS=300000` (Angebot und
+`OF_API_NONFINAL_TTL_MS=10000`, `OF_API_NONFINAL_VERIFY_MS=60000` (liqzones: Abstand der Datenbankprüfung einer nicht finalen Version), `OF_API_POLL_MS=1000`, `OF_API_MAX_SOURCE_ROWS=1500000` (Profile, `/bars`), `OF_API_MAX_TILE_SOURCE_ROWS=300000` (Angebot und
 Auslieferung der Footprint-Kacheln), `OF_API_MAX_CELLS=60000`
 (nur Profile), `OF_API_CONNECTION_TIMEOUT_MS=30000`, `OF_API_REQUEST_TIMEOUT_MS=30000`,
 `OF_API_KEEPALIVE_TIMEOUT_MS=65000`, `OF_API_MAX_REQUESTS_PER_SOCKET=1000`, `OF_API_MAX_CONNECTIONS=1024`,

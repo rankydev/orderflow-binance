@@ -63,6 +63,11 @@ export interface ApiConfig {
   logLevel: 'debug' | 'info' | 'warn' | 'error';
   /** Höchstalter nicht finaler Antworten im Server-Cache (ms); 0 = nicht cachen (Review W1). */
   nonFinalTtlMs: number;
+  /**
+   * Abstand der Datenbankprüfung einer nicht finalen Vorab-Version (ms, liqzones N1): so lange gibt eine
+   * geprüfte Version `304` ohne Datenbank; 0 = jede Revalidierung prüft (Metadaten, nicht der Block).
+   */
+  nonFinalVerifyMs: number;
   /** Socket-Inaktivität bis zum Schließen (ms) – gegen Slow-Loris und Leerlauf-Sockets (W2). */
   connectionTimeoutMs: number;
   /** Höchstdauer einer Anfrage inkl. Kopfzeilen (ms) (W2). */
@@ -172,6 +177,7 @@ export function parseApiConfig(env: Env): ApiConfig {
     maxCells: intIn(problems, env, 'OF_API_MAX_CELLS', 60_000, 1, 1e7),
     logLevel: base?.logLevel ?? 'info',
     nonFinalTtlMs: intIn(problems, env, 'OF_API_NONFINAL_TTL_MS', 10_000, 0, 600_000),
+    nonFinalVerifyMs: intIn(problems, env, 'OF_API_NONFINAL_VERIFY_MS', 60_000, 0, 600_000),
     connectionTimeoutMs: intIn(problems, env, 'OF_API_CONNECTION_TIMEOUT_MS', 30_000, 100, 600_000),
     requestTimeoutMs: intIn(problems, env, 'OF_API_REQUEST_TIMEOUT_MS', 30_000, 100, 600_000),
     keepAliveTimeoutMs: intIn(problems, env, 'OF_API_KEEPALIVE_TIMEOUT_MS', 65_000, 100, 600_000),

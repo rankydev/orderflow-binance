@@ -218,11 +218,82 @@ export function registerLiqZoneRoutes(app: FastifyInstance, deps: Deps): void {
         const body = Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength);
         return makeResponse(body, BIN, dataVersion, final, true);
       },
-      // Vorab-Version aus dem Katalog: nicht final höchstens alle nonFinalTtlMs einmal gegen die
-      // Datenbank prüfen (ein veralteter Katalogstand gäbe sonst dauerhaft 304, Nachreview N1)
-      { verifyNonFinal: true },
+      // Vorab-Version aus dem Katalog: nicht final höchstens alle nonFinalVerifyMs einmal gegen die
+      // Datenbank prüfen (ein veralteter Katalogstand gäbe sonst dauerhaft 304, Nachreview N1) – nur die
+      // Metadaten der Version (data_day, OI-Tagesstände), nicht der Block
+      {
+        verify: async (ctx) => {
+          const m = await guardedRead(deps, ctx, (tx) => readVersionMeta(tx, s, d0, d1));
+          let bf = true;
+          for (let d = d0; d <= d1; d++) if (m.versions.get(d)?.immutable !== true) bf = false;
+          // final hinge noch an `pending` (Abdeckung je Minute): dann rechnen statt prüfen
+          if (bf && oiSlotsFinal(from, to, (d) => m.oiDays.get(d), Date.now())) return null;
+          return lzVersion({
+            parts,
+            d0,
+            d1,
+            barDay: (d) => m.versions.get(d),
+            oiDay: (d) => m.oiDays.get(d),
+            to,
+            final: false,
+            oiLast: m.oiLast,
+          });
+        },
+      },
     );
   });
+}
+
+/**
+ * Was die dataVersion bestimmt (ohne Kerzen und OI-Punkte): Tagesstände d0 − 1 … d1, jüngster OI-Punkt,
+ * OI-Tagesstände d0 − 1 … d1 + 1. Auch für die Prüfung einer nicht finalen Vorab-Version (N1).
+ */
+async function readVersionMeta(tx: ReadTx, s: SymbolState, d0: number, d1: number) {
+  // Tagesstände ab dem Vortag (Anschluss der ersten aggId eines Live-Tages, wie /bigtrades)
+  const days = await readOrderDays(tx, s.symId, d0 - 1, d1);
+  // Tagesstände d0 − 1 … d1 (d0 − 1 für die Version: Anschluss des ersten Tages, Nachreview N2)
+  const versions = new Map<number, { version: number; immutable: boolean; holes: number }>();
+  for (let d = d0 - 1; d <= d1; d++) {
+    const x = days.get(d);
+    if (x) versions.set(d, { version: x.version, immutable: x.immutable, holes: x.holes });
+  }
+  const last = await tx.rows(
+    `SELECT (extract(epoch FROM max(ts)) * 1000)::int8 FROM oi_5m WHERE sym_id = $1`,
+    [s.symId],
+  );
+  const oiLast = last[0]?.[0] == null ? null : int(last[0][0]);
+  // OI-Tagesstände d0 − 1 … d1 + 1 (Version und final; gleiche Größen wie im Katalog)
+  const oiDays = new Map<number, OiDayState>();
+  for (const r of await tx.rows(
+    `SELECT (extract(epoch FROM ts)::int8 / 86400)::int, count(*)::int,
+            bool_or(extract(epoch FROM ts)::int8 % 86400 = 0),
+            min(extract(epoch FROM ts)::int8 % 86400)
+              FILTER (WHERE extract(epoch FROM ts)::int8 % 86400 BETWEEN 1 AND ${LZ_NX_SEC})
+       FROM oi_5m WHERE sym_id = $1 AND ts >= ${tsLit((d0 - 1) * DAY_MS)}
+        AND ts < ${tsLit((d1 + 2) * DAY_MS)} GROUP BY 1`,
+    [s.symId],
+  ))
+    oiDays.set(int(r[0]), {
+      n: int(r[1]),
+      first: r[2] === true,
+      nx: r[3] === null ? null : int(r[3]),
+      status: null,
+      fp: null,
+    });
+  for (const r of await tx.rows(
+    `SELECT (day - DATE '1970-01-01')::int, status,
+            status || '|' || coalesce(sha256, '') || '|' || (extract(epoch FROM imported_at) * 1000)::int8
+       FROM oi_day WHERE sym_id = $1 AND day >= DATE '1970-01-01' + ${d0 - 1}
+        AND day <= DATE '1970-01-01' + ${d1 + 1}`,
+    [s.symId],
+  )) {
+    const d = int(r[0]);
+    const o = oiDays.get(d) ?? { n: 0, first: false, nx: null, status: null, fp: null };
+    o.status = String(r[1]);
+    o.fp = String(r[2]);
+    oiDays.set(d, o);
+  }
+  return { days, versions, oiLast, oiDays };
 }
 
 /** Alle Eingaben aus einem Snapshot. */
@@ -234,14 +305,7 @@ async function readInputs(
   d0: number,
   d1: number,
 ) {
-  // Tagesstände ab dem Vortag (Anschluss der ersten aggId eines Live-Tages, wie /bigtrades)
-  const days = await readOrderDays(tx, s.symId, d0 - 1, d1);
-  // Tagesstände d0 − 1 … d1 (d0 − 1 für die Version: Anschluss des ersten Tages, Nachreview N2)
-  const versions = new Map<number, { version: number; immutable: boolean; holes: number }>();
-  for (let d = d0 - 1; d <= d1; d++) {
-    const x = days.get(d);
-    if (x) versions.set(d, { version: x.version, immutable: x.immutable, holes: x.holes });
-  }
+  const { days, versions, oiLast, oiDays } = await readVersionMeta(tx, s, d0, d1);
   const barDays = new Map<number, LzBarDay>();
   const needFirst: number[] = [];
   const holeDays: number[] = [];
@@ -291,42 +355,6 @@ async function readInputs(
   const oiPoints = oiRows.map((r) => ({ t: int(r[0]), v: int(r[1]) })).sort((a, b) => a.t - b.t);
   for (const x of oiPoints)
     if (x.t % OI_STEP_MS !== 0 || !(x.v > 0)) throw new Error(`OI-Punkt ungültig bei ${x.t}`);
-  const last = await tx.rows(
-    `SELECT (extract(epoch FROM max(ts)) * 1000)::int8 FROM oi_5m WHERE sym_id = $1`,
-    [s.symId],
-  );
-  const oiLast = last[0]?.[0] == null ? null : int(last[0][0]);
-  // OI-Tagesstände d0 − 1 … d1 + 1 (Version und final; gleiche Größen wie im Katalog)
-  const oiDays = new Map<number, OiDayState>();
-  for (const r of await tx.rows(
-    `SELECT (extract(epoch FROM ts)::int8 / 86400)::int, count(*)::int,
-            bool_or(extract(epoch FROM ts)::int8 % 86400 = 0),
-            min(extract(epoch FROM ts)::int8 % 86400)
-              FILTER (WHERE extract(epoch FROM ts)::int8 % 86400 BETWEEN 1 AND ${LZ_NX_SEC})
-       FROM oi_5m WHERE sym_id = $1 AND ts >= ${tsLit((d0 - 1) * DAY_MS)}
-        AND ts < ${tsLit((d1 + 2) * DAY_MS)} GROUP BY 1`,
-    [s.symId],
-  ))
-    oiDays.set(int(r[0]), {
-      n: int(r[1]),
-      first: r[2] === true,
-      nx: r[3] === null ? null : int(r[3]),
-      status: null,
-      fp: null,
-    });
-  for (const r of await tx.rows(
-    `SELECT (day - DATE '1970-01-01')::int, status,
-            status || '|' || coalesce(sha256, '') || '|' || (extract(epoch FROM imported_at) * 1000)::int8
-       FROM oi_day WHERE sym_id = $1 AND day >= DATE '1970-01-01' + ${d0 - 1}
-        AND day <= DATE '1970-01-01' + ${d1 + 1}`,
-    [s.symId],
-  )) {
-    const d = int(r[0]);
-    const o = oiDays.get(d) ?? { n: 0, first: false, nx: null, status: null, fp: null };
-    o.status = String(r[1]);
-    o.fp = String(r[2]);
-    oiDays.set(d, o);
-  }
   return {
     versions,
     barDays,

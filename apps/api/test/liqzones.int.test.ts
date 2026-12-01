@@ -286,12 +286,14 @@ describe('GET /api/v1/liqzones/input', () => {
     const realNow = Date.now.bind(Date);
     // die Uhr läuft über eine Minutengrenze weiter (75 s; unter der Katalog-Frische 3 × 30 s), der Inhalt
     // bleibt: 304 (vorher hashte die Version die Minute „jetzt“). Die Berechnung liegt länger als
-    // nonFinalTtlMs zurück: einmal gegen die Datenbank geprüft (N1), danach 304 ohne Datenbank
+    // nonFinalVerifyMs (60 s) zurück: einmal gegen die Datenbank geprüft (N1, nur Metadaten, ohne den
+    // Block zu rechnen), danach 304 ohne Datenbank
+    expect(apiCfg().nonFinalVerifyMs).toBeLessThan(75_000);
     const spy = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + 75_000);
     try {
       const b = await get(u, { headers: { 'if-none-match': etag } });
       expect(b.res.status).toBe(304);
-      expect(b.res.headers.get('x-cache')).toBe('miss');
+      expect(b.res.headers.get('x-cache')).toBe('verified');
       const c = await get(u, { headers: { 'if-none-match': etag } });
       expect(c.res.status).toBe(304);
       expect(c.res.headers.get('x-cache')).toBe('revalidated');
@@ -365,7 +367,7 @@ describe('GET /api/v1/liqzones/input', () => {
     }
   });
 
-  it('Nachreview N1: veralteter Katalog (älterer nachgefüllter Punkt) – nach nonFinalTtlMs neue Version', async () => {
+  it('Nachreview N1: veralteter Katalog (älterer nachgefüllter Punkt) – nach nonFinalVerifyMs neue Version', async () => {
     const u = url(D0 - DAY, D0 + DAY);
     const a = await get(u);
     expect(a.decode().meta.final).toBe(false);
@@ -375,12 +377,12 @@ describe('GET /api/v1/liqzones/input', () => {
     const realNow = Date.now.bind(Date);
     try {
       await new Promise((r) => setTimeout(r, 400)); // Katalog läuft (pollMs 100), zählt DD nicht neu
-      // innerhalb von nonFinalTtlMs: 304 aus dem Katalog (bekanntes, benanntes Fenster)
+      // innerhalb von nonFinalVerifyMs: 304 aus dem Katalog (bekanntes, benanntes Fenster)
       const b = await get(u, { headers: { 'if-none-match': etag } });
       expect(b.res.status).toBe(304);
-      // danach prüft eine Berechnung gegen die Datenbank: neue Version mit dem Punkt
-      const ttl = apiCfg().nonFinalTtlMs;
-      const spy = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + ttl + 1_000);
+      // danach prüft die Route die Version gegen die Datenbank: weicht ab → neue Version mit dem Punkt
+      const iv = apiCfg().nonFinalVerifyMs;
+      const spy = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + iv + 1_000);
       try {
         const c = await get(u, { headers: { 'if-none-match': etag } });
         expect(c.res.status).toBe(200);

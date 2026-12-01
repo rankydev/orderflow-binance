@@ -24,8 +24,11 @@ export interface Deps {
 export interface ReqCtx {
   /** Wird ausgelöst, wenn der Client die Verbindung schließt, bevor die Antwort fertig ist. */
   ac: AbortController;
-  /** hit: Cache; miss: berechnet; shared: an laufende gleiche Berechnung angehängt; revalidated: 304 */
-  cache: 'hit' | 'miss' | 'shared' | 'revalidated' | null;
+  /**
+   * hit: Cache; miss: berechnet; shared: an laufende gleiche Berechnung angehängt; revalidated: 304;
+   * verified: 304 nach Prüfung der Version gegen die Datenbank (Metadaten, ohne Berechnung)
+   */
+  cache: 'hit' | 'miss' | 'shared' | 'revalidated' | 'verified' | null;
   src: string | null;
   rowsEstimate: number | null;
   db: ReadStats | null;

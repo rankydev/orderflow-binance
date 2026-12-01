@@ -130,12 +130,18 @@ Punkt), zählt der Katalog ab diesem Tag neu. Danach stimmen Vorab-Version und A
 ohne Datenbank, getestet).
 
 Damit diese Prüfung auch stattfindet, wenn Clients nur revalidieren (Nachreview N1): Eine **nicht finale**
-Vorab-Version gibt `304` ohne Datenbank nur, solange eine Berechnung unter dieser Version im Server-Cache
-liegt (höchstens `nonFinalTtlMs`, Standard 10 s). Danach rechnet die nächste Anfrage einmal aus der
-Datenbank (gemeinsam für alle Wartenden; `304`, wenn die Version stimmt, sonst `200` mit dem neuen Inhalt
-und Neuzählung im Katalog). Kosten: höchstens eine Berechnung je Block und `nonFinalTtlMs`. Restrisiko: Bis
-zu `nonFinalTtlMs` lang kann ein veralteter Katalogstand noch `304` geben (getestet). Finale Antworten
-bleiben bei `304` aus dem Katalog.
+Vorab-Version gibt `304` ohne Datenbank nur, solange sie höchstens `nonFinalVerifyMs` zuvor gegen die
+Datenbank geprüft wurde (`OF_API_NONFINAL_VERIFY_MS`, Standard 60 s; eigene begrenzte Tabelle
+`Schlüssel|Version → geprüft um`, unabhängig vom Server-Cache; eine Berechnung zählt als Prüfung). Danach
+prüft die nächste Revalidierung einmal: Sie liest nur, was die Version bestimmt (`data_day` d0 − 1 … d1,
+OI-Tagesstände d0 − 1 … d1 + 1 aus `oi_5m`/`oi_day`, jüngster OI-Punkt), keine Kerzen, und bildet die
+Version neu; gleichzeitige Prüfungen desselben Blocks teilen sich eine. Stimmt sie → `304` (`X-Cache:
+verified`), sonst rechnet die Anfrage den Block (`200` mit dem neuen Inhalt und Neuzählung im Katalog).
+Nur wenn alle Tage unveränderlich und alle OI-Slots bestätigt sind, hinge `final` noch an `pending` (Abdeckung
+je Minute); dann rechnet die Anfrage statt zu prüfen. Kosten: höchstens eine Metadaten-Prüfung (wenige
+Zeilen, kein bar_1m) je Block und `nonFinalVerifyMs` – unabhängig von der Zahl der Clients und vom
+Server-Cache (getestet). Restrisiko: Bis zu `nonFinalVerifyMs` lang kann ein veralteter Katalogstand noch
+`304` geben (getestet). Finale Antworten bleiben bei `304` aus dem Katalog.
 
 | Fall | `Cache-Control` | Server-Cache |
 |---|---|---|
