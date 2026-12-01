@@ -2,7 +2,10 @@
 // eine Datenbankabfrage entsteht.
 //
 //   1. If-None-Match = vorab berechnete dataVersion (Katalog: Tagesversionen, ≤ pollMs alt) → 304,
-//      ohne Datenabfrage und ohne Platz im Gleichzeitigkeitslimit.
+//      ohne Datenabfrage und ohne Platz im Gleichzeitigkeitslimit. Mit `verifyNonFinal` gilt das für
+//      nicht finale Antworten nur, solange eine Berechnung unter dieser Version im Cache liegt (höchstens
+//      nonFinalTtlMs alt); danach prüft eine Berechnung die Version einmal gegen die Datenbank (304, wenn
+//      sie stimmt). So heilt sich eine Vorab-Version, deren Katalogstand veraltet ist (liqzones, N1).
 //   2. Cache-Treffer unter (Schlüssel, dataVersion) – finale Antworten bis zur LRU-Verdrängung,
 //      nicht finale höchstens nonFinalTtlMs lang.
 //   3. Läuft dieselbe Berechnung schon, warten alle auf sie (ein Ansturm auf den laufenden Tag kostet
@@ -41,16 +44,22 @@ export async function serveVersioned(
   key: string,
   pre: { dataVersion: string; final: boolean },
   compute: (ctx: ReqCtx) => Promise<CachedResponse>,
+  opts: { verifyNonFinal?: boolean } = {},
 ): Promise<FastifyReply> {
   // `If-None-Match: *` heißt „irgendeine Fassung existiert": nur mit einer gespeicherten erfolgreichen
   // Antwort dieser Version beantworten, sonst rechnen (eine Ablehnung wird nie zu 304, Review Pass 3).
   const inm = req.headers['if-none-match'];
   const star = (Array.isArray(inm) ? inm.join(',') : (inm ?? '')).trim() === '*';
-  const cached = star ? deps.cache.peek(`${key}|${pre.dataVersion}`) : undefined;
+  const cached =
+    star || (opts.verifyNonFinal === true && !pre.final)
+      ? deps.cache.peek(`${key}|${pre.dataVersion}`)
+      : undefined;
+  // nicht final mit verifyNonFinal: 304 vorab nur mit frischer Berechnung dieser Version (s. oben)
+  const checked = opts.verifyNonFinal !== true || pre.final || cached !== undefined;
   if (
     star
       ? cached !== undefined && (cached.status ?? 200) === 200
-      : matchesEtag(req, pre.dataVersion)
+      : checked && matchesEtag(req, pre.dataVersion)
   ) {
     req.ctx.cache = 'revalidated';
     req.ctx.bytes = 0;

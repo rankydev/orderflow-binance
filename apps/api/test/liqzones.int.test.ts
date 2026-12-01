@@ -285,12 +285,16 @@ describe('GET /api/v1/liqzones/input', () => {
     const etag = a.res.headers.get('etag')!;
     const realNow = Date.now.bind(Date);
     // die Uhr läuft über eine Minutengrenze weiter (75 s; unter der Katalog-Frische 3 × 30 s), der Inhalt
-    // bleibt: 304 ohne Datenbank (vorher hashte die Version die Minute „jetzt“)
+    // bleibt: 304 (vorher hashte die Version die Minute „jetzt“). Die Berechnung liegt länger als
+    // nonFinalTtlMs zurück: einmal gegen die Datenbank geprüft (N1), danach 304 ohne Datenbank
     const spy = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + 75_000);
     try {
       const b = await get(u, { headers: { 'if-none-match': etag } });
       expect(b.res.status).toBe(304);
-      expect(b.res.headers.get('x-cache')).toBe('revalidated');
+      expect(b.res.headers.get('x-cache')).toBe('miss');
+      const c = await get(u, { headers: { 'if-none-match': etag } });
+      expect(c.res.status).toBe(304);
+      expect(c.res.headers.get('x-cache')).toBe('revalidated');
     } finally {
       spy.mockRestore();
     }
@@ -356,6 +360,35 @@ describe('GET /api/v1/liqzones/input', () => {
       const b = await get(u);
       expect(b.res.headers.get('etag')).toBe(etag);
       expect(b.buf).toEqual(a.buf);
+    } finally {
+      await admin`DELETE FROM oi_5m WHERE sym_id = 1 AND ts = ${t}`;
+    }
+  });
+
+  it('Nachreview N1: veralteter Katalog (älterer nachgefüllter Punkt) – nach nonFinalTtlMs neue Version', async () => {
+    const u = url(D0 - DAY, D0 + DAY);
+    const a = await get(u);
+    expect(a.decode().meta.final).toBe(false);
+    const etag = a.res.headers.get('etag')!;
+    const t = new Date(D0 + 10 * H + 5 * MIN); // Tag DD: der Katalog zählt ihn nicht neu
+    await admin`INSERT INTO oi_5m (sym_id, ts, oi, oi_val, src) VALUES (1, ${t}, 8000123, 1, 2)`;
+    const realNow = Date.now.bind(Date);
+    try {
+      await new Promise((r) => setTimeout(r, 400)); // Katalog läuft (pollMs 100), zählt DD nicht neu
+      // innerhalb von nonFinalTtlMs: 304 aus dem Katalog (bekanntes, benanntes Fenster)
+      const b = await get(u, { headers: { 'if-none-match': etag } });
+      expect(b.res.status).toBe(304);
+      // danach prüft eine Berechnung gegen die Datenbank: neue Version mit dem Punkt
+      const ttl = apiCfg().nonFinalTtlMs;
+      const spy = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + ttl + 1_000);
+      try {
+        const c = await get(u, { headers: { 'if-none-match': etag } });
+        expect(c.res.status).toBe(200);
+        expect(c.res.headers.get('etag')).not.toBe(etag);
+        expect(c.decode().oi.oiTs).toContain(t.getTime());
+      } finally {
+        spy.mockRestore();
+      }
     } finally {
       await admin`DELETE FROM oi_5m WHERE sym_id = 1 AND ts = ${t}`;
     }

@@ -119,99 +119,109 @@ export function registerLiqZoneRoutes(app: FastifyInstance, deps: Deps): void {
     };
     req.ctx.src = 'bar_1m+oi_5m';
     const key = `lzin|${s.name}|${from}|${to}`;
-    return serveVersioned(deps, req, reply, key, pre, async (ctx) => {
-      const r = await guardedRead(deps, ctx, (tx) => readInputs(tx, s, from, to, d0, d1), [
-        { table: 'bar_1m', from, to },
-      ]);
-      const n = (to - from) / MINUTE_MS;
-      const missing = new Uint8Array(n);
-      const codes = lzCodes(
-        {
+    return serveVersioned(
+      deps,
+      req,
+      reply,
+      key,
+      pre,
+      async (ctx) => {
+        const r = await guardedRead(deps, ctx, (tx) => readInputs(tx, s, from, to, d0, d1), [
+          { table: 'bar_1m', from, to },
+        ]);
+        const n = (to - from) / MINUTE_MS;
+        const missing = new Uint8Array(n);
+        const codes = lzCodes(
+          {
+            from,
+            to,
+            dataFrom: s.dataFromDay * DAY_MS,
+            committedTo: r.committedTo,
+            day: (d) => r.barDays.get(d),
+            holes: r.holes,
+            oiTs: r.oiAll,
+          },
+          missing,
+        );
+        // fehlende Kerzen nullen (weder Abräumen noch Verteilung im Modell) – auch unter pending, damit
+        // eine Lückenminute nie als Kerze beim Client ankommt
+        const lo = new Int32Array(n);
+        const hi = new Int32Array(n);
+        const buyQ = new Float64Array(n);
+        const sellQ = new Float64Array(n);
+        for (const b of r.bars) {
+          const i = (b.t - from) / MINUTE_MS;
+          const c = codes[i]!;
+          if (missing[i] === 1 || c === LZ_CODE.not_available) continue;
+          if (b.buy + b.sell === 0) continue;
+          lo[i] = b.lo;
+          hi[i] = b.hi;
+          buyQ[i] = b.buy;
+          sellQ[i] = b.sell;
+        }
+        const spans = lzSpans(from, codes);
+        const pending = codes.includes(LZ_CODE.pending);
+        let bf = true;
+        for (let d = d0; d <= d1; d++) if (r.versions.get(d)?.immutable !== true) bf = false;
+        const final = bf && !pending && oiSlotsFinal(from, to, (d) => r.oiDays.get(d), now);
+        const dataVersion = lzVersion({
+          parts,
+          d0,
+          d1,
+          barDay: (d) => r.versions.get(d),
+          oiDay: (d) => r.oiDays.get(d),
+          to,
+          final,
+          oiLast: r.oiLast,
+        });
+        if (dataVersion !== pre.dataVersion) {
+          // OI-Punkte je Tag im Katalog veraltet (z. B. nachgefüllte ältere REST-Punkte): ab dem frühesten
+          // abweichenden Tag neu zählen lassen, sonst bliebe die Vorab-Version dauerhaft falsch (nie 304)
+          for (let d = d0 - 1; d <= d1 + 1; d++) {
+            const c = oi.counts.get(d);
+            const x = r.oiDays.get(d);
+            if (
+              (c?.n ?? 0) !== (x?.n ?? 0) ||
+              (c?.first ?? false) !== (x?.first ?? false) ||
+              (c?.nx ?? null) !== (x?.nx ?? null)
+            ) {
+              deps.catalog.markOiDirty(s.name, d);
+              break;
+            }
+          }
+          void deps.catalog.refresh();
+        }
+        const inRange = r.oiPoints.filter((x) => x.t >= from && x.t <= to);
+        const meta: LzInputMeta = {
+          kind: 'liqzone-input',
+          sym: s.name,
           from,
           to,
-          dataFrom: s.dataFromDay * DAY_MS,
-          committedTo: r.committedTo,
-          day: (d) => r.barDays.get(d),
-          holes: r.holes,
-          oiTs: r.oiAll,
-        },
-        missing,
-      );
-      // fehlende Kerzen nullen (weder Abräumen noch Verteilung im Modell) – auch unter pending, damit
-      // eine Lückenminute nie als Kerze beim Client ankommt
-      const lo = new Int32Array(n);
-      const hi = new Int32Array(n);
-      const buyQ = new Float64Array(n);
-      const sellQ = new Float64Array(n);
-      for (const b of r.bars) {
-        const i = (b.t - from) / MINUTE_MS;
-        const c = codes[i]!;
-        if (missing[i] === 1 || c === LZ_CODE.not_available) continue;
-        if (b.buy + b.sell === 0) continue;
-        lo[i] = b.lo;
-        hi[i] = b.hi;
-        buyQ[i] = b.buy;
-        sellQ[i] = b.sell;
-      }
-      const spans = lzSpans(from, codes);
-      const pending = codes.includes(LZ_CODE.pending);
-      let bf = true;
-      for (let d = d0; d <= d1; d++) if (r.versions.get(d)?.immutable !== true) bf = false;
-      const final = bf && !pending && oiSlotsFinal(from, to, (d) => r.oiDays.get(d), now);
-      const dataVersion = lzVersion({
-        parts,
-        d0,
-        d1,
-        barDay: (d) => r.versions.get(d),
-        oiDay: (d) => r.oiDays.get(d),
-        to,
-        final,
-        oiLast: r.oiLast,
-      });
-      if (dataVersion !== pre.dataVersion) {
-        // OI-Punkte je Tag im Katalog veraltet (z. B. nachgefüllte ältere REST-Punkte): ab dem frühesten
-        // abweichenden Tag neu zählen lassen, sonst bliebe die Vorab-Version dauerhaft falsch (nie 304)
-        for (let d = d0 - 1; d <= d1 + 1; d++) {
-          const c = oi.counts.get(d);
-          const x = r.oiDays.get(d);
-          if (
-            (c?.n ?? 0) !== (x?.n ?? 0) ||
-            (c?.first ?? false) !== (x?.first ?? false) ||
-            (c?.nx ?? null) !== (x?.nx ?? null)
-          ) {
-            deps.catalog.markOiDirty(s.name, d);
-            break;
-          }
-        }
-        void deps.catalog.refresh();
-      }
-      const inRange = r.oiPoints.filter((x) => x.t >= from && x.t <= to);
-      const meta: LzInputMeta = {
-        kind: 'liqzone-input',
-        sym: s.name,
-        from,
-        to,
-        priceDecimals: s.priceDecimals,
-        qtyDecimals: s.qtyDecimals,
-        tickRefUnits: s.tickRefUnits,
-        gridUnits,
-        oiSince: oi.since,
-        coverage: spans,
-        dataVersion,
-        final,
-        modelHint: 'LZ1',
-      };
-      const u8 = encodeLzInput({
-        meta,
-        minutes: { lo, hi, buyQ, sellQ },
-        oi: {
-          oiTs: Float64Array.from(inRange, (x) => x.t),
-          oi: Float64Array.from(inRange, (x) => x.v),
-        },
-      });
-      const body = Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength);
-      return makeResponse(body, BIN, dataVersion, final, true);
-    });
+          priceDecimals: s.priceDecimals,
+          qtyDecimals: s.qtyDecimals,
+          tickRefUnits: s.tickRefUnits,
+          gridUnits,
+          oiSince: oi.since,
+          coverage: spans,
+          dataVersion,
+          final,
+          modelHint: 'LZ1',
+        };
+        const u8 = encodeLzInput({
+          meta,
+          minutes: { lo, hi, buyQ, sellQ },
+          oi: {
+            oiTs: Float64Array.from(inRange, (x) => x.t),
+            oi: Float64Array.from(inRange, (x) => x.v),
+          },
+        });
+        const body = Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength);
+        return makeResponse(body, BIN, dataVersion, final, true);
+      },
+      // Vorab-Version aus dem Katalog: nicht final höchstens alle nonFinalTtlMs einmal gegen die
+      // Datenbank prüfen (ein veralteter Katalogstand gäbe sonst dauerhaft 304, Nachreview N1)
+      { verifyNonFinal: true },
+    );
   });
 }
 
