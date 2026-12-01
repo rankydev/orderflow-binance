@@ -293,6 +293,8 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
   /** gröbere Zeilen (Vielfaches der Darstellungszeile) nach einem Zellbudget-Fehler */
   private coarsen = 1;
   private coarsenKey = '';
+  /** je Stufe die kleinste Fläche (Bars × Zeilen), bei der das Zellbudget riss (Nachreview N6) */
+  private readonly coarsenFail = new Map<number, number>();
   private viewActive = false;
   private requestUpdate: (() => void) | null = null;
   private readonly views: IPanePrimitivePaneView[];
@@ -432,6 +434,7 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
     this.ref = null;
     this.error = '';
     this.coarsen = 1;
+    this.coarsenFail.clear();
     this.origins.clear();
     this.originPending = '';
     this.clearLabels();
@@ -490,8 +493,9 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
     if (ck !== this.coarsenKey) {
       this.coarsenKey = ck;
       this.coarsen = 1;
+      this.coarsenFail.clear();
     }
-    const D = displayRowUnits(this.host.rowUnits(), G).D * this.coarsen;
+    const D1 = displayRowUnits(this.host.rowUnits(), G).D;
     const pd = 10 ** s.priceDecimals;
     const pTop = this.host.coordinateToPrice(0);
     const pBot = this.host.coordinateToPrice(H);
@@ -500,10 +504,12 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
     const lo = Math.min(pTop, pBot) * pd;
     const h = hi - lo;
     // Zeilen: sichtbar ± eine Höhe (begrenzt)
-    let m = h;
-    while (m > 0 && (hi - lo + 2 * m) / D > LQZ_MAX_ROWS) m /= 2;
-    const rowLo = Math.max(0, Math.floor((lo - m) / D));
-    const rowHi = Math.max(rowLo, Math.floor((hi + m) / D));
+    const rowsFor = (D: number): [number, number] => {
+      let m = h;
+      while (m > 0 && (hi - lo + 2 * m) / D > LQZ_MAX_ROWS) m /= 2;
+      const rowLo = Math.max(0, Math.floor((lo - m) / D));
+      return [rowLo, Math.max(rowLo, Math.floor((hi + m) / D))];
+    };
     // Zeit: sichtbar ± halbe Breite (begrenzt)
     const a = Math.floor(vis[0] / tf) * tf;
     const b = Math.ceil(vis[1] / tf) * tf;
@@ -511,6 +517,17 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
     while (mt > 0 && (b - a + 2 * mt) / tf > LQZ_MAX_BARS) mt = Math.floor(mt / tf / 2) * tf;
     const from = Math.max(Math.floor(ds / step) * step, (a - mt) * 1000);
     const to = Math.max(from + step, (b + mt + tf) * 1000);
+    // wieder feiner (Nachreview N6), wenn die Fläche (Bars × Zeilen) höchstens die Hälfte der Fläche ist,
+    // bei der diese Stufe das Budget riss: ein Faktor 2 Abstand, kein Pendeln an der Grenze
+    while (this.coarsen > 1) {
+      const finer = this.coarsen / 2;
+      const fail = this.coarsenFail.get(finer);
+      const [r0, r1] = rowsFor(D1 * finer);
+      if (fail === undefined || 2 * (r1 - r0 + 1) * ((to - from) / step) > fail) break;
+      this.coarsen = finer;
+    }
+    const D = D1 * this.coarsen;
+    const [rowLo, rowHi] = rowsFor(D);
     return {
       base: this.absBase(),
       meta: {
@@ -606,7 +623,12 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
     }
     this.counters.results++;
     if (r.error === LZ_BUDGET_ERROR && this.coarsen < COARSEN_MAX) {
-      // zu viele Zellen: mit gröberen Zeilen neu anfragen (Review L1)
+      // zu viele Zellen: mit gröberen Zeilen neu anfragen (Review L1); die Fläche merken, damit die
+      // Ebene beim Zurückzoomen wieder feiner wird (Nachreview N6)
+      const q = this.sent ?? r.req;
+      const area = (q.rowHi - q.rowLo + 1) * Math.round((q.to - q.from) / q.step);
+      const f = this.coarsenFail.get(this.coarsen);
+      if (f === undefined || area < f) this.coarsenFail.set(this.coarsen, area);
       this.coarsen *= 2;
       this.sent = null;
       this.sentAt = 0;

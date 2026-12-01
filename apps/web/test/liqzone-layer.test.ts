@@ -588,6 +588,40 @@ describe('Sicht freigeben, Herkunft, Labels, Budget', () => {
     expect(spy.views[1]!.D).toBe(2 * D0);
     expect(layer.readout().gridNote).toMatch(/gröber/);
   });
+
+  it('Nachreview N6: nach dem Zurückzoomen wieder feiner, ohne Pendeln an der Grenze', () => {
+    let vis: [number, number] = [sc.data.t0 / 1000, sc.data.req.to / 1000];
+    const { host: h, spy } = host(sc.data, {
+      gestureActive: () => false,
+      visibleTimeRange: () => vis,
+    });
+    const layer = new LiqZoneLayer(h);
+    layer.set({ ...LQZ_DEFAULT, on: true });
+    const L = layer as unknown as LayerPriv;
+    const draw = () => {
+      L.sentAt = -1e9;
+      L.drawHeat(scope());
+    };
+    draw();
+    const D0 = spy.views[0]!.D;
+    const span = vis[1] - vis[0];
+    spy.listener!({ ...sc.data, seq: L.seq, nCols: 0, error: LZ_BUDGET_ERROR });
+    draw();
+    expect(spy.views.at(-1)!.D).toBe(2 * D0);
+    // etwas enger (Fläche > halbe Fehlerfläche): bleibt grob
+    vis = [vis[0] + span * 0.2, vis[1]];
+    draw();
+    expect(spy.views.at(-1)!.D).toBe(2 * D0);
+    // deutlich enger (Zeitraum ein Viertel): wieder fein
+    vis = [vis[1] - span / 4, vis[1]];
+    draw();
+    expect(spy.views.at(-1)!.D).toBe(D0);
+    expect(layer.readout().gridNote).not.toMatch(/gröber/);
+    // wieder ganz weit: grob erst nach erneutem Budgetfehler (kein Raten)
+    vis = [sc.data.t0 / 1000, sc.data.req.to / 1000];
+    draw();
+    expect(spy.views.at(-1)!.D).toBe(D0);
+  });
 });
 
 describe('Gewichtung fortgesetzter Ergebnisse', () => {
