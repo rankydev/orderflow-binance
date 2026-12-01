@@ -1935,29 +1935,66 @@ Ebene „Liq-Zonen (geschätzt)" im Menü „Liquidationen" (Abschnitt „gesch�
 
 - Eingaben in 7-Tage-Blöcken (Vielfache von 7 Tagen seit der Epoche, an UTC-Tagen), HTTP-Cache, höchstens
   2 Anfragen gleichzeitig, dekodierte Blöcke im Speicher (LRU 64 MB).
+- Abfragen laufen über den globalen Begrenzer des Hauptthreads (6 Verbindungen − SSE − 1 Reserve): Der
+  Worker schickt sie als Nachricht an den Hub, der sie über `FetchLimiter` ausführt und den ArrayBuffer
+  überträgt (für eine Sicht dringend, Prüfen im Hintergrund nicht). Zeitgrenze 30 s je Abfrage, abbrechbar:
+  Eine überholte Sicht (Scrollen, Symbolwechsel, Freigabe) bricht ihre Abrufe ab, ein gemeinsamer Abruf erst,
+  wenn niemand mehr wartet. Eine 422 (keine OI-Daten) gilt 10 min, ohne erneute Abfrage.
+- Ablauf eines Laufs: erst alle Blöcke holen (ohne Sperre), dann unter einer Rechensperre rechnen, zwischen
+  den Blöcken kurz unterbrechen (neue Nachrichten, Abbruch). Ein hängender Abruf hält so keine andere Sicht
+  auf (getestet). Sichten haben Vorrang vor der Herkunft (Hover); eine laufende Herkunft gibt die Sperre an
+  einer Blockgrenze an eine wartende Sicht ab. Je Ebene zählt nur die jüngste Herkunftsanfrage, die Ebene
+  fragt sie erst nach 150 ms Ruhe an.
+- Die Ebene gibt ihre Sicht frei, wenn sie aus ist, in TPO ausgesetzt, beim Symbolwechsel und bei einem
+  Symbol ohne Zonen; der Worker bricht dann ab und prüft das Symbol nicht mehr live.
 - Rechenbeginn: Blockbeginn S ≤ from − (W + 1) Tage, nie vor dem Block des Datenbeginns.
 - Ergebnis: Spalten im Raster des Charts (Zeitpunkt = Bar-Beginn) und im Zeilenfenster (sichtbar ± eine
   Höhe), **je Hebelstufe** (8 × Float32 je Zelle). Die Gewichte wendet die Ebene an: Profil, Skala,
-  Schwelle, Deckkraft und Labels rechnen nichts neu (getestet: keine Anfrage), nur W und H.
+  Schwelle, Deckkraft und Labels rechnen nichts neu (getestet: keine Anfrage), nur W und H. Höchstens
+  1 Mio. Zellen je Ergebnis (≈ 36 MB); darüber fragt die Ebene mit gröberen Zeilen neu (Legende „Raster …
+  gröber"). Abräum-Ereignisse rechnet und überträgt der Worker nur auf Wunsch (`debugEvents`, Diagnose).
 - **Prüfpunkte** nach `process()` an jeder vollständigen Blockgrenze, mit dem Beginn ihrer Rechenkette.
   Eine Sicht nimmt den jüngsten Prüfpunkt ≤ from, ab dem sie exakt ist (Kette ab Datenbeginn bzw. from ≥
   Kettenbeginn + W + 1 Tage). Gespeichert werden nur Prüfpunkte ab zwei Blöcken vor der Sicht (frühere wären
-  nie die besten), LRU 96 MB. Scrollen, andere Zeitrahmen und Zeilenfenster rechnen so ≤ 7 Tage + Sicht.
-- **Neu rechnen:** neue `dataVersion` eines nicht finalen Blocks ab B → Prüfpunkte mit `minutesTo` oder
-  `oiTo` > B verwerfen (`lzCheckpointUsable`), Sichten neu. `LzInputChangedError(t)` → Blöcke um t mit
+  nie die besten), LRU 96 MB. Jeder Prüfpunkt merkt die Versionen der Blöcke, aus denen er entstand; passt
+  eine nicht mehr zur zuletzt bekannten (auch nach Verdrängung eines Blocks aus dem Speicher), gilt er
+  nicht (getestet).
+  - Mit passendem Prüfpunkt (Scrollen nach rechts oder innerhalb des schon gerechneten Bereichs, anderer
+    Zeitrahmen, anderes Zeilenfenster) rechnet eine Sicht ≤ 7 Tage + Sicht (getestet).
+  - Ohne passenden Prüfpunkt rechnet sie frisch mit W + 1 Tagen Vorlauf: weiter zurück als zwei Blöcke vor
+    die bisher früheste Sicht, Prüfpunkt verdrängt, oder nur Prüfpunkte einer zu jungen Kette.
+- **Neue Version eines Blocks:** Inhalt mit der alten Fassung vergleichen (`lzBlockDiff`: erste
+  abweichende Minute bzw. erster abweichender OI-Punkt t → t − 1 ms, Abdeckung). Prüfpunkte mit Eingaben
+  ab dort verwerfen (`lzCheckpointUsable`), die übrigen behalten; reines Anhängen am Ende verwirft keinen.
+  Eine Sicht rechnet nur neu, wenn sich Verbrauchtes geändert hat, processedTo weiterrücken kann (neuer
+  OI-Punkt) oder sich die angezeigte Abdeckung im Bereich ändert. Am Live-Rand hält sie dafür ihren Kern
+  und rechnet nur das neue Endstück (bitgleich zur Rechnung am Stück, getestet). Ist der alte Inhalt nicht
+  mehr im Speicher, gilt die Änderung ab Blockbeginn. `LzInputChangedError(t)` → Blöcke um t mit
   `no-cache` neu laden, Änderung ab dem Block vor t (getestet mit geändertem Randpunkt).
 - **Live:** Abräumen sofort: Nach processedTo zeigt die Ebene den Stand bei processedTo (Raster G, je
-  Stufe), abgeräumt durch die Minuten danach (Blöcke plus Live-Strom, `LiveBook`), nach derselben Regel wie
-  der Kern. Neue Zugänge erst mit neuen OI-Punkten: Der offene Block wird 60 s nach jeder 5-min-Grenze neu
-  geprüft (ETag/304), ohne neuen Punkt erneut nach 100/150/210 s; ältere nicht finale Blöcke höchstens
-  alle 30 min. Ehrlich gekennzeichnet: Legende „gerechnet bis …", gestrichelte Linie im Chart, Hover „Stand
-  … (gerechnet bis; danach nur Abräumen)".
+  Stufe), abgeräumt durch die Minuten danach, nach derselben Regel wie der Kern (getestet gegen den Kern
+  mit einem OI-Fenster ohne Zugang und Rückgang). Die Minuten kommen aus den Blöcken, aus Nachträgen des
+  Workers (neue Minuten eines Blocks ohne Neurechnung) und aus dem Live-Strom (`LiveBook`, ≤ 4 h). Der
+  Client schiebt keine Live-Minuten in den Kern. Neue Zugänge erst mit neuen OI-Punkten: Der offene
+  Block wird 60 s nach jeder 5-min-Grenze neu geprüft (ETag/304), ohne neuen Punkt erneut nach
+  100/150/210 s. Kommt an einer Grenze kein Punkt, wird seltener geprüft (nach 5, 10, 20, dann alle 30 min),
+  bis wieder einer kommt. Ältere nicht finale Blöcke höchstens alle 30 min. Ehrlich gekennzeichnet:
+  Legende „gerechnet bis …", gestrichelte Linie im Chart, Hover „Stand … (gerechnet bis; danach nur
+  Abräumen)".
+- **Endstück im Hauptthread:** Je Zeile die erste abgeräumte Halbspalte (laufendes Min/Max der Minuten,
+  Binärsuche), das Bild zeilenweise in Läufen gefüllt; ändern sich nur die jüngsten Minuten (neues
+  Hoch/Tief), wird nur ab deren Halbspalte neu gemalt. Die Live-Minuten holt die Ebene nur bei neuem Stand
+  des Live-Buchs (kein Sortieren je Frame). Bild = Werte je Halbspalte, auch nach einem Teil-Neumalen
+  (getestet).
 - Kern-Nacharbeiten (§13.13 Review): `pushMinutes`/`pushOi` in `onSample` → `LzBusyError`; Prüfpunkt
-  Format 2 mit `minutesTo`/`oiTo` und Regel `lzCheckpointUsable`; feste Prüfsumme eines Referenzlaufs je
-  `LZ_CORE_REVISION` (eine Rechenänderung ohne neue Revision fällt im Test auf, geprüft mit
-  `LZ_KERNEL_FRACTION` 0,1 → 0,1000001).
+  Format 2 mit `minutesTo`/`oiTo` und Regel `lzCheckpointUsable`; `restore` prüft `minutesTo`/`oiTo` gegen
+  Minutenpuffer und OI-Punkte. Feste Prüfsumme eines Referenzlaufs je `LZ_CORE_REVISION`: Eine
+  Rechenänderung lässt den Test scheitern (geprüft mit `LZ_KERNEL_FRACTION` 0,1 → 0,1000001), solange die
+  Summe nicht mitgeändert wird. Wer die Summe unter derselben Revision ersetzt, besteht ihn; das zeigt nur
+  der Diff.
 
-**Prüfung gegen den Kern** (Browser, echte Daten, 1m, Zeile = G): Abräum-Ereignis des Kerns → Spalte am
+**Prüfung gegen den Kern** (Browser, echte Daten, 1m, Zeile = G; die Abräum-Ereignisse liefert der Worker
+seit dem Review nur mit `debugEvents = true` an der Ebene): Abräum-Ereignis des Kerns → Spalte am
 Bar-Beginn enthält die Menge, Spalte am Bar-Ende nicht; Low/High des Bars berührt die Zeile, der Vorgänger
 nicht; im Bild ist die linke Hälfte farbig, die rechte leer; Chart-Pixel am linken bzw. rechten Rand des
 Bar-Platzes auf Höhe der Zeile farbig bzw. Hintergrund. 12 von 12 Stellen stimmen, u. a.:
@@ -1991,9 +2028,13 @@ API, echte Daten):**
 | Spalten im Hauptthread (5m, ±1 Höhe) | 5–13 MB | 5–13 MB | 1,6–4,9 MB | 1,6–4,9 MB |
 | übertragen (gzip) / entpackt | 0,67 / 1,37 MB | 3,2 / 6,9 MB | 0,72 / 1,37 MB | 3,4 / 6,9 MB |
 
-- Der offene Block kommt mit `no-cache` und ETag; finale Blöcke liegen eine Woche im Browser-Cache. Eine
-  Sitzung lädt also einmal W + 1 Tage plus den sichtbaren Bereich, danach je 5 min eine Revalidierung
-  (304 ohne Inhalt, solange sich nichts ändert).
+- Nicht finale Blöcke kommen mit `no-cache` und ETag, finale liegen eine Woche im Browser-Cache. Die
+  Version hängt nur vom Inhalt ab (Review H1, LIQZONES-API). Eine Sitzung lädt also einmal W + 1 Tage plus
+  den sichtbaren Bereich; danach gibt jede Prüfung eines unveränderten Blocks `304` (getestet: API mit
+  weiterlaufender Uhr; Worker mit stehendem Inhalt: 0 Neurechnungen, nur 304).
+  - Der **offene** Block ändert sich jede Minute (neue Kerzen des Live-Tages) und kommt deshalb bei jeder
+    Prüfung ganz neu (≈ 120–135 kB gzip, roh 275 kB). Ein Abruf nur des Endes wäre eine API-Erweiterung
+    (nicht gebaut).
 - Scrollen (Ziehen, 6 × 500 px, Frame-Arbeit im rAF in ms, Median / P95 / Max):
 
 | Ansicht | Ebene aus | Ebene an | Zeichnen der Ebene |
@@ -2010,10 +2051,24 @@ API, echte Daten):**
 - „Jetzt" des Kerns ist processedTo. Auf dem öffentlichen Server endeten die OI-Punkte am 2026-11-29 23:55
   UTC (zum Zeitpunkt der Messung ≈ 30 h alt): Die Ebene rechnete bis dahin und zeigte danach nur das
   Abräumen. Das ist eine Frage des oi-recorders auf dem Server, nicht des Clients.
-- Nach einer neuen Version des offenen Blocks rechnet der Worker ab dem jüngsten Prüfpunkt vor der Sicht
-  (≤ 7 Tage + Sicht, gemessen ≈ 50–110 ms), nicht nur den offenen Block; die Spalten davor entstehen dabei
-  bitgleich neu.
 - Die Profil-Ebene zeichnet ihre Tageskästen über den Zonen (sie liegt darüber); wer die Zonen ohne
   Unterbrechung sehen will, schaltet das Profil aus.
 - Die gemeldeten Liquidationen (Pane-Primitive) liegen wie bisher unter den Kerzen, aber über den Zonen.
 - Screenshots: `docs/ux-review/b2c/`.
+
+**Nachbesserung nach dem Review (2026-12-01).** Gemessen mit einem Fake-Server mit der echten
+Versionssemantik (Version = Inhalt, ETag/304, OI-Verzug 90 s, nicht final innerhalb von 30 Tagen) und
+nachgebildetem Browser-Cache; synthetischer Markt, Sicht 4 Tage auf 5m. Das Messskript liegt außerhalb des
+Repos, die Abläufe sind in `apps/web/test/liqzone-worker.test.ts` getestet. „Vorher" ist der alte Client
+gegen die alte Versionssemantik (Minute „jetzt" in der Version), „nachher" der neue Client gegen die neue.
+
+| Szenario (Zeitraum) | Neurechnungen vorher | nachher | Downloads 200 / 304 vorher | nachher |
+|---|---|---|---|---|
+| A: OI läuft, W 7, Sicht am Live-Rand (30 min) | 12 (111,6 Tage, 8,1 s) | 6, nur Endstück (0,02 Tage, 20 ms) | 24 (6,3 MB) / 0 | 12 (3,0 MB) / 12 |
+| B: OI steht seit 30 h, W 7 (30 min) | 16 (128,7 Tage, 7,0 s), 22 Prüfrunden | 0, 6 Prüfrunden | 32 (8,4 MB) / 12 | 5 (1,2 MB) / 7 |
+| C: W 30, ältere nicht finale Blöcke (40 min) | 16 (160,9 Tage, 13,4 s) | 8, nur Endstück (0,03 Tage, 29 ms) | 36 (9,5 MB) / 0 | 16 (4,0 MB) / 20 |
+
+- Die verbleibenden Downloads sind der offene Block (oben).
+- Endstück im Hauptthread, 30 h auf 1m (1 801 Minuten, 1 800 Zeilen, 3 602 Halbspalten; Node, Canvas als
+  Attrappe, also ohne die Kosten von `putImageData`): neues Hoch/Tief 126 → 0,65 ms (Median), Frame ohne
+  Änderung 0,38 → 0,11 ms, erstes Bild 257 → 128 ms.

@@ -134,12 +134,15 @@ Umgesetzt in `apps/web/src/lib/liqzone/worker-core.ts` (Web Worker, KONZEPT §13
 - **Rückblick:** Für den Zustand zum Zeitpunkt t braucht der Kern mindestens `W + 1` Tage davor (siehe
   KONZEPT §13.13, Unabhängigkeit vom Rechenbeginn). Bei W = 30 sind das 5 Blöcke vor dem sichtbaren
   Bereich.
-- **Live:** Neue Minuten hängt der Client aus dem bestehenden Live-Strom an (`LzEngine.pushMinutes`). Neue
-  OI-Punkte kommen höchstens alle 5 min (Verzug ≈ 1–3 min, §13.12) durch erneutes Laden des offenen Blocks.
-  Der Kern rechnet ein Fenster erst, wenn sein Endpunkt da ist (`processedTo`).
-- **Neu rechnen:** Ändert sich die `dataVersion` eines **nicht finalen** Blocks, muss der Client den Kern
-  ab einem Prüfpunkt vor diesem Block neu rechnen. Inhalte können sich ändern (nachgefüllte OI-Punkte,
-  provisorische Kerzen, nachträglich gemeldete Lückenminuten); Anhängen allein genügt dann nicht.
+- **Live:** Der Client schiebt **keine** Live-Minuten in den Kern. Der Kern rechnet nur mit den Blöcken und
+  ein Fenster erst, wenn sein Endpunkt da ist (`processedTo`). Neue OI-Punkte kommen höchstens alle 5 min
+  (Verzug ≈ 1–3 min, §13.12) durch erneutes Laden des offenen Blocks (ETag). Nach `processedTo` zeigt die
+  Ebene nur das Abräumen, mit den Minuten aus den Blöcken und dem Live-Strom.
+- **Neue Version eines nicht finalen Blocks:** Die Version hängt nur vom Inhalt ab (oben). Der Client
+  vergleicht den neuen Inhalt mit dem alten und rechnet ab der ersten Abweichung neu (Minute bzw. OI-Punkt
+  t → ab t − 1 ms). Inhalte können sich ändern (nachgefüllte OI-Punkte, provisorische Kerzen, nachträglich
+  gemeldete Lückenminuten); reines Anhängen am Ende verwirft keinen Prüfpunkt. Ohne den alten Inhalt gilt
+  die Änderung ab Blockbeginn.
 - **Fehler des Kerns:**
   - `LzInputError`: ungültige Eingabe (Raster, nicht endliche Werte, Reihenfolge); der Kern ist
     unverändert.
@@ -155,13 +158,14 @@ Umgesetzt in `apps/web/src/lib/liqzone/worker-core.ts` (Web Worker, KONZEPT §13
     angehängten Punkt.
   - `restore` lehnt ab (`LzCheckpointError`): anderes Format, Modell (`LZ_MODEL`) oder Kern-Revision
     (`LZ_CORE_REVISION`, wird bei jeder Änderung der Rechenlogik erhöht), andere als die erwarteten
-    Parameter, kaputte Struktur. Dann neu rechnen.
+    Parameter, kaputte Struktur, `minutesTo`/`oiTo` passen nicht zum Minutenpuffer bzw. zu den
+    OI-Punkten. Dann neu rechnen.
   - Der Prüfpunkt weist `minutesTo` (Ende der angehängten Minuten) und `oiTo` (zuletzt angehängter
     OI-Punkt) aus (Format 2). **Gültig nach einer Änderung ab t**, wenn beide ≤ t sind
     (`lzCheckpointUsable(cp, t)`): Er enthält dann keine Eingabe ab t. Der Randpunkt genau bei t gehört
     beiden Blöcken und darf enthalten sein, solange er sich nicht selbst geändert hat.
   - Nach einer Änderung rechnet der Worker ab dem letzten gültigen Prüfpunkt statt W Tage neu:
-    - neue Version eines nicht finalen Blocks ab B: Prüfpunkte mit `minutesTo, oiTo ≤ B`;
+    - neue Version eines Blocks mit erster Abweichung ab t: Prüfpunkte mit `minutesTo, oiTo ≤ t`;
     - `LzInputChangedError(t)`: Der Punkt t selbst ist anders, also gilt die Änderung ab dem Block **vor**
       t (beide Blöcke um t werden neu geladen).
 - **Während der Verarbeitung** (in `onSample`) lehnt der Kern `pushMinutes`/`pushOi` ab (`LzBusyError`),
