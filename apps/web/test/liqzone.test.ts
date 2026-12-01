@@ -820,7 +820,14 @@ describe('Ebene: Gewichte, Skala, Deckkraft rechnen nichts neu; W/H schon', () =
     expect(calls.length).toBe(3);
     expect(calls[2]!.hl).toBe(7);
     // Server ohne Ankündigung: keine Anfrage
-    const old = new LiqZoneLayer({ ...host, sym: () => ({ ...host.sym()!, liqZones: undefined }) });
+    const old = new LiqZoneLayer({
+      ...host,
+      sym: () => {
+        const x = { ...host.sym()! };
+        delete x.liqZones;
+        return x;
+      },
+    });
     old.set({ ...LQZ_DEFAULT, on: true });
     (old as unknown as { request(h: number): void }).request(600);
     expect(calls.length).toBe(3);

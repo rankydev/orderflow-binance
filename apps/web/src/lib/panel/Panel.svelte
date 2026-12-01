@@ -367,7 +367,23 @@
       ps.bro = c.bigTrades.readout();
       ps.lro = c.liq.readout();
       ps.dro = c.depth.readout();
-      if (ps.lqz.on) ps.lzro = c.liqZones.readout();
+      if (ps.lqz.on) {
+        ps.lzro = c.liqZones.readout();
+        // Labels der Zonen unterhalb der Legenden-Box halten (sie liegt über dem Chart)
+        // (el ist die Chart-Fläche; Legende und „aktuell »" liegen darin)
+        const top = el.getBoundingClientRect().top;
+        const lg = el.querySelector<HTMLElement>('[data-testid="lq-legend"]');
+        const gl = el.querySelector<HTMLElement>('[data-testid="go-live"]');
+        c.liqZones.setInsets(
+          lg ? Math.max(0, Math.round(lg.getBoundingClientRect().bottom - top)) : 0,
+          gl
+            ? Math.max(
+                0,
+                Math.round(el.getBoundingClientRect().bottom - gl.getBoundingClientRect().top),
+              )
+            : 0,
+        );
+      }
       ps.atLiveEdge = c.liveEdgeVisible();
       ps.stand = dataStand({
         dataToMs: c.dataTo(),

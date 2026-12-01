@@ -16,6 +16,7 @@
 import type {
   IChartApi,
   IPanePrimitive,
+  ISeriesPrimitive,
   IPanePrimitivePaneView,
   IPrimitivePaneRenderer,
   PaneAttachedParameter,
@@ -92,6 +93,8 @@ export const LQZ_MAX_BARS = 3000;
 export const LQZ_MAX_ROWS = 1600;
 /** Neue Anfrage höchstens so oft (ms) */
 const REQ_MIN_MS = 200;
+/** höchstens so viele Zellen für den Bezug (p99) je Bestimmung */
+const LQZ_REF_SAMPLES = 120_000;
 const TAIL_REBUILD_MS = 250;
 const LABEL_H = 15;
 const BG = BACKGROUND_RGB;
@@ -169,7 +172,7 @@ export interface LqzReadout {
   maxDrawMs: number;
   imageMs: number;
   /** gezeichnete Labels */
-  labels: { side: 0 | 1; text: string; price: number }[];
+  labels: { side: 0 | 1; text: string; price: number; lo: number; hi: number; notional: number }[];
 }
 
 interface Img {
@@ -196,6 +199,7 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
   private wv = new Float32Array(0);
   private wvKey = '';
   private ref: number | null = null;
+  private refBuf = new Float32Array(0);
   private refKey = '';
   private core: Img | null = null;
   private tail: Img | null = null;
@@ -222,14 +226,32 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
     const bottom: IPrimitivePaneRenderer = {
       draw: (t: Target) => t.useBitmapCoordinateSpace((s) => this.drawHeat(s)),
     };
-    const top: IPrimitivePaneRenderer = {
-      draw: (t: Target) => t.useBitmapCoordinateSpace((s) => this.drawLabels(s)),
-    };
-    this.views = [
-      { zOrder: () => 'bottom', renderer: () => bottom },
-      { zOrder: () => 'top', renderer: () => top },
-    ];
+    // Pane-Primitive zeichnen in lightweight-charts 5.3 vor allen Serien (zOrder wirkt dort nicht): genau
+    // richtig für die Heatmap unter Kerzen/Footprint. Die Labels gehören ÜBER die Kerzen: eigene
+    // Serien-Primitive (labelPrimitive) mit zOrder 'top' auf der oberen Zeichenfläche.
+    this.views = [{ zOrder: () => 'bottom', renderer: () => bottom }];
   }
+
+  /**
+   * Labels am rechten Rand als Serien-Primitive (über Kerzen/Footprint); an beide Serien gehängt, es
+   * zeichnet nur die gerade sichtbare (`active`).
+   */
+  labelPrimitive(active: () => boolean): ISeriesPrimitive<Time> {
+    const r: IPrimitivePaneRenderer = {
+      draw: (t: Target) =>
+        t.useBitmapCoordinateSpace((s) => {
+          if (active()) this.drawLabels(s);
+        }),
+    };
+    const views: IPanePrimitivePaneView[] = [{ zOrder: () => 'top', renderer: () => r }];
+    return {
+      paneViews: () => views,
+      attached: (p) => {
+        this.labelUpdates.push(p.requestUpdate);
+      },
+    };
+  }
+  private readonly labelUpdates: (() => void)[] = [];
 
   attached(p: PaneAttachedParameter<Time>): void {
     this.requestUpdate = p.requestUpdate;
@@ -242,6 +264,21 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
   }
   redraw(): void {
     this.requestUpdate?.();
+    for (const u of this.labelUpdates) u();
+  }
+
+  /**
+   * Labels erst unterhalb von `top` und oberhalb von Höhe − `bottom` (CSS-px der Pane): Legenden-Box
+   * und Knopf „aktuell »" liegen über dem Chart.
+   */
+  private topInset = 0;
+  private bottomInset = 0;
+  setInsets(top: number, bottom: number): void {
+    if (top === this.topInset && bottom === this.bottomInset) return;
+    this.topInset = top;
+    this.bottomInset = bottom;
+    this.labelKey = '';
+    this.redraw();
   }
 
   /** Server kündigt die Zonen an (`/symbols` liqZones.available) */
@@ -613,12 +650,21 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
     const key = `${this.wvKey}|${cFrom}|${cTo}|${rv[0]}|${rv[1]}`;
     if (key === this.refKey && this.ref !== null) return this.ref;
     this.refKey = key;
-    const vals: number[] = [];
-    for (let c = Math.max(0, cFrom); c < Math.min(d.nCols, cTo + 1); c++)
-      for (let i = d.off[2 * c]!; i < d.off[2 * c + 2]!; i++) {
+    // Zellen im Ausschnitt; bei sehr vielen jede k-te Spalte (p99 bleibt, Kosten je Frame klein)
+    const c0 = Math.max(0, cFrom);
+    const c1 = Math.min(d.nCols, cTo + 1);
+    const cells = c1 > c0 ? d.off[2 * c1]! - d.off[2 * c0]! : 0;
+    const stride = Math.max(1, Math.ceil(cells / LQZ_REF_SAMPLES));
+    if (this.refBuf.length < Math.min(cells, LQZ_REF_SAMPLES * 2))
+      this.refBuf = new Float32Array(Math.min(cells, LQZ_REF_SAMPLES * 2));
+    const buf = this.refBuf;
+    let n = 0;
+    for (let c = c0; c < c1; c += stride)
+      for (let i = d.off[2 * c]!; i < d.off[2 * c + 2]! && n < buf.length; i++) {
         const r = d.rows[i]!;
-        if (r >= rv[0] && r <= rv[1]) vals.push(wv[i]!);
+        if (r >= rv[0] && r <= rv[1]) buf[n++] = wv[i]!;
       }
+    const vals: number[] = [];
     // ohne Kernspalten im Ausschnitt (nur Endstück): Stand bei processedTo
     if (vals.length === 0 && d.tailRows.length > 0) {
       const G = this.host.sym()!.liqZones!.gridUnits;
@@ -633,7 +679,7 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
       }
       vals.push(...m.values());
     }
-    const p = quantileLog(vals, vals.length);
+    const p = n > 0 ? quantileLog(buf, n) : quantileLog(vals, vals.length);
     this.ref = refHyst(this.ref, p);
     return this.ref;
   }
@@ -649,8 +695,10 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
   }
 
   private drawHeat(scope: Scope): void {
-    this.labelBoxes = [];
-    if (!this.on) return;
+    if (!this.on) {
+      this.labelBoxes = [];
+      return;
+    }
     const t0 = performance.now();
     const Hm = scope.mediaSize.height;
     const Wm = scope.mediaSize.width;
@@ -783,7 +831,8 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
         const t = `Liq-Zonen: Einschwingen (erste ${d.req.lb} Tage ab Datenbeginn)`;
         if ((z - a) * hpr > ctx.measureText(t).width + 12 * hpr) {
           ctx.fillStyle = 'rgba(190, 160, 235, 0.85)';
-          ctx.fillText(t, Math.max(a, 0) * hpr + 6 * hpr, H - Math.round(30 * vpr));
+          // rechts vom Logo der Bibliothek unten links
+          ctx.fillText(t, Math.max(a, 60) * hpr + 6 * hpr, H - Math.round(30 * vpr));
         }
       }
     }
@@ -911,7 +960,7 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
     // Zustand am rechten Rand des Ausschnitts (bzw. live)
     const j = 2 * iZ + 1;
     const tm = this.tailMinutes();
-    const key = `${this.wvKey}|${j}|${jTail}|${rv[0]}|${rv[1]}|${n}|${tm.t.length}|${tm.lo[tm.lo.length - 1]}|${tm.hi[tm.hi.length - 1]}|${Wm}|${Hm}|${this.host.depthWidth()}|${this.host.priceToY(0)}|${this.host.priceToY(1)}`;
+    const key = `${this.topInset}|${this.bottomInset}|${this.wvKey}|${j}|${jTail}|${rv[0]}|${rv[1]}|${n}|${tm.t.length}|${tm.lo[tm.lo.length - 1]}|${tm.hi[tm.hi.length - 1]}|${Wm}|${Hm}|${this.host.depthWidth()}|${this.host.priceToY(0)}|${this.host.priceToY(1)}`;
     if (key === this.labelKey) return;
     this.labelKey = key;
     this.labelsOut = [];
@@ -934,18 +983,28 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
     const order = rank.map((_, i) => i).sort((a, b) => rank[a]! - rank[b]!);
     const rk = new Array<number>(zones.length);
     order.forEach((i, r) => (rk[i] = r));
-    const pos = placeLabels(ys, LABEL_H, 2, 2, Hm - 2, rk);
+    const top = Math.min(Hm / 3, this.topInset + 2);
+    const bottom = Math.max((2 * Hm) / 3, Hm - this.bottomInset - 2);
+    const pos = placeLabels(ys, LABEL_H, 2, top, bottom, rk);
     zones.forEach((z, i) => {
       const y = pos[i];
       if (y === null || y === undefined || ys[i]! < -LABEL_H || ys[i]! > Hm + LABEL_H) return;
       const text = zoneLabelText(z.side, z.notional);
       this.labelPlan.push({ y, y0: ys[i]!, side: z.side, text });
-      this.labelsOut.push({ side: z.side, text, price: ((z.peak + 0.5) * D) / pd });
+      this.labelsOut.push({
+        side: z.side,
+        text,
+        price: ((z.peak + 0.5) * D) / pd,
+        lo: (z.r0 * D) / pd,
+        hi: ((z.r1 + 1) * D) / pd,
+        notional: z.notional,
+      });
     });
   }
   private labelPlan: { y: number; y0: number; side: 0 | 1; text: string }[] = [];
 
   private drawLabels(scope: Scope): void {
+    this.labelBoxes = [];
     if (!this.on || !this.data || this.labelPlan.length === 0) return;
     const ctx = scope.context;
     const hpr = scope.horizontalPixelRatio;
@@ -1092,8 +1151,12 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
       }
     }
     const what = side === 0 ? 'Long-Liquidationen (unterhalb)' : 'Short-Liquidationen (oberhalb)';
+    const lz = label ? this.labelsOut.find((l) => l.text === label.text) : undefined;
+    const zone = lz
+      ? `Zone ${groupInt(lz.lo)}–${groupInt(lz.hi)} ≈ ${groupInt(lz.notional)} USDT (Label), stärkste Zeile `
+      : '';
     return (
-      `Liq-Zone ${what} ${exactDecimal(dr * D, s.priceDecimals)}–${exactDecimal((dr + 1) * D, s.priceDecimals)}:` +
+      `Liq-Zone ${what} ${zone}${exactDecimal(dr * D, s.priceDecimals)}–${exactDecimal((dr + 1) * D, s.priceDecimals)}:` +
       ` ≈ ${groupInt(notional)} USDT · ${shares || '–'} · entstanden ${origin ?? '–'}` +
       ` · Stand ${tail ? `${z(pt)} (gerechnet bis; danach nur Abräumen)` : z(tau)}` +
       ` · ${LQZ_NOTE}`

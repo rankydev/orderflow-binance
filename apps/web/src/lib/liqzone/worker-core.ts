@@ -54,6 +54,8 @@ export const LZW_FETCH_PARALLEL = 2;
 /** Speicher für Prüfpunkte bzw. dekodierte Blöcke (Bytes, LRU). */
 export const LZW_CP_BUDGET = 96 * 2 ** 20;
 export const LZW_BLOCK_BUDGET = 64 * 2 ** 20;
+/** Prüfpunkte höchstens so viele Blöcke vor dem Beginn einer Sicht (Scrollen zurück). */
+export const LZW_CP_BEFORE_BLOCKS = 2;
 /** Nachladen des offenen Blocks: Sekunden nach jeder 5-min-Grenze (Wiederholung ohne neuen OI-Punkt). */
 export const LZW_REFRESH_DELAYS_S: readonly number[] = [60, 100, 150, 210];
 /** ältere nicht finale Blöcke höchstens so oft neu prüfen */
@@ -619,8 +621,10 @@ export class LzWorkerCore {
         else cov.push({ from: a, to: z, reason: c.reason });
       }
       const E = B + span;
-      if (blk.pendingFrom === null) {
-        // Prüfpunkt mit Kettenbeginn; einen vorhandenen nur durch einen „exakteren" ersetzen
+      // Prüfpunkt mit Kettenbeginn, nur nahe am Bereich: weiter zurück wäre er nie der beste (die Sicht
+      // braucht einen Prüfpunkt ≤ from, ab dem sie exakt ist; frühere Kettenglieder sind es nicht bzw.
+      // liegen hinter einem näheren). Einen vorhandenen nur durch einen „exakteren" ersetzen.
+      if (blk.pendingFrom === null && E >= from - LZW_CP_BEFORE_BLOCKS * span) {
         const have = this.cpsFor(key).get(E);
         if (!have || chainS < have.S) this.putCp(key, E, e.checkpoint(), chainS);
       }
@@ -710,7 +714,7 @@ export class LzWorkerCore {
         fetchMs,
         startAt,
         fresh,
-        days: (Math.min(B, lastB + span) - startAt) / LZ_DAY_MS,
+        days: Number.isNaN(pt) ? 0 : (pt - startAt) / LZ_DAY_MS,
         blocks,
         loaded,
         bytes: st.bytes,

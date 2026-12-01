@@ -501,6 +501,8 @@ export class ChartController {
       },
     });
     this.chart.panes()[0]!.attachPrimitive(this.liqZones);
+    this.candle.attachPrimitive(this.liqZones.labelPrimitive(() => this.mode === 'candle'));
+    this.fp.attachPrimitive(this.liqZones.labelPrimitive(() => this.mode === 'footprint'));
     this.profile = new ProfileLayer(
       {
         chart: this.chart,

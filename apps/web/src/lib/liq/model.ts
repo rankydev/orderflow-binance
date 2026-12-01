@@ -2,8 +2,8 @@
 // Summen je Bar, Abdeckung. Keine DOM-/Chart-Abhängigkeit (unit-getestet in test/liq.test.ts).
 //
 // Namensraum der URL: `lq…` gehört den Liquidations-Ebenen. Heute: lq=1 (gemeldete Liquidationen als
-// Marker), lqmin=<USDT>, lqc=0 (Kaskaden nicht bündeln). Reserviert für Etappe B2 („Liq-Zonen (geschätzt)"): `lqz…` (z. B. lqz=1,
-// lqzlev=10,25,50,100) – ein eigener Parser neben diesem, ohne Umbau.
+// Marker), lqmin=<USDT>, lqc=0 (Kaskaden nicht bündeln). `lqz…` gehört den geschätzten Zonen (Etappe B2c,
+// eigener Parser in liqzone/model.ts).
 import type { DecodedLiq, LiqCoverageSpan, LiveLiq } from '@orderflow/core/browser';
 
 /** Kleinste und größte Schwelle (ganze USDT). */
