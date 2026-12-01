@@ -572,6 +572,34 @@ describe('Sicht freigeben, Herkunft, Labels, Budget', () => {
     expect(layer.readout().labels.length).toBe(0);
   });
 
+  it('D3: Labels enden am Ende der Zonen, nicht am rechten Chartrand; ohne Zone im Bild keine', () => {
+    let shift = 0;
+    const { host: h } = host(sc.data, {
+      chart: {
+        timeScale: () => ({ logicalToCoordinate: (l: number) => l * 4 - shift }),
+      } as never,
+    });
+    const layer = new LiqZoneLayer(h);
+    layer.set({ ...LQZ_DEFAULT, on: true, n: 5 });
+    const L = layer as unknown as LayerPriv & {
+      labelBoxes: { x: number; w: number }[];
+      zoneEndX: number;
+    };
+    L.sentAt = performance.now() + 1e9;
+    L.data = sc.data;
+    L.drawHeat(scope());
+    L.drawLabels(scope());
+    expect(L.labelBoxes.length).toBeGreaterThan(0);
+    // Daten enden weit links vom rechten Rand (1200 px): Labels enden dort
+    expect(L.zoneEndX).toBeLessThan(600);
+    for (const b of L.labelBoxes) expect(b.x + b.w).toBeLessThanOrEqual(L.zoneEndX);
+    // Zonen ganz links aus dem Bild geschoben: keine Labels
+    shift = 10_000;
+    L.drawHeat(scope());
+    L.drawLabels(scope());
+    expect(L.labelBoxes.length).toBe(0);
+  });
+
   it('Zellbudget überschritten: neue Anfrage mit gröberen Zeilen (L1)', () => {
     const { host: h, spy } = host(sc.data, { gestureActive: () => false });
     const layer = new LiqZoneLayer(h);

@@ -351,6 +351,8 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
     };
   }
   private readonly labelUpdates: (() => void)[] = [];
+  /** rechtes Ende der Zonen im Ausschnitt (CSS-px; Spalte der Labels), aus drawHeat */
+  private zoneEndX = Infinity;
 
   attached(p: PaneAttachedParameter<Time>): void {
     this.requestUpdate = p.requestUpdate;
@@ -396,6 +398,11 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
 
   private get on(): boolean {
     return this.enabled && !this.susp && this.available();
+  }
+
+  /** Ebene sichtbar (an, nicht ausgesetzt, Symbol mit Zonen) – für Ebenen darüber (Profil, D1). */
+  get showing(): boolean {
+    return this.on;
   }
 
   /** Sicht im Worker beenden (Läufe abbrechen, keine Live-Prüfung mehr); nächste Anfrage neu. */
@@ -1248,13 +1255,21 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
         ctx.lineTo(Math.round(xp * hpr) + 0.5, H);
         ctx.stroke();
         ctx.setLineDash([]);
-        const t = `Liq-Zonen gerechnet bis ${fmtShown(d.processedTo).slice(11)}`;
+        const t = `Liq-Zonen gerechnet bis ${fmtShown(d.processedTo).slice(11, 16)}`;
         ctx.fillStyle = 'rgba(232, 190, 110, 0.85)';
-        ctx.fillText(t, Math.round(xp * hpr) + 4 * hpr, H - Math.round(58 * vpr));
+        // im Chartbereich links der Tiefenleiste (D2): passt er rechts der Linie nicht, steht er links davon
+        const tw = ctx.measureText(t).width;
+        const rightPx = (Wm - this.host.depthWidth() - 4) * hpr;
+        let tx = Math.round(xp * hpr) + 4 * hpr;
+        if (tx + tw > rightPx) tx = Math.round(xp * hpr) - 4 * hpr - tw;
+        if (tx >= 0) ctx.fillText(t, tx, H - Math.round(58 * vpr));
       }
     }
     ctx.restore();
-    // Labels vorbereiten (Zustand am rechten Rand des Ausschnitts)
+    // Labels vorbereiten (Zustand am rechten Rand des Ausschnitts). Rechtes Ende: Ende der Spalte iZ
+    // (über den Live-Rand hinaus gescrollt: Ende der Zonen, nicht der rechte Chartrand; D3)
+    const Lz = logicalOfSec(items, (d.t0 + iZ * step) / 1000, tfSec);
+    this.zoneEndX = xm.x0 + Lz * xm.bs + xm.bs / 2;
     this.prepareLabels(Wm, Hm, iZ, jTail, rv);
     if (this.firstMs === null && this.core) {
       this.firstMs = performance.now() - this.enabledAt;
@@ -1391,7 +1406,17 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
     ctx.save();
     ctx.font = `600 ${Math.round(10 * vpr)}px ui-monospace, Menlo, monospace`;
     ctx.textBaseline = 'middle';
-    const right = Wm - this.host.depthWidth() - 6;
+    // rechtes Ende: links der Tiefenleiste, höchstens am Ende der Zonen (D3); liegt das Ende der Zonen
+    // links außerhalb des Charts, keine Labels (dort ist keine Zone)
+    const right = Math.min(Wm - this.host.depthWidth() - 6, this.zoneEndX - 2);
+    const wMax = Math.max(
+      0,
+      ...this.labelPlan.map((l) => ctx.measureText(l.text).width / hpr + 10),
+    );
+    if (right - wMax < 0) {
+      ctx.restore();
+      return;
+    }
     for (const l of this.labelPlan) {
       const tw = ctx.measureText(l.text).width / hpr;
       const w = tw + 10;
