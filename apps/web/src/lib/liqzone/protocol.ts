@@ -32,6 +32,8 @@ export interface LzViewRequest {
   D: number;
   rowLo: number;
   rowHi: number;
+  /** Abräum-Ereignisse mitschicken (nur Diagnose/Prüfung gegen den Kern; kostet Rechnen und Übertragung) */
+  events?: boolean;
 }
 
 export interface LzOriginRequest {
@@ -55,7 +57,21 @@ export interface LzReleaseRequest {
   id: number;
 }
 
-export type LzToWorker = LzViewRequest | LzOriginRequest | LzReleaseRequest;
+/**
+ * Antwort des Hauptthreads auf eine Abfrage des Workers (Review B2c M2: alle Abfragen laufen über den
+ * Begrenzer des Hauptthreads). status 0 = Netzfehler/Abbruch (error), body nur bei status ≥ 200.
+ */
+export interface LzFetched {
+  type: 'fetched';
+  rid: number;
+  status: number;
+  body: ArrayBuffer | null;
+  /** übertragene Bytes laut Resource Timing (0 = Cache/unbekannt) */
+  transfer: number;
+  error: string;
+}
+
+export type LzToWorker = LzViewRequest | LzOriginRequest | LzReleaseRequest | LzFetched;
 
 export interface LzSpan {
   from: number;
@@ -71,8 +87,12 @@ export interface LzViewStats {
   /** Rechenbeginn: Prüfpunkt (Blockgrenze) oder frischer Beginn */
   startAt: number;
   fresh: boolean;
+  /** am Live-Rand mit dem gehaltenen Kern weitergerechnet (nur das Endstück) */
+  continued: boolean;
   /** gerechnete Tage */
   days: number;
+  /** Ende der Minuten im Kern (ms) */
+  consumedTo: number;
   /** Blöcke im Lauf, davon neu geladen */
   blocks: number;
   loaded: number;
@@ -118,7 +138,7 @@ export interface LzViewResult {
   tailT: Float64Array;
   tailLo: Int32Array;
   tailHi: Int32Array;
-  /** Abräum-Ereignisse im Spaltenbereich (Minute, Seite, Zeile G, Menge je Stufe) */
+  /** Abräum-Ereignisse im Spaltenbereich (Minute, Seite, Zeile G, Menge je Stufe); leer ohne `events` */
   evT: Float64Array;
   evSide: Uint8Array;
   evRow: Int32Array;
@@ -141,4 +161,19 @@ export interface LzOriginResult {
   error: string;
 }
 
-export type LzFromWorker = LzViewResult | LzOriginResult;
+/** Abfrage des Workers, ausgeführt im Hauptthread über den Begrenzer */
+export interface LzFetchRequest {
+  type: 'fetch';
+  rid: number;
+  url: string;
+  cache: RequestCache;
+  urgent: boolean;
+}
+
+/** Abfrage abbrechen (Sicht überholt, Zeitgrenze) */
+export interface LzFetchAbort {
+  type: 'fetch-abort';
+  rid: number;
+}
+
+export type LzFromWorker = LzViewResult | LzOriginResult | LzFetchRequest | LzFetchAbort;

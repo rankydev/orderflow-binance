@@ -1,18 +1,26 @@
 // Rechenkern der geschätzten Liquidationszonen im Web Worker (Etappe B2c, KONZEPT §13.14). Ein Worker
 // app-weit; jede Ebene (Panel) schickt ihre Sicht (Symbol, W, H, Spaltenbereich, Zeilenfenster), der
-// Worker lädt die Eingaben in 7-Tage-Blöcken (GET /api/v1/liqzones/input, HTTP-Cache), rechnet mit dem
-// gemeinsamen Kern (packages/core/src/liqzone) und schickt Spalten JE HEBELSTUFE zurück – die Gewichte
-// wendet die Ebene beim Zeichnen an (eine Gewichtsänderung rechnet nichts neu).
+// Worker lädt die Eingaben in 7-Tage-Blöcken (GET /api/v1/liqzones/input, über den Abfrage-Begrenzer des
+// Hauptthreads, HTTP-Cache), rechnet mit dem gemeinsamen Kern (packages/core/src/liqzone) und schickt
+// Spalten JE HEBELSTUFE zurück – die Gewichte wendet die Ebene beim Zeichnen an.
+//
+// Ablauf eines Laufs (Review B2c M1): erst alle Blöcke holen (ohne Sperre; Abrufe mit Zeitgrenze und
+// abbrechbar, wenn die Sicht überholt ist), dann unter der Rechensperre rechnen (Sichten vor Herkunft),
+// zwischen den Blöcken kurz unterbrechen. Ein hängender Abruf hält so keinen anderen Lauf auf.
 //
 // Prüfpunkte: nach process() an jeder vollständigen Blockgrenze, nur wenn der Zustand dort exakt ist
-// (Rechenbeginn ≥ W + 1 Tage davor oder Datenbeginn). Scrollen und neue Zeilenfenster rechnen ab dem
-// jüngsten Prüfpunkt vor dem Bereich (≤ 7 Tage), nicht W Tage.
+// (Rechenbeginn ≥ W + 1 Tage davor oder Datenbeginn). Jeder Prüfpunkt merkt die Versionen der Blöcke,
+// aus denen er entstand (Review L3): passt eine davon nicht mehr zur bekannten Version, gilt er nicht.
 //
-// Neu rechnen: neue Version eines nicht finalen Blocks ab B → Prüfpunkte mit minutesTo/oiTo > B verwerfen
-// (lzCheckpointUsable); LzInputChangedError(t) → die Blöcke um t neu laden, Änderung ab dem Block vor t.
+// Neue Version eines Blocks (Review H1): Inhalt mit dem alten vergleichen. Prüfpunkte gelten weiter, wenn
+// sie keine Eingabe ab der ersten Abweichung enthalten (lzCheckpointUsable); reines Anhängen am Ende
+// verwirft keinen. Eine Sicht rechnet nur neu, wenn sich Verbrauchtes geändert hat, processedTo weiter
+// rücken kann oder sich die Abdeckung im Bereich ändert – am Live-Rand nur das Endstück (die Sicht hält
+// ihren Kern und rechnet weiter).
 //
 // Live: der offene Block (und nicht finale Blöcke) wird nach jeder 5-min-Grenze neu geprüft (+60 s, bei
 // fehlendem neuen OI-Punkt +100/+150/+210 s; B2a misst REST-Verspätungen bis ≈ 170 s), mit ETag/304.
+// Kommt an einer Grenze kein Punkt, wird seltener geprüft (5, 10, 20, dann alle 30 min; Review H1c).
 // „Jetzt" des Kerns ist processedTo; das Abräumen danach zeigt die Ebene aus den Minuten (tail*).
 import {
   decodeLzInput,
@@ -39,8 +47,15 @@ import type {
   LzViewResult,
 } from './protocol.ts';
 
+export interface LzFetchInit {
+  cache: RequestCache;
+  signal: AbortSignal;
+  /** gebraucht für eine sichtbare Sicht (sonst Prüfen im Hintergrund) */
+  urgent: boolean;
+}
+
 export interface LzWorkerEnv {
-  fetch(url: string, init: { cache: RequestCache }): Promise<Response>;
+  fetch(url: string, init: LzFetchInit): Promise<Response>;
   now(): number;
   perf(): number;
   setTimer(f: () => void, ms: number): unknown;
@@ -48,9 +63,13 @@ export interface LzWorkerEnv {
   post(msg: LzFromWorker, transfer: Transferable[]): void;
   /** übertragene Bytes einer Anfrage (Resource Timing; 0 = aus dem Cache bzw. unbekannt) */
   transferSize?(url: string): number;
+  /** Rechenlauf kurz unterbrechen, damit Nachrichten ankommen (fehlt: Mikroschritt) */
+  yieldNow?(): Promise<void>;
 }
 
 export const LZW_FETCH_PARALLEL = 2;
+/** Zeitgrenze eines Abrufs (ms, ab dem Start inkl. Warten im Begrenzer) */
+export const LZW_FETCH_TIMEOUT_MS = 30_000;
 /** Speicher für Prüfpunkte bzw. dekodierte Blöcke (Bytes, LRU). */
 export const LZW_CP_BUDGET = 96 * 2 ** 20;
 export const LZW_BLOCK_BUDGET = 64 * 2 ** 20;
@@ -58,11 +77,17 @@ export const LZW_BLOCK_BUDGET = 64 * 2 ** 20;
 export const LZW_CP_BEFORE_BLOCKS = 2;
 /** Nachladen des offenen Blocks: Sekunden nach jeder 5-min-Grenze (Wiederholung ohne neuen OI-Punkt). */
 export const LZW_REFRESH_DELAYS_S: readonly number[] = [60, 100, 150, 210];
+/** Ohne neuen OI-Punkt: Abstand der Prüfungen nach 1, 2, 3, ≥ 4 Grenzen ohne Punkt (Minuten). */
+export const LZW_BACKOFF_MIN: readonly number[] = [5, 10, 20, 30];
 /** ältere nicht finale Blöcke höchstens so oft neu prüfen */
 export const LZW_OLD_REVALIDATE_MS = 30 * 60_000;
-/** vorübergehender Fehler (Netz, 503): Sicht nach so langer Zeit erneut rechnen */
+/** vorübergehender Fehler (Netz, 503, Zeitgrenze): Sicht nach so langer Zeit erneut rechnen */
 export const LZW_RETRY_MS = 30_000;
+/** 422 (keine OI-Daten): so lange keine Abrufe mehr für das Symbol (Review L8) */
+export const LZW_UNAVAILABLE_MS = 10 * 60_000;
 const OI_STEP = 5 * LZ_MINUTE_MS;
+/** Abdeckungsgründe, die das Ergebnis zeigt (ok/pending/oi_interp/bars_provisional nicht) */
+const SHOWN = ['oi_gap', 'bars_missing', 'not_available'];
 
 export class LzHttpError extends Error {
   readonly status: number;
@@ -71,6 +96,12 @@ export class LzHttpError extends Error {
     this.name = 'LzHttpError';
     this.status = status;
   }
+}
+
+function abortError(): Error {
+  return typeof DOMException === 'function'
+    ? new DOMException('Aborted', 'AbortError')
+    : Object.assign(new Error('Aborted'), { name: 'AbortError' });
 }
 
 interface Block {
@@ -82,6 +113,10 @@ interface Block {
   final: boolean;
   /** Beginn von pending (ms) oder null */
   pendingFrom: number | null;
+  /** Ende der verwendbaren Minuten: pendingFrom bzw. Blockende */
+  end: number;
+  /** jüngster OI-Punkt ≤ end (bis dorthin kann der Kern mit diesem Block rechnen); −∞ ohne */
+  reach: number;
   bytes: number;
   checkedAt: number;
   used: number;
@@ -94,8 +129,82 @@ interface Cp {
    * Prüfpunkt). Weiterrechnen ab diesem Prüfpunkt gibt exakte Zustände ab exactAt(t, S, W).
    */
   S: number;
+  /** Versionen der Blöcke, deren Eingaben im Prüfpunkt stecken (Blockbeginn → dataVersion) */
+  deps: Map<number, string>;
   bytes: number;
   used: number;
+}
+
+/** Erste Abweichung zweier Fassungen eines Blocks (ms; +∞ = keine). */
+export interface LzBlockDiff {
+  /** Eingaben des Kerns (Minuten, OI-Punkte, Ende der verwendbaren Minuten) */
+  engine: number;
+  /** angezeigte Abdeckung (oi_gap, bars_missing, not_available) */
+  cover: number;
+}
+
+function shownCodes(d: DecodedLzInput, B: number): Uint8Array {
+  const n = d.minutes.lo.length;
+  const c = new Uint8Array(n);
+  for (const s of d.meta.coverage) {
+    const k = SHOWN.indexOf(s.reason ?? '') + 1;
+    if (k === 0) continue;
+    const i0 = Math.max(0, (s.from - B) / LZ_MINUTE_MS);
+    const i1 = Math.min(n, (s.to - B) / LZ_MINUTE_MS);
+    for (let i = i0; i < i1; i++) c[i] = k;
+  }
+  return c;
+}
+
+const blockEnd = (d: DecodedLzInput, B: number) =>
+  d.meta.coverage.find((c) => c.reason === 'pending')?.from ?? B + (d.meta.to - d.meta.from);
+
+/**
+ * Inhaltsvergleich zweier Fassungen des Blocks ab B (Review H1). Minuten: erste abweichende Minute.
+ * OI: erster abweichender, hinzugekommener oder fehlender Punkt t → t − 1 ms (ein Prüfpunkt mit diesem
+ * Punkt als oiTo ist dann ungültig; ein nur hinten angehängter Punkt liegt hinter jedem Prüfpunkt).
+ */
+export function lzBlockDiff(a: DecodedLzInput, b: DecodedLzInput, B: number): LzBlockDiff {
+  let engine = Number.POSITIVE_INFINITY;
+  const ma = a.minutes;
+  const mb = b.minutes;
+  const n = Math.min(ma.lo.length, mb.lo.length);
+  for (let i = 0; i < n; i++)
+    if (
+      ma.lo[i] !== mb.lo[i] ||
+      ma.hi[i] !== mb.hi[i] ||
+      ma.buyQ[i] !== mb.buyQ[i] ||
+      ma.sellQ[i] !== mb.sellQ[i]
+    ) {
+      engine = B + i * LZ_MINUTE_MS;
+      break;
+    }
+  if (ma.lo.length !== mb.lo.length) engine = Math.min(engine, B + n * LZ_MINUTE_MS);
+  const ta = a.oi.oiTs;
+  const tb = b.oi.oiTs;
+  for (let i = 0; i < Math.max(ta.length, tb.length); i++) {
+    if (i >= ta.length || i >= tb.length) {
+      engine = Math.min(engine, (i < ta.length ? ta[i]! : tb[i]!) - 1);
+      break;
+    }
+    if (ta[i] !== tb[i] || a.oi.oi[i] !== b.oi.oi[i]) {
+      engine = Math.min(engine, Math.min(ta[i]!, tb[i]!) - 1);
+      break;
+    }
+  }
+  // weniger verwendbare Minuten als vorher (pending früher): ab dem neuen Ende
+  const ea = blockEnd(a, B);
+  const eb = blockEnd(b, B);
+  if (eb < ea) engine = Math.min(engine, eb);
+  let cover = Number.POSITIVE_INFINITY;
+  const ca = shownCodes(a, B);
+  const cb = shownCodes(b, B);
+  for (let i = 0; i < Math.min(ca.length, cb.length); i++)
+    if (ca[i] !== cb[i]) {
+      cover = B + i * LZ_MINUTE_MS;
+      break;
+    }
+  return { engine, cover };
 }
 
 /** Wachsende Spalten im D-Raster je Hebelstufe (Long vor Short). */
@@ -167,6 +276,10 @@ class ColRec {
     }
     this.nc = c + 1;
   }
+
+  get bytes(): number {
+    return this.off.byteLength + this.rows.byteLength + this.q.byteLength;
+  }
 }
 
 /** Anfrage ohne Kennungen (Teil des Ergebnisses). */
@@ -191,24 +304,103 @@ function cpBytes(cp: LzCheckpoint): number {
   return b + 1024 * (cp.fields.length + 1);
 }
 
+/**
+ * Laufzustand einer Sicht: Kern, Spalten und was er verbraucht hat. Am Live-Rand (Ende in einem Block
+ * mit pending) bleibt er stehen; kommen nur Daten hinten dazu, rechnet die Sicht damit weiter.
+ */
+interface RunState {
+  req: LzViewRequest;
+  key: string;
+  e: LzEngine;
+  rec: ColRec;
+  /** Spalten bis hier (min(req.to, jetzt)) */
+  to: number;
+  startAt: number;
+  fresh: boolean;
+  chainS: number;
+  /** Blockversionen im Kern (für Prüfpunkte) */
+  deps: Map<number, string>;
+  /** nächster zu verarbeitender Block (bei pending: dieser Block) */
+  nextB: number;
+  /** Block mit pending, in dem der Lauf stehen blieb (Live-Rand), sonst null */
+  pendingB: number | null;
+  /** zuletzt verwendete Blöcke (Abdeckung, Endstück) */
+  blocks: Map<number, Block>;
+  ev: { t: number[]; side: number[]; row: number[]; q: number[] } | null;
+  /** Verbrauchtes hat sich geändert: nicht weiterverwenden */
+  invalid: boolean;
+}
+
+interface LastRun {
+  req: LzViewRequest;
+  /** Ende der Minuten im Kern (ms) */
+  consumedTo: number;
+  processedTo: number;
+}
+
+interface Waiter {
+  prio: number;
+  seq: number;
+  go: () => void;
+}
+
+interface Flight {
+  p: Promise<Block>;
+  ac: AbortController;
+  users: number;
+}
+
+interface Watch {
+  gen: number;
+  timer: unknown;
+  boundary: number;
+  attempt: number;
+  /** Grenzen in Folge ohne neuen OI-Punkt */
+  misses: number;
+  ac: AbortController;
+}
+
+class Restart extends Error {}
+
 export class LzWorkerCore {
   private readonly env: LzWorkerEnv;
   private readonly blocks = new Map<string, Block>();
-  private readonly inflight = new Map<string, Promise<Block>>();
+  /** zuletzt bekannte Version je Block, auch nach Verdrängung (Review L3) */
+  private readonly versions = new Map<string, string>();
+  private readonly inflight = new Map<string, Flight>();
   private readonly cps = new Map<string, Map<number, Cp>>();
   private readonly views = new Map<number, LzViewRequest>();
+  private readonly runAc = new Map<number, AbortController>();
+  /** Sichten mit ausstehendem Lauf bzw. mit laufendem Lauf */
   private readonly queued = new Set<number>();
-  private readonly watches = new Map<
-    string,
-    { timer: unknown; boundary: number; attempt: number }
-  >();
+  private readonly running = new Set<number>();
+  private readonly lastRun = new Map<number, LastRun>();
+  private readonly live = new Map<number, RunState>();
+  /** Laufzustände in Arbeit (unter der Sperre) */
+  private readonly active = new Set<RunState>();
+  private readonly origins = new Map<number, { req: LzOriginRequest; ac: AbortController }>();
+  private readonly watches = new Map<string, Watch>();
   private readonly retries = new Map<number, unknown>();
-  private chain: Promise<void> = Promise.resolve();
+  private readonly unavailable = new Map<string, { until: number; message: string }>();
+  private readonly tasks = new Set<Promise<void>>();
+  private lockBusy = false;
+  private readonly lockQ: Waiter[] = [];
+  private lockSeq = 0;
   private slots = LZW_FETCH_PARALLEL;
-  private readonly waiting: (() => void)[] = [];
+  private readonly waiting: { go: () => void; fail: (e: unknown) => void }[] = [];
   private tick = 0;
-  /** Sitzung: entpackte bzw. übertragene Bytes, Anfragen */
-  readonly session = { bytes: 0, transfer: 0, requests: 0, runs: 0, refreshes: 0 };
+  private gen = 0;
+  /** Sitzung: entpackte bzw. übertragene Bytes, Anfragen, Läufe, Prüfungen */
+  readonly session = {
+    bytes: 0,
+    transfer: 0,
+    requests: 0,
+    runs: 0,
+    continued: 0,
+    refreshes: 0,
+    origins: 0,
+    timeouts: 0,
+  };
 
   constructor(env: LzWorkerEnv) {
     this.env = env;
@@ -216,14 +408,28 @@ export class LzWorkerCore {
 
   handle(msg: LzToWorker): void {
     if (msg.type === 'view') {
+      const old = this.views.get(msg.id);
+      if (old && old.meta.sym !== msg.meta.sym) this.live.delete(msg.id);
+      this.runAc.get(msg.id)?.abort();
+      this.runAc.set(msg.id, new AbortController());
       this.views.set(msg.id, msg);
       this.enqueueView(msg.id);
+      if (old && old.meta.sym !== msg.meta.sym) this.ensureWatch(old.meta.sym);
       this.ensureWatch(msg.meta.sym);
     } else if (msg.type === 'origin') {
-      this.chain = this.chain.then(() => this.runOrigin(msg));
+      this.origins.get(msg.id)?.ac.abort();
+      const o = { req: msg, ac: new AbortController() };
+      this.origins.set(msg.id, o);
+      this.track(this.runOrigin(o));
     } else if (msg.type === 'release') {
       const v = this.views.get(msg.id);
       this.views.delete(msg.id);
+      this.runAc.get(msg.id)?.abort();
+      this.runAc.delete(msg.id);
+      this.queued.delete(msg.id);
+      this.lastRun.delete(msg.id);
+      this.live.delete(msg.id);
+      this.origins.get(msg.id)?.ac.abort();
       const r = this.retries.get(msg.id);
       if (r !== undefined) this.env.clearTimer(r);
       this.retries.delete(msg.id);
@@ -231,13 +437,15 @@ export class LzWorkerCore {
     }
   }
 
-  /** Für Tests und Messung: wartet, bis alle eingereihten Läufe fertig sind. */
+  private track(p: Promise<void>): void {
+    const q = p.catch(() => undefined);
+    this.tasks.add(q);
+    void q.then(() => this.tasks.delete(q));
+  }
+
+  /** Für Tests und Messung: wartet, bis alle laufenden Läufe und Prüfungen fertig sind. */
   async idle(): Promise<void> {
-    for (;;) {
-      const c = this.chain;
-      await c;
-      if (c === this.chain) return;
-    }
+    while (this.tasks.size > 0) await Promise.allSettled([...this.tasks]);
   }
 
   get stats() {
@@ -254,23 +462,103 @@ export class LzWorkerCore {
   }
 
   private enqueueView(id: number): void {
-    if (this.queued.has(id)) return;
+    if (!this.views.has(id)) return;
     this.queued.add(id);
-    this.chain = this.chain.then(() => this.runView(id));
+    if (!this.running.has(id)) this.track(this.viewLoop(id));
+  }
+
+  private async viewLoop(id: number): Promise<void> {
+    this.running.add(id);
+    try {
+      while (this.queued.has(id)) {
+        this.queued.delete(id);
+        try {
+          await this.runView(id);
+        } catch {
+          /* runView fängt selbst; nie die Schleife verlieren */
+        }
+      }
+    } finally {
+      this.running.delete(id);
+    }
+  }
+
+  // ---------------------------------------------------------------- Sperre (ein Rechenlauf zugleich)
+
+  /** Rechensperre: Sichten (prio 0) vor Herkunft (prio 1), sonst in Ankunftsreihenfolge. */
+  private async lock(prio: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) throw abortError();
+    if (!this.lockBusy) {
+      this.lockBusy = true;
+      return;
+    }
+    await new Promise<void>((go, fail) => {
+      const w: Waiter = { prio, seq: ++this.lockSeq, go: () => {} };
+      const onAbort = () => {
+        const i = this.lockQ.indexOf(w);
+        if (i >= 0) {
+          this.lockQ.splice(i, 1);
+          fail(abortError());
+        }
+      };
+      w.go = () => {
+        signal.removeEventListener('abort', onAbort);
+        go();
+      };
+      this.lockQ.push(w);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  private unlock(): void {
+    let bi = -1;
+    for (let i = 0; i < this.lockQ.length; i++) {
+      const w = this.lockQ[i]!;
+      const b = bi >= 0 ? this.lockQ[bi]! : null;
+      if (!b || w.prio < b.prio || (w.prio === b.prio && w.seq < b.seq)) bi = i;
+    }
+    if (bi < 0) {
+      this.lockBusy = false;
+      return;
+    }
+    const w = this.lockQ.splice(bi, 1)[0]!;
+    w.go();
+  }
+
+  private yieldNow(): Promise<void> {
+    return this.env.yieldNow ? this.env.yieldNow() : Promise.resolve();
   }
 
   // ---------------------------------------------------------------- Blöcke
 
-  private async slot(): Promise<void> {
+  private async slot(signal: AbortSignal): Promise<void> {
+    if (signal.aborted) throw abortError();
     if (this.slots > 0) {
       this.slots--;
       return;
     }
-    await new Promise<void>((r) => this.waiting.push(r));
+    await new Promise<void>((go, fail) => {
+      const w = {
+        go: () => {
+          signal.removeEventListener('abort', onAbort);
+          go();
+        },
+        fail,
+      };
+      const onAbort = () => {
+        const i = this.waiting.indexOf(w);
+        if (i >= 0) {
+          this.waiting.splice(i, 1);
+          fail(abortError());
+        }
+      };
+      this.waiting.push(w);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
   }
   private unslot(): void {
     const w = this.waiting.shift();
-    if (w) w();
+    if (w) w.go();
     else this.slots++;
   }
 
@@ -278,64 +566,178 @@ export class LzWorkerCore {
     return `${m.sym}|${B}|${m.blockDays}`;
   }
 
-  /** Block [B, B + span) aus dem Speicher bzw. laden (revalidate: am Server neu prüfen, ETag). */
-  block(m: LzSymMeta, base: string, B: number, revalidate = false): Promise<Block> {
+  /** 422 gemerkt: ohne Abruf ablehnen (Review L8). */
+  private checkUnavailable(sym: string): void {
+    const u = this.unavailable.get(sym);
+    if (!u) return;
+    if (this.env.now() < u.until) throw new LzHttpError(422, u.message);
+    this.unavailable.delete(sym);
+  }
+
+  /**
+   * Block [B, B + span) aus dem Speicher bzw. laden (revalidate: am Server neu prüfen, ETag). Abbruch über
+   * `signal`: ein gemeinsamer Abruf bricht erst ab, wenn alle Wartenden abgebrochen haben. Zeitgrenze
+   * LZW_FETCH_TIMEOUT_MS.
+   */
+  block(
+    m: LzSymMeta,
+    base: string,
+    B: number,
+    o: { revalidate?: boolean; signal?: AbortSignal; urgent?: boolean } = {},
+  ): Promise<Block> {
     const key = this.blockKey(m, B);
     const have = this.blocks.get(key);
-    if (have && !revalidate) {
+    if (have && !o.revalidate) {
       have.used = ++this.tick;
       return Promise.resolve(have);
     }
-    const fl = this.inflight.get(key);
-    if (fl) return fl;
-    const span = m.blockDays * LZ_DAY_MS;
-    const p = (async () => {
-      await this.slot();
-      try {
-        const url = `${base}/api/v1/liqzones/input?sym=${encodeURIComponent(m.sym)}&from=${B}&to=${B + span}`;
-        const r = await this.env.fetch(url, { cache: revalidate ? 'no-cache' : 'default' });
-        if (!r.ok) {
-          let why = '';
-          try {
-            const j = (await r.json()) as { error?: string; reason?: string };
-            why = j.reason ?? j.error ?? '';
-          } catch {
-            /* kein JSON */
-          }
-          throw new LzHttpError(r.status, `HTTP ${r.status}${why ? ` (${why})` : ''}`);
+    try {
+      this.checkUnavailable(m.sym);
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    let fl = this.inflight.get(key);
+    if (!fl) {
+      fl = this.startFetch(m, base, B, key, !!o.revalidate, o.urgent ?? true);
+      this.inflight.set(key, fl);
+    }
+    const f = fl;
+    const signal = o.signal;
+    return new Promise<Block>((res, rej) => {
+      f.users++;
+      let done = false;
+      const onAbort = () => {
+        if (done) return;
+        done = true;
+        rej(abortError());
+        if (--f.users === 0) {
+          // niemand wartet mehr: abbrechen und nicht mehr teilen (ein neuer Abnehmer holt neu)
+          f.ac.abort();
+          if (this.inflight.get(key) === f) this.inflight.delete(key);
         }
-        const buf = await r.arrayBuffer();
-        const d = decodeLzInput(buf);
-        if (d.meta.sym !== m.sym || d.meta.from !== B || d.meta.to !== B + span)
-          throw new Error('Antwort passt nicht zur Anfrage');
-        if (d.meta.gridUnits !== m.gridUnits)
-          throw new Error(`Raster ${d.meta.gridUnits} statt ${m.gridUnits}`);
-        this.session.bytes += buf.byteLength;
-        this.session.requests++;
-        this.session.transfer += this.env.transferSize?.(url) ?? 0;
-        const pend = d.meta.coverage.find((c) => c.reason === 'pending');
-        const b: Block = {
-          key,
-          sym: m.sym,
-          B,
-          data: d,
-          version: d.meta.dataVersion,
-          final: d.meta.final,
-          pendingFrom: pend ? pend.from : null,
-          bytes: buf.byteLength,
-          checkedAt: this.env.now(),
-          used: ++this.tick,
-        };
-        this.blocks.set(key, b);
-        this.evictBlocks();
-        return b;
+      };
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener('abort', onAbort, { once: true });
+      f.p.then(
+        (b) => {
+          if (done) return;
+          done = true;
+          f.users--;
+          signal?.removeEventListener('abort', onAbort);
+          res(b);
+        },
+        (e: unknown) => {
+          if (done) return;
+          done = true;
+          f.users--;
+          signal?.removeEventListener('abort', onAbort);
+          rej(e);
+        },
+      );
+    });
+  }
+
+  private startFetch(
+    m: LzSymMeta,
+    base: string,
+    B: number,
+    key: string,
+    revalidate: boolean,
+    urgent: boolean,
+  ): Flight {
+    const ac = new AbortController();
+    const span = m.blockDays * LZ_DAY_MS;
+    const f: Flight = { ac, users: 0, p: Promise.resolve(null as never) };
+    f.p = (async () => {
+      let timedOut = false;
+      let timer: unknown = null;
+      try {
+        await this.slot(ac.signal);
+        try {
+          timer = this.env.setTimer(() => {
+            timedOut = true;
+            ac.abort();
+          }, LZW_FETCH_TIMEOUT_MS);
+          const url = `${base}/api/v1/liqzones/input?sym=${encodeURIComponent(m.sym)}&from=${B}&to=${B + span}`;
+          const r = await this.env.fetch(url, {
+            cache: revalidate ? 'no-cache' : 'default',
+            signal: ac.signal,
+            urgent,
+          });
+          if (!r.ok) {
+            let why = '';
+            try {
+              const j = (await r.json()) as { error?: string; reason?: string };
+              why = j.reason ?? j.error ?? '';
+            } catch {
+              /* kein JSON */
+            }
+            const err = new LzHttpError(r.status, `HTTP ${r.status}${why ? ` (${why})` : ''}`);
+            if (r.status === 422)
+              this.unavailable.set(m.sym, {
+                until: this.env.now() + LZW_UNAVAILABLE_MS,
+                message: err.message,
+              });
+            throw err;
+          }
+          const buf = await r.arrayBuffer();
+          const d = decodeLzInput(buf);
+          if (d.meta.sym !== m.sym || d.meta.from !== B || d.meta.to !== B + span)
+            throw new Error('Antwort passt nicht zur Anfrage');
+          if (d.meta.gridUnits !== m.gridUnits)
+            throw new Error(`Raster ${d.meta.gridUnits} statt ${m.gridUnits}`);
+          this.session.bytes += buf.byteLength;
+          this.session.requests++;
+          this.session.transfer += this.env.transferSize?.(url) ?? 0;
+          return this.accept(m, key, B, d, buf.byteLength);
+        } finally {
+          if (timer !== null) this.env.clearTimer(timer);
+          this.unslot();
+        }
+      } catch (e) {
+        if (timedOut) {
+          this.session.timeouts++;
+          throw new LzHttpError(0, `Zeitüberschreitung nach ${LZW_FETCH_TIMEOUT_MS / 1000} s`);
+        }
+        throw e;
       } finally {
-        this.unslot();
-        this.inflight.delete(key);
+        if (this.inflight.get(key) === f) this.inflight.delete(key);
       }
     })();
-    this.inflight.set(key, p);
-    return p;
+    f.p.catch(() => undefined);
+    return f;
+  }
+
+  /** Geladene Fassung übernehmen; eine neue Version mit der alten vergleichen (onChanged). */
+  private accept(m: LzSymMeta, key: string, B: number, d: DecodedLzInput, bytes: number): Block {
+    const end = blockEnd(d, B);
+    let reach = Number.NEGATIVE_INFINITY;
+    for (const t of d.oi.oiTs) if (t <= end) reach = t;
+    const b: Block = {
+      key,
+      sym: m.sym,
+      B,
+      data: d,
+      version: d.meta.dataVersion,
+      final: d.meta.final,
+      pendingFrom: d.meta.coverage.find((c) => c.reason === 'pending')?.from ?? null,
+      end,
+      reach,
+      bytes,
+      checkedAt: this.env.now(),
+      used: ++this.tick,
+    };
+    const prevV = this.versions.get(key);
+    const prev = this.blocks.get(key);
+    this.blocks.set(key, b);
+    this.versions.set(key, b.version);
+    this.evictBlocks();
+    if (prevV !== undefined && prevV !== b.version)
+      this.onChanged(m.sym, B, prevV, prev && prev.version === prevV ? prev : null, b);
+    return b;
   }
 
   private evictBlocks(): void {
@@ -345,9 +747,64 @@ export class LzWorkerCore {
     const byAge = [...this.blocks.values()].sort((a, b) => a.used - b.used);
     for (const b of byAge) {
       if (total <= LZW_BLOCK_BUDGET) break;
+      // die bekannte Version bleibt (versions): ein später neu geladener Block mit anderer Version
+      // macht die Prüfpunkte dahinter ungültig, auch ohne alten Inhalt (Review L3)
       this.blocks.delete(b.key);
       total -= b.bytes;
     }
+  }
+
+  /** neuester Stand eines Blocks im Speicher, sonst der übergebene */
+  private cur(m: LzSymMeta, B: number, fallback?: Block): Block | undefined {
+    const key = this.blockKey(m, B);
+    const b = this.blocks.get(key);
+    return b && b.version === this.versions.get(key) ? b : fallback;
+  }
+
+  /**
+   * Neue Version eines Blocks: Prüfpunkte, Laufzustände und Sichten nachziehen. Ohne alten Inhalt
+   * (verdrängt) gilt die Änderung ab Blockbeginn.
+   */
+  private onChanged(
+    sym: string,
+    B: number,
+    prevV: string,
+    prev: Block | null,
+    nu: Block,
+  ): LzBlockDiff {
+    const d = prev ? lzBlockDiff(prev.data, nu.data, B) : { engine: B, cover: B };
+    // Prüfpunkte: gültig, wenn sie nichts ab der Änderung enthalten (dann gehört die neue Version dazu)
+    for (const [k, mp] of this.cps) {
+      if (!k.startsWith(`${sym}|`)) continue;
+      for (const [at, c] of mp) {
+        const v = c.deps.get(B);
+        if (v === undefined || v === nu.version) continue;
+        if (v === prevV && lzCheckpointUsable(c.cp, d.engine)) c.deps.set(B, nu.version);
+        else mp.delete(at);
+      }
+    }
+    // Laufzustände (am Live-Rand bzw. in Arbeit): nur mit unverändertem Verbrauchtem weiterrechnen
+    for (const rs of new Set([...this.live.values(), ...this.active])) {
+      if (rs.req.meta.sym !== sym || !rs.deps.has(B)) continue;
+      if (d.engine < rs.e.minutesTo) {
+        rs.invalid = true;
+        if (this.live.get(rs.req.id) === rs) this.live.delete(rs.req.id);
+      } else rs.deps.set(B, nu.version);
+    }
+    // Sichten
+    const now = this.env.now();
+    for (const v of this.views.values()) {
+      if (v.meta.sym !== sym) continue;
+      const last = this.lastRun.get(v.id);
+      const rerun =
+        !last ||
+        last.req !== v ||
+        d.engine < last.consumedTo ||
+        (nu.reach > last.processedTo && last.processedTo < Math.min(v.to, now)) ||
+        (d.cover < v.to + v.step && d.cover + v.step > v.from);
+      if (rerun) this.enqueueView(v.id);
+    }
+    return d;
   }
 
   // ---------------------------------------------------------------- Prüfpunkte
@@ -358,8 +815,8 @@ export class LzWorkerCore {
     return m;
   }
 
-  private putCp(key: string, at: number, cp: LzCheckpoint, S: number): void {
-    this.cpsFor(key).set(at, { cp, S, bytes: cpBytes(cp), used: ++this.tick });
+  private putCp(key: string, at: number, cp: LzCheckpoint, S: number, deps: Map<number, string>) {
+    this.cpsFor(key).set(at, { cp, S, deps, bytes: cpBytes(cp), used: ++this.tick });
     let total = 0;
     const all: [string, number, Cp][] = [];
     for (const [k, m] of this.cps)
@@ -376,17 +833,39 @@ export class LzWorkerCore {
     }
   }
 
+  /** Passt jede Blockversion des Prüfpunkts zur bekannten? Sonst verwerfen (Review L3). */
+  private cpValid(m: LzSymMeta, key: string, at: number, c: Cp): boolean {
+    if (this.depsCurrent(m, c.deps)) return true;
+    this.cps.get(key)?.delete(at);
+    return false;
+  }
+
+  private depsCurrent(m: LzSymMeta, deps: Map<number, string>): boolean {
+    for (const [B, v] of deps) {
+      const known = this.versions.get(this.blockKey(m, B));
+      if (known !== undefined && known !== v) return false;
+    }
+    return true;
+  }
+
   /**
    * Jüngster Prüfpunkt B ≤ t, ab dem der Zustand bei t exakt ist: Kette exakt (S = −∞) oder t ≥ S + W + 1
    * Tage (exactAt). Ein Prüfpunkt aus einer jungen Kette dient so späteren, nicht früheren Sichten.
    */
-  private bestCp(key: string, t: number, W: number, first: number): { B: number; c: Cp } | null {
+  private bestCp(
+    m: LzSymMeta,
+    key: string,
+    t: number,
+    W: number,
+    first: number,
+  ): { B: number; c: Cp } | null {
     let out: { B: number; c: Cp } | null = null;
-    for (const [B, c] of this.cpsFor(key))
+    for (const [B, c] of [...this.cpsFor(key)])
       if (
         B <= t &&
         (!out || B > out.B) &&
-        (c.S === Number.NEGATIVE_INFINITY || exactAt(t, c.S, W, first))
+        (c.S === Number.NEGATIVE_INFINITY || exactAt(t, c.S, W, first)) &&
+        this.cpValid(m, key, B, c)
       )
         out = { B, c };
     return out;
@@ -403,6 +882,11 @@ export class LzWorkerCore {
           n++;
         }
     }
+    for (const rs of new Set([...this.live.values(), ...this.active]))
+      if (rs.req.meta.sym === sym && changedFrom < rs.e.minutesTo) {
+        rs.invalid = true;
+        if (this.live.get(rs.req.id) === rs) this.live.delete(rs.req.id);
+      }
     return n;
   }
 
@@ -421,16 +905,17 @@ export class LzWorkerCore {
   }
 
   private async runView(id: number): Promise<void> {
-    this.queued.delete(id);
     const req = this.views.get(id);
-    if (!req) return;
-    const stale = () => this.views.get(id) !== req;
+    const ac = this.runAc.get(id);
+    if (!req || !ac) return;
+    const stale = () => this.views.get(id) !== req || ac.signal.aborted;
     let res: LzViewResult | null;
     try {
-      res = await this.compute(req, stale);
+      res = await this.compute(req, stale, ac.signal);
     } catch (e) {
       if (stale()) return;
-      const transient = !(e instanceof LzHttpError) || e.status >= 500 || e.status === 429;
+      const transient =
+        !(e instanceof LzHttpError) || e.status >= 500 || e.status === 429 || e.status === 0;
       if (transient && this.views.has(id) && !this.retries.has(id))
         this.retries.set(
           id,
@@ -442,6 +927,14 @@ export class LzWorkerCore {
       res = this.emptyResult(req, e instanceof Error ? e.message : String(e));
     }
     if (!res || stale()) return;
+    // gleich folgt ein Lauf mit neueren Daten: dieses Ergebnis nicht erst übertragen
+    if (this.queued.has(id) && !res.error) return;
+    if (!res.error)
+      this.lastRun.set(id, {
+        req,
+        consumedTo: res.stats.consumedTo,
+        processedTo: res.processedTo,
+      });
     this.session.runs++;
     this.env.post(res, [
       res.off.buffer,
@@ -494,7 +987,9 @@ export class LzWorkerCore {
         fetchMs: 0,
         startAt: Number.NaN,
         fresh: false,
+        continued: false,
         days: 0,
+        consumedTo: Number.NaN,
         blocks: 0,
         loaded: 0,
         bytes: this.session.bytes,
@@ -510,133 +1005,263 @@ export class LzWorkerCore {
     };
   }
 
-  private async compute(req: LzViewRequest, stale: () => boolean): Promise<LzViewResult | null> {
-    for (let attempt = 0; ; attempt++) {
+  private async compute(
+    req: LzViewRequest,
+    stale: () => boolean,
+    signal: AbortSignal,
+  ): Promise<LzViewResult | null> {
+    for (let attempt = 0, restarts = 0; ;) {
       try {
-        return await this.computeOnce(req, stale);
+        return await this.computeOnce(req, stale, signal);
       } catch (e) {
-        if (!(e instanceof LzInputChangedError) || attempt >= 2) throw e;
+        if (e instanceof Restart && restarts++ < 4) continue;
+        if (!(e instanceof LzInputChangedError) || attempt++ >= 2) throw e;
         // ein bekannter OI-Punkt kam mit anderem Wert: Blöcke um t neu laden, ab dem Block davor neu
         const a = blockOf(e.t - 1, req.meta.blockDays);
         for (const B of new Set([a, blockOf(e.t, req.meta.blockDays)]))
-          await this.block(req.meta, req.base, B, true);
+          await this.block(req.meta, req.base, B, { revalidate: true, signal });
         this.invalidate(req.meta.sym, a);
+        this.live.delete(req.id);
       }
     }
+  }
+
+  /** Blöcke [a, z] holen (parallel, höchstens LZW_FETCH_PARALLEL gleichzeitig); Fehler werfen. */
+  private async fetchRange(
+    m: LzSymMeta,
+    base: string,
+    a: number,
+    z: number,
+    signal: AbortSignal,
+    urgent: boolean,
+  ): Promise<{ blocks: Map<number, Block>; loaded: number }> {
+    const span = m.blockDays * LZ_DAY_MS;
+    const want: number[] = [];
+    for (let B = a; B <= z; B += span) want.push(B);
+    let loaded = 0;
+    for (const B of want) if (!this.blocks.has(this.blockKey(m, B))) loaded++;
+    const got = await Promise.allSettled(
+      want.map((B) => this.block(m, base, B, { signal, urgent })),
+    );
+    const blocks = new Map<number, Block>();
+    for (let i = 0; i < want.length; i++) {
+      const g = got[i]!;
+      if (g.status === 'rejected') throw g.reason;
+      blocks.set(want[i]!, g.value);
+    }
+    return { blocks, loaded };
   }
 
   private async computeOnce(
     req: LzViewRequest,
     stale: () => boolean,
+    signal: AbortSignal,
   ): Promise<LzViewResult | null> {
     const m = req.meta;
+    this.checkUnavailable(m.sym);
     const p = this.params(m, req.lb, req.hl);
     const key = `${m.sym}|${req.lb}|${req.hl}`;
     const span = m.blockDays * LZ_DAY_MS;
     const first = blockOf(m.dataStart, m.blockDays);
-    const now = this.env.now();
-    const from = req.from;
-    const to = Math.min(req.to, now);
-    const lastB = Math.max(first, blockOf(Math.min(req.to, now), m.blockDays));
     const G = m.gridUnits;
     if (req.D % G !== 0) throw new Error(`Zeilenhöhe ${req.D} kein Vielfaches von ${G}`);
     const k = req.D / G;
-    // Beginn: jüngster (exakter) Prüfpunkt ≤ from, sonst frisch mit W + 1 Tagen Vorlauf
-    const S0 = freshStart(from, req.lb, m.dataStart, m.blockDays);
-    const best = this.bestCp(key, from, req.lb, first);
-    const fresh = !(best !== null && best.B >= S0);
-    const startAt = fresh ? S0 : best!.B;
-    // Kette: Beginn der Rechnung, die zu den Prüfpunkten dieses Laufs führt
-    const chainS = fresh ? (S0 <= first ? Number.NEGATIVE_INFINITY : S0) : best!.c.S;
-    // Blöcke vorab anfordern (höchstens LZW_FETCH_PARALLEL gleichzeitig)
-    let loaded = 0;
-    for (let B = startAt; B <= lastB; B += span)
-      if (!this.blocks.has(this.blockKey(m, B))) {
-        loaded++;
-        void this.block(m, req.base, B).catch(() => undefined);
-      }
-    const rec = new ColRec(from, req.step, k, req.rowLo, req.rowHi);
-    let e!: LzEngine;
-    const onSample = (t: number) => {
-      if (t >= from && t <= to) rec.sample(e, t);
+    const plan = () => {
+      const now = this.env.now();
+      const to = Math.min(req.to, now);
+      const lastB = Math.max(first, blockOf(to, m.blockDays));
+      const lv = this.live.get(req.id);
+      if (lv && lv.req === req && !lv.invalid)
+        return { now, to, lastB, live: lv, a: lv.nextB, best: null };
+      // Beginn: jüngster (exakter) Prüfpunkt ≤ from, sonst frisch mit W + 1 Tagen Vorlauf
+      const S0 = freshStart(req.from, req.lb, m.dataStart, m.blockDays);
+      const b = this.bestCp(m, key, req.from, req.lb, first);
+      const best = b !== null && b.B >= S0 ? b : null;
+      return { now, to, lastB, live: null, a: best ? best.B : S0, best, S0 };
     };
-    let computeMs = 0;
-    let fetchMs = 0;
-    let c0 = this.env.perf();
-    if (fresh) e = new LzEngine(p, { onSample, sampleStepMs: req.step });
-    else {
-      const c = best!.c;
-      c.used = ++this.tick;
-      e = LzEngine.restore(c.cp, { onSample, sampleStepMs: req.step }, p);
-      const st = e.stateTime;
-      if (st >= from && st <= to && (st - from) % req.step === 0) rec.sample(e, st);
-    }
-    computeMs += this.env.perf() - c0;
-    const evT: number[] = [];
-    const evSide: number[] = [];
-    const evRow: number[] = [];
-    const evQ: number[] = [];
-    const cov: LzSpan[] = [];
-    let pendingFrom: number | null = null;
-    let blocks = 0;
-    let B = startAt;
-    for (; B <= lastB; B += span) {
-      const f0 = this.env.perf();
-      const blk = await this.block(m, req.base, B);
-      fetchMs += this.env.perf() - f0;
+    // 1. Blöcke holen – ohne Sperre (ein langsamer Abruf hält keine andere Sicht auf)
+    let pl = plan();
+    const f0 = this.env.perf();
+    const got = await this.fetchRange(
+      m,
+      req.base,
+      Math.min(pl.a, pl.lastB),
+      pl.lastB,
+      signal,
+      true,
+    );
+    const fetchMs = this.env.perf() - f0;
+    if (stale()) return null;
+    // 2. rechnen unter der Sperre
+    await this.lock(0, signal);
+    try {
       if (stale()) return null;
-      c0 = this.env.perf();
-      blocks++;
-      const d = blk.data;
-      if (!Number.isNaN(e.minutesTo) && e.minutesTo !== B) break; // Lücke (sollte nicht vorkommen)
-      const end = blk.pendingFrom ?? B + span;
-      const n = Math.max(0, (end - B) / LZ_MINUTE_MS);
-      if (n > 0)
-        e.pushMinutes(
-          B,
-          d.minutes.lo.subarray(0, n),
-          d.minutes.hi.subarray(0, n),
-          d.minutes.buyQ.subarray(0, n),
-          d.minutes.sellQ.subarray(0, n),
-        );
-      e.pushOi(d.oi.oiTs, d.oi.oi);
-      e.process();
-      const ev = e.takeEvents();
-      for (let i = 0; i < ev.t.length; i++) {
-        const t = ev.t[i]!;
-        if (t < from - req.step || t >= to + req.step) continue;
-        evT.push(t);
-        evSide.push(ev.side[i]!);
-        evRow.push(ev.row[i]!);
-        for (let l = 0; l < LZ_NL; l++) evQ.push(ev.q[i * LZ_NL + l]!);
+      pl = plan();
+      for (let B = Math.min(pl.a, pl.lastB); B <= pl.lastB; B += span)
+        if (!got.blocks.has(B)) {
+          // Plan hat sich geändert (Prüfpunkt verworfen, Tag gewechselt): Blöcke fehlen → neu
+          const b = this.cur(m, B);
+          if (!b) throw new Restart();
+          got.blocks.set(B, b);
+        }
+      const c0 = this.env.perf();
+      let rs: RunState;
+      let startAt: number;
+      if (pl.live) {
+        rs = pl.live;
+        rs.to = pl.to;
+        startAt = Number.isNaN(rs.e.processedTo) ? rs.startAt : rs.e.processedTo;
+      } else {
+        const fresh = pl.best === null;
+        startAt = pl.a;
+        const chainS = fresh ? (pl.S0! <= first ? Number.NEGATIVE_INFINITY : pl.S0!) : pl.best!.c.S;
+        const rec = new ColRec(req.from, req.step, k, req.rowLo, req.rowHi);
+        const ev = req.events ? { t: [], side: [], row: [], q: [] } : null;
+        const st = { rs: null as RunState | null };
+        const onSample = (t: number) => {
+          const r = st.rs!;
+          if (t >= r.req.from && t <= r.to) r.rec.sample(r.e, t);
+        };
+        const opt = { onSample, sampleStepMs: req.step, events: req.events === true };
+        let e: LzEngine;
+        let deps: Map<number, string>;
+        if (fresh) {
+          e = new LzEngine(p, opt);
+          deps = new Map();
+        } else {
+          const c = pl.best!.c;
+          c.used = ++this.tick;
+          e = LzEngine.restore(c.cp, opt, p);
+          deps = new Map(c.deps);
+        }
+        rs = {
+          req,
+          key,
+          e,
+          rec,
+          to: pl.to,
+          startAt,
+          fresh,
+          chainS,
+          deps,
+          nextB: startAt,
+          pendingB: null,
+          blocks: new Map(),
+          ev,
+          invalid: false,
+        };
+        st.rs = rs;
+        const t = e.stateTime;
+        if (!fresh && t >= req.from && t <= rs.to && (t - req.from) % req.step === 0)
+          rec.sample(e, t);
       }
-      for (const c of d.meta.coverage) {
-        if (c.reason !== 'oi_gap' && c.reason !== 'bars_missing' && c.reason !== 'not_available')
-          continue;
-        const a = Math.max(c.from, from - req.step);
-        const z = Math.min(c.to, to + req.step);
-        if (z <= a) continue;
-        const last = cov[cov.length - 1];
-        if (last && last.to === a && last.reason === c.reason) last.to = z;
-        else cov.push({ from: a, to: z, reason: c.reason });
+      this.active.add(rs);
+      let computeMs = this.env.perf() - c0;
+      let blocks = 0;
+      // 3. Blöcke verarbeiten; zwischen den Blöcken kurz unterbrechen (neue Sichten, Abbruch)
+      for (let B = rs.nextB; B <= pl.lastB; B += span) {
+        const c1 = this.env.perf();
+        const blk = this.cur(m, B, got.blocks.get(B))!;
+        const e = rs.e;
+        const mt = e.minutesTo;
+        if (!Number.isNaN(mt) && (mt < B || mt > B + span)) break; // Lücke (sollte nicht vorkommen)
+        const i0 = Number.isNaN(mt) ? 0 : (mt - B) / LZ_MINUTE_MS;
+        const n = Math.max(0, (blk.end - B) / LZ_MINUTE_MS);
+        const d = blk.data;
+        if (n > i0)
+          e.pushMinutes(
+            B + i0 * LZ_MINUTE_MS,
+            d.minutes.lo.subarray(i0, n),
+            d.minutes.hi.subarray(i0, n),
+            d.minutes.buyQ.subarray(i0, n),
+            d.minutes.sellQ.subarray(i0, n),
+          );
+        const ot = e.oiTo;
+        let j0 = 0;
+        if (!Number.isNaN(ot)) while (j0 < d.oi.oiTs.length && d.oi.oiTs[j0]! < ot) j0++;
+        e.pushOi(d.oi.oiTs.subarray(j0), d.oi.oi.subarray(j0));
+        e.process();
+        rs.deps.set(B, blk.version);
+        rs.blocks.set(B, blk);
+        blocks++;
+        if (rs.ev) {
+          const ev = e.takeEvents();
+          for (let i = 0; i < ev.t.length; i++) {
+            const t = ev.t[i]!;
+            if (t < req.from - req.step || t >= rs.to + req.step) continue;
+            rs.ev.t.push(t);
+            rs.ev.side.push(ev.side[i]!);
+            rs.ev.row.push(ev.row[i]!);
+            for (let l = 0; l < LZ_NL; l++) rs.ev.q.push(ev.q[i * LZ_NL + l]!);
+          }
+        }
+        const E = B + span;
+        // Prüfpunkt mit Kettenbeginn, nur nahe am Bereich: weiter zurück wäre er nie der beste (die Sicht
+        // braucht einen Prüfpunkt ≤ from, ab dem sie exakt ist; frühere Kettenglieder sind es nicht bzw.
+        // liegen hinter einem näheren). Einen vorhandenen nur durch einen „exakteren" ersetzen.
+        if (blk.pendingFrom === null && E >= req.from - LZW_CP_BEFORE_BLOCKS * span) {
+          const have = this.cpsFor(key).get(E);
+          if (!have || rs.chainS < have.S || !this.cpValid(m, key, E, have))
+            this.putCp(key, E, e.checkpoint(), rs.chainS, new Map(rs.deps));
+        }
+        computeMs += this.env.perf() - c1;
+        if (blk.pendingFrom !== null) {
+          rs.pendingB = B;
+          rs.nextB = B;
+          break;
+        }
+        rs.pendingB = null;
+        rs.nextB = E;
+        if (e.processedTo >= rs.to && E > rs.to) break;
+        await this.yieldNow();
+        if (stale()) return null;
       }
-      const E = B + span;
-      // Prüfpunkt mit Kettenbeginn, nur nahe am Bereich: weiter zurück wäre er nie der beste (die Sicht
-      // braucht einen Prüfpunkt ≤ from, ab dem sie exakt ist; frühere Kettenglieder sind es nicht bzw.
-      // liegen hinter einem näheren). Einen vorhandenen nur durch einen „exakteren" ersetzen.
-      if (blk.pendingFrom === null && E >= from - LZW_CP_BEFORE_BLOCKS * span) {
-        const have = this.cpsFor(key).get(E);
-        if (!have || chainS < have.S) this.putCp(key, E, e.checkpoint(), chainS);
-      }
-      computeMs += this.env.perf() - c0;
-      if (blk.pendingFrom !== null) {
-        pendingFrom = blk.pendingFrom;
-        break;
-      }
-      if (e.processedTo >= to && E > to) break;
+      const c2 = this.env.perf();
+      const res = this.result(rs, pl.lastB, got.blocks, {
+        computeMs,
+        fetchMs,
+        startAt,
+        continued: pl.live !== null,
+        blocks,
+        loaded: got.loaded,
+      });
+      res.stats.computeMs += this.env.perf() - c2;
+      // Live-Rand: Zustand behalten (nur Blöcke ab dem Bereich), sonst verwerfen. Kam während des Laufs
+      // eine neue Version eines verbrauchten Blocks, gilt der Zustand nicht (onChanged hat neu eingereiht)
+      if (rs.pendingB !== null && !rs.invalid && this.depsCurrent(m, rs.deps)) {
+        for (const B of rs.blocks.keys())
+          if (B < blockOf(req.from - req.step, m.blockDays)) rs.blocks.delete(B);
+        this.live.set(req.id, rs);
+      } else this.live.delete(req.id);
+      if (pl.live) this.session.continued++;
+      return res;
+    } finally {
+      for (const r of this.active) if (r.req === req) this.active.delete(r);
+      this.unlock();
     }
+  }
+
+  /** Ergebnis aus dem Laufzustand: Spalten, Stand bei processedTo, Endstück, Abdeckung. */
+  private result(
+    rs: RunState,
+    lastB: number,
+    fetched: Map<number, Block>,
+    s: {
+      computeMs: number;
+      fetchMs: number;
+      startAt: number;
+      continued: boolean;
+      blocks: number;
+      loaded: number;
+    },
+  ): LzViewResult {
+    const req = rs.req;
+    const m = req.meta;
+    const e = rs.e;
+    const rec = rs.rec;
+    const span = m.blockDays * LZ_DAY_MS;
+    const blockAt = (B: number) => this.cur(m, B, rs.blocks.get(B) ?? fetched.get(B));
     // Zustand bei processedTo (Fenster im Raster G) und Minuten danach (Abräumen live in der Ebene)
-    c0 = this.env.perf();
     const pt = e.processedTo;
     const tailRows: number[] = [];
     const tailSide: number[] = [];
@@ -653,14 +1278,13 @@ export class LzWorkerCore {
         open.set(e.openByLevel(side, pt), side * LZ_NL);
       }
     }
-    computeMs += this.env.perf() - c0;
     const tT: number[] = [];
     const tLo: number[] = [];
     const tHi: number[] = [];
-    if (!Number.isNaN(pt) && to >= pt) {
+    if (!Number.isNaN(pt) && rs.to >= pt) {
       for (let b = blockOf(pt, m.blockDays); b <= lastB; b += span) {
-        const blk = await this.block(m, req.base, b);
-        if (stale()) return null;
+        const blk = blockAt(b);
+        if (!blk) continue;
         const d = blk.data;
         const i0 = Math.max(0, (pt - b) / LZ_MINUTE_MS);
         for (let i = i0; i < d.minutes.lo.length; i++) {
@@ -669,27 +1293,38 @@ export class LzWorkerCore {
           tLo.push(d.minutes.lo[i]!);
           tHi.push(d.minutes.hi[i]!);
         }
-        for (const c of d.meta.coverage) {
-          if (c.reason !== 'oi_gap' && c.reason !== 'bars_missing' && c.reason !== 'not_available')
-            continue;
-          const a = Math.max(c.from, pt, from - req.step);
-          const z = Math.min(c.to, to + req.step);
-          if (z > a) cov.push({ from: a, to: z, reason: c.reason });
-        }
       }
     }
+    // Abdeckung im Bereich (nur oi_gap, bars_missing, not_available), zusammengefasst
+    const cov: LzSpan[] = [];
+    const a0 = req.from - req.step;
+    const z0 = rs.to + req.step;
+    for (let b = blockOf(a0, m.blockDays); b <= lastB; b += span) {
+      const blk = blockAt(b);
+      if (!blk) continue;
+      for (const c of blk.data.meta.coverage) {
+        if (!SHOWN.includes(c.reason ?? '')) continue;
+        const a = Math.max(c.from, a0);
+        const z = Math.min(c.to, z0);
+        if (z <= a) continue;
+        const last = cov[cov.length - 1];
+        if (last && last.to === a && last.reason === c.reason) last.to = z;
+        else cov.push({ from: a, to: z, reason: c.reason! });
+      }
+    }
+    const pendB = rs.pendingB === null ? null : blockAt(rs.pendingB);
     const off = rec.off.slice(0, 2 * rec.nc + 1);
     const rows = rec.rows.slice(0, rec.nr);
     const q = rec.q.slice(0, rec.nr * LZ_NL);
+    const ev = rs.ev;
     const st = this.stats;
-    const rest = reqPart(req);
     return {
       type: 'view',
       id: req.id,
       seq: req.seq,
-      key,
-      req: rest,
-      t0: from,
+      key: rs.key,
+      req: reqPart(req),
+      t0: req.from,
       nCols: rec.nc,
       off,
       rows,
@@ -703,20 +1338,22 @@ export class LzWorkerCore {
       tailT: Float64Array.from(tT),
       tailLo: Int32Array.from(tLo),
       tailHi: Int32Array.from(tHi),
-      evT: Float64Array.from(evT),
-      evSide: Uint8Array.from(evSide),
-      evRow: Int32Array.from(evRow),
-      evQ: Float32Array.from(evQ),
+      evT: Float64Array.from(ev?.t ?? []),
+      evSide: Uint8Array.from(ev?.side ?? []),
+      evRow: Int32Array.from(ev?.row ?? []),
+      evQ: Float32Array.from(ev?.q ?? []),
       coverage: cov,
-      pendingFrom,
+      pendingFrom: pendB?.pendingFrom ?? null,
       stats: {
-        computeMs,
-        fetchMs,
-        startAt,
-        fresh,
-        days: Number.isNaN(pt) ? 0 : (pt - startAt) / LZ_DAY_MS,
-        blocks,
-        loaded,
+        computeMs: s.computeMs,
+        fetchMs: s.fetchMs,
+        startAt: s.startAt,
+        fresh: rs.fresh && !s.continued,
+        continued: s.continued,
+        days: Number.isNaN(pt) ? 0 : Math.max(0, pt - s.startAt) / LZ_DAY_MS,
+        consumedTo: e.minutesTo,
+        blocks: s.blocks,
+        loaded: s.loaded,
         bytes: st.bytes,
         transfer: st.transfer,
         requests: st.requests,
@@ -730,59 +1367,100 @@ export class LzWorkerCore {
     };
   }
 
-  /** Herkunft (Entstehungstage) der Zeilen [rowMin, rowMax] einer Seite zum Zeitpunkt t. */
-  private async runOrigin(req: LzOriginRequest): Promise<void> {
+  /**
+   * Herkunft (Entstehungstage) der Zeilen [rowMin, rowMax] einer Seite zum Zeitpunkt t. Nur die jüngste
+   * Anfrage je Ebene zählt; Sichten haben Vorrang (Rechensperre prio 1), Überholtes bricht ab.
+   */
+  private async runOrigin(o: { req: LzOriginRequest; ac: AbortController }): Promise<void> {
+    const req = o.req;
+    const signal = o.ac.signal;
     const post = (days: Int32Array, q: Float64Array, error: string) =>
       this.env.post({ type: 'origin', id: req.id, seq: req.seq, days, q, error }, [
         days.buffer,
         q.buffer,
       ]);
+    const superseded = () => this.origins.get(req.id) !== o || signal.aborted;
     try {
       const m = req.meta;
+      this.checkUnavailable(m.sym);
       const p = this.params(m, req.lb, req.hl);
       const key = `${m.sym}|${req.lb}|${req.hl}`;
       const span = m.blockDays * LZ_DAY_MS;
+      const first = blockOf(m.dataStart, m.blockDays);
       const S0 = freshStart(req.t, req.lb, m.dataStart, m.blockDays);
-      const best = this.bestCp(key, req.t, req.lb, blockOf(m.dataStart, m.blockDays));
-      const bestB = best ? best.B : Number.NEGATIVE_INFINITY;
-      const fresh = !(bestB >= S0);
-      let out: { days: Int32Array; q: Float64Array } | null = null;
-      let e!: LzEngine;
-      const onSample = (t: number) => {
-        if (t === req.t) out = e.rowOrigins(req.side, req.rowMin, req.rowMax, t);
+      const lastB = blockOf(req.t, m.blockDays);
+      const plan = () => {
+        const b = this.bestCp(m, key, req.t, req.lb, first);
+        return b !== null && b.B >= S0 ? b : null;
       };
-      const opt = { onSample, sampleStepMs: LZ_MINUTE_MS, events: false };
-      if (fresh) e = new LzEngine(p, opt);
-      else {
-        e = LzEngine.restore(best!.c.cp, opt, p);
-        if (e.stateTime === req.t) out = e.rowOrigins(req.side, req.rowMin, req.rowMax, req.t);
+      let best = plan();
+      const got = await this.fetchRange(m, req.base, best ? best.B : S0, lastB, signal, false);
+      if (superseded()) throw abortError();
+      await this.lock(1, signal);
+      let held = true;
+      try {
+        if (superseded()) throw abortError();
+        best = plan();
+        const a = best ? best.B : S0;
+        for (let B = a; B <= lastB; B += span)
+          if (!got.blocks.has(B)) {
+            const b = this.cur(m, B);
+            if (!b) throw new Error('Block fehlt (erneut versuchen)');
+            got.blocks.set(B, b);
+          }
+        this.session.origins++;
+        let out: { days: Int32Array; q: Float64Array } | null = null;
+        let e!: LzEngine;
+        const onSample = (t: number) => {
+          if (t === req.t) out = e.rowOrigins(req.side, req.rowMin, req.rowMax, t);
+        };
+        const opt = { onSample, sampleStepMs: LZ_MINUTE_MS, events: false };
+        if (!best) e = new LzEngine(p, opt);
+        else {
+          e = LzEngine.restore(best.c.cp, opt, p);
+          if (e.stateTime === req.t) out = e.rowOrigins(req.side, req.rowMin, req.rowMax, req.t);
+        }
+        for (let B = a; out === null && B <= lastB; B += span) {
+          const blk = this.cur(m, B, got.blocks.get(B))!;
+          const n = Math.max(0, (blk.end - B) / LZ_MINUTE_MS);
+          const d = blk.data;
+          if (n > 0)
+            e.pushMinutes(
+              B,
+              d.minutes.lo.subarray(0, n),
+              d.minutes.hi.subarray(0, n),
+              d.minutes.buyQ.subarray(0, n),
+              d.minutes.sellQ.subarray(0, n),
+            );
+          e.pushOi(d.oi.oiTs, d.oi.oi);
+          e.process();
+          if (blk.pendingFrom !== null) break;
+          await this.yieldNow();
+          if (superseded()) throw abortError();
+          // eine wartende Sicht hat Vorrang: Sperre abgeben und danach weiterrechnen (Review M3)
+          if (this.lockQ.some((w) => w.prio === 0)) {
+            this.unlock();
+            try {
+              await this.lock(1, signal);
+            } catch (e) {
+              held = false; // Sperre schon abgegeben, nicht wieder erhalten
+              throw e;
+            }
+            if (superseded()) throw abortError();
+          }
+        }
+        const r = out as { days: Int32Array; q: Float64Array } | null;
+        if (r) post(r.days, r.q, '');
+        else post(new Int32Array(0), new Float64Array(0), 'Zeitpunkt nicht gerechnet');
+      } finally {
+        if (held) this.unlock();
       }
-      for (
-        let B = fresh ? S0 : bestB;
-        out === null && B <= blockOf(req.t, m.blockDays);
-        B += span
-      ) {
-        const blk = await this.block(m, req.base, B);
-        const end = blk.pendingFrom ?? B + span;
-        const n = Math.max(0, (end - B) / LZ_MINUTE_MS);
-        const d = blk.data;
-        if (n > 0)
-          e.pushMinutes(
-            B,
-            d.minutes.lo.subarray(0, n),
-            d.minutes.hi.subarray(0, n),
-            d.minutes.buyQ.subarray(0, n),
-            d.minutes.sellQ.subarray(0, n),
-          );
-        e.pushOi(d.oi.oiTs, d.oi.oi);
-        e.process();
-        if (blk.pendingFrom !== null) break;
-      }
-      const o = out as { days: Int32Array; q: Float64Array } | null;
-      if (o) post(o.days, o.q, '');
-      else post(new Int32Array(0), new Float64Array(0), 'Zeitpunkt nicht gerechnet');
     } catch (e) {
-      post(new Int32Array(0), new Float64Array(0), e instanceof Error ? e.message : String(e));
+      // jede Anfrage bekommt eine Antwort (die Ebene wartet sonst ewig)
+      const msg = superseded() ? 'überholt' : e instanceof Error ? e.message : String(e);
+      post(new Int32Array(0), new Float64Array(0), msg);
+    } finally {
+      if (this.origins.get(req.id) === o) this.origins.delete(req.id);
     }
   }
 
@@ -792,69 +1470,94 @@ export class LzWorkerCore {
     const has = [...this.views.values()].some((v) => v.meta.sym === sym);
     const w = this.watches.get(sym);
     if (!has) {
-      if (w) this.env.clearTimer(w.timer);
+      if (w) {
+        if (w.timer !== null) this.env.clearTimer(w.timer);
+        w.ac.abort();
+      }
       this.watches.delete(sym);
       return;
     }
     if (w) return;
-    const boundary = Math.ceil(this.env.now() / OI_STEP) * OI_STEP;
-    this.armWatch(sym, boundary, 0);
+    const nw: Watch = {
+      gen: ++this.gen,
+      timer: null,
+      boundary: Math.ceil(this.env.now() / OI_STEP) * OI_STEP,
+      attempt: 0,
+      misses: 0,
+      ac: new AbortController(),
+    };
+    this.watches.set(sym, nw);
+    this.armWatch(sym, nw);
   }
 
-  private armWatch(sym: string, boundary: number, attempt: number): void {
-    const at = boundary + LZW_REFRESH_DELAYS_S[attempt]! * 1000;
-    const timer = this.env.setTimer(
+  private armWatch(sym: string, w: Watch): void {
+    const at = w.boundary + LZW_REFRESH_DELAYS_S[w.attempt]! * 1000;
+    const gen = w.gen;
+    w.timer = this.env.setTimer(
       () => {
-        this.chain = this.chain.then(() => this.refresh(sym, boundary, attempt));
+        w.timer = null;
+        this.track(this.refresh(sym, gen));
       },
       Math.max(0, at - this.env.now()),
     );
-    this.watches.set(sym, { timer, boundary, attempt });
   }
 
-  /** Nicht finale Blöcke des Symbols am Server neu prüfen; bei neuer Version neu rechnen. */
-  async refresh(sym: string, boundary: number, attempt: number): Promise<void> {
-    const views = [...this.views.values()].filter((v) => v.meta.sym === sym);
-    if (views.length === 0) {
-      this.watches.delete(sym);
-      return;
+  private latestOi(sym: string): number {
+    let x = Number.NEGATIVE_INFINITY;
+    for (const b of this.blocks.values()) {
+      if (b.sym !== sym) continue;
+      const ts = b.data.oi.oiTs;
+      if (ts.length > 0) x = Math.max(x, ts[ts.length - 1]!);
     }
+    return x;
+  }
+
+  /**
+   * Nicht finale Blöcke des Symbols am Server neu prüfen (ETag/304). Eine neue Version zieht über
+   * onChanged Prüfpunkte und Sichten nach. `gen`: nur die aktuelle Prüfkette läuft weiter (Review L2).
+   */
+  async refresh(sym: string, gen?: number): Promise<void> {
+    const w = this.watches.get(sym);
+    if (gen !== undefined && (!w || w.gen !== gen)) return;
+    const views = [...this.views.values()].filter((v) => v.meta.sym === sym);
+    if (views.length === 0) return;
     this.session.refreshes++;
     const v0 = views[0]!;
     const m = v0.meta;
     const now = this.env.now();
     const openB = blockOf(now, m.blockDays);
     const span = m.blockDays * LZ_DAY_MS;
-    let changed = Number.POSITIVE_INFINITY;
-    let latestOi = Number.NEGATIVE_INFINITY;
-    const cands = [...this.blocks.values()].filter((b) => b.sym === sym && !b.final);
+    const list = [...this.blocks.values()]
+      .filter((b) => b.sym === sym && !b.final)
+      .map((b) => ({ B: b.B, checkedAt: b.checkedAt }));
     // der offene Block auch, wenn er noch nicht geladen ist, aber eine Sicht den Live-Rand braucht
-    const list: { B: number; version: string; checkedAt: number }[] = cands;
-    if (!cands.some((b) => b.B === openB) && views.some((v) => v.to >= openB))
-      list.push({ B: openB, version: '', checkedAt: 0 });
-    for (const b of list) {
-      const recent = b.B >= openB - span;
-      if (!recent && now - b.checkedAt < LZW_OLD_REVALIDATE_MS) continue;
-      try {
-        const nb = await this.block(m, v0.base, b.B, true);
-        if (nb.version !== b.version) changed = Math.min(changed, b.B);
-      } catch {
-        /* Netz/Server: nächster Versuch */
-      }
+    if (!list.some((b) => b.B === openB) && views.some((v) => v.to >= openB))
+      list.push({ B: openB, checkedAt: 0 });
+    const signal = w?.ac.signal ?? new AbortController().signal;
+    const before = this.latestOi(sym);
+    await Promise.allSettled(
+      list
+        .filter((b) => b.B >= openB - span || now - b.checkedAt >= LZW_OLD_REVALIDATE_MS)
+        .map((b) => this.block(m, v0.base, b.B, { revalidate: true, signal, urgent: false })),
+    );
+    // nächste Prüfung: nur die aktuelle Kette (release → view während dieser Prüfung: neue Kette)
+    if (!w || this.watches.get(sym) !== w || w.gen !== gen) return;
+    const latest = this.latestOi(sym);
+    if (latest >= w.boundary || (latest > before && Number.isFinite(before))) {
+      w.misses = 0;
+      w.boundary = Math.ceil((this.env.now() + 1) / OI_STEP) * OI_STEP;
+      w.attempt = 0;
+    } else if (w.misses === 0 && w.attempt + 1 < LZW_REFRESH_DELAYS_S.length) {
+      w.attempt++;
+    } else {
+      // kein Punkt an dieser Grenze: seltener prüfen (Review H1c)
+      w.misses++;
+      const wait = LZW_BACKOFF_MIN[Math.min(w.misses, LZW_BACKOFF_MIN.length) - 1]! * 60_000;
+      w.boundary = Math.ceil((w.boundary + wait) / OI_STEP) * OI_STEP;
+      if (w.boundary <= this.env.now())
+        w.boundary = Math.ceil((this.env.now() + 1) / OI_STEP) * OI_STEP;
+      w.attempt = 0;
     }
-    for (const b of this.blocks.values()) {
-      if (b.sym !== sym) continue;
-      const ts = b.data.oi.oiTs;
-      if (ts.length > 0) latestOi = Math.max(latestOi, ts[ts.length - 1]!);
-    }
-    if (Number.isFinite(changed)) {
-      this.invalidate(sym, changed);
-      for (const v of views) this.enqueueView(v.id);
-    }
-    // nächster Versuch: ohne neuen OI-Punkt mit kurzer Wiederholung, sonst nächste 5-min-Grenze
-    if (!this.watches.has(sym)) return;
-    if (latestOi < boundary && attempt + 1 < LZW_REFRESH_DELAYS_S.length)
-      this.armWatch(sym, boundary, attempt + 1);
-    else this.armWatch(sym, Math.ceil((this.env.now() + 1) / OI_STEP) * OI_STEP, 0);
+    this.armWatch(sym, w);
   }
 }

@@ -54,8 +54,11 @@ export class AppServices {
   readonly live: LiveHub;
   readonly limiter: FetchLimiter;
   readonly symbols: SymbolsHub;
-  /** Geschätzte Liquidationszonen: ein Worker für alle Panels/Symbole (startet beim ersten Bedarf) */
-  readonly liqZones = LiqZoneHub.browser();
+  /**
+   * Geschätzte Liquidationszonen: ein Worker für alle Panels/Symbole (startet beim ersten Bedarf); seine
+   * Abfragen laufen über den Begrenzer (app-weit, sichtbare Sicht dringend, Prüfen im Hintergrund nicht)
+   */
+  readonly liqZones: LiqZoneHub;
   private activePanel: string | null = null;
   private expectedLive = 0;
 
@@ -75,6 +78,13 @@ export class AppServices {
       ),
     );
     this.symbols = new SymbolsHub(this.api);
+    this.liqZones = LiqZoneHub.browser((u, i) =>
+      this.limiter.fetch(
+        u,
+        { signal: i.signal, cache: i.cache },
+        { panel: null, urgent: i.urgent },
+      ),
+    );
   }
 
   /**

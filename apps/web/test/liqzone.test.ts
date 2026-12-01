@@ -628,7 +628,7 @@ describe('Worker: Spalten, Prüfpunkte, Neu-Rechnen', () => {
     // 20 Minuten später: neue Minuten und OI-Punkte → neue Version des offenen Blocks
     srv.now = NOW + 20 * MIN;
     const nCalls = srv.calls.length;
-    await core.refresh(SYM, Math.ceil(NOW / 300_000) * 300_000, 0);
+    await core.refresh(SYM);
     await core.idle();
     const reval = srv.calls.slice(nCalls);
     expect(reval.some((c) => c.cache === 'no-cache' && c.url.includes(`from=${openB}`))).toBe(true);
@@ -671,9 +671,9 @@ describe('Worker: Spalten, Prüfpunkte, Neu-Rechnen', () => {
     srv.bump.set(B - 7 * DAY, 1);
     // der Worker hält den alten Block B − 7 T im Speicher; der neue Block B kommt mit dem geänderten Punkt
     const nCalls = srv.calls.length;
-    core.handle(view({ seq: 2, from: T0 + 22 * DAY, to: T0 + 23 * DAY, rowLo: 1000 }));
     // erzwingen, dass Block B neu geholt wird (Prüfpunkte bleiben): Block aus dem Speicher werfen
     (core as unknown as { blocks: Map<string, unknown> }).blocks.delete(`${SYM}|${B}|7`);
+    core.handle(view({ seq: 2, from: T0 + 22 * DAY, to: T0 + 23 * DAY, rowLo: 1000 }));
     await core.idle();
     const r = out.at(-1) as LzViewResult;
     expect(r.seq).toBe(2);
