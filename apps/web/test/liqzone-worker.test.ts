@@ -27,7 +27,9 @@ import type {
   LzViewRequest,
   LzViewResult,
 } from '../src/lib/liqzone/protocol.ts';
-import { LiqZoneHub } from '../src/lib/liqzone/hub.ts';
+import { LiqZoneHub, lzFetchUpgrading } from '../src/lib/liqzone/hub.ts';
+import { FetchLimiter } from '../src/lib/fetch-limiter.ts';
+import type { LzFetchInit } from '../src/lib/liqzone/worker-core.ts';
 import { decodeLzInput } from '@orderflow/core/browser';
 
 const MIN = 60_000;
@@ -927,5 +929,117 @@ describe('M2: Abfragen über den Hub (Begrenzer im Hauptthread)', () => {
     expect(seen.length).toBeGreaterThan(0);
     expect(seen.every((s) => s.urgent)).toBe(true);
     hub.destroy();
+  });
+});
+
+describe('Nachreview N5: Vorrang der Sichten bei den Worker-Plätzen und im Begrenzer', () => {
+  /** Abrufe von Hand beantworten */
+  function manual(srv: RealServer) {
+    const bf = browserFetch(srv);
+    const started: { url: string; init: LzFetchInit; go: () => void }[] = [];
+    const core = new LzWorkerCore({
+      fetch: (url, init) =>
+        new Promise<Response>((res, rej) => {
+          const s = { url, init, go: () => void bf(url, init).then(res, rej) };
+          started.push(s);
+          init.signal.addEventListener('abort', () =>
+            rej(new DOMException('Aborted', 'AbortError')),
+          );
+        }),
+      now: () => srv.now,
+      perf: () => 0,
+      setTimer: () => 0,
+      clearTimer: () => {},
+      post: () => {},
+    });
+    return { core, started };
+  }
+  const from = (u: string) => Number(new URL(u).searchParams.get('from'));
+
+  it('freier Platz geht an die Sicht, nicht an die ältere Hintergrund-Prüfung', async () => {
+    const srv = new RealServer(market(40, 11), NOW);
+    const { core, started } = manual(srv);
+    const m = meta();
+    const bg = { revalidate: true, urgent: false };
+    const p1 = core.block(m, 'http://x', T0, bg);
+    const p2 = core.block(m, 'http://x', T0 + 7 * DAY, bg);
+    const p3 = core.block(m, 'http://x', T0 + 14 * DAY, bg); // wartet (älter)
+    await new Promise((r) => setTimeout(r, 0));
+    const p4 = core.block(m, 'http://x', T0 + 21 * DAY, { urgent: true }); // Sicht (jünger)
+    await new Promise((r) => setTimeout(r, 0));
+    expect(started.map((s) => from(s.url))).toEqual([T0, T0 + 7 * DAY]);
+    started[0]!.go();
+    await p1;
+    await new Promise((r) => setTimeout(r, 0));
+    expect(from(started[2]!.url)).toBe(T0 + 21 * DAY);
+    expect(started[2]!.init.urgent).toBe(true);
+    for (const s of started.slice(1)) s.go();
+    await Promise.all([p2, p4]);
+    await new Promise((r) => setTimeout(r, 0));
+    started.at(-1)!.go();
+    await p3;
+  });
+
+  it('Sicht hängt sich an eine laufende Prüfung: urgentLater wird erfüllt', async () => {
+    const srv = new RealServer(market(40, 11), NOW);
+    const { core, started } = manual(srv);
+    const m = meta();
+    const p1 = core.block(m, 'http://x', T0, { revalidate: true, urgent: false });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(started[0]!.init.urgent).toBe(false);
+    let raised = false;
+    void started[0]!.init.urgentLater!.then(() => (raised = true));
+    const p2 = core.block(m, 'http://x', T0, { revalidate: true, urgent: true });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(raised).toBe(true);
+    expect(started.length).toBe(1);
+    started[0]!.go();
+    expect(await p2).toBe(await p1);
+  });
+
+  it('Hub: angehobene Prüfung überholt im Begrenzer eine jüngere dringende Abfrage, eine Netzabfrage', async () => {
+    const net: { url: string; go: () => void }[] = [];
+    const lim = new FetchLimiter({
+      capacity: () => 1,
+      isActive: () => true,
+      now: () => 0,
+      later: (f) => f(),
+      fetchFn: (url, init) =>
+        new Promise<Response>((res, rej) => {
+          net.push({ url, go: () => res(new Response('x')) });
+          init.signal?.addEventListener('abort', () =>
+            rej(new DOMException('Aborted', 'AbortError')),
+          );
+        }),
+    });
+    const ff = (u: string, i: { cache: RequestCache; signal: AbortSignal; urgent: boolean }) =>
+      lim.fetch(u, { signal: i.signal, cache: i.cache }, { panel: null, urgent: i.urgent });
+    const ac = () => new AbortController().signal;
+    const busy = ff('http://x/busy', { cache: 'default', signal: ac(), urgent: true });
+    let up!: () => void;
+    const later = new Promise<void>((r) => (up = r));
+    let ups = 0;
+    const bg = lzFetchUpgrading(
+      ff,
+      'http://x/bg',
+      { cache: 'no-cache', signal: ac(), urgent: false },
+      later,
+      () => ups++,
+    );
+    const other = ff('http://x/other', { cache: 'default', signal: ac(), urgent: true });
+    up();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(ups).toBe(1);
+    net[0]!.go();
+    await busy;
+    await new Promise((r) => setTimeout(r, 0));
+    // ohne Anhebung käme „other" (dringend) vor „bg" (Hintergrund)
+    expect(net.map((n) => n.url)).toEqual(['http://x/busy', 'http://x/bg']);
+    net[1]!.go();
+    expect(await (await bg).text()).toBe('x');
+    await new Promise((r) => setTimeout(r, 0));
+    net[2]!.go();
+    await other;
+    expect(net.length).toBe(3);
   });
 });

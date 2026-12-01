@@ -4,7 +4,7 @@
 //
 // Abfragen des Workers führt der Hub im Hauptthread aus (`fetchFn`, in der App der globale Begrenzer:
 // 6 Verbindungen − SSE − 1 Reserve, Review B2c M2) und reicht die Antwort als ArrayBuffer weiter.
-import { LzWorkerCore, type LzFetchInit, type LzWorkerEnv } from './worker-core.ts';
+import { LzWorkerCore, type LzWorkerEnv } from './worker-core.ts';
 import type {
   LzFetched,
   LzFromWorker,
@@ -24,7 +24,41 @@ export interface WorkerLike {
 }
 
 /** Abfrage im Hauptthread (Begrenzer); `urgent` = für eine sichtbare Sicht. */
-export type LzHubFetch = (url: string, init: LzFetchInit) => Promise<Response>;
+export type LzHubFetch = (
+  url: string,
+  init: { cache: RequestCache; signal: AbortSignal; urgent: boolean },
+) => Promise<Response>;
+
+/**
+ * Abfrage über `fetchFn`; eine Hintergrund-Abfrage (urgent = false), an die sich später eine sichtbare
+ * Sicht hängt (`urgentLater`), stellt dieselbe Abfrage zusätzlich dringend: der Begrenzer bündelt sie mit
+ * der wartenden (gleiche URL und Cache-Modus) und vergibt ihr so den Rang der Sicht (Nachreview N5). Die
+ * zweite endet mit der ersten; läuft die erste schon, hängt sie sich nur an (keine zweite Netzabfrage).
+ */
+export function lzFetchUpgrading(
+  fetchFn: LzHubFetch,
+  url: string,
+  init: { cache: RequestCache; signal: AbortSignal; urgent: boolean },
+  urgentLater?: Promise<void>,
+  onUpgrade?: () => void,
+): Promise<Response> {
+  const main = fetchFn(url, init);
+  if (init.urgent || !urgentLater) return main;
+  const pac = new AbortController();
+  let settled = false;
+  const end = () => {
+    settled = true;
+    pac.abort();
+  };
+  main.then(end, end);
+  init.signal.addEventListener('abort', end, { once: true });
+  void urgentLater.then(() => {
+    if (settled || init.signal.aborted) return;
+    onUpgrade?.();
+    fetchFn(url, { cache: init.cache, signal: pac.signal, urgent: true }).catch(() => undefined);
+  });
+  return main;
+}
 
 type Listener = (r: LzViewResult | LzTailUpdate) => void;
 
@@ -49,7 +83,9 @@ export class LiqZoneHub {
   private nextId = 1;
   private readonly listeners = new Map<number, Listener>();
   private readonly origins = new Map<number, (r: LzOriginResult) => void>();
-  private readonly fetches = new Map<number, AbortController>();
+  private readonly fetches = new Map<number, { ac: AbortController; up: () => void }>();
+  /** Hintergrund-Abfragen, deren Rang eine Sicht angehoben hat (Diagnose, Tests) */
+  upgrades = 0;
   private originSeq = 0;
   error = '';
 
@@ -100,7 +136,14 @@ export class LiqZoneHub {
       }
       if (!this.worker) {
         this.core = new LzWorkerCore({
-          fetch: (u, i) => this.fetchFn(u, i),
+          fetch: (u, i) =>
+            lzFetchUpgrading(
+              this.fetchFn,
+              u,
+              { cache: i.cache, signal: i.signal, urgent: i.urgent },
+              i.urgentLater,
+              () => this.upgrades++,
+            ),
           now: () => Date.now(),
           perf: () => performance.now(),
           setTimer: (f, ms) => setTimeout(f, ms),
@@ -122,18 +165,27 @@ export class LiqZoneHub {
       f?.(r);
     } else if (r.type === 'fetch') void this.runFetch(r.rid, r.url, r.cache, r.urgent);
     else if (r.type === 'fetch-abort') {
-      this.fetches.get(r.rid)?.abort();
+      this.fetches.get(r.rid)?.ac.abort();
       this.fetches.delete(r.rid);
-    }
+    } else if (r.type === 'fetch-urgent') this.fetches.get(r.rid)?.up();
   }
 
   /** Abfrage des Workers ausführen und die Antwort übertragen. */
   private async runFetch(rid: number, url: string, cache: RequestCache, urgent: boolean) {
     const ac = new AbortController();
-    this.fetches.set(rid, ac);
+    let up!: () => void;
+    const later = new Promise<void>((r) => (up = r));
+    const entry = { ac, up };
+    this.fetches.set(rid, entry);
     let msg: LzFetched;
     try {
-      const r = await this.fetchFn(url, { cache, signal: ac.signal, urgent });
+      const r = await lzFetchUpgrading(
+        this.fetchFn,
+        url,
+        { cache, signal: ac.signal, urgent },
+        later,
+        () => this.upgrades++,
+      );
       const body = NULL_BODY.has(r.status) ? null : await r.arrayBuffer();
       msg = { type: 'fetched', rid, status: r.status, body, transfer: transferOf(url), error: '' };
     } catch (e) {
@@ -146,7 +198,7 @@ export class LiqZoneHub {
         error: e instanceof Error ? e.message : String(e),
       };
     }
-    if (this.fetches.get(rid) !== ac) return; // abgebrochen
+    if (this.fetches.get(rid) !== entry) return; // abgebrochen
     this.fetches.delete(rid);
     this.worker?.postMessage(msg, msg.body ? [msg.body] : []);
   }
@@ -188,7 +240,7 @@ export class LiqZoneHub {
   }
 
   destroy(): void {
-    for (const ac of this.fetches.values()) ac.abort();
+    for (const f of this.fetches.values()) f.ac.abort();
     this.fetches.clear();
     this.worker?.terminate();
     this.worker = null;

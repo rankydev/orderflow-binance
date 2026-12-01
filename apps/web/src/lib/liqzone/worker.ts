@@ -2,7 +2,14 @@
 // gehen als Nachricht an den Hauptthread (LiqZoneHub → globaler Begrenzer, Review B2c M2); die Antwort
 // kommt als ArrayBuffer (übertragen, nicht kopiert).
 import { LzWorkerCore } from './worker-core.ts';
-import type { LzFetchAbort, LzFetchRequest, LzFetched, LzToWorker } from './protocol.ts';
+import type {
+  LzFetchAbort,
+  LzFetchRequest,
+  LzFetchUrgent,
+  LzFetched,
+  LzToWorker,
+} from './protocol.ts';
+import type { LzFetchInit } from './worker-core.ts';
 
 const scope = self as unknown as {
   postMessage(m: unknown, t?: Transferable[]): void;
@@ -20,10 +27,7 @@ function abortError(): Error {
   return new DOMException('Aborted', 'AbortError');
 }
 
-function workerFetch(
-  url: string,
-  init: { cache: RequestCache; signal: AbortSignal; urgent: boolean },
-): Promise<Response> {
+function workerFetch(url: string, init: LzFetchInit): Promise<Response> {
   return new Promise<Response>((res, rej) => {
     if (init.signal.aborted) {
       rej(abortError());
@@ -47,6 +51,11 @@ function workerFetch(
       cache: init.cache,
       urgent: init.urgent,
     } satisfies LzFetchRequest);
+    // eine Sicht hängt sich an: Rang im Begrenzer anheben (Nachreview N5)
+    void init.urgentLater?.then(() => {
+      if (pending.has(id))
+        scope.postMessage({ type: 'fetch-urgent', rid: id } satisfies LzFetchUrgent);
+    });
   });
 }
 

@@ -56,6 +56,11 @@ export interface LzFetchInit {
   signal: AbortSignal;
   /** gebraucht für eine sichtbare Sicht (sonst Prüfen im Hintergrund) */
   urgent: boolean;
+  /**
+   * Nur bei urgent = false: erfüllt, sobald sich eine sichtbare Sicht an den Abruf hängt (Nachreview N5).
+   * Der Hub hebt dann den Rang im Begrenzer an (gleiche Abfrage dringend, der Begrenzer bündelt sie).
+   */
+  urgentLater?: Promise<void>;
 }
 
 export interface LzWorkerEnv {
@@ -379,6 +384,10 @@ interface Flight {
   hold: unknown;
   /** belegt einen der LZW_FETCH_PARALLEL Plätze */
   hasSlot: boolean;
+  /** Abnehmer für sichtbare Sichten (Vorrang bei den Plätzen, Nachreview N5) */
+  urgentUsers: number;
+  /** Abruf läuft im Hintergrund (urgent = false): Rang anheben, wenn eine Sicht dazukommt */
+  raise: (() => void) | null;
 }
 
 interface SlotWaiter {
@@ -611,7 +620,7 @@ export class LzWorkerCore {
     });
   }
 
-  /** Freie Plätze vergeben: nur an Abrufe mit Abnehmern, in Ankunftsreihenfolge. */
+  /** Freie Plätze vergeben: nur an Abrufe mit Abnehmern, Sichten zuerst (slotBefore). */
   private pumpSlots(): void {
     while (this.slots > 0) {
       let bi = -1;
@@ -628,8 +637,11 @@ export class LzWorkerCore {
     }
   }
 
+  /** Sichten vor Hintergrund-Prüfungen bzw. Herkunft (Nachreview N5), sonst Ankunftsreihenfolge. */
   private slotBefore(a: SlotWaiter, b: SlotWaiter): boolean {
-    return a.seq < b.seq;
+    const ua = a.f.urgentUsers > 0;
+    const ub = b.f.urgentUsers > 0;
+    return ua !== ub ? ua : a.seq < b.seq;
   }
 
   private unslot(f: Flight): void {
@@ -697,7 +709,7 @@ export class LzWorkerCore {
     }
     let fl = this.inflight.get(key);
     if (!fl || fl.ac.signal.aborted) {
-      fl = this.startFetch(m, base, B, key, !!o.revalidate, o.urgent ?? true);
+      fl = this.startFetch(m, base, B, key, !!o.revalidate);
       this.inflight.set(key, fl);
     }
     const f = fl;
@@ -708,7 +720,13 @@ export class LzWorkerCore {
         if (f.users === 0) this.orphan(key, f);
         return;
       }
+      const urgent = o.urgent ?? true;
       f.users++;
+      if (urgent && f.urgentUsers++ === 0 && f.raise) {
+        // Sicht hängt sich an eine laufende Hintergrund-Prüfung: Rang im Begrenzer anheben
+        f.raise();
+        f.raise = null;
+      }
       if (f.hold !== null) {
         // gehaltener Abruf einer überholten Sicht: übernehmen
         this.env.clearTimer(f.hold);
@@ -720,6 +738,7 @@ export class LzWorkerCore {
         if (done) return;
         done = true;
         rej(abortError());
+        if (urgent) f.urgentUsers--;
         if (--f.users === 0) this.orphan(key, f);
       };
       signal?.addEventListener('abort', onAbort, { once: true });
@@ -728,6 +747,7 @@ export class LzWorkerCore {
           if (done) return;
           done = true;
           f.users--;
+          if (urgent) f.urgentUsers--;
           signal?.removeEventListener('abort', onAbort);
           res(b);
         },
@@ -735,6 +755,7 @@ export class LzWorkerCore {
           if (done) return;
           done = true;
           f.users--;
+          if (urgent) f.urgentUsers--;
           signal?.removeEventListener('abort', onAbort);
           rej(e);
         },
@@ -748,7 +769,6 @@ export class LzWorkerCore {
     B: number,
     key: string,
     revalidate: boolean,
-    urgent: boolean,
   ): Flight {
     const ac = new AbortController();
     const span = m.blockDays * LZ_DAY_MS;
@@ -758,6 +778,8 @@ export class LzWorkerCore {
       users: 0,
       hold: null,
       hasSlot: false,
+      urgentUsers: 0,
+      raise: null,
       p: Promise.resolve(null as never),
     };
     f.p = (async () => {
@@ -773,11 +795,16 @@ export class LzWorkerCore {
             ac.abort();
           }, LZW_FETCH_TIMEOUT_MS);
           const url = `${base}/api/v1/liqzones/input?sym=${encodeURIComponent(m.sym)}&from=${B}&to=${B + span}`;
-          const r = await this.env.fetch(url, {
+          // dringend, wenn beim Start eine Sicht wartet; sonst kann eine später dazukommende den Rang heben
+          const urgent = f.urgentUsers > 0;
+          const init: LzFetchInit = {
             cache: revalidate ? 'no-cache' : 'default',
             signal: ac.signal,
             urgent,
-          });
+          };
+          if (!urgent) init.urgentLater = new Promise<void>((r) => (f.raise = r));
+          const r = await this.env.fetch(url, init);
+          f.raise = null;
           if (!r.ok) {
             let why = '';
             try {
@@ -815,6 +842,7 @@ export class LzWorkerCore {
         }
         throw e;
       } finally {
+        f.raise = null;
         if (f.hold !== null) this.env.clearTimer(f.hold);
         f.hold = null;
         if (this.inflight.get(key) === f) this.inflight.delete(key);

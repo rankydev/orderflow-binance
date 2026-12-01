@@ -196,5 +196,11 @@ export interface LzFetchAbort {
   rid: number;
 }
 
+/** Eine sichtbare Sicht hängt sich an diese Hintergrund-Abfrage: Rang im Begrenzer anheben (N5) */
+export interface LzFetchUrgent {
+  type: 'fetch-urgent';
+  rid: number;
+}
+
 export type LzFromWorker =
-  LzViewResult | LzTailUpdate | LzOriginResult | LzFetchRequest | LzFetchAbort;
+  LzViewResult | LzTailUpdate | LzOriginResult | LzFetchRequest | LzFetchAbort | LzFetchUrgent;
