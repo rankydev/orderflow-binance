@@ -22,7 +22,9 @@
 //
 // Live: der offene Block (und nicht finale Blöcke) wird nach jeder 5-min-Grenze neu geprüft (+60 s, bei
 // fehlendem neuen OI-Punkt +100/+150/+210 s; B2a misst REST-Verspätungen bis ≈ 170 s), mit ETag/304.
-// Kommt an einer Grenze kein Punkt, wird seltener geprüft (5, 10, 20, dann alle 30 min; Review H1c).
+// Kommt an einer Grenze kein Punkt, wird seltener geprüft (nach 5, dann alle 10 min; Review H1c). Ein
+// wieder eintreffender Punkt erscheint so spätestens ≈ 10 min + 60 s später (Nachreview N4: vorher bis
+// 30 min; ein billigeres Signal für den OI-Stand gibt es ohne neue API nicht).
 // „Jetzt" des Kerns ist processedTo; das Abräumen danach zeigt die Ebene aus den Minuten (tail*).
 import {
   decodeLzInput,
@@ -92,8 +94,11 @@ export const LZW_BLOCK_BUDGET = 64 * 2 ** 20;
 export const LZW_CP_BEFORE_BLOCKS = 2;
 /** Nachladen des offenen Blocks: Sekunden nach jeder 5-min-Grenze (Wiederholung ohne neuen OI-Punkt). */
 export const LZW_REFRESH_DELAYS_S: readonly number[] = [60, 100, 150, 210];
-/** Ohne neuen OI-Punkt: Abstand der Prüfungen nach 1, 2, 3, ≥ 4 Grenzen ohne Punkt (Minuten). */
-export const LZW_BACKOFF_MIN: readonly number[] = [5, 10, 20, 30];
+/**
+ * Ohne neuen OI-Punkt: Abstand der Prüfungen nach 1, ≥ 2 Grenzen ohne Punkt (Minuten). Obergrenze 10 min
+ * (Nachreview N4): eine Prüfung ist eine bedingte Anfrage (304), die Erholung dauert höchstens so lange.
+ */
+export const LZW_BACKOFF_MIN: readonly number[] = [5, 10];
 /** ältere nicht finale Blöcke höchstens so oft neu prüfen */
 export const LZW_OLD_REVALIDATE_MS = 30 * 60_000;
 /** vorübergehender Fehler (Netz, 503, Zeitgrenze): Sicht nach so langer Zeit erneut rechnen */

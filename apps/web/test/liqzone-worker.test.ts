@@ -484,8 +484,8 @@ describe('H1: echte Versionssemantik (Version = Inhalt, ETag/304)', { timeout: 6
     const r0 = views()[0]!;
     await run(NOW + 60 * MIN);
     expect(views().length).toBe(1);
-    // ohne Backoff wären es 4 Prüfungen je 5 min (48); so: 4 + 5/10/20/30-min-Abstände
-    expect(core.session.refreshes).toBeLessThanOrEqual(8);
+    // ohne Backoff wären es 4 Prüfungen je 5 min (48); so: 4 + 5/10/10/…-min-Abstände
+    expect(core.session.refreshes).toBeLessThanOrEqual(10);
     // neue Minuten ohne Neurechnung kommen als Endstück-Nachtrag (Abräumen bleibt vollständig)
     const tails = out.filter((m): m is LzTailUpdate => m.type === 'tail');
     expect(tails.length).toBeGreaterThan(0);
@@ -499,6 +499,34 @@ describe('H1: echte Versionssemantik (Version = Inhalt, ETag/304)', { timeout: 6
     const r = views().at(-1)!;
     expect(views().length).toBeGreaterThan(1);
     expectSameCols(cellsOf(r), reference(srv, view({})).cols);
+  });
+
+  it('Nachreview N4: Prüfabstand ohne OI höchstens 10 min, neuer Punkt erscheint danach spätestens 11 min später', async () => {
+    const srv = new RealServer(market(40, 11, NOW - 30 * 3_600_000), NOW);
+    const { core, views, run } = makeCore(srv);
+    core.handle(view({}));
+    await core.idle();
+    // 3 h Stillstand minutenweise: Zeitpunkte der Prüfungen
+    const at: number[] = [];
+    for (let t = NOW + MIN; t <= NOW + 180 * MIN; t += MIN) {
+      const r = core.session.refreshes;
+      await run(t);
+      if (core.session.refreshes > r) at.push(t);
+    }
+    let gap = 0;
+    for (let i = 1; i < at.length; i++) gap = Math.max(gap, at[i]! - at[i - 1]!);
+    expect(gap).toBeLessThanOrEqual(10 * MIN); // vorher 30 min
+    expect(at.length).toBeLessThanOrEqual(4 + 2 + 18); // Backoff wirkt weiter
+    const n = views().length;
+    srv.mk = market(40, 11); // Recorder holt auf
+    const t0 = srv.now;
+    let t = t0;
+    while (views().length === n && t < t0 + 60 * MIN) {
+      t += MIN;
+      await run(t);
+    }
+    expect(views().length).toBeGreaterThan(n);
+    expect(t - t0).toBeLessThanOrEqual(11 * MIN);
   });
 
   it('Blockvergleich: Anhängen ändert ab dem Ende, ein nachgefüllter Punkt davor', () => {
