@@ -838,7 +838,9 @@ describe('Ebene: Gewichte, Skala, Deckkraft rechnen nichts neu; W/H schon', () =
     const srv = new FakeServer(market(20, 5), T0 + 12 * DAY);
     const hub = new LiqZoneHub(null, { fetch: srv.fetch, now: () => srv.now });
     const got: LzViewResult[] = [];
-    const id = hub.register((r) => got.push(r));
+    const id = hub.register((r) => {
+      if (r.type === 'view') got.push(r);
+    });
     hub.view({ ...view({ id, from: T0 + 9 * DAY, to: T0 + 10 * DAY }), id, seq: 1 } as never);
     await hub.inThread!.idle();
     await new Promise((r) => setTimeout(r, 0));

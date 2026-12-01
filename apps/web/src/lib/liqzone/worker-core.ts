@@ -37,11 +37,13 @@ import {
   type LzSide,
 } from '@orderflow/core/browser';
 import { blockOf, exactAt, freshStart } from './model.ts';
+import { LZ_BUDGET_ERROR } from './protocol.ts';
 import type {
   LzFromWorker,
   LzOriginRequest,
   LzSpan,
   LzSymMeta,
+  LzTailUpdate,
   LzToWorker,
   LzViewRequest,
   LzViewResult,
@@ -83,6 +85,11 @@ export const LZW_BACKOFF_MIN: readonly number[] = [5, 10, 20, 30];
 export const LZW_OLD_REVALIDATE_MS = 30 * 60_000;
 /** vorübergehender Fehler (Netz, 503, Zeitgrenze): Sicht nach so langer Zeit erneut rechnen */
 export const LZW_RETRY_MS = 30_000;
+/**
+ * Höchstens so viele Zellen je Ergebnis (Review L1; je Zelle 4 B Zeile + 8 × 4 B Mengen ≈ 36 MB): darüber
+ * antwortet der Worker mit LZ_BUDGET_ERROR, die Ebene fragt mit gröberen Zeilen neu.
+ */
+export const LZW_MAX_CELLS = 1_000_000;
 /** 422 (keine OI-Daten): so lange keine Abrufe mehr für das Symbol (Review L8) */
 export const LZW_UNAVAILABLE_MS = 10 * 60_000;
 const OI_STEP = 5 * LZ_MINUTE_MS;
@@ -141,6 +148,8 @@ export interface LzBlockDiff {
   engine: number;
   /** angezeigte Abdeckung (oi_gap, bars_missing, not_available) */
   cover: number;
+  /** erste abweichende Minute (Kerzen) */
+  minutes: number;
 }
 
 function shownCodes(d: DecodedLzInput, B: number): Uint8Array {
@@ -180,6 +189,7 @@ export function lzBlockDiff(a: DecodedLzInput, b: DecodedLzInput, B: number): Lz
       break;
     }
   if (ma.lo.length !== mb.lo.length) engine = Math.min(engine, B + n * LZ_MINUTE_MS);
+  const minutes = engine;
   const ta = a.oi.oiTs;
   const tb = b.oi.oiTs;
   for (let i = 0; i < Math.max(ta.length, tb.length); i++) {
@@ -204,7 +214,7 @@ export function lzBlockDiff(a: DecodedLzInput, b: DecodedLzInput, B: number): Lz
       cover = B + i * LZ_MINUTE_MS;
       break;
     }
-  return { engine, cover };
+  return { engine, cover, minutes };
 }
 
 /** Wachsende Spalten im D-Raster je Hebelstufe (Long vor Short). */
@@ -214,6 +224,8 @@ class ColRec {
   q = new Float32Array(4096 * LZ_NL);
   nc = 0;
   nr = 0;
+  /** Zellbudget überschritten: keine weiteren Spalten (Review L1) */
+  overflow = false;
   readonly gMin: number;
   readonly gMax: number;
   private readonly acc = new Float64Array(LZ_NL);
@@ -251,7 +263,11 @@ class ColRec {
   /** Spalte zum Zeitpunkt t (Zustand des Kerns bei t; t − t0 Vielfaches von step). */
   sample(e: LzEngine, t: number): void {
     const c = (t - this.t0) / this.step;
-    if (!Number.isInteger(c) || c < this.nc) return;
+    if (!Number.isInteger(c) || c < this.nc || this.overflow) return;
+    if (this.nr > LZW_MAX_CELLS) {
+      this.overflow = true;
+      return;
+    }
     this.ensureCols(c + 1);
     while (this.nc < c) {
       this.off[2 * this.nc + 1] = this.nr;
@@ -400,6 +416,7 @@ export class LzWorkerCore {
     refreshes: 0,
     origins: 0,
     timeouts: 0,
+    tails: 0,
   };
 
   constructor(env: LzWorkerEnv) {
@@ -772,7 +789,7 @@ export class LzWorkerCore {
     prev: Block | null,
     nu: Block,
   ): LzBlockDiff {
-    const d = prev ? lzBlockDiff(prev.data, nu.data, B) : { engine: B, cover: B };
+    const d = prev ? lzBlockDiff(prev.data, nu.data, B) : { engine: B, cover: B, minutes: B };
     // Prüfpunkte: gültig, wenn sie nichts ab der Änderung enthalten (dann gehört die neue Version dazu)
     for (const [k, mp] of this.cps) {
       if (!k.startsWith(`${sym}|`)) continue;
@@ -803,8 +820,45 @@ export class LzWorkerCore {
         (nu.reach > last.processedTo && last.processedTo < Math.min(v.to, now)) ||
         (d.cover < v.to + v.step && d.cover + v.step > v.from);
       if (rerun) this.enqueueView(v.id);
+      else if (d.minutes < B + nu.data.minutes.lo.length * LZ_MINUTE_MS && v.to > last.processedTo)
+        this.postTail(v, last, nu, d.minutes);
     }
     return d;
+  }
+
+  /**
+   * Neue Minuten nach processedTo ohne Neurechnung (nur angehängt): als Endstück-Nachtrag an die Ebene,
+   * damit das Abräumen nach processedTo vollständig bleibt (der Live-Strom hält nur ≈ 4 h).
+   */
+  private postTail(v: LzViewRequest, last: LastRun, blk: Block, changed: number): void {
+    const from = Math.max(
+      blk.B,
+      last.processedTo,
+      Math.floor(changed / LZ_MINUTE_MS) * LZ_MINUTE_MS,
+    );
+    const to = blk.B + blk.data.minutes.lo.length * LZ_MINUTE_MS;
+    const t: number[] = [];
+    const lo: number[] = [];
+    const hi: number[] = [];
+    const d = blk.data.minutes;
+    for (let i = (from - blk.B) / LZ_MINUTE_MS; i < d.lo.length; i++) {
+      if (d.buyQ[i]! + d.sellQ[i]! <= 0) continue;
+      t.push(blk.B + i * LZ_MINUTE_MS);
+      lo.push(d.lo[i]!);
+      hi.push(d.hi[i]!);
+    }
+    const msg: LzTailUpdate = {
+      type: 'tail',
+      id: v.id,
+      seq: v.seq,
+      from,
+      to,
+      t: Float64Array.from(t),
+      lo: Int32Array.from(lo),
+      hi: Int32Array.from(hi),
+    };
+    this.session.tails++;
+    this.env.post(msg, [msg.t.buffer, msg.lo.buffer, msg.hi.buffer]);
   }
 
   // ---------------------------------------------------------------- Prüfpunkte
@@ -914,8 +968,10 @@ export class LzWorkerCore {
       res = await this.compute(req, stale, ac.signal);
     } catch (e) {
       if (stale()) return;
+      const budget = e instanceof Error && e.message === LZ_BUDGET_ERROR;
       const transient =
-        !(e instanceof LzHttpError) || e.status >= 500 || e.status === 429 || e.status === 0;
+        !budget &&
+        (!(e instanceof LzHttpError) || e.status >= 500 || e.status === 429 || e.status === 0);
       if (transient && this.views.has(id) && !this.retries.has(id))
         this.retries.set(
           id,
@@ -1181,6 +1237,10 @@ export class LzWorkerCore {
         if (!Number.isNaN(ot)) while (j0 < d.oi.oiTs.length && d.oi.oiTs[j0]! < ot) j0++;
         e.pushOi(d.oi.oiTs.subarray(j0), d.oi.oi.subarray(j0));
         e.process();
+        if (rs.rec.overflow) {
+          rs.invalid = true; // Spalten unvollständig: nicht weiterverwenden
+          throw new Error(LZ_BUDGET_ERROR);
+        }
         rs.deps.set(B, blk.version);
         rs.blocks.set(B, blk);
         blocks++;

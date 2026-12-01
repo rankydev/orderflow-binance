@@ -489,6 +489,12 @@ export class ChartController {
       rowUnits: () => (this.sym ? this.R * this.sym.tickRefUnits : 1),
       gestureActive: () => this.gestureActive,
       liveMinutes: () => (this.live.book?.ready ? this.live.book.sortedBars() : null),
+      // Stand des Live-Buchs: die Ebene holt die Minuten nur bei neuem Stand (snap nach einem
+      // Neuverbinden kann die Folgenummer wiederholen, deshalb mit Beginn und Zahl der Minuten)
+      liveRev: () => {
+        const b = this.live.book;
+        return b?.ready ? `${b.sym}|${b.seq}|${b.from}|${b.bars.size}` : '-';
+      },
       depthWidth: () => (this.depth?.enabled ? this.depth.width : 0),
       footprintNumbers: () => this.mode === 'footprint' && this.rc.stats.lod === 3,
       blockDays: () => this.lqzBlockDays,

@@ -55,7 +55,14 @@ import {
   zonesOf,
   type LqzParams,
 } from './model.ts';
-import type { LzOriginResult, LzViewRequest, LzViewResult, LzViewStats } from './protocol.ts';
+import {
+  LZ_BUDGET_ERROR,
+  type LzOriginResult,
+  type LzTailUpdate,
+  type LzViewRequest,
+  type LzViewResult,
+  type LzViewStats,
+} from './protocol.ts';
 
 type Target = Parameters<IPrimitivePaneRenderer['draw']>[0];
 type Scope = Parameters<Parameters<Target['useBitmapCoordinateSpace']>[0]>[0];
@@ -78,6 +85,11 @@ export interface LzHost {
   gestureActive(): boolean;
   /** Live-Minuten des Live-Stroms (aufsteigend) oder null */
   liveMinutes(): readonly LiveBar[] | null;
+  /**
+   * Stand des Live-Stroms (ändert sich mit jeder Live-Nachricht); ohne: Fingerabdruck aus den Minuten.
+   * Die Ebene holt liveMinutes() nur bei neuem Stand (Review M4: kein Sortieren je Frame).
+   */
+  liveRev?(): string | number;
   /** Breite der Tiefenleiste (CSS-px; 0 = aus) */
   depthWidth(): number;
   /** Footprint zeigt gerade Zahlen (Dämpfung in den Preisspannen der Bars) */
@@ -95,8 +107,14 @@ export const LQZ_MAX_ROWS = 1600;
 const REQ_MIN_MS = 200;
 /** höchstens so viele Zellen für den Bezug (p99) je Bestimmung */
 const LQZ_REF_SAMPLES = 120_000;
-const TAIL_REBUILD_MS = 250;
 const LABEL_H = 15;
+/** Herkunft (Hover) erst nach so langer Ruhe anfragen (ms), nur die jüngste (Review M3) */
+const ORIGIN_DEBOUNCE_MS = 150;
+/** Herkunft: höchstens so viele gemerkt; eine Anfrage ohne Antwort nach so langer Zeit vergessen */
+const ORIGIN_CACHE = 256;
+const ORIGIN_TIMEOUT_MS = 60_000;
+/** gröbere Zeilen höchstens um diesen Faktor (Zellbudget, Review L1) */
+const COARSEN_MAX = 64;
 const BG = BACKGROUND_RGB;
 
 let LUT32: Uint32Array | null = null;
@@ -181,12 +199,73 @@ interface Img {
   /** Halbspalten [j0, j1) dieses Bilds */
   j0: number;
   j1: number;
+  /** Bildzeilen [y0, y0 + h) der Darstellung (0 = rowHi) */
+  y0: number;
   h: number;
+}
+
+/**
+ * Minuten nach processedTo (Blöcke, Nachträge, Live), aufsteigend, mit laufendem Minimum der Low-Zeile
+ * und Maximum der High-Zeile (Raster G): Grundlage des Abräumens im Endstück.
+ */
+interface TailMin {
+  key: string;
+  t: number[];
+  minLow: number[];
+  maxHigh: number[];
+}
+
+/** Endstück-Bild mit Abräum-Halbspalte je Zeile (Review M4: nur ab der geänderten Minute neu). */
+interface TailImg extends Img {
+  ctx: Ctx2D;
+  img: ImageData;
+  px: Uint32Array;
+  /** Minuten, aus denen das Bild entstand */
+  tm: TailMin;
+  /** je Endstück-Zeile: Bildzeile (−1 = außerhalb), gewichteter Wert, erste abgeräumte Halbspalte */
+  ys: Int32Array;
+  tv: Float64Array;
+  jc: Int32Array;
+  jFuture: number;
+}
+
+/** Erste Halbspalte j ≥ jTail mit τ_j ≥ x (τ_2c = τ_2c−1 = t0 + c·step). */
+function jAtOrAfter(x: number, t0: number, step: number, jTail: number): number {
+  return Math.max(jTail, 2 * Math.ceil((x - t0) / step) - 1);
+}
+
+/** Erster Index i mit a[i] ≤ r (a nicht steigend), sonst a.length. */
+function firstAtMost(a: readonly number[], r: number): number {
+  let lo = 0;
+  let hi = a.length;
+  while (lo < hi) {
+    const m = (lo + hi) >>> 1;
+    if (a[m]! <= r) hi = m;
+    else lo = m + 1;
+  }
+  return lo;
+}
+
+/** Erster Index i mit a[i] ≥ r (a nicht fallend), sonst a.length. */
+function firstAtLeast(a: readonly number[], r: number): number {
+  let lo = 0;
+  let hi = a.length;
+  while (lo < hi) {
+    const m = (lo + hi) >>> 1;
+    if (a[m]! >= r) hi = m;
+    else lo = m + 1;
+  }
+  return lo;
 }
 
 export class LiqZoneLayer implements IPanePrimitive<Time> {
   enabled = false;
-  suspended = false;
+  /**
+   * Abräum-Ereignisse mitrechnen (Diagnose, Prüfung gegen den Kern über debugData()); sonst rechnet und
+   * überträgt der Worker sie nicht (Review L7).
+   */
+  debugEvents = false;
+  private susp = false;
   p: LqzParams = { ...LQZ_DEFAULT, lev: [...LQZ_DEFAULT.lev] };
   private w = normWeights(LQZ_DEFAULT.lev);
   private readonly host: LzHost;
@@ -202,9 +281,16 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
   private refBuf = new Float32Array(0);
   private refKey = '';
   private core: Img | null = null;
-  private tail: Img | null = null;
-  private tailAt = 0;
-  private tailTimer: ReturnType<typeof setTimeout> | null = null;
+  private tail: TailImg | null = null;
+  /** Ergebnis-Stand (zählt jedes neue Ergebnis) und Endstück-Nachträge dazu */
+  private dataRev = 0;
+  private tailExtra: LzTailUpdate[] = [];
+  private tm: TailMin | null = null;
+  private liveKey = '';
+  private liveBars: readonly LiveBar[] | null = null;
+  /** gröbere Zeilen (Vielfaches der Darstellungszeile) nach einem Zellbudget-Fehler */
+  private coarsen = 1;
+  private viewActive = false;
   private requestUpdate: (() => void) | null = null;
   private readonly views: IPanePrimitivePaneView[];
   private enabledAt = 0;
@@ -213,14 +299,20 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private labelsOut: LqzReadout['labels'] = [];
   private labelKey = '';
-  private labelBoxes: { x: number; y: number; w: number; side: 0 | 1; text: string }[] = [];
+  private labelBoxes: { x: number; y: number; w: number; side: 0 | 1; text: string; id: number }[] =
+    [];
   private readonly origins = new Map<string, string>();
   private originPending = '';
+  private originSentAt = 0;
+  private originTimer: ReturnType<typeof setTimeout> | null = null;
+  private originWant: { okey: string; side: 0 | 1; send: () => void } | null = null;
   onChange: (() => void) | null = null;
   lastDrawMs = 0;
   maxDrawMs = 0;
   imageMs = 0;
   readonly counters = { requests: 0, results: 0, images: 0, tails: 0, draws: 0 };
+  /** Dauer des letzten Endstück-Aufbaus (ms) */
+  tailMs = 0;
 
   constructor(host: LzHost) {
     this.host = host;
@@ -287,8 +379,27 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
     return !!this.host.sym()?.liqZones?.available;
   }
 
+  /** In TPO ausgesetzt: die Sicht im Worker freigeben (Review M5), beim Fortsetzen neu anfragen. */
+  get suspended(): boolean {
+    return this.susp;
+  }
+  set suspended(v: boolean) {
+    this.susp = v;
+    if (v) this.releaseView();
+  }
+
   private get on(): boolean {
-    return this.enabled && !this.suspended && this.available();
+    return this.enabled && !this.susp && this.available();
+  }
+
+  /** Sicht im Worker beenden (Läufe abbrechen, keine Live-Prüfung mehr); nächste Anfrage neu. */
+  private releaseView(): void {
+    if (this.id && this.viewActive) this.host.hub.release(this.id);
+    this.viewActive = false;
+    this.sent = null;
+    if (this.originTimer) clearTimeout(this.originTimer);
+    this.originTimer = null;
+    this.originWant = null;
   }
 
   /** Einstellungen übernehmen; nur W/H lösen ein Neurechnen aus (Gewichte, Skala … nur Zeichnen). */
@@ -301,30 +412,42 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
       this.enabledAt = performance.now();
       this.firstMs = null;
     }
-    if (!p.on && this.id) {
-      this.host.hub.release(this.id);
-      this.sent = null;
-    }
+    if (!p.on) this.releaseView();
     this.redraw();
     queueMicrotask(() => this.onChange?.());
   }
 
   resetForSymbol(): void {
+    // alte Sicht freigeben (auch wenn das neue Symbol keine Zonen hat, Review M5)
+    this.releaseView();
     this.data = null;
-    this.sent = null;
     this.core = null;
     this.tail = null;
+    this.tm = null;
+    this.tailExtra = [];
     this.ref = null;
     this.error = '';
+    this.coarsen = 1;
     this.origins.clear();
+    this.originPending = '';
+    this.clearLabels();
     this.redraw();
   }
 
   destroy(): void {
     if (this.retryTimer) clearTimeout(this.retryTimer);
-    if (this.tailTimer) clearTimeout(this.tailTimer);
+    if (this.originTimer) clearTimeout(this.originTimer);
     if (this.id) this.host.hub.unregister(this.id);
     this.id = 0;
+    this.viewActive = false;
+  }
+
+  /** Labels verwerfen (Zeitrahmenwechsel, keine passenden Daten: nie alte Labels stehen lassen, L6). */
+  private clearLabels(): void {
+    this.labelPlan = [];
+    this.labelsOut = [];
+    this.labelBoxes = [];
+    this.labelKey = '';
   }
 
   /** Neue Live-Minuten (Abräumen nach processedTo): nur das Endstück neu. */
@@ -358,7 +481,7 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
     const tf = this.host.tfSec();
     const step = tf * 1000;
     const G = s.liqZones.gridUnits;
-    const { D } = displayRowUnits(this.host.rowUnits(), G);
+    const D = displayRowUnits(this.host.rowUnits(), G).D * this.coarsen;
     const pd = 10 ** s.priceDecimals;
     const pTop = this.host.coordinateToPrice(0);
     const pBot = this.host.coordinateToPrice(H);
@@ -395,6 +518,7 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
       D,
       rowLo,
       rowHi,
+      ...(this.debugEvents ? { events: true } : {}),
     };
   }
 
@@ -413,7 +537,8 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
       have.hl !== w.hl ||
       have.step !== w.step ||
       have.D !== w.D ||
-      have.meta.dataStart !== w.meta.dataStart
+      have.meta.dataStart !== w.meta.dataStart ||
+      !!have.events !== !!w.events
     )
       return false;
     if (rowsVis[0] < have.rowLo || rowsVis[1] > have.rowHi) return false;
@@ -453,20 +578,40 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
     if (!this.id) this.id = this.host.hub.register((r) => this.onResult(r));
     this.sentAt = now;
     this.sent = w;
+    this.viewActive = true;
     this.counters.requests++;
     this.host.hub.view({ id: this.id, seq: ++this.seq, ...w });
     queueMicrotask(() => this.onChange?.());
   }
 
-  private onResult(r: LzViewResult): void {
+  private onResult(r: LzViewResult | LzTailUpdate): void {
     if (r.seq !== this.seq) return;
+    if (r.type === 'tail') {
+      // Endstück-Nachtrag (neue Minuten ohne Neurechnung) zu genau diesem Ergebnis
+      if (this.data && this.data.seq === r.seq) {
+        this.tailExtra.push(r);
+        this.redraw();
+      }
+      return;
+    }
     this.counters.results++;
+    if (r.error === LZ_BUDGET_ERROR && this.coarsen < COARSEN_MAX) {
+      // zu viele Zellen: mit gröberen Zeilen neu anfragen (Review L1)
+      this.coarsen *= 2;
+      this.sent = null;
+      this.sentAt = 0;
+      this.redraw();
+      return;
+    }
     this.error = r.error;
     if (r.error && r.nCols === 0 && this.data && this.data.key === r.key) {
       // Fehler beim Nachladen: alten Stand behalten
     } else {
+      const prev = this.data;
       this.data = r;
-      this.wvKey = '';
+      this.dataRev++;
+      this.tailExtra = [];
+      this.extendWeighted(prev, r);
       this.core = null;
       this.tail = null;
       this.labelKey = '';
@@ -477,18 +622,51 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
 
   // ---------------------------------------------------------------- Werte
 
-  private weighted(): Float32Array {
-    const d = this.data!;
-    const key = `${d.seq}|${d.key}|${this.p.lev.join(',')}|${d.nCols}|${d.rows.length}|${d.processedTo}`;
-    if (key === this.wvKey) return this.wv;
-    const n = d.rows.length;
-    const wv = new Float32Array(n);
+  private wvFor(from: number, d: LzViewResult, wv: Float32Array): void {
     const w = this.w;
-    for (let i = 0; i < n; i++) {
+    for (let i = from; i < d.rows.length; i++) {
       let s = 0;
       for (let l = 0; l < LZ_NL; l++) s += w[l]! * d.q[i * LZ_NL + l]!;
       wv[i] = s;
     }
+  }
+
+  /**
+   * Am Live-Rand weitergerechnet (gleiche Anfrage, nur Spalten hinten dazu): die Gewichtung der alten
+   * Zellen übernehmen, nur die neuen rechnen (Review L1).
+   */
+  private extendWeighted(prev: LzViewResult | null, r: LzViewResult): void {
+    const lev = this.p.lev.join(',');
+    const same =
+      prev !== null &&
+      this.wvKey ===
+        `${prev.seq}|${prev.key}|${lev}|${prev.nCols}|${prev.rows.length}|${prev.processedTo}` &&
+      prev.seq === r.seq &&
+      prev.key === r.key &&
+      r.stats.continued &&
+      r.nCols >= prev.nCols &&
+      r.rows.length >= prev.rows.length &&
+      prev.nCols > 0 &&
+      r.off[2 * prev.nCols] === prev.off[2 * prev.nCols];
+    if (!same) {
+      this.wvKey = '';
+      return;
+    }
+    const wv = new Float32Array(r.rows.length);
+    // die letzte alte Spalte kann sich nicht ändern (Spalten entstehen nur hinten), Zellen davor gleich
+    const n0 = prev.off[2 * prev.nCols]!;
+    wv.set(this.wv.subarray(0, n0));
+    this.wvFor(n0, r, wv);
+    this.wv = wv;
+    this.wvKey = `${r.seq}|${r.key}|${lev}|${r.nCols}|${r.rows.length}|${r.processedTo}`;
+  }
+
+  private weighted(): Float32Array {
+    const d = this.data!;
+    const key = `${d.seq}|${d.key}|${this.p.lev.join(',')}|${d.nCols}|${d.rows.length}|${d.processedTo}`;
+    if (key === this.wvKey) return this.wv;
+    const wv = new Float32Array(d.rows.length);
+    this.wvFor(0, d, wv);
     this.wv = wv;
     this.wvKey = key;
     this.core = null;
@@ -497,18 +675,69 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
     return wv;
   }
 
-  /** Abräumen nach processedTo: Minuten (Blöcke + Live) ab processedTo, aufsteigend. */
-  private tailMinutes(): { t: number[]; lo: number[]; hi: number[] } {
+  /** Live-Minuten nur bei neuem Stand holen (kein Sortieren je Frame). */
+  private live(): readonly LiveBar[] | null {
+    const rev = this.host.liveRev?.();
+    if (rev !== undefined) {
+      const k = `${rev}`;
+      if (k !== this.liveKey) {
+        this.liveKey = k;
+        this.liveBars = this.host.liveMinutes();
+      }
+      return this.liveBars;
+    }
+    const b = this.host.liveMinutes();
+    const x = b?.[b.length - 1];
+    this.liveKey = b ? `${b.length}|${x?.ts}|${x?.low}|${x?.high}|${x?.buyQ}|${x?.sellQ}` : '-';
+    return b;
+  }
+
+  /**
+   * Abräumen nach processedTo: Minuten (Blöcke, Nachträge, Live) ab processedTo, aufsteigend, mit
+   * laufendem Min/Max; zwischengespeichert je Datenstand (Review M4).
+   */
+  private tailMinutes(): TailMin {
     const d = this.data!;
+    const live = this.live();
+    const key = `${this.dataRev}|${this.tailExtra.length}|${this.liveKey}`;
+    if (this.tm?.key === key) return this.tm;
     const pt = d.processedTo;
+    const G = d.req.meta.gridUnits;
     const m = new Map<number, [number, number]>();
     for (let i = 0; i < d.tailT.length; i++) m.set(d.tailT[i]!, [d.tailLo[i]!, d.tailHi[i]!]);
-    const live = this.host.liveMinutes();
+    // Nachträge ersetzen ihren Bereich [from, to)
+    for (const x of this.tailExtra) {
+      for (const t of [...m.keys()]) if (t >= x.from && t < x.to) m.delete(t);
+      for (let i = 0; i < x.t.length; i++) if (x.t[i]! >= pt) m.set(x.t[i]!, [x.lo[i]!, x.hi[i]!]);
+    }
     if (live)
       for (const b of live)
         if (b.ts >= pt && b.buyQ + b.sellQ > 0 && !m.has(b.ts)) m.set(b.ts, [b.low, b.high]);
     const t = [...m.keys()].sort((a, b) => a - b);
-    return { t, lo: t.map((x) => m.get(x)![0]), hi: t.map((x) => m.get(x)![1]) };
+    const minLow: number[] = new Array<number>(t.length);
+    const maxHigh: number[] = new Array<number>(t.length);
+    let a = Infinity;
+    let b = -Infinity;
+    for (let i = 0; i < t.length; i++) {
+      const v = m.get(t[i]!)!;
+      a = Math.min(a, Math.floor(v[0] / G));
+      b = Math.max(b, Math.floor(v[1] / G));
+      minLow[i] = a;
+      maxHigh[i] = b;
+    }
+    this.tm = { key, t, minLow, maxHigh };
+    return this.tm;
+  }
+
+  /** Abräumgrenzen zum Zeitpunkt τ: Long-Zeilen ≥ lowRow und Short-Zeilen ≤ highRow sind abgeräumt. */
+  private clearAt(tau: number): { lowRow: number; highRow: number } {
+    const tm = this.tailMinutes();
+    // Minuten vollständig vor τ (in der Zukunft: alle bekannten)
+    let n = tm.t.length;
+    if (!(tau > Date.now())) n = firstAtLeast(tm.t, tau - LZ_MINUTE_MS + 1);
+    return n > 0
+      ? { lowRow: tm.minLow[n - 1]!, highRow: tm.maxHigh[n - 1]! }
+      : { lowRow: Infinity, highRow: -Infinity };
   }
 
   /**
@@ -565,89 +794,173 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
       }
     }
     ctx.putImageData(img, 0, 0);
-    this.core = { key, canvas: cv, j0: 0, j1: jTail, h };
+    this.core = { key, canvas: cv, j0: 0, j1: jTail, y0: 0, h };
     this.counters.images++;
     this.imageMs = performance.now() - t0;
   }
 
-  /** Endstück ab jTail: Stand bei processedTo, abgeräumt durch die Minuten danach. */
+  /**
+   * Endstück ab jTail: Stand bei processedTo, abgeräumt durch die Minuten danach. Je Zeile die erste
+   * abgeräumte Halbspalte (laufendes Min/Max, Binärsuche); das Bild wird zeilenweise in Läufen gefüllt.
+   * Ändern sich nur die jüngsten Minuten (neues Hoch/Tief, neue Minute), nur ab der Halbspalte der ersten
+   * geänderten Minute neu (Review M4).
+   */
   private buildTail(jTail: number, jEnd: number, ref: number): void {
     const d = this.data!;
-    const s = this.host.sym()!;
-    const h = d.req.rowHi - d.req.rowLo + 1;
-    const tm = this.tailMinutes();
-    const lastT = tm.t.length ? tm.t[tm.t.length - 1]! : 0;
-    const key = `${this.wvKey}|${ref}|${this.p.scale}|${this.p.min}|${jTail}|${jEnd}|${tm.t.length}|${lastT}|${tm.lo[tm.lo.length - 1]}|${tm.hi[tm.hi.length - 1]}`;
-    if (this.tail?.key === key) return;
     if (jEnd <= jTail) {
       this.tail = null;
       return;
     }
-    const now = performance.now();
-    if (this.tail && now - this.tailAt < TAIL_REBUILD_MS) {
-      if (!this.tailTimer)
-        this.tailTimer = setTimeout(() => {
-          this.tailTimer = null;
-          this.redraw();
-        }, TAIL_REBUILD_MS);
-      return;
-    }
-    this.tailAt = now;
-    const G = s.liqZones!.gridUnits;
+    const tm = this.tailMinutes();
+    const step = d.req.step;
+    const wallNow = Date.now();
+    // erste Halbspalte in der Zukunft (τ > jetzt): dort zählen alle bekannten Minuten
+    const jFuture = Math.max(jTail, 2 * (Math.floor((wallNow - d.t0) / step) + 1) - 1);
+    const geo = `${this.dataRev}|${this.p.lev.join(',')}|${ref}|${this.p.scale}|${this.p.min}|${jTail}|${jEnd}|${jFuture}`;
+    const t = this.tail;
+    if (t && t.key === geo && t.tm === tm) return;
+    const t0 = performance.now();
+    const G = d.req.meta.gridUnits;
     const k = d.req.D / G;
-    const W = jEnd - jTail;
-    const cv = makeCanvas(W, h);
-    if (!cv) return;
-    const ctx = cv.getContext('2d') as Ctx2D | null;
-    if (!ctx) return;
-    const img = ctx.createImageData(W, h);
-    const px = new Uint32Array(img.data.buffer);
+    const h = d.req.rowHi - d.req.rowLo + 1;
+    const n = d.tailRows.length;
+    const jOf = (i: number) =>
+      i >= tm.t.length
+        ? jEnd
+        : Math.min(jFuture, jAtOrAfter(tm.t[i]! + LZ_MINUTE_MS, d.t0, step, jTail));
+    const clearJ = (row: number, side: number) =>
+      side === 0 ? jOf(firstAtMost(tm.minLow, row)) : jOf(firstAtLeast(tm.maxHigh, row));
+    let img: TailImg;
+    let ja: number;
+    if (t && t.key === geo) {
+      // nur die Minuten haben sich geändert: ab der ersten abweichenden neu
+      let i0 = 0;
+      const a = t.tm;
+      const m = Math.min(a.t.length, tm.t.length);
+      while (
+        i0 < m &&
+        a.t[i0] === tm.t[i0] &&
+        a.minLow[i0] === tm.minLow[i0] &&
+        a.maxHigh[i0] === tm.maxHigh[i0]
+      )
+        i0++;
+      // frühere Fassung dieser Minute (eine Minute kann auch wegfallen, z. B. durch einen Nachtrag)
+      const jOld =
+        i0 < a.t.length
+          ? Math.min(jFuture, jAtOrAfter(a.t[i0]! + LZ_MINUTE_MS, d.t0, step, jTail))
+          : jEnd;
+      ja = Math.min(jOf(i0), jOld);
+      img = t;
+      for (let i = 0; i < n; i++)
+        if (img.ys[i]! >= 0 && img.jc[i]! >= ja) img.jc[i] = clearJ(d.tailRows[i]!, d.tailSide[i]!);
+      img.tm = tm;
+    } else {
+      // ganz neu: Zeilen, Werte, Bildband nur über Zeilen mit Endstück-Werten
+      const ys = new Int32Array(n);
+      const tv = new Float64Array(n);
+      const jc = new Int32Array(n);
+      let yMin = h;
+      let yMax = -1;
+      for (let i = 0; i < n; i++) {
+        const y = d.req.rowHi - Math.floor(d.tailRows[i]! / k);
+        let x = 0;
+        for (let l = 0; l < LZ_NL; l++) x += this.w[l]! * d.tailQ[i * LZ_NL + l]!;
+        if (y < 0 || y >= h || !(x > 0)) {
+          ys[i] = -1;
+          continue;
+        }
+        ys[i] = y;
+        tv[i] = x;
+        jc[i] = clearJ(d.tailRows[i]!, d.tailSide[i]!);
+        yMin = Math.min(yMin, y);
+        yMax = Math.max(yMax, y);
+      }
+      if (yMax < 0) {
+        this.tail = null;
+        return;
+      }
+      const W = jEnd - jTail;
+      const hb = yMax - yMin + 1;
+      const cv = makeCanvas(W, hb);
+      if (!cv) return;
+      const ctx = cv.getContext('2d') as Ctx2D | null;
+      if (!ctx) return;
+      const im = ctx.createImageData(W, hb);
+      img = {
+        key: geo,
+        canvas: cv,
+        ctx,
+        img: im,
+        px: new Uint32Array(im.data.buffer),
+        j0: jTail,
+        j1: jEnd,
+        y0: yMin,
+        h: hb,
+        tm,
+        ys,
+        tv,
+        jc,
+        jFuture,
+      };
+      ja = jTail;
+    }
+    if (ja < jEnd) this.paintTail(img, ja, ref);
+    this.tail = img;
+    this.counters.tails++;
+    this.tailMs = performance.now() - t0;
+  }
+
+  /** Halbspalten [ja, j1) des Endstücks malen: je Bildzeile Läufe gleichen Werts (Abräumen = Stufe). */
+  private paintTail(img: TailImg, ja: number, ref: number): void {
     const L = lut32();
     const thr = this.p.min / 100;
-    // gewichteter Wert je G-Zeile bei processedTo
-    const n = d.tailRows.length;
-    const tv = new Float64Array(n);
+    const W = img.j1 - img.j0;
+    const hb = img.h;
+    const alive = new Float64Array(hb);
+    const aliveN = new Int32Array(hb);
+    // Ereignisse (Abräumen) in (ja, j1) nach Halbspalte sortiert (Zählsortierung)
+    const cnt = new Int32Array(img.j1 - ja + 1);
+    const n = img.ys.length;
     for (let i = 0; i < n; i++) {
-      let x = 0;
-      for (let l = 0; l < LZ_NL; l++) x += this.w[l]! * d.tailQ[i * LZ_NL + l]!;
-      tv[i] = x;
+      const y = img.ys[i]!;
+      if (y < 0) continue;
+      const jc = img.jc[i]!;
+      if (jc <= ja) continue;
+      alive[y - img.y0] = alive[y - img.y0]! + img.tv[i]!;
+      aliveN[y - img.y0]!++;
+      if (jc < img.j1) cnt[jc - ja + 1]!++;
     }
-    // laufendes Minimum der Low-Zeile / Maximum der High-Zeile je Minute
-    const minLow: number[] = [];
-    const maxHigh: number[] = [];
-    let a = Infinity;
-    let b = -Infinity;
-    for (let i = 0; i < tm.t.length; i++) {
-      a = Math.min(a, Math.floor(tm.lo[i]! / G));
-      b = Math.max(b, Math.floor(tm.hi[i]! / G));
-      minLow.push(a);
-      maxHigh.push(b);
+    for (let j = 1; j < cnt.length; j++) cnt[j] = cnt[j]! + cnt[j - 1]!;
+    const ev = new Int32Array(cnt[cnt.length - 1]!);
+    const pos = cnt.slice();
+    for (let i = 0; i < n; i++) {
+      const y = img.ys[i]!;
+      const jc = img.jc[i]!;
+      if (y < 0 || jc <= ja || jc >= img.j1) continue;
+      ev[pos[jc - ja]!++] = i;
     }
-    const acc = new Float64Array(h);
-    const wallNow = Date.now();
-    let mi = 0;
-    for (let j = jTail; j < jEnd; j++) {
-      const tau = this.tau(j);
-      // Minuten vollständig vor τ (in der Zukunft: alle bekannten)
-      while (mi < tm.t.length && (tm.t[mi]! + LZ_MINUTE_MS <= tau || tau > wallNow)) mi++;
-      const lowRow = mi > 0 ? minLow[mi - 1]! : Infinity;
-      const highRow = mi > 0 ? maxHigh[mi - 1]! : -Infinity;
-      acc.fill(0);
-      for (let i = 0; i < n; i++) {
-        const r = d.tailRows[i]!;
-        const side = d.tailSide[i]!;
-        if (side === 0 ? r >= lowRow : r <= highRow) continue;
-        const y = d.req.rowHi - Math.floor(r / k);
-        if (y >= 0 && y < h) acc[y] = acc[y]! + tv[i]!;
-      }
-      for (let y = 0; y < h; y++) {
-        const q = lutIndex(acc[y]!, ref, this.p.scale, thr);
-        if (q >= 0) px[y * W + (j - jTail)] = L[q]!;
-      }
+    const color = (y: number) => {
+      if (aliveN[y] === 0) return 0;
+      const q = lutIndex(alive[y]!, ref, this.p.scale, thr);
+      return q >= 0 ? L[q]! : 0;
+    };
+    const seg = new Int32Array(hb).fill(ja);
+    const col = new Uint32Array(hb);
+    for (let y = 0; y < hb; y++) col[y] = color(y);
+    const px = img.px;
+    for (let e = 0; e < ev.length; e++) {
+      const i = ev[e]!;
+      const y = img.ys[i]! - img.y0;
+      const j = img.jc[i]!;
+      if (j > seg[y]!) px.fill(col[y]!, y * W + seg[y]! - img.j0, y * W + j - img.j0);
+      seg[y] = j;
+      alive[y] = alive[y]! - img.tv[i]!;
+      aliveN[y]!--;
+      col[y] = color(y);
     }
-    ctx.putImageData(img, 0, 0);
-    this.tail = { key, canvas: cv, j0: jTail, j1: jEnd, h };
-    this.counters.tails++;
+    for (let y = 0; y < hb; y++)
+      if (img.j1 > seg[y]!) px.fill(col[y]!, y * W + seg[y]! - img.j0, y * W + img.j1 - img.j0);
+    img.ctx.putImageData(img.img, 0, 0, ja - img.j0, 0, img.j1 - ja, hb);
   }
 
   /** Bezug: p99 der Zellen im sichtbaren Ausschnitt (Hysterese 15 %). */
@@ -671,8 +984,8 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
         if (r >= rv[0] && r <= rv[1]) buf[n++] = wv[i]!;
       }
     const vals: number[] = [];
-    // ohne Kernspalten im Ausschnitt (nur Endstück): Stand bei processedTo
-    if (vals.length === 0 && d.tailRows.length > 0) {
+    // ohne Kernspalten im Ausschnitt (nur Endstück): Stand bei processedTo (Review L4: nur dann)
+    if (n === 0 && d.tailRows.length > 0) {
       const G = this.host.sym()!.liqZones!.gridUnits;
       const k = d.req.D / G;
       const m = new Map<number, number>();
@@ -702,7 +1015,9 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
 
   private drawHeat(scope: Scope): void {
     if (!this.on) {
-      this.labelBoxes = [];
+      // aus, ausgesetzt oder Symbol ohne Zonen: Sicht im Worker freigeben (Review M5)
+      if (this.viewActive) this.releaseView();
+      this.clearLabels();
       return;
     }
     const t0 = performance.now();
@@ -713,8 +1028,18 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
     const s = this.host.sym();
     const items = this.host.items();
     const xm = this.xMap();
-    if (!d || !s || !xm || items.length === 0 || d.req.meta.sym !== s.name) return;
-    if (d.req.step !== this.host.tfSec() * 1000) return;
+    // keine passenden Daten (Symbol-/Zeitrahmenwechsel): auch keine alten Labels (Review L6)
+    if (
+      !d ||
+      !s ||
+      !xm ||
+      items.length === 0 ||
+      d.req.meta.sym !== s.name ||
+      d.req.step !== this.host.tfSec() * 1000
+    ) {
+      this.clearLabels();
+      return;
+    }
     const ctx = scope.context;
     const hpr = scope.horizontalPixelRatio;
     const vpr = scope.verticalPixelRatio;
@@ -724,19 +1049,25 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
     const D = d.req.D;
     // sichtbare Bars (mit einem Bar Rand)
     const vis = this.host.visibleTimeRange();
-    if (!vis) return;
+    if (!vis) {
+      this.clearLabels();
+      return;
+    }
     const nb = Math.max(0, Math.round((d.req.to - d.t0) / step));
     const wallNow = Date.now();
     const lastBar = Math.min(nb - 1, Math.floor((wallNow - d.t0) / step));
     const iA = Math.max(0, Math.floor((vis[0] * 1000 - d.t0) / step) - 1);
     const iZ = Math.min(lastBar, Math.ceil((vis[1] * 1000 - d.t0) / step) + 1);
-    if (iZ < iA) return;
+    if (iZ < iA) {
+      this.clearLabels();
+      return;
+    }
     const wv = this.weighted();
-    // Grenze Kern/Endstück: erste Halbspalte nach processedTo bzw. ohne Kernspalte
+    // Grenze Kern/Endstück: erste Halbspalte mit τ > processedTo bzw. ohne Kernspalte (Spalte von j
+    // ist ⌊j/2⌋ + j mod 2, nicht fallend: erste Halbspalte mit Spalte ≥ X ist 2X − 1)
     const pt = Number.isNaN(d.processedTo) ? d.t0 - 1 : d.processedTo;
-    let jTail = 0;
-    while (jTail < 2 * nb && this.tau(jTail) <= pt && Math.floor(jTail / 2) + (jTail % 2) < d.nCols)
-      jTail++;
+    const firstCol = (X: number) => (X <= 0 ? 0 : 2 * X - 1);
+    const jTail = Math.min(2 * nb, firstCol(Math.floor((pt - d.t0) / step) + 1), firstCol(d.nCols));
     const jEnd = 2 * (lastBar + 1);
     // Bezug aus dem sichtbaren Ausschnitt
     const pTop = this.host.coordinateToPrice(0);
@@ -747,7 +1078,10 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
       Math.floor((Math.max(pTop, pBot) * pd) / D),
     ];
     const ref = this.updateRef(wv, iA, iZ + 1, rv);
-    if (!(ref > 0)) return;
+    if (!(ref > 0)) {
+      this.clearLabels();
+      return;
+    }
     this.buildCore(jTail, wv, ref);
     if (!Number.isNaN(d.processedTo)) this.buildTail(jTail, jEnd, ref);
     // senkrecht: Bild-Zeile 0 = rowHi (oben)
@@ -793,7 +1127,11 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
         const X = Math.round(x * hpr);
         const Wd = Math.round((x + w) * hpr) - X;
         if (Wd <= 0) continue;
-        ctx.drawImage(im.canvas, a - im.j0, 0, z - a, im.h, X, dy, Wd, dh);
+        // Bildband [y0, y0 + h) der Darstellungszeilen (Endstück: nur Zeilen mit Werten)
+        const rowsAll = d.req.rowHi - d.req.rowLo + 1;
+        const yb = dy + Math.round((im.y0 / rowsAll) * dh);
+        const hbPx = dy + Math.round(((im.y0 + im.h) / rowsAll) * dh) - yb;
+        ctx.drawImage(im.canvas, a - im.j0, 0, z - a, im.h, X, yb, Wd, hbPx);
       }
     }
     ctx.globalAlpha = 1;
@@ -936,15 +1274,7 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
     const s = this.host.sym()!;
     const G = s.liqZones!.gridUnits;
     const k = d.req.D / G;
-    const tm = this.tailMinutes();
-    let lowRow = Infinity;
-    let highRow = -Infinity;
-    const wallNow = Date.now();
-    for (let i = 0; i < tm.t.length; i++)
-      if (tm.t[i]! + LZ_MINUTE_MS <= tau || tau > wallNow) {
-        lowRow = Math.min(lowRow, Math.floor(tm.lo[i]! / G));
-        highRow = Math.max(highRow, Math.floor(tm.hi[i]! / G));
-      }
+    const { lowRow, highRow } = this.clearAt(tau);
     for (let i = 0; i < d.tailRows.length; i++) {
       const r = d.tailRows[i]!;
       const side = d.tailSide[i]!;
@@ -965,8 +1295,8 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
     const n = this.p.n;
     // Zustand am rechten Rand des Ausschnitts (bzw. live)
     const j = 2 * iZ + 1;
-    const tm = this.tailMinutes();
-    const key = `${this.topInset}|${this.bottomInset}|${this.wvKey}|${j}|${jTail}|${rv[0]}|${rv[1]}|${n}|${tm.t.length}|${tm.lo[tm.lo.length - 1]}|${tm.hi[tm.hi.length - 1]}|${Wm}|${Hm}|${this.host.depthWidth()}|${this.host.priceToY(0)}|${this.host.priceToY(1)}`;
+    const cl = j >= jTail ? this.clearAt(this.tau(j)) : { lowRow: 0, highRow: 0 };
+    const key = `${this.topInset}|${this.bottomInset}|${this.wvKey}|${this.dataRev}|${j}|${jTail}|${rv[0]}|${rv[1]}|${n}|${cl.lowRow}|${cl.highRow}|${Wm}|${Hm}|${this.host.depthWidth()}|${this.host.priceToY(0)}|${this.host.priceToY(1)}`;
     if (key === this.labelKey) return;
     this.labelKey = key;
     this.labelsOut = [];
@@ -996,7 +1326,7 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
       const y = pos[i];
       if (y === null || y === undefined || ys[i]! < -LABEL_H || ys[i]! > Hm + LABEL_H) return;
       const text = zoneLabelText(z.side, z.notional);
-      this.labelPlan.push({ y, y0: ys[i]!, side: z.side, text });
+      this.labelPlan.push({ y, y0: ys[i]!, side: z.side, text, id: this.labelsOut.length });
       this.labelsOut.push({
         side: z.side,
         text,
@@ -1007,7 +1337,7 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
       });
     });
   }
-  private labelPlan: { y: number; y0: number; side: 0 | 1; text: string }[] = [];
+  private labelPlan: { y: number; y0: number; side: 0 | 1; text: string; id: number }[] = [];
 
   private drawLabels(scope: Scope): void {
     this.labelBoxes = [];
@@ -1050,7 +1380,7 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
       );
       ctx.fillStyle = '#eef1f5';
       ctx.fillText(l.text, Math.round((x + 5) * hpr), Math.round(l.y * vpr));
-      this.labelBoxes.push({ x, y: l.y, w, side: l.side, text: l.text });
+      this.labelBoxes.push({ x, y: l.y, w, side: l.side, text: l.text, id: l.id });
     }
     ctx.restore();
   }
@@ -1083,9 +1413,9 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
     if (price === null) return '';
     const pd = 10 ** s.priceDecimals;
     const D = d.req.D;
-    const dr = label
-      ? Math.floor(((this.labelsOut.find((l) => l.text === label.text)?.price ?? price) * pd) / D)
-      : Math.floor((price * pd) / D);
+    // Label über seine Kennung (nicht über den Text: zwei Zonen können gleich beschriftet sein, L5)
+    const lz = label ? this.labelsOut[label.id] : undefined;
+    const dr = Math.floor(((lz?.price ?? price) * pd) / D);
     const tfSec = this.host.tfSec();
     const step = d.req.step;
     let i: number;
@@ -1131,33 +1461,26 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
     const z = (t: number) => `${fmtShown(t)} ${zoneLabel(t, displayZone())}`;
     const G = s.liqZones!.gridUnits;
     const k = D / G;
-    const okey = `${d.key}|${tRead}|${side}|${dr}|${D}`;
+    const okey = `${this.dataRev}|${d.key}|${tRead}|${side}|${dr}|${D}`;
     let origin = this.origins.get(okey);
     if (origin === undefined && !Number.isNaN(tRead)) {
       origin = 'wird ermittelt …';
-      if (this.originPending !== okey) {
-        this.originPending = okey;
-        void this.host.hub
-          .origin({
-            id: this.id,
-            base: this.absBase(),
-            meta: d.req.meta,
-            lb: d.req.lb,
-            hl: d.req.hl,
-            t: tRead,
-            side,
-            rowMin: dr * k,
-            rowMax: (dr + 1) * k - 1,
-          })
-          .then((r) => {
-            this.origins.set(okey, this.originText(r, side));
-            if (this.originPending === okey) this.originPending = '';
-            this.host.refreshHover();
-          });
-      }
+      const meta = d.req.meta;
+      const lb = d.req.lb;
+      const hl = d.req.hl;
+      this.wantOrigin(okey, side, {
+        id: this.id,
+        base: this.absBase(),
+        meta,
+        lb,
+        hl,
+        t: tRead,
+        side,
+        rowMin: dr * k,
+        rowMax: (dr + 1) * k - 1,
+      });
     }
     const what = side === 0 ? 'Long-Liquidationen (unterhalb)' : 'Short-Liquidationen (oberhalb)';
-    const lz = label ? this.labelsOut.find((l) => l.text === label.text) : undefined;
     const zone = lz
       ? `Zone ${groupInt(lz.lo)}–${groupInt(lz.hi)} ≈ ${groupInt(lz.notional)} USDT (Label), stärkste Zeile `
       : '';
@@ -1167,6 +1490,41 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
       ` · Stand ${tail ? `${z(pt)} (gerechnet bis; danach nur Abräumen)` : z(tau)}` +
       ` · ${LQZ_NOTE}`
     );
+  }
+
+  /**
+   * Herkunft anfragen – entprellt (ORIGIN_DEBOUNCE_MS), nur die jüngste Zeile; eine schon laufende
+   * Anfrage für dieselbe Zeile nicht doppelt (Review M3). Antworten „überholt" werden nicht gemerkt.
+   */
+  private wantOrigin(okey: string, side: 0 | 1, req: Parameters<LiqZoneHub['origin']>[0]): void {
+    const now = performance.now();
+    if (this.originPending === okey && now - this.originSentAt < ORIGIN_TIMEOUT_MS) return;
+    if (this.originWant?.okey === okey) return;
+    this.originWant = {
+      okey,
+      side,
+      send: () => {
+        this.originPending = okey;
+        this.originSentAt = performance.now();
+        void this.host.hub.origin(req).then((r) => {
+          if (this.originPending === okey) this.originPending = '';
+          if (r.error === 'überholt') return;
+          if (this.origins.size >= ORIGIN_CACHE) {
+            const first = this.origins.keys().next().value;
+            if (first !== undefined) this.origins.delete(first);
+          }
+          this.origins.set(okey, this.originText(r, side));
+          this.host.refreshHover();
+        });
+      },
+    };
+    if (this.originTimer) clearTimeout(this.originTimer);
+    this.originTimer = setTimeout(() => {
+      this.originTimer = null;
+      const w = this.originWant;
+      this.originWant = null;
+      if (w && this.on) w.send();
+    }, ORIGIN_DEBOUNCE_MS);
   }
 
   private originText(r: LzOriginResult, side: 0 | 1): string {
@@ -1204,15 +1562,7 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
     }
     const G = this.host.sym()!.liqZones!.gridUnits;
     const k = d.req.D / G;
-    const tm = this.tailMinutes();
-    let lowRow = Infinity;
-    let highRow = -Infinity;
-    const wallNow = Date.now();
-    for (let i = 0; i < tm.t.length; i++)
-      if (tm.t[i]! + LZ_MINUTE_MS <= tau || tau > wallNow) {
-        lowRow = Math.min(lowRow, Math.floor(tm.lo[i]! / G));
-        highRow = Math.max(highRow, Math.floor(tm.hi[i]! / G));
-      }
+    const { lowRow, highRow } = this.clearAt(tau);
     for (let i = 0; i < d.tailRows.length; i++) {
       const r = d.tailRows[i]!;
       if (d.tailSide[i] !== side || Math.floor(r / k) !== dr) continue;
@@ -1267,6 +1617,10 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
         const hit = new Set(d.coverage.filter((c) => c.to > a && c.from < z).map((c) => c.reason));
         coverageNote = [...hit].map((r) => LQZ_REASON_TEXT[r] ?? r).join(', ');
       }
+    }
+    if (this.coarsen > 1 && s?.liqZones) {
+      const D = displayRowUnits(this.host.rowUnits(), s.liqZones.gridUnits).D * this.coarsen;
+      gridNote = `Raster ${exactDecimal(D, s.priceDecimals)} (gröber: zu viele Zellen im Ausschnitt)`;
     }
     const state: LqzReadout['state'] = !this.enabled
       ? 'off'

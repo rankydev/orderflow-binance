@@ -1,6 +1,9 @@
 // Nachrichten zwischen LiqZoneHub (Hauptthread) und dem Rechen-Worker der geschätzten Liquidationszonen
 // (Etappe B2c). Alle Felder strukturiert klonbar; große Spalten werden übertragen (transfer), nicht kopiert.
 
+/** Fehlertext, wenn ein Ergebnis das Zellbudget sprengt (Ebene fragt mit gröberen Zeilen neu). */
+export const LZ_BUDGET_ERROR = 'Zellbudget überschritten';
+
 /** Was der Worker über ein Symbol wissen muss (aus /symbols). */
 export interface LzSymMeta {
   sym: string;
@@ -161,6 +164,21 @@ export interface LzOriginResult {
   error: string;
 }
 
+/**
+ * Endstück-Nachtrag: Minuten [from, to) mit Kerze aus einem neu geladenen Block, ohne Neurechnung (nur
+ * hinten angehängt). Ersetzt die Minuten der Ebene in [from, to).
+ */
+export interface LzTailUpdate {
+  type: 'tail';
+  id: number;
+  seq: number;
+  from: number;
+  to: number;
+  t: Float64Array;
+  lo: Int32Array;
+  hi: Int32Array;
+}
+
 /** Abfrage des Workers, ausgeführt im Hauptthread über den Begrenzer */
 export interface LzFetchRequest {
   type: 'fetch';
@@ -176,4 +194,5 @@ export interface LzFetchAbort {
   rid: number;
 }
 
-export type LzFromWorker = LzViewResult | LzOriginResult | LzFetchRequest | LzFetchAbort;
+export type LzFromWorker =
+  LzViewResult | LzTailUpdate | LzOriginResult | LzFetchRequest | LzFetchAbort;

@@ -10,6 +10,7 @@ import type {
   LzFromWorker,
   LzOriginRequest,
   LzOriginResult,
+  LzTailUpdate,
   LzToWorker,
   LzViewRequest,
   LzViewResult,
@@ -25,7 +26,7 @@ export interface WorkerLike {
 /** Abfrage im Hauptthread (Begrenzer); `urgent` = für eine sichtbare Sicht. */
 export type LzHubFetch = (url: string, init: LzFetchInit) => Promise<Response>;
 
-type Listener = (r: LzViewResult) => void;
+type Listener = (r: LzViewResult | LzTailUpdate) => void;
 
 const NULL_BODY = new Set([101, 103, 204, 205, 304]);
 
@@ -114,7 +115,7 @@ export class LiqZoneHub {
   }
 
   private receive(r: LzFromWorker): void {
-    if (r.type === 'view') this.listeners.get(r.id)?.(r);
+    if (r.type === 'view' || r.type === 'tail') this.listeners.get(r.id)?.(r);
     else if (r.type === 'origin') {
       const f = this.origins.get(r.seq);
       this.origins.delete(r.seq);

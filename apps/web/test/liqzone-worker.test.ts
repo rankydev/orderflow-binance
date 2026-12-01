@@ -838,7 +838,9 @@ describe('M2: Abfragen über den Hub (Begrenzer im Hauptthread)', () => {
     );
     const got: LzViewResult[] = [];
     toMain = (m) => fake.onmessage!({ data: m } as MessageEvent);
-    const id = hub.register((r) => got.push(r));
+    const id = hub.register((r) => {
+      if (r.type === 'view') got.push(r);
+    });
     hub.view({ ...view({ id, from: T0 + 9 * DAY, to: T0 + 10 * DAY }), id, seq: 1 } as never);
     for (let i = 0; i < 50 && got.length === 0; i++) await new Promise((r) => setTimeout(r, 2));
     expect(got.length).toBe(1);
