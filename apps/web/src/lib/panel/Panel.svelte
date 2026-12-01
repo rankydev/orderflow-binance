@@ -16,7 +16,7 @@
   import type { ChartStyle, FootprintOptions } from '../footprint-options.ts';
   import { dataStand, fmtDataStand, placeTip, type DataStand } from '../ui-state.ts';
   import { ApiClient } from '../api.ts';
-  import { zoneLabel, zoneOf, type ZoneSetting } from '../time-format.ts';
+  import { fmtShown, zoneLabel, zoneOf, type ZoneSetting } from '../time-format.ts';
   import { TpoView } from '../tpo/view.ts';
   import type { TpoOptions } from '../tpo/model.ts';
   import type { ProfileParams } from '../profile/model.ts';
@@ -38,6 +38,7 @@
     storeLiqMin,
   } from '../liq/model.ts';
   import { DEPTH_NOTE, type DepthParams } from '../depth/model.ts';
+  import { fmtShare, glowCss, LQZ_NOTE, type LqzParams } from '../liqzone/model.ts';
   import type { ColorMode, ColorScope } from '../types.ts';
   import type { PanelState, Tool } from '../panel-state.svelte.ts';
   import type { AppState } from '../app-state.svelte.ts';
@@ -130,6 +131,8 @@
   const chartClickBlocked = () => pscope.chartClickBlocked();
 
   const NO_DATA_MS = 15_000;
+  /** Farbskala der geschätzten Liq-Zonen (Legende) */
+  const GLOW = glowCss();
   let root: HTMLDivElement;
   let el: HTMLDivElement;
   let width = $state(1400);
@@ -311,6 +314,9 @@
     c.liq.onChange = () => {
       ps.lro = c.liq.readout();
     };
+    c.liqZones.onChange = () => {
+      ps.lzro = c.liqZones.readout();
+    };
     // Start; ist die API (noch) nicht erreichbar, sichtbar melden und alle 10 s erneut versuchen
     const start = (): void => {
       if (ctl !== c) return;
@@ -318,6 +324,7 @@
       // gleich mit den richtigen Kanälen (sonst einmal ohne ch und nach 300 ms neu)
       resolveLq(ps.sym, true);
       applyDp();
+      applyLqz();
       c.init(
         ps.sym,
         ps.tf,
@@ -360,6 +367,7 @@
       ps.bro = c.bigTrades.readout();
       ps.lro = c.liq.readout();
       ps.dro = c.depth.readout();
+      if (ps.lqz.on) ps.lzro = c.liqZones.readout();
       ps.atLiveEdge = c.liveEdgeVisible();
       ps.stand = dataStand({
         dataToMs: c.dataTo(),
@@ -1143,6 +1151,16 @@
     ctl.setDepth(ps.dp.on, ps.dp.w, ps.dp.scale);
     ps.dro = ctl.depth.readout();
   }
+  function applyLqz(): void {
+    if (!ctl) return;
+    ctl.setLiqZones(ps.lqz);
+    ps.lzro = ctl.liqZones.readout();
+  }
+  function setLqz(patch: Partial<LqzParams>): void {
+    ps.lqz = { ...ps.lqz, ...patch, lev: [...(patch.lev ?? ps.lqz.lev)] };
+    applyLqz();
+    onurl();
+  }
   function setDp(patch: Partial<DepthParams>): void {
     ps.dp = { ...ps.dp, ...patch };
     applyDp();
@@ -1282,6 +1300,7 @@
       applyLq();
       onurl();
     },
+    setLqz,
     toggleDp() {
       setDp({ on: !ps.dp.on });
     },
@@ -1582,7 +1601,7 @@
         {/if}
       </div>
     {/if}
-    {#if ps.view === 'chart' && (ps.lqOn || ps.dp.on) && (ps.lro || ps.dro)}
+    {#if ps.view === 'chart' && (ps.lqOn || ps.dp.on || ps.lqz.on) && (ps.lro || ps.dro || ps.lzro)}
       <!-- Legende Liquidationen / Tiefe (Etappe B): Zustand und dauerhaft der Hinweis auf die Grenzen -->
       <div class="lq-legend" class:below={ps.btOn} data-testid="lq-legend">
         {#if ps.lqOn && ps.lro}
@@ -1608,6 +1627,33 @@
               </span>{/if}
             {#if lro.error}<span class="err">· {lro.error}</span>{/if}
           {/if}
+        {/if}
+        {#if ps.lqz.on && ps.lzro}
+          {@const z = ps.lzro}
+          <span class="lqz-info" data-testid="lqz-legend" data-state={z.state} title={LQZ_NOTE}>
+            <b><span class="ramp" style:background={GLOW}></span> Liq-Zonen (geschätzt)</b>
+            {#if z.state === 'old'}
+              · Server ohne Liq-Zonen
+            {:else if z.state === 'unavailable'}
+              · für {ps.sym} nicht verfügbar (keine OI-Daten)
+            {:else if z.state === 'error'}
+              <span class="err">· {z.error}</span>
+            {:else}
+              · W {z.lb} T{z.hl ? ` · H ${z.hl} T` : ''}
+              {#if z.explainedL !== null}· erklärt L {fmtShare(z.explainedL)} / S {fmtShare(
+                  z.explainedS,
+                )}{/if}
+              {#if z.processedTo !== null}<span data-testid="lqz-upto">
+                  · gerechnet bis {fmtShown(z.processedTo)}
+                </span>{/if}
+              {#if z.state === 'loading'}<span class="muted">· rechnet …</span>{/if}
+              {#if z.gridNote}<span class="muted">· {z.gridNote}</span>{/if}
+              {#if z.warmup}<span class="cov" data-testid="lqz-warmup">· {z.warmup}</span>{/if}
+              {#if z.coverageNote}<span class="cov">· {z.coverageNote}</span>{/if}
+              {#if z.error}<span class="err">· {z.error}</span>{/if}
+            {/if}
+            <span class="warn">· {LQZ_NOTE}</span>
+          </span>
         {/if}
         {#if ps.dp.on && ps.dro}
           {@const dro = ps.dro}
@@ -1847,6 +1893,17 @@
   .lq-legend .dp-info {
     pointer-events: auto;
     cursor: help;
+  }
+  .lq-legend .lqz-info {
+    pointer-events: auto;
+    cursor: help;
+  }
+  .lqz-info .ramp {
+    display: inline-block;
+    width: 34px;
+    height: 8px;
+    vertical-align: middle;
+    border: 1px solid #2b3340;
   }
   .lq-legend .warn {
     color: #e0b0e0;

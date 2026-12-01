@@ -7,6 +7,7 @@ import type { TpoOptions } from '../tpo/model.ts';
 import type { ZoneSetting } from '../time-format.ts';
 import type { ColorMode, ColorScope } from '../types.ts';
 import type { DepthParams } from '../depth/model.ts';
+import type { LqzParams } from '../liqzone/model.ts';
 
 export interface PanelActions {
   chooseSym(v: string): void;
@@ -32,6 +33,8 @@ export interface PanelActions {
   toggleLqRows(): void;
   /** Kaskaden bündeln an/aus (nur Darstellung) */
   toggleLqCluster(): void;
+  /** Geschätzte Liquidationszonen (Etappe B2c): Einstellungen ändern (URL, Controller) */
+  setLqz(patch: Partial<LqzParams>): void;
   /** Tiefenleiste (Etappe B) */
   toggleDp(): void;
   setDp(patch: Partial<DepthParams>): void;

@@ -1,0 +1,1249 @@
+// Ebene „Liq-Zonen (geschätzt)" (Etappe B2c, KONZEPT §13.14): Heatmap der geschätzten
+// Liquidationszonen (Modell LZ1) als Pane-Primitive ganz unten (unter Kerzen/Footprint und unter den
+// gemeldeten Liquidationen), Labels der stärksten offenen Zonen am rechten Rand (oben).
+//
+// Daten: Spalten je Hebelstufe vom Rechen-Worker (LiqZoneHub, worker-core.ts) im Zeilenraster D
+// (Chart-Zeile, mindestens Modellraster G). Gewichte, Skala, Schwelle und Deckkraft wirken nur beim
+// Zeichnen. Bild: je Bar zwei Pixelspalten – links der Zustand zu Beginn des Bars, rechts am Ende. Ein
+// Band beginnt so in der Mitte der Kerze, in der die Positionen entstanden, und endet hart in der Mitte
+// der Kerze, deren Low/High die Zeile berührt (Abräumen, LZ1 Regel 7). Gezeichnet wird über ImageData
+// (einmal je Daten-/Einstellungsänderung) und drawImage je Frame (keine Rechtecke je Zelle), ohne
+// Glättung: der weiche senkrechte Verlauf kommt allein aus dem Dreieckskern des Modells.
+//
+// „Jetzt" des Kerns ist processedTo (jüngster OI-Punkt mit allen Minuten davor). Danach zeigt die Ebene
+// den Stand von processedTo, nur abgeräumt durch die Minuten danach (Blöcke + Live-Strom) – ehrlich
+// gekennzeichnet (Linie „gerechnet bis", Legende).
+import type {
+  IChartApi,
+  IPanePrimitive,
+  IPanePrimitivePaneView,
+  IPrimitivePaneRenderer,
+  PaneAttachedParameter,
+  Time,
+} from 'lightweight-charts';
+import { LZ_DAY_MS, LZ_LEVELS, LZ_MINUTE_MS, LZ_NL, type LiveBar } from '@orderflow/core/browser';
+import { logicalOfSec } from '../bigtrades/layer.ts';
+import {
+  BACKGROUND_RGB,
+  BUY_RGB,
+  GRADIENT_ALPHA_MAX,
+  GRADIENT_ALPHA_MIN,
+  SELL_RGB,
+  VOLUME_RGB,
+} from '../color.ts';
+import { exactDecimal } from '../format.ts';
+import { LIQ_LONG_COLOR, LIQ_SHORT_COLOR } from '../liq/model.ts';
+import { displayZone, fmtShown, zoneLabel } from '../time-format.ts';
+import type { BarItem, SymbolInfo } from '../types.ts';
+import type { LiqZoneHub } from './hub.ts';
+import {
+  displayRowUnits,
+  fpDampAlpha,
+  glowLut,
+  LQZ_DEFAULT,
+  LQZ_NOTE,
+  LQZ_REASON_TEXT,
+  LUT_SIZE,
+  lutIndex,
+  normWeights,
+  placeLabels,
+  quantileLog,
+  refHyst,
+  topZones,
+  zoneLabel as zoneLabelText,
+  zonesOf,
+  type LqzParams,
+} from './model.ts';
+import type { LzOriginResult, LzViewRequest, LzViewResult, LzViewStats } from './protocol.ts';
+
+type Target = Parameters<IPrimitivePaneRenderer['draw']>[0];
+type Scope = Parameters<Parameters<Target['useBitmapCoordinateSpace']>[0]>[0];
+type Canvas2D = OffscreenCanvas | HTMLCanvasElement;
+type Ctx2D = OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D;
+
+export interface LzHost {
+  chart: IChartApi;
+  apiBase: string;
+  hub: LiqZoneHub;
+  sym(): SymbolInfo | null;
+  tfSec(): number;
+  items(): readonly BarItem[];
+  /** sichtbarer Bereich (Bar-Zeiten in s) */
+  visibleTimeRange(): [number, number] | null;
+  priceToY(price: number): number | null;
+  coordinateToPrice(y: number): number | null;
+  /** Zeilenhöhe des Charts (price_unit) */
+  rowUnits(): number;
+  gestureActive(): boolean;
+  /** Live-Minuten des Live-Stroms (aufsteigend) oder null */
+  liveMinutes(): readonly LiveBar[] | null;
+  /** Breite der Tiefenleiste (CSS-px; 0 = aus) */
+  depthWidth(): number;
+  /** Footprint zeigt gerade Zahlen (Dämpfung in den Preisspannen der Bars) */
+  footprintNumbers(): boolean;
+  /** Blockgröße laut /symbols (limits.liqzones.blockDays) */
+  blockDays(): number;
+  /** Hover-Text neu bestimmen (Herkunft kam asynchron) */
+  refreshHover(): void;
+}
+
+/** Höchstens so viele Bars bzw. Zeilen je Anfrage (Bildgröße ≤ 2·Bars × Zeilen). */
+export const LQZ_MAX_BARS = 3000;
+export const LQZ_MAX_ROWS = 1600;
+/** Neue Anfrage höchstens so oft (ms) */
+const REQ_MIN_MS = 200;
+const TAIL_REBUILD_MS = 250;
+const LABEL_H = 15;
+const BG = BACKGROUND_RGB;
+
+let LUT32: Uint32Array | null = null;
+function lut32(): Uint32Array {
+  if (LUT32) return LUT32;
+  const l = glowLut();
+  const out = new Uint32Array(LUT_SIZE);
+  const v = new DataView(new ArrayBuffer(4));
+  for (let k = 0; k < LUT_SIZE; k++) {
+    v.setUint8(0, l[4 * k]!);
+    v.setUint8(1, l[4 * k + 1]!);
+    v.setUint8(2, l[4 * k + 2]!);
+    v.setUint8(3, l[4 * k + 3]!);
+    out[k] = v.getUint32(0, true);
+  }
+  // ImageData ist RGBA in Speicherreihenfolge; Uint32 in Plattform-Endianness (überall little endian)
+  return (LUT32 = out);
+}
+
+const dampCache = new Map<number, number>();
+/** Dämpfung unter Footprint-Zahlen für eine Deckkraft (Prozent), siehe fpDampAlpha. */
+export function dampFor(opacity: number): number {
+  let d = dampCache.get(opacity);
+  if (d === undefined) {
+    d = fpDampAlpha(
+      opacity / 100,
+      [BUY_RGB, SELL_RGB, VOLUME_RGB],
+      [GRADIENT_ALPHA_MIN, GRADIENT_ALPHA_MAX],
+      [0xee, 0xf1, 0xf5],
+      BG,
+    );
+    dampCache.set(opacity, d);
+  }
+  return d;
+}
+
+function makeCanvas(w: number, h: number): Canvas2D | null {
+  if (typeof OffscreenCanvas !== 'undefined') return new OffscreenCanvas(w, h);
+  if (typeof document !== 'undefined') {
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    return c;
+  }
+  return null;
+}
+
+export interface LqzReadout {
+  available: boolean;
+  enabled: boolean;
+  /** off | loading | ok | error | unavailable | old (Server ohne Ankündigung) */
+  state: 'off' | 'loading' | 'ok' | 'error' | 'unavailable' | 'old';
+  /** gerechnet bis (ms) oder null */
+  processedTo: number | null;
+  /** „erklärt": modellierte offene Menge (gewichtet) / OI, je Seite */
+  explainedL: number | null;
+  explainedS: number | null;
+  lb: number;
+  hl: number;
+  /** Zeilenhöhe der Darstellung (price_unit) und ob gröber/feiner als die Chart-Zeile */
+  D: number;
+  gridNote: string;
+  /** Einschwingen sichtbar (erste W Tage ab Datenbeginn) */
+  warmup: string;
+  coverageNote: string;
+  /** Bezug (Lots, gewichtet) und Zellen über der Schwelle */
+  ref: number;
+  error: string;
+  stats: LzViewStats | null;
+  /** Zeit bis zum ersten Bild (ms seit dem Einschalten) */
+  firstMs: number | null;
+  lastDrawMs: number;
+  maxDrawMs: number;
+  imageMs: number;
+  /** gezeichnete Labels */
+  labels: { side: 0 | 1; text: string; price: number }[];
+}
+
+interface Img {
+  key: string;
+  canvas: Canvas2D;
+  /** Halbspalten [j0, j1) dieses Bilds */
+  j0: number;
+  j1: number;
+  h: number;
+}
+
+export class LiqZoneLayer implements IPanePrimitive<Time> {
+  enabled = false;
+  suspended = false;
+  p: LqzParams = { ...LQZ_DEFAULT, lev: [...LQZ_DEFAULT.lev] };
+  private w = normWeights(LQZ_DEFAULT.lev);
+  private readonly host: LzHost;
+  private id = 0;
+  private seq = 0;
+  private sentAt = 0;
+  private sent: Omit<LzViewRequest, 'type' | 'id' | 'seq'> | null = null;
+  private data: LzViewResult | null = null;
+  /** gewichteter Wert je Zelle (Lots) */
+  private wv = new Float32Array(0);
+  private wvKey = '';
+  private ref: number | null = null;
+  private refKey = '';
+  private core: Img | null = null;
+  private tail: Img | null = null;
+  private tailAt = 0;
+  private requestUpdate: (() => void) | null = null;
+  private readonly views: IPanePrimitivePaneView[];
+  private enabledAt = 0;
+  private firstMs: number | null = null;
+  private error = '';
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private labelsOut: LqzReadout['labels'] = [];
+  private labelKey = '';
+  private labelBoxes: { x: number; y: number; w: number; side: 0 | 1; text: string }[] = [];
+  private readonly origins = new Map<string, string>();
+  private originPending = '';
+  onChange: (() => void) | null = null;
+  lastDrawMs = 0;
+  maxDrawMs = 0;
+  imageMs = 0;
+  readonly counters = { requests: 0, results: 0, images: 0, tails: 0, draws: 0 };
+
+  constructor(host: LzHost) {
+    this.host = host;
+    const bottom: IPrimitivePaneRenderer = {
+      draw: (t: Target) => t.useBitmapCoordinateSpace((s) => this.drawHeat(s)),
+    };
+    const top: IPrimitivePaneRenderer = {
+      draw: (t: Target) => t.useBitmapCoordinateSpace((s) => this.drawLabels(s)),
+    };
+    this.views = [
+      { zOrder: () => 'bottom', renderer: () => bottom },
+      { zOrder: () => 'top', renderer: () => top },
+    ];
+  }
+
+  attached(p: PaneAttachedParameter<Time>): void {
+    this.requestUpdate = p.requestUpdate;
+  }
+  detached(): void {
+    this.requestUpdate = null;
+  }
+  paneViews(): readonly IPanePrimitivePaneView[] {
+    return this.views;
+  }
+  redraw(): void {
+    this.requestUpdate?.();
+  }
+
+  /** Server kündigt die Zonen an (`/symbols` liqZones.available) */
+  available(): boolean {
+    return !!this.host.sym()?.liqZones?.available;
+  }
+
+  private get on(): boolean {
+    return this.enabled && !this.suspended && this.available();
+  }
+
+  /** Einstellungen übernehmen; nur W/H lösen ein Neurechnen aus (Gewichte, Skala … nur Zeichnen). */
+  set(p: LqzParams): void {
+    const was = this.enabled;
+    this.enabled = p.on;
+    this.p = { ...p, lev: [...p.lev] };
+    this.w = normWeights(p.lev);
+    if (p.on && !was) {
+      this.enabledAt = performance.now();
+      this.firstMs = null;
+    }
+    if (!p.on && this.id) {
+      this.host.hub.release(this.id);
+      this.sent = null;
+    }
+    this.redraw();
+    queueMicrotask(() => this.onChange?.());
+  }
+
+  resetForSymbol(): void {
+    this.data = null;
+    this.sent = null;
+    this.core = null;
+    this.tail = null;
+    this.ref = null;
+    this.error = '';
+    this.origins.clear();
+    this.redraw();
+  }
+
+  destroy(): void {
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    if (this.id) this.host.hub.unregister(this.id);
+    this.id = 0;
+  }
+
+  /** Neue Live-Minuten (Abräumen nach processedTo): nur das Endstück neu. */
+  liveChanged(): void {
+    if (this.on && this.data) this.redraw();
+  }
+
+  // ---------------------------------------------------------------- Bedarf und Anfrage
+
+  private absBase(): string {
+    const b = this.host.apiBase;
+    if (/^https?:\/\//.test(b)) return b.replace(/\/$/, '');
+    const origin = typeof location !== 'undefined' ? location.origin : 'http://localhost';
+    return `${origin}${b}`.replace(/\/$/, '');
+  }
+
+  /** Datenbeginn: max(oiSince, dataFrom) */
+  dataStart(): number | null {
+    const s = this.host.sym();
+    const z = s?.liqZones;
+    if (!s || !z?.available || z.oiSince === null) return null;
+    return Math.max(z.oiSince, s.dataFrom);
+  }
+
+  /** Gewünschte Sicht für den aktuellen Ausschnitt (mit Rand) oder null. */
+  private want(H: number): Omit<LzViewRequest, 'type' | 'id' | 'seq'> | null {
+    const s = this.host.sym();
+    const vis = this.host.visibleTimeRange();
+    const ds = this.dataStart();
+    if (!s || !vis || ds === null || !s.liqZones) return null;
+    const tf = this.host.tfSec();
+    const step = tf * 1000;
+    const G = s.liqZones.gridUnits;
+    const { D } = displayRowUnits(this.host.rowUnits(), G);
+    const pd = 10 ** s.priceDecimals;
+    const pTop = this.host.coordinateToPrice(0);
+    const pBot = this.host.coordinateToPrice(H);
+    if (pTop === null || pBot === null) return null;
+    const hi = Math.max(pTop, pBot) * pd;
+    const lo = Math.min(pTop, pBot) * pd;
+    const h = hi - lo;
+    // Zeilen: sichtbar ± eine Höhe (begrenzt)
+    let m = h;
+    while (m > 0 && (hi - lo + 2 * m) / D > LQZ_MAX_ROWS) m /= 2;
+    const rowLo = Math.max(0, Math.floor((lo - m) / D));
+    const rowHi = Math.max(rowLo, Math.floor((hi + m) / D));
+    // Zeit: sichtbar ± halbe Breite (begrenzt)
+    const a = Math.floor(vis[0] / tf) * tf;
+    const b = Math.ceil(vis[1] / tf) * tf;
+    let mt = Math.ceil((b - a) / tf / 2) * tf;
+    while (mt > 0 && (b - a + 2 * mt) / tf > LQZ_MAX_BARS) mt = Math.floor(mt / tf / 2) * tf;
+    const from = Math.max(Math.floor(ds / step) * step, (a - mt) * 1000);
+    const to = Math.max(from + step, (b + mt + tf) * 1000);
+    return {
+      base: this.absBase(),
+      meta: {
+        sym: s.name,
+        tickRefUnits: s.tickRefUnits,
+        gridUnits: G,
+        dataStart: ds,
+        blockDays: this.host.blockDays(),
+      },
+      lb: this.p.lb,
+      hl: this.p.hl,
+      from,
+      to,
+      step,
+      D,
+      rowLo,
+      rowHi,
+    };
+  }
+
+  /** Deckt die geladene (bzw. angefragte) Sicht den sichtbaren Teil von `w`? */
+  private covers(
+    have: Omit<LzViewRequest, 'type' | 'id' | 'seq'> | null,
+    w: Omit<LzViewRequest, 'type' | 'id' | 'seq'>,
+    visFrom: number,
+    visTo: number,
+    rowsVis: [number, number],
+  ): boolean {
+    if (!have) return false;
+    if (
+      have.meta.sym !== w.meta.sym ||
+      have.lb !== w.lb ||
+      have.hl !== w.hl ||
+      have.step !== w.step ||
+      have.D !== w.D ||
+      have.meta.dataStart !== w.meta.dataStart
+    )
+      return false;
+    if (rowsVis[0] < have.rowLo || rowsVis[1] > have.rowHi) return false;
+    if (visFrom < have.from && have.from > w.from) return false;
+    const now = Date.now();
+    if (Math.min(visTo, now) > have.to) return false;
+    return true;
+  }
+
+  private request(H: number): void {
+    if (!this.on) return;
+    const w = this.want(H);
+    if (!w) return;
+    const vis = this.host.visibleTimeRange()!;
+    const pd = 10 ** this.host.sym()!.priceDecimals;
+    const pTop = this.host.coordinateToPrice(0) ?? 0;
+    const pBot = this.host.coordinateToPrice(H) ?? 0;
+    const rv: [number, number] = [
+      Math.floor((Math.min(pTop, pBot) * pd) / w.D),
+      Math.floor((Math.max(pTop, pBot) * pd) / w.D),
+    ];
+    const visFrom = vis[0] * 1000;
+    const visTo = (vis[1] + this.host.tfSec()) * 1000;
+    if (this.covers(this.sent, w, visFrom, visTo, rv)) return;
+    const now = performance.now();
+    if (now - this.sentAt < REQ_MIN_MS) {
+      if (!this.retryTimer)
+        this.retryTimer = setTimeout(
+          () => {
+            this.retryTimer = null;
+            this.redraw();
+          },
+          REQ_MIN_MS - (now - this.sentAt) + 5,
+        );
+      return;
+    }
+    if (!this.id) this.id = this.host.hub.register((r) => this.onResult(r));
+    this.sentAt = now;
+    this.sent = w;
+    this.counters.requests++;
+    this.host.hub.view({ id: this.id, seq: ++this.seq, ...w });
+    queueMicrotask(() => this.onChange?.());
+  }
+
+  private onResult(r: LzViewResult): void {
+    if (r.seq !== this.seq) return;
+    this.counters.results++;
+    this.error = r.error;
+    if (r.error && r.nCols === 0 && this.data && this.data.key === r.key) {
+      // Fehler beim Nachladen: alten Stand behalten
+    } else {
+      this.data = r;
+      this.wvKey = '';
+      this.core = null;
+      this.tail = null;
+      this.labelKey = '';
+    }
+    this.redraw();
+    queueMicrotask(() => this.onChange?.());
+  }
+
+  // ---------------------------------------------------------------- Werte
+
+  private weighted(): Float32Array {
+    const d = this.data!;
+    const key = `${d.seq}|${d.key}|${this.p.lev.join(',')}|${d.nCols}|${d.rows.length}|${d.processedTo}`;
+    if (key === this.wvKey) return this.wv;
+    const n = d.rows.length;
+    const wv = new Float32Array(n);
+    const w = this.w;
+    for (let i = 0; i < n; i++) {
+      let s = 0;
+      for (let l = 0; l < LZ_NL; l++) s += w[l]! * d.q[i * LZ_NL + l]!;
+      wv[i] = s;
+    }
+    this.wv = wv;
+    this.wvKey = key;
+    this.core = null;
+    this.tail = null;
+    this.labelKey = '';
+    return wv;
+  }
+
+  /** Abräumen nach processedTo: Minuten (Blöcke + Live) ab processedTo, aufsteigend. */
+  private tailMinutes(): { t: number[]; lo: number[]; hi: number[] } {
+    const d = this.data!;
+    const pt = d.processedTo;
+    const m = new Map<number, [number, number]>();
+    for (let i = 0; i < d.tailT.length; i++) m.set(d.tailT[i]!, [d.tailLo[i]!, d.tailHi[i]!]);
+    const live = this.host.liveMinutes();
+    if (live)
+      for (const b of live)
+        if (b.ts >= pt && b.buyQ + b.sellQ > 0 && !m.has(b.ts)) m.set(b.ts, [b.low, b.high]);
+    const t = [...m.keys()].sort((a, b) => a - b);
+    return { t, lo: t.map((x) => m.get(x)![0]), hi: t.map((x) => m.get(x)![1]) };
+  }
+
+  /**
+   * Werte der Darstellungszeilen [rowLo, rowHi] einer Halbspalte j (Zustand zum Zeitpunkt τ) je Seite:
+   * Kernspalte bei τ ≤ processedTo, sonst Stand bei processedTo abgeräumt durch die Minuten < τ (bzw.
+   * alle bekannten Minuten, wenn τ in der Zukunft liegt). q: optional Mengen je Stufe (Hover).
+   */
+  private tau(j: number): number {
+    const d = this.data!;
+    return d.t0 + (Math.floor(j / 2) + (j % 2)) * d.req.step;
+  }
+
+  // ---------------------------------------------------------------- Bilder
+
+  private buildCore(jTail: number, wv: Float32Array, ref: number): void {
+    const d = this.data!;
+    const h = d.req.rowHi - d.req.rowLo + 1;
+    const key = `${this.wvKey}|${ref}|${this.p.scale}|${this.p.min}|${jTail}`;
+    if (this.core?.key === key) return;
+    const t0 = performance.now();
+    const W = Math.max(1, jTail);
+    const cv =
+      this.core && this.core.canvas.width === W && this.core.canvas.height === h
+        ? this.core.canvas
+        : makeCanvas(W, h);
+    if (!cv) return;
+    const ctx = cv.getContext('2d') as Ctx2D | null;
+    if (!ctx) return;
+    const img = ctx.createImageData(W, h);
+    const px = new Uint32Array(img.data.buffer);
+    const L = lut32();
+    const thr = this.p.min / 100;
+    // je Zeile Long + Short (beide in einer Zeile nur nahe am Kurs bei groben Zeilen)
+    const acc = new Float64Array(h);
+    const touched: number[] = [];
+    for (let c = 0; c < d.nCols; c++) {
+      const j0 = 2 * c - 1;
+      const j1 = 2 * c;
+      if (j0 >= jTail) break;
+      touched.length = 0;
+      for (let i = d.off[2 * c]!; i < d.off[2 * c + 2]!; i++) {
+        const y = d.req.rowHi - d.rows[i]!;
+        if (y < 0 || y >= h) continue;
+        if (acc[y] === 0) touched.push(y);
+        acc[y] = acc[y]! + wv[i]!;
+      }
+      for (const y of touched) {
+        const k = lutIndex(acc[y]!, ref, this.p.scale, thr);
+        acc[y] = 0;
+        if (k < 0) continue;
+        const v = L[k]!;
+        if (j0 >= 0) px[y * W + j0] = v;
+        if (j1 < jTail) px[y * W + j1] = v;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    this.core = { key, canvas: cv, j0: 0, j1: jTail, h };
+    this.counters.images++;
+    this.imageMs = performance.now() - t0;
+  }
+
+  /** Endstück ab jTail: Stand bei processedTo, abgeräumt durch die Minuten danach. */
+  private buildTail(jTail: number, jEnd: number, ref: number): void {
+    const d = this.data!;
+    const s = this.host.sym()!;
+    const h = d.req.rowHi - d.req.rowLo + 1;
+    const tm = this.tailMinutes();
+    const lastT = tm.t.length ? tm.t[tm.t.length - 1]! : 0;
+    const key = `${this.wvKey}|${ref}|${this.p.scale}|${this.p.min}|${jTail}|${jEnd}|${tm.t.length}|${lastT}|${tm.lo[tm.lo.length - 1]}|${tm.hi[tm.hi.length - 1]}`;
+    if (this.tail?.key === key) return;
+    if (jEnd <= jTail) {
+      this.tail = null;
+      return;
+    }
+    const now = performance.now();
+    if (this.tail && now - this.tailAt < TAIL_REBUILD_MS) {
+      setTimeout(() => this.redraw(), TAIL_REBUILD_MS);
+      return;
+    }
+    this.tailAt = now;
+    const G = s.liqZones!.gridUnits;
+    const k = d.req.D / G;
+    const W = jEnd - jTail;
+    const cv = makeCanvas(W, h);
+    if (!cv) return;
+    const ctx = cv.getContext('2d') as Ctx2D | null;
+    if (!ctx) return;
+    const img = ctx.createImageData(W, h);
+    const px = new Uint32Array(img.data.buffer);
+    const L = lut32();
+    const thr = this.p.min / 100;
+    // gewichteter Wert je G-Zeile bei processedTo
+    const n = d.tailRows.length;
+    const tv = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      let x = 0;
+      for (let l = 0; l < LZ_NL; l++) x += this.w[l]! * d.tailQ[i * LZ_NL + l]!;
+      tv[i] = x;
+    }
+    // laufendes Minimum der Low-Zeile / Maximum der High-Zeile je Minute
+    const minLow: number[] = [];
+    const maxHigh: number[] = [];
+    let a = Infinity;
+    let b = -Infinity;
+    for (let i = 0; i < tm.t.length; i++) {
+      a = Math.min(a, Math.floor(tm.lo[i]! / G));
+      b = Math.max(b, Math.floor(tm.hi[i]! / G));
+      minLow.push(a);
+      maxHigh.push(b);
+    }
+    const acc = new Float64Array(h);
+    const wallNow = Date.now();
+    let mi = 0;
+    for (let j = jTail; j < jEnd; j++) {
+      const tau = this.tau(j);
+      // Minuten vollständig vor τ (in der Zukunft: alle bekannten)
+      while (mi < tm.t.length && (tm.t[mi]! + LZ_MINUTE_MS <= tau || tau > wallNow)) mi++;
+      const lowRow = mi > 0 ? minLow[mi - 1]! : Infinity;
+      const highRow = mi > 0 ? maxHigh[mi - 1]! : -Infinity;
+      acc.fill(0);
+      for (let i = 0; i < n; i++) {
+        const r = d.tailRows[i]!;
+        const side = d.tailSide[i]!;
+        if (side === 0 ? r >= lowRow : r <= highRow) continue;
+        const y = d.req.rowHi - Math.floor(r / k);
+        if (y >= 0 && y < h) acc[y] = acc[y]! + tv[i]!;
+      }
+      for (let y = 0; y < h; y++) {
+        const q = lutIndex(acc[y]!, ref, this.p.scale, thr);
+        if (q >= 0) px[y * W + (j - jTail)] = L[q]!;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    this.tail = { key, canvas: cv, j0: jTail, j1: jEnd, h };
+    this.counters.tails++;
+  }
+
+  /** Bezug: p99 der Zellen im sichtbaren Ausschnitt (Hysterese 15 %). */
+  private updateRef(wv: Float32Array, cFrom: number, cTo: number, rv: [number, number]): number {
+    const d = this.data!;
+    const key = `${this.wvKey}|${cFrom}|${cTo}|${rv[0]}|${rv[1]}`;
+    if (key === this.refKey && this.ref !== null) return this.ref;
+    this.refKey = key;
+    const vals: number[] = [];
+    for (let c = Math.max(0, cFrom); c < Math.min(d.nCols, cTo + 1); c++)
+      for (let i = d.off[2 * c]!; i < d.off[2 * c + 2]!; i++) {
+        const r = d.rows[i]!;
+        if (r >= rv[0] && r <= rv[1]) vals.push(wv[i]!);
+      }
+    // ohne Kernspalten im Ausschnitt (nur Endstück): Stand bei processedTo
+    if (vals.length === 0 && d.tailRows.length > 0) {
+      const G = this.host.sym()!.liqZones!.gridUnits;
+      const k = d.req.D / G;
+      const m = new Map<number, number>();
+      for (let i = 0; i < d.tailRows.length; i++) {
+        const dr = Math.floor(d.tailRows[i]! / k);
+        if (dr < rv[0] || dr > rv[1]) continue;
+        let x = 0;
+        for (let l = 0; l < LZ_NL; l++) x += this.w[l]! * d.tailQ[i * LZ_NL + l]!;
+        m.set(dr, (m.get(dr) ?? 0) + x);
+      }
+      vals.push(...m.values());
+    }
+    const p = quantileLog(vals, vals.length);
+    this.ref = refHyst(this.ref, p);
+    return this.ref;
+  }
+
+  // ---------------------------------------------------------------- Zeichnen
+
+  private xMap(): { x0: number; bs: number } | null {
+    const ts = this.host.chart.timeScale();
+    const x0 = ts.logicalToCoordinate(0 as never);
+    const x1 = ts.logicalToCoordinate(1 as never);
+    if (x0 === null || x1 === null) return null;
+    return { x0, bs: x1 - x0 };
+  }
+
+  private drawHeat(scope: Scope): void {
+    this.labelBoxes = [];
+    if (!this.on) return;
+    const t0 = performance.now();
+    const Hm = scope.mediaSize.height;
+    const Wm = scope.mediaSize.width;
+    if (!this.host.gestureActive() || performance.now() - this.sentAt > 300) this.request(Hm);
+    const d = this.data;
+    const s = this.host.sym();
+    const items = this.host.items();
+    const xm = this.xMap();
+    if (!d || !s || !xm || items.length === 0 || d.req.meta.sym !== s.name) return;
+    if (d.req.step !== this.host.tfSec() * 1000) return;
+    const ctx = scope.context;
+    const hpr = scope.horizontalPixelRatio;
+    const vpr = scope.verticalPixelRatio;
+    const tfSec = this.host.tfSec();
+    const step = d.req.step;
+    const pd = 10 ** s.priceDecimals;
+    const D = d.req.D;
+    // sichtbare Bars (mit einem Bar Rand)
+    const vis = this.host.visibleTimeRange();
+    if (!vis) return;
+    const nb = Math.max(0, Math.round((d.req.to - d.t0) / step));
+    const wallNow = Date.now();
+    const lastBar = Math.min(nb - 1, Math.floor((wallNow - d.t0) / step));
+    const iA = Math.max(0, Math.floor((vis[0] * 1000 - d.t0) / step) - 1);
+    const iZ = Math.min(lastBar, Math.ceil((vis[1] * 1000 - d.t0) / step) + 1);
+    if (iZ < iA) return;
+    const wv = this.weighted();
+    // Grenze Kern/Endstück: erste Halbspalte nach processedTo bzw. ohne Kernspalte
+    const pt = Number.isNaN(d.processedTo) ? d.t0 - 1 : d.processedTo;
+    let jTail = 0;
+    while (jTail < 2 * nb && this.tau(jTail) <= pt && Math.floor(jTail / 2) + (jTail % 2) < d.nCols)
+      jTail++;
+    const jEnd = 2 * (lastBar + 1);
+    // Bezug aus dem sichtbaren Ausschnitt
+    const pTop = this.host.coordinateToPrice(0);
+    const pBot = this.host.coordinateToPrice(Hm);
+    if (pTop === null || pBot === null) return;
+    const rv: [number, number] = [
+      Math.floor((Math.min(pTop, pBot) * pd) / D),
+      Math.floor((Math.max(pTop, pBot) * pd) / D),
+    ];
+    const ref = this.updateRef(wv, iA, iZ + 1, rv);
+    if (!(ref > 0)) return;
+    this.buildCore(jTail, wv, ref);
+    if (!Number.isNaN(d.processedTo)) this.buildTail(jTail, jEnd, ref);
+    // senkrecht: Bild-Zeile 0 = rowHi (oben)
+    const yTop = this.host.priceToY(((d.req.rowHi + 1) * D) / pd);
+    const yBot = this.host.priceToY((d.req.rowLo * D) / pd);
+    if (yTop === null || yBot === null) return;
+    ctx.save();
+    ctx.imageSmoothingEnabled = false;
+    ctx.globalAlpha = this.p.opacity / 100;
+    // waagrecht: zusammenhängende Läufe von Bars (Lücken in den Items haben keine Breite)
+    const runs: [number, number, number][] = []; // [i0, i1, logical(i0)]
+    let r0 = -1;
+    let l0 = 0;
+    let prevL = 0;
+    for (let i = iA; i <= iZ; i++) {
+      const L = logicalOfSec(items, (d.t0 + i * step) / 1000, tfSec);
+      if (r0 >= 0 && L === prevL + 1) {
+        prevL = L;
+        continue;
+      }
+      if (r0 >= 0) runs.push([r0, i - 1, l0]);
+      // gleiche logische Stelle wie der Vorgänger (Bar ohne Item): überspringen
+      if (r0 >= 0 && L === prevL) {
+        r0 = -1;
+        continue;
+      }
+      r0 = i;
+      l0 = L;
+      prevL = L;
+    }
+    if (r0 >= 0) runs.push([r0, iZ, l0]);
+    const dy = Math.round(yTop * vpr);
+    const dh = Math.round(yBot * vpr) - dy;
+    for (const [i0, i1, L0] of runs) {
+      const xl = xm.x0 + L0 * xm.bs - xm.bs / 2;
+      for (const im of [this.core, this.tail]) {
+        if (!im) continue;
+        const a = Math.max(2 * i0, im.j0);
+        const z = Math.min(2 * i1 + 2, im.j1);
+        if (z <= a) continue;
+        const x = xl + ((a - 2 * i0) * xm.bs) / 2;
+        const w = ((z - a) * xm.bs) / 2;
+        const X = Math.round(x * hpr);
+        const Wd = Math.round((x + w) * hpr) - X;
+        if (Wd <= 0) continue;
+        ctx.drawImage(im.canvas, a - im.j0, 0, z - a, im.h, X, dy, Wd, dh);
+      }
+    }
+    ctx.globalAlpha = 1;
+    // Dämpfung unter Footprint-Zahlen (Kontrast der Zellschrift ≥ 4,5 : 1, test/liqzone.test.ts)
+    if (this.host.footprintNumbers()) {
+      const damp = dampFor(this.p.opacity);
+      if (damp > 0) {
+        ctx.fillStyle = `rgba(${BG[0]},${BG[1]},${BG[2]},${damp})`;
+        ctx.beginPath();
+        const first = Math.max(0, Math.floor(logicalOfSec(items, vis[0], tfSec)) - 1);
+        for (let k = first; k < items.length; k++) {
+          const it = items[k]!;
+          if (it.time > vis[1] + tfSec) break;
+          const xa = xm.x0 + k * xm.bs - xm.bs / 2;
+          const ya = this.host.priceToY(it.high);
+          const yb = this.host.priceToY(it.low);
+          if (ya === null || yb === null) continue;
+          ctx.rect(
+            Math.round(xa * hpr),
+            Math.round(ya * vpr) - 1,
+            Math.round(xm.bs * hpr),
+            Math.round((yb - ya) * vpr) + 2,
+          );
+        }
+        ctx.fill();
+      }
+    }
+    // Einschwingen (erste W Tage ab Datenbeginn) und Abdeckung
+    const xOfMs = (ms: number) =>
+      xm.x0 + logicalOfSec(items, Math.floor(ms / 1000 / tfSec) * tfSec, tfSec) * xm.bs - xm.bs / 2;
+    const ds = d.req.meta.dataStart;
+    const warmEnd = Math.floor(ds / LZ_DAY_MS) * LZ_DAY_MS + d.req.lb * LZ_DAY_MS;
+    const H = scope.bitmapSize.height;
+    ctx.font = `${Math.round(10 * vpr)}px system-ui, sans-serif`;
+    ctx.textBaseline = 'top';
+    if (warmEnd > vis[0] * 1000) {
+      const a = Math.max(-10, xOfMs(ds));
+      const z = Math.min(Wm + 10, xOfMs(warmEnd));
+      if (z > a) {
+        this.hatch(ctx, a * hpr, 0, (z - a) * hpr, H, 'rgba(176, 142, 224, 0.16)', 10 * hpr);
+        const t = `Liq-Zonen: Einschwingen (erste ${d.req.lb} Tage ab Datenbeginn)`;
+        if ((z - a) * hpr > ctx.measureText(t).width + 12 * hpr) {
+          ctx.fillStyle = 'rgba(190, 160, 235, 0.85)';
+          ctx.fillText(t, Math.max(a, 0) * hpr + 6 * hpr, H - Math.round(30 * vpr));
+        }
+      }
+    }
+    for (const c of d.coverage) {
+      const a = Math.max(-10, xOfMs(c.from));
+      const z = Math.min(Wm + 10, Math.max(a + 2, xOfMs(c.to)));
+      if (z < 0 || a > Wm) continue;
+      ctx.fillStyle = 'rgba(176, 142, 224, 0.07)';
+      ctx.fillRect(a * hpr, 0, (z - a) * hpr, H);
+      ctx.fillStyle = 'rgba(176, 142, 224, 0.45)';
+      ctx.fillRect(a * hpr, H - Math.round(3 * vpr), (z - a) * hpr, Math.round(3 * vpr));
+      const t = `Liq-Zonen: ${LQZ_REASON_TEXT[c.reason] ?? c.reason}`;
+      if ((z - a) * hpr > ctx.measureText(t).width + 12 * hpr) {
+        ctx.fillStyle = 'rgba(190, 160, 235, 0.85)';
+        ctx.fillText(t, Math.max(a, 0) * hpr + 6 * hpr, H - Math.round(44 * vpr));
+      }
+    }
+    // Linie „gerechnet bis"
+    if (!Number.isNaN(d.processedTo) && d.processedTo < wallNow - 60_000) {
+      const xp = xm.x0 + logicalOfSec(items, d.processedTo / 1000, tfSec) * xm.bs - xm.bs / 2;
+      if (xp >= 0 && xp <= Wm) {
+        ctx.strokeStyle = 'rgba(232, 190, 110, 0.55)';
+        ctx.lineWidth = Math.max(1, Math.round(hpr));
+        ctx.setLineDash([3 * hpr, 3 * hpr]);
+        ctx.beginPath();
+        ctx.moveTo(Math.round(xp * hpr) + 0.5, 0);
+        ctx.lineTo(Math.round(xp * hpr) + 0.5, H);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        const t = `Liq-Zonen gerechnet bis ${fmtShown(d.processedTo).slice(11)}`;
+        ctx.fillStyle = 'rgba(232, 190, 110, 0.85)';
+        ctx.fillText(t, Math.round(xp * hpr) + 4 * hpr, H - Math.round(58 * vpr));
+      }
+    }
+    ctx.restore();
+    // Labels vorbereiten (Zustand am rechten Rand des Ausschnitts)
+    this.prepareLabels(Wm, Hm, iZ, jTail, rv);
+    if (this.firstMs === null && this.core) {
+      this.firstMs = performance.now() - this.enabledAt;
+      queueMicrotask(() => this.onChange?.());
+    }
+    this.lastDrawMs = performance.now() - t0;
+    this.maxDrawMs = Math.max(this.maxDrawMs, this.lastDrawMs);
+    this.counters.draws++;
+  }
+
+  private hatch(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    color: string,
+    step: number,
+  ): void {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x, y, w, h);
+    ctx.clip();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let d = -h; d < w + h; d += step) {
+      ctx.moveTo(x + d, y + h);
+      ctx.lineTo(x + d + h, y);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  /** Werte je Darstellungszeile (gewichtet, je Seite) der Halbspalte j; null = keine Daten. */
+  private colValues(
+    j: number,
+    rv: [number, number],
+  ): { long: Float64Array; short: Float64Array } | null {
+    const d = this.data!;
+    const n = rv[1] - rv[0] + 1;
+    if (n <= 0) return null;
+    const long = new Float64Array(n);
+    const short = new Float64Array(n);
+    const tau = this.tau(j);
+    const pt = d.processedTo;
+    const c = Math.floor(j / 2) + (j % 2);
+    if (!Number.isNaN(pt) && tau <= pt && c < d.nCols) {
+      const wv = this.weighted();
+      for (const side of [0, 1] as const)
+        for (let i = d.off[2 * c + side]!; i < d.off[2 * c + 1 + side]!; i++) {
+          const r = d.rows[i]!;
+          if (r < rv[0] || r > rv[1]) continue;
+          (side === 0 ? long : short)[r - rv[0]] = wv[i]!;
+        }
+      return { long, short };
+    }
+    if (Number.isNaN(pt)) return null;
+    const s = this.host.sym()!;
+    const G = s.liqZones!.gridUnits;
+    const k = d.req.D / G;
+    const tm = this.tailMinutes();
+    let lowRow = Infinity;
+    let highRow = -Infinity;
+    const wallNow = Date.now();
+    for (let i = 0; i < tm.t.length; i++)
+      if (tm.t[i]! + LZ_MINUTE_MS <= tau || tau > wallNow) {
+        lowRow = Math.min(lowRow, Math.floor(tm.lo[i]! / G));
+        highRow = Math.max(highRow, Math.floor(tm.hi[i]! / G));
+      }
+    for (let i = 0; i < d.tailRows.length; i++) {
+      const r = d.tailRows[i]!;
+      const side = d.tailSide[i]!;
+      if (side === 0 ? r >= lowRow : r <= highRow) continue;
+      const dr = Math.floor(r / k);
+      if (dr < rv[0] || dr > rv[1]) continue;
+      let x = 0;
+      for (let l = 0; l < LZ_NL; l++) x += this.w[l]! * d.tailQ[i * LZ_NL + l]!;
+      const arr = side === 0 ? long : short;
+      arr[dr - rv[0]] = arr[dr - rv[0]]! + x;
+    }
+    return { long, short };
+  }
+
+  private prepareLabels(Wm: number, Hm: number, iZ: number, jTail: number, rv: [number, number]) {
+    const d = this.data!;
+    const s = this.host.sym()!;
+    const n = this.p.n;
+    // Zustand am rechten Rand des Ausschnitts (bzw. live)
+    const j = 2 * iZ + 1;
+    const tm = this.tailMinutes();
+    const key = `${this.wvKey}|${j}|${jTail}|${rv[0]}|${rv[1]}|${n}|${tm.t.length}|${tm.lo[tm.lo.length - 1]}|${tm.hi[tm.hi.length - 1]}|${Wm}|${Hm}|${this.host.depthWidth()}|${this.host.priceToY(0)}|${this.host.priceToY(1)}`;
+    if (key === this.labelKey) return;
+    this.labelKey = key;
+    this.labelsOut = [];
+    this.labelPlan = [];
+    if (n <= 0) return;
+    const v = this.colValues(j, rv);
+    if (!v) return;
+    const pd = 10 ** s.priceDecimals;
+    const qd = 10 ** s.qtyDecimals;
+    const D = d.req.D;
+    const zones = [0, 1].flatMap((side) => {
+      const vals = side === 0 ? v.long : v.short;
+      const notional = new Float64Array(vals.length);
+      for (let i = 0; i < vals.length; i++)
+        notional[i] = (vals[i]! / qd) * (((rv[0] + i + 0.5) * D) / pd);
+      return topZones(zonesOf(side as 0 | 1, rv[0], vals, notional), n);
+    });
+    const ys = zones.map((z) => this.host.priceToY(((z.peak + 0.5) * D) / pd) ?? -1000);
+    const rank = zones.map((z) => -z.notional);
+    const order = rank.map((_, i) => i).sort((a, b) => rank[a]! - rank[b]!);
+    const rk = new Array<number>(zones.length);
+    order.forEach((i, r) => (rk[i] = r));
+    const pos = placeLabels(ys, LABEL_H, 2, 2, Hm - 2, rk);
+    zones.forEach((z, i) => {
+      const y = pos[i];
+      if (y === null || y === undefined || ys[i]! < -LABEL_H || ys[i]! > Hm + LABEL_H) return;
+      const text = zoneLabelText(z.side, z.notional);
+      this.labelPlan.push({ y, y0: ys[i]!, side: z.side, text });
+      this.labelsOut.push({ side: z.side, text, price: ((z.peak + 0.5) * D) / pd });
+    });
+  }
+  private labelPlan: { y: number; y0: number; side: 0 | 1; text: string }[] = [];
+
+  private drawLabels(scope: Scope): void {
+    if (!this.on || !this.data || this.labelPlan.length === 0) return;
+    const ctx = scope.context;
+    const hpr = scope.horizontalPixelRatio;
+    const vpr = scope.verticalPixelRatio;
+    const Wm = scope.mediaSize.width;
+    ctx.save();
+    ctx.font = `600 ${Math.round(10 * vpr)}px ui-monospace, Menlo, monospace`;
+    ctx.textBaseline = 'middle';
+    const right = Wm - this.host.depthWidth() - 6;
+    for (const l of this.labelPlan) {
+      const tw = ctx.measureText(l.text).width / hpr;
+      const w = tw + 10;
+      const x = right - w;
+      const col = l.side === 0 ? LIQ_LONG_COLOR : LIQ_SHORT_COLOR;
+      if (Math.abs(l.y - l.y0) > 3) {
+        ctx.strokeStyle = col;
+        ctx.lineWidth = Math.max(1, Math.round(hpr));
+        ctx.beginPath();
+        ctx.moveTo((x + w) * hpr, l.y * vpr);
+        ctx.lineTo((x + w + 5) * hpr, l.y0 * vpr);
+        ctx.stroke();
+      }
+      ctx.fillStyle = 'rgba(15, 18, 23, 0.88)';
+      ctx.fillRect(
+        Math.round(x * hpr),
+        Math.round((l.y - LABEL_H / 2) * vpr),
+        Math.round(w * hpr),
+        Math.round(LABEL_H * vpr),
+      );
+      ctx.strokeStyle = col;
+      ctx.lineWidth = Math.max(1, Math.round(hpr));
+      ctx.strokeRect(
+        Math.round(x * hpr) + 0.5,
+        Math.round((l.y - LABEL_H / 2) * vpr) + 0.5,
+        Math.round(w * hpr) - 1,
+        Math.round(LABEL_H * vpr) - 1,
+      );
+      ctx.fillStyle = '#eef1f5';
+      ctx.fillText(l.text, Math.round((x + 5) * hpr), Math.round(l.y * vpr));
+      this.labelBoxes.push({ x, y: l.y, w, side: l.side, text: l.text });
+    }
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------- Hover, Legende
+
+  /** Liegt (x, y) auf einem Label am rechten Rand? */
+  hitsLabel(x: number, y: number): boolean {
+    return (
+      this.on &&
+      this.labelBoxes.some((b) => x >= b.x && x <= b.x + b.w && Math.abs(y - b.y) <= LABEL_H / 2)
+    );
+  }
+
+  /**
+   * Hover über einer Zone: geschätztes Notional der Zeile, Anteile je Hebelstufe, Entstehungszeitraum
+   * (asynchron aus dem Worker), Stand. '' = keine Zone über der Schwelle.
+   */
+  hoverText(x: number, y: number, tSec: number | null): string {
+    if (!this.on || !this.data) return '';
+    const d = this.data;
+    const s = this.host.sym();
+    const xm = this.xMap();
+    const items = this.host.items();
+    if (!s || !xm || items.length === 0 || d.req.meta.sym !== s.name) return '';
+    const label = this.labelBoxes.find(
+      (b) => x >= b.x && x <= b.x + b.w && Math.abs(y - b.y) <= LABEL_H / 2,
+    );
+    const price = this.host.coordinateToPrice(label ? label.y : y);
+    if (price === null) return '';
+    const pd = 10 ** s.priceDecimals;
+    const D = d.req.D;
+    const dr = label
+      ? Math.floor(((this.labelsOut.find((l) => l.text === label.text)?.price ?? price) * pd) / D)
+      : Math.floor((price * pd) / D);
+    const tfSec = this.host.tfSec();
+    const step = d.req.step;
+    let i: number;
+    let j: number;
+    if (label) {
+      const vis = this.host.visibleTimeRange();
+      if (!vis) return '';
+      const nb = Math.round((d.req.to - d.t0) / step);
+      i = Math.min(
+        nb - 1,
+        Math.floor((Date.now() - d.t0) / step),
+        Math.ceil((vis[1] * 1000 - d.t0) / step) + 1,
+      );
+      j = 2 * i + 1;
+    } else {
+      if (tSec === null) return '';
+      i = Math.round((tSec * 1000 - d.t0) / step);
+      const xc = xm.x0 + logicalOfSec(items, tSec, tfSec) * xm.bs;
+      j = 2 * i + (x >= xc ? 1 : 0);
+    }
+    if (i < 0) return '';
+    const v = this.colValues(j, [dr, dr]);
+    if (!v) return '';
+    const side: 0 | 1 = v.long[0]! >= v.short[0]! ? 0 : 1;
+    const val = side === 0 ? v.long[0]! : v.short[0]!;
+    const thr = this.p.min / 100;
+    if (!(val > 0) || (this.ref !== null && val < thr * this.ref && !label)) return '';
+    // Mengen je Stufe (ungewichtet) dieser Zeile
+    const q = this.levelQ(j, dr, side);
+    const qd = 10 ** s.qtyDecimals;
+    const mid = ((dr + 0.5) * D) / pd;
+    const notional = (val / qd) * mid;
+    let tot = 0;
+    for (let l = 0; l < LZ_NL; l++) tot += this.w[l]! * q[l]!;
+    const shares = LZ_LEVELS.map((L, l) => [L, tot > 0 ? (this.w[l]! * q[l]!) / tot : 0] as const)
+      .filter(([, f]) => f >= 0.005)
+      .map(([L, f]) => `${L}× ${Math.round(f * 100)} %`)
+      .join(' · ');
+    const tau = this.tau(j);
+    const pt = d.processedTo;
+    const tail = Number.isNaN(pt) || tau > pt;
+    const tRead = tail ? pt : tau;
+    const z = (t: number) => `${fmtShown(t)} ${zoneLabel(t, displayZone())}`;
+    const G = s.liqZones!.gridUnits;
+    const k = D / G;
+    const okey = `${d.key}|${tRead}|${side}|${dr}|${D}`;
+    let origin = this.origins.get(okey);
+    if (origin === undefined && !Number.isNaN(tRead)) {
+      origin = 'wird ermittelt …';
+      if (this.originPending !== okey) {
+        this.originPending = okey;
+        void this.host.hub
+          .origin({
+            id: this.id,
+            base: this.absBase(),
+            meta: d.req.meta,
+            lb: d.req.lb,
+            hl: d.req.hl,
+            t: tRead,
+            side,
+            rowMin: dr * k,
+            rowMax: (dr + 1) * k - 1,
+          })
+          .then((r) => {
+            this.origins.set(okey, this.originText(r, side));
+            if (this.originPending === okey) this.originPending = '';
+            this.host.refreshHover();
+          });
+      }
+    }
+    const what = side === 0 ? 'Long-Liquidationen (unterhalb)' : 'Short-Liquidationen (oberhalb)';
+    return (
+      `Liq-Zone ${what} ${exactDecimal(dr * D, s.priceDecimals)}–${exactDecimal((dr + 1) * D, s.priceDecimals)}:` +
+      ` ≈ ${groupInt(notional)} USDT · ${shares || '–'} · entstanden ${origin ?? '–'}` +
+      ` · Stand ${tail ? `${z(pt)} (gerechnet bis; danach nur Abräumen)` : z(tau)}` +
+      ` · ${LQZ_NOTE}`
+    );
+  }
+
+  private originText(r: LzOriginResult, side: 0 | 1): string {
+    void side;
+    if (r.error || r.days.length === 0) return r.error ? `unbekannt (${r.error})` : 'unbekannt';
+    let best = 0;
+    let bestV = -1;
+    for (let i = 0; i < r.days.length; i++) {
+      let v = 0;
+      for (let l = 0; l < LZ_NL; l++) v += this.w[l]! * r.q[i * LZ_NL + l]!;
+      if (v > bestV) {
+        bestV = v;
+        best = i;
+      }
+    }
+    const dd = (day: number) => {
+      const t = new Date(day * LZ_DAY_MS);
+      return `${String(t.getUTCDate()).padStart(2, '0')}.${String(t.getUTCMonth() + 1).padStart(2, '0')}.`;
+    };
+    const a = r.days[0]!;
+    const z = r.days[r.days.length - 1]!;
+    return `${a === z ? dd(a) : `${dd(a)}–${dd(z)}`} (UTC-Tage; meist ${dd(r.days[best]!)})`;
+  }
+
+  /** Mengen je Stufe (Lots) einer Darstellungszeile in Halbspalte j. */
+  private levelQ(j: number, dr: number, side: 0 | 1): Float64Array {
+    const d = this.data!;
+    const out = new Float64Array(LZ_NL);
+    const tau = this.tau(j);
+    const c = Math.floor(j / 2) + (j % 2);
+    if (!Number.isNaN(d.processedTo) && tau <= d.processedTo && c < d.nCols) {
+      for (let i = d.off[2 * c + side]!; i < d.off[2 * c + 1 + side]!; i++)
+        if (d.rows[i] === dr) for (let l = 0; l < LZ_NL; l++) out[l] = d.q[i * LZ_NL + l]!;
+      return out;
+    }
+    const G = this.host.sym()!.liqZones!.gridUnits;
+    const k = d.req.D / G;
+    const tm = this.tailMinutes();
+    let lowRow = Infinity;
+    let highRow = -Infinity;
+    const wallNow = Date.now();
+    for (let i = 0; i < tm.t.length; i++)
+      if (tm.t[i]! + LZ_MINUTE_MS <= tau || tau > wallNow) {
+        lowRow = Math.min(lowRow, Math.floor(tm.lo[i]! / G));
+        highRow = Math.max(highRow, Math.floor(tm.hi[i]! / G));
+      }
+    for (let i = 0; i < d.tailRows.length; i++) {
+      const r = d.tailRows[i]!;
+      if (d.tailSide[i] !== side || Math.floor(r / k) !== dr) continue;
+      if (side === 0 ? r >= lowRow : r <= highRow) continue;
+      for (let l = 0; l < LZ_NL; l++) out[l] = out[l]! + d.tailQ[i * LZ_NL + l]!;
+    }
+    return out;
+  }
+
+  /** Hover-Zusatz für einen Bar mit eingeschränkter Abdeckung ('' = nichts). */
+  barNote(tSec: number): string {
+    if (!this.on || !this.data) return '';
+    const ms = tSec * 1000;
+    const end = ms + this.host.tfSec() * 1000;
+    const c = this.data.coverage.find((x) => x.to > ms && x.from < end);
+    return c ? `Liq-Zonen: ${LQZ_REASON_TEXT[c.reason] ?? c.reason}` : '';
+  }
+
+  readout(): LqzReadout {
+    const s = this.host.sym();
+    const d = this.data;
+    const avail = this.available();
+    const old = !!s && s.liqZones === undefined;
+    let explainedL: number | null = null;
+    let explainedS: number | null = null;
+    if (d && d.oi && d.oi > 0) {
+      let a = 0;
+      let b = 0;
+      for (let l = 0; l < LZ_NL; l++) {
+        a += this.w[l]! * d.open[l]!;
+        b += this.w[l]! * d.open[LZ_NL + l]!;
+      }
+      explainedL = a / d.oi;
+      explainedS = b / d.oi;
+    }
+    let warmup = '';
+    let coverageNote = '';
+    let gridNote = '';
+    const vis = this.host.visibleTimeRange();
+    if (s?.liqZones && d) {
+      const G = s.liqZones.gridUnits;
+      const r = displayRowUnits(this.host.rowUnits(), G);
+      if (r.coarser)
+        gridNote = `Raster ${exactDecimal(r.D, s.priceDecimals)} (${r.D === G ? 'Modellraster, feiner nicht' : 'Vielfaches des Modellrasters'})`;
+      const ds = d.req.meta.dataStart;
+      const warmEnd = Math.floor(ds / LZ_DAY_MS) * LZ_DAY_MS + d.req.lb * LZ_DAY_MS;
+      if (vis && vis[0] * 1000 < warmEnd)
+        warmup = `Einschwingen bis ${fmtShown(warmEnd).slice(0, 10)} (erste ${d.req.lb} Tage ab Datenbeginn: älterer Bestand fehlt)`;
+      if (vis) {
+        const a = vis[0] * 1000;
+        const z = (vis[1] + this.host.tfSec()) * 1000;
+        const hit = new Set(d.coverage.filter((c) => c.to > a && c.from < z).map((c) => c.reason));
+        coverageNote = [...hit].map((r) => LQZ_REASON_TEXT[r] ?? r).join(', ');
+      }
+    }
+    const state: LqzReadout['state'] = !this.enabled
+      ? 'off'
+      : old
+        ? 'old'
+        : !avail
+          ? 'unavailable'
+          : this.error && !d?.nCols
+            ? 'error'
+            : !d || (this.sent && this.data?.seq !== this.seq)
+              ? 'loading'
+              : 'ok';
+    return {
+      available: avail,
+      enabled: this.enabled,
+      state,
+      // „gerechnet bis" nur, wenn der Ausschnitt bis dorthin reicht (Sicht in der Vergangenheit: fertig)
+      processedTo:
+        d && !Number.isNaN(d.processedTo) && d.processedTo < Math.min(d.req.to, Date.now())
+          ? d.processedTo
+          : null,
+      explainedL,
+      explainedS,
+      lb: this.p.lb,
+      hl: this.p.hl,
+      D: d?.req.D ?? 0,
+      gridNote,
+      warmup,
+      coverageNote,
+      ref: this.ref ?? 0,
+      error: this.error || this.host.hub.error,
+      stats: d?.stats ?? null,
+      firstMs: this.firstMs,
+      lastDrawMs: this.lastDrawMs,
+      maxDrawMs: this.maxDrawMs,
+      imageMs: this.imageMs,
+      labels: this.labelsOut,
+    };
+  }
+
+  /** Diagnose/Prüfung: Daten des Ergebnisses (Abräum-Ereignisse, Spalten) – nur lesen. */
+  debugData(): LzViewResult | null {
+    return this.data;
+  }
+}
+
+function groupInt(v: number): string {
+  return Math.round(v).toLocaleString('de-DE');
+}

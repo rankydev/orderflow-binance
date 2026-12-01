@@ -17,6 +17,8 @@ import type { BigTradesReadout } from './bigtrades/layer.ts';
 import type { LiqReadout } from './liq/layer.ts';
 import type { DepthReadout } from './depth/layer.ts';
 import type { DepthParams } from './depth/model.ts';
+import type { LqzParams } from './liqzone/model.ts';
+import type { LqzReadout } from './liqzone/layer.ts';
 import { MAX_MIN_USDT } from './bigtrades/model.ts';
 import type { TpoReadout } from './tpo/view.ts';
 import { loadProfileLastMode, storeProfileLastMode, type DataStand } from './ui-state.ts';
@@ -51,6 +53,8 @@ export class PanelState {
   lqMin = $state<number | null>(null);
   /** Kaskaden bündeln (Standard an; URL lqc=0) */
   lqCluster = $state(true);
+  /** Geschätzte Liquidationszonen (Etappe B2c) */
+  lqz = $state<LqzParams>() as LqzParams;
   /** Tiefenleiste (Etappe B) */
   dp = $state<DepthParams>() as DepthParams;
   /** Färbung der Footprint-Zellen (nicht in der URL, wie bisher) */
@@ -84,6 +88,7 @@ export class PanelState {
   bro = $state.raw<BigTradesReadout | null>(null);
   lro = $state.raw<LiqReadout | null>(null);
   dro = $state.raw<DepthReadout | null>(null);
+  lzro = $state.raw<LqzReadout | null>(null);
   summary = $state.raw<RangeSummary | null>(null);
   stand = $state.raw<DataStand | null>(null);
   atLiveEdge = $state(true);
@@ -117,6 +122,7 @@ export class PanelState {
     this.lqMin = url.lq.min;
     this.lqCluster = url.lq.cluster;
     this.dp = { ...url.dp };
+    this.lqz = { ...url.lqz, lev: [...url.lqz.lev] };
     // gemerkter Modus des Hauptklicks: aus der URL, sonst je Gerät (überlebt einen Reload)
     if (url.prof.mode !== 'off') this.lastProfileMode = url.prof.mode;
     else this.lastProfileMode = loadProfileLastMode(store) ?? 'daily';
@@ -265,6 +271,7 @@ export class PanelState {
         bt: { on: this.btOn, min: this.ready ? this.btMin : (this.btMin ?? this.init.bt.min) },
         btFloor: this.btFloor,
         lq: { on: this.lqOn, min: this.lqMin, cluster: this.lqCluster },
+        lqz: this.lqz,
         dp: this.dp,
         view: this.view,
         tpo: this.tpo,

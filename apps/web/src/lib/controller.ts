@@ -71,6 +71,8 @@ import { ProfileLayer } from './profile/layer.ts';
 import { BigTradesLayer } from './bigtrades/layer.ts';
 import { DepthLayer } from './depth/layer.ts';
 import { LiqLayer } from './liq/layer.ts';
+import { LiqZoneLayer } from './liqzone/layer.ts';
+import type { LqzParams } from './liqzone/model.ts';
 import { bookUiState, type BookUiState } from './live.ts';
 import { DrawingAxisLabels, DrawingLayer, type LayerView } from './drawings/layer.ts';
 import type { DrawHost, DrawHostSource } from './drawings/host.ts';
@@ -250,6 +252,10 @@ export class ChartController {
   readonly bigTrades: BigTradesLayer;
   /** Liquidationen (Etappe B): Marker, Abdeckung, Summen je Bar für die Stats-Zeilen. */
   readonly liq: LiqLayer;
+  /** Geschätzte Liquidationszonen (Etappe B2c): Heatmap ganz unten, Labels am rechten Rand. */
+  readonly liqZones: LiqZoneLayer;
+  /** Blockgröße der Zonen-Eingaben (limits.liqzones.blockDays) */
+  private lqzBlockDays = 7;
   /** Tiefenleiste (Etappe B): aktueller L2-Stand am rechten Rand der Hauptpane. */
   readonly depth: DepthLayer;
   /** Zeichnungen (Etappe 3): Pane-Primitive über allem, Achsenetiketten an beiden Serien. */
@@ -466,6 +472,35 @@ export class ChartController {
     );
     this.fpQueue.label = (k) => `Kachel ${tileLabel(k)}`;
 
+    // Etappe B2c: geschätzte Liquidationszonen als erste Ebene der Hauptpane (ganz unten: unter dem
+    // Profil, den Kerzen/dem Footprint und den gemeldeten Liquidationen)
+    this.liqZones = new LiqZoneLayer({
+      chart: this.chart,
+      apiBase: api.base,
+      hub: this.svc.liqZones,
+      sym: () => this.sym ?? null,
+      tfSec: () => this.tfSec,
+      items: () => this.items,
+      visibleTimeRange: () => this.visibleTimeRange(),
+      priceToY: (price) =>
+        (this.mode === 'footprint' ? this.fp : this.candle).priceToCoordinate(price),
+      coordinateToPrice: (y) =>
+        (this.mode === 'footprint' ? this.fp : this.candle).coordinateToPrice(y),
+      rowUnits: () => (this.sym ? this.R * this.sym.tickRefUnits : 1),
+      gestureActive: () => this.gestureActive,
+      liveMinutes: () => (this.live.book?.ready ? this.live.book.sortedBars() : null),
+      depthWidth: () => (this.depth?.enabled ? this.depth.width : 0),
+      footprintNumbers: () => this.mode === 'footprint' && this.rc.stats.lod === 3,
+      blockDays: () => this.lqzBlockDays,
+      refreshHover: () => {
+        if (this.hoverReq || !this.onHover) return;
+        this.hoverReq = requestAnimationFrame(() => {
+          this.hoverReq = 0;
+          this.onHover?.(this.hoverText());
+        });
+      },
+    });
+    this.chart.panes()[0]!.attachPrimitive(this.liqZones);
     this.profile = new ProfileLayer(
       {
         chart: this.chart,
@@ -704,12 +739,19 @@ export class ChartController {
   hoverText(): string {
     const hp = this.hoverPoint;
     if (hp && this.depth.hits(hp.x)) return this.depth.hoverText(hp.x, hp.y);
+    // Label einer geschätzten Zone am rechten Rand (auch rechts vom letzten Bar)
+    if (hp && this.liqZones.hitsLabel(hp.x, hp.y)) return this.liqZones.hoverText(hp.x, hp.y, null);
     const t = this.hoverTextInner();
     const p = this.hoverParam;
     if (!p || t.startsWith('Big Trade ') || t.startsWith('Liquidation') || t.startsWith('Tiefe'))
       return t;
-    const notes = [this.bigTrades.barNote(p.t), this.liq.barNote(p.t)].filter(Boolean).join(' · ');
-    return notes ? (t ? `${t} · ${notes}` : notes) : t;
+    const notes = [this.bigTrades.barNote(p.t), this.liq.barNote(p.t), this.liqZones.barNote(p.t)]
+      .filter(Boolean)
+      .join(' · ');
+    // geschätzte Zone unter dem Zeiger (nur Hauptpane): als Zusatz hinter den Zellwerten
+    const lqz = p.pane === 0 ? this.liqZones.hoverText(p.x, p.y, p.t) : '';
+    const all = [notes, lqz].filter(Boolean).join(' · ');
+    return all ? (t ? `${t} · ${all}` : all) : t;
   }
 
   /** Text der Zelle unter dem Zeiger: Zeit, Zeilenintervall, Bid/Ask/Delta in Lots und Basiswährung. */
@@ -954,6 +996,7 @@ export class ChartController {
     this.profile.destroy();
     this.bigTrades.destroy();
     this.liq.destroy();
+    this.liqZones.destroy();
     for (const f of this.listeners) f();
     this.gesture.dispose();
     this.cancelRetry?.();
@@ -1008,6 +1051,7 @@ export class ChartController {
     this.svc.live.setOffered(r.live?.channels);
     this.profileLimits = r.limits?.profile ?? null;
     this.bigTradesMaxMin = r.limits?.bigtrades?.maxMinUsdt ?? null;
+    this.lqzBlockDays = r.limits?.liqzones?.blockDays ?? 7;
     const s = this.symbols.find((x) => x.name === sym) ?? this.symbols[0];
     if (!s) throw new Error('keine Symbole');
     const tfs = offeredTimeframes(s);
@@ -1131,6 +1175,7 @@ export class ChartController {
     this.bigTrades.frame();
     this.liq.suspended = true;
     this.liq.frame();
+    this.liqZones.suspended = true;
     // Etappe 6: die Live-Verbindung freigeben, solange das Panel TPO zeigt (spart eine Verbindung zum
     // Host und einen Platz im Begrenzer); das Symbol bleibt vorgemerkt
     this.live.detach();
@@ -1144,6 +1189,8 @@ export class ChartController {
     this.profile.suspended = false;
     this.bigTrades.suspended = false;
     this.liq.suspended = false;
+    this.liqZones.suspended = false;
+    this.liqZones.redraw();
     const p = this.pending;
     this.pending = null;
     if (p && this.sym) {
@@ -1415,6 +1462,7 @@ export class ChartController {
     this.profile.redraw();
     this.bigTrades.redraw();
     this.liq.redraw();
+    this.liqZones.redraw();
   }
 
   availableR(tf = this.tf): number[] {
@@ -1523,6 +1571,7 @@ export class ChartController {
       this.profile.resetForSymbol();
       this.bigTrades.resetForSymbol();
       this.liq.resetForSymbol();
+      this.liqZones.resetForSymbol();
     }
     this.rc.store = this.fpStore;
     this.rc.priceScale = 10 ** s.priceDecimals;
@@ -2567,6 +2616,11 @@ export class ChartController {
     this.updateLiveChannels();
   }
 
+  /** Ebene „Liq-Zonen (geschätzt)" (Etappe B2c): an/aus und Einstellungen. */
+  setLiqZones(p: LqzParams): void {
+    this.liqZones.set(p);
+  }
+
   /** Tiefenleiste an/aus, Breite (CSS-px), Skalierung. */
   setDepth(on: boolean, width: number, scale: 'lin' | 'sqrt'): void {
     this.depth.enabled = on;
@@ -2595,6 +2649,8 @@ export class ChartController {
       return;
     }
     if (kind === 'conn' && this.depth.enabled) this.depth.redraw();
+    // Etappe B2c: neue Live-Minuten räumen geschätzte Zonen nach processedTo ab
+    if (kind === 'tick' || kind === 'snap') this.liqZones.liveChanged();
     if (kind === 'commit') this.scheduleReload((m as CommitMsg).committedTo);
     // neuer Stand (Verbindung, Neustart des Recorders): letzten vorläufigen Abschnitt auffrischen
     else if (kind === 'snap') this.scheduleReload(this.live.book?.committedTo ?? 0);

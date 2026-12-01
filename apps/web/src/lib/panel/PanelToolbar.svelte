@@ -24,6 +24,16 @@
   import { LIQ_STAT_ROWS, STAT_ROWS, type StatRow } from '../stats-grid.ts';
   import { fmtUsdtShort, LIQ_INCOMPLETE_NOTE, LIQ_STEPS, liqStepAfter } from '../liq/model.ts';
   import { DEPTH_NOTE, DEPTH_WIDTHS } from '../depth/model.ts';
+  import {
+    glowCss,
+    LQZ_DEFAULT_LEV,
+    LQZ_LEV_STEPS,
+    LQZ_MIN_STEPS,
+    LQZ_N_MAX,
+    LQZ_NOTE,
+    LQZ_OPACITY_STEPS,
+  } from '../liqzone/model.ts';
+  import { LZ_HALF_LIFE_DAYS, LZ_LEVELS, LZ_LOOKBACK_DAYS } from '@orderflow/core/browser';
   import type { ProfileMode, ProfileScaleMode, ProfileView } from '../profile/model.ts';
   import { TPO_BLOCK_MINUTES } from '../tpo/model.ts';
   import { browserZoneName } from '../time-format.ts';
@@ -306,6 +316,20 @@
   const lqRowsOn = $derived(
     ps.fpo.stats && LIQ_STAT_ROWS.every((r) => ps.fpo.statsRows.includes(r)),
   );
+  // Etappe B2c: geschätzte Zonen nur mit Ankündigung des Servers (/symbols liqZones)
+  const lqzText = $derived(
+    ps.symInfo === null
+      ? ''
+      : ps.symInfo.liqZones === undefined
+        ? 'Der Server kündigt die geschätzten Zonen nicht an (älterer Server).'
+        : !ps.symInfo.liqZones.available
+          ? `Für ${ps.sym} gibt es keine OI-Daten – keine Zonen.`
+          : '',
+  );
+  const lqzSum = $derived(ps.lqz.lev.reduce((a, b) => a + b, 0));
+  const withStep = (steps: readonly number[], v: number) =>
+    steps.includes(v) ? steps : [...steps, v].sort((a, b) => a - b);
+  const GLOW = glowCss();
   const lqSteps = $derived(
     ps.lqMin !== null && !LIQ_STEPS.includes(ps.lqMin)
       ? [...LIQ_STEPS, ps.lqMin].sort((a, b) => a - b)
@@ -648,7 +672,7 @@
             fpo.imbalance,
             ps.profileOn,
             ps.btOn,
-            ps.lqOn,
+            ps.lqOn || ps.lqz.on,
             ps.dp.on,
             fpo.stats,
           ].filter(Boolean).length}) ▾{/snippet}
@@ -1224,9 +1248,140 @@
       Histogramm je Bar (Stats-Zeilen)
     </label>
     <span class="sec">Liquidationen – geschätzt</span>
-    <span class="hint-small" data-testid="lq-estimated">
-      Liq-Zonen (geschätzt) folgen in Etappe B2.
-    </span>
+    {#if lqzText}
+      <span class="hint-small" data-testid="lq-estimated">{lqzText}</span>
+    {:else}
+      <label
+        class="chk"
+        title="Heatmap der geschätzten Liquidationszonen (Modell LZ1 aus OI-Zuwachs, Kurs und angenommenen Hebeln) unter Kerzen/Footprint; Labels der stärksten offenen Zonen am rechten Rand. Rechnet im Browser (Worker)."
+      >
+        <input
+          type="checkbox"
+          data-testid="lqz-on"
+          checked={ps.lqz.on}
+          onchange={() => act.setLqz({ on: !ps.lqz.on })}
+        />
+        Zonen anzeigen <span class="ramp" style:background={GLOW}></span>
+      </label>
+      <span class="sub">Hebelprofil (Anteil je Stufe; auf 100 % normiert · Summe {lqzSum} %)</span>
+      <div class="lev-grid" data-testid="lqz-lev">
+        {#each LZ_LEVELS as L, i (L)}
+          <label class="lev" title={`Anteil der Positionen mit ${L}× Hebel`}>
+            <span>{L}×</span>
+            <select
+              aria-label={`Anteil ${L}×`}
+              data-testid={`lqz-lev-${L}`}
+              value={String(ps.lqz.lev[i] ?? 0)}
+              onchange={(e) => {
+                const lev = [...ps.lqz.lev];
+                lev[i] = Number(e.currentTarget.value);
+                // nie alles 0: dann bleibt das Profil
+                if (lev.some((x) => x > 0)) act.setLqz({ lev });
+                else e.currentTarget.value = String(ps.lqz.lev[i] ?? 0);
+              }}
+            >
+              {#each withStep(LQZ_LEV_STEPS, ps.lqz.lev[i] ?? 0) as v (v)}<option value={String(v)}>
+                  {v} %
+                </option>{/each}
+            </select>
+          </label>
+        {/each}
+      </div>
+      <div class="row">
+        <button
+          data-testid="lqz-lev-default"
+          title="Standardprofil: 10×, 25×, 50×, 100× je 25 %"
+          onclick={() => act.setLqz({ lev: [...LQZ_DEFAULT_LEV] })}
+        >
+          Standard
+        </button>
+      </div>
+      <span class="sub">Rückblick (Alter der Positionen höchstens)</span>
+      <div class="row">
+        {#each LZ_LOOKBACK_DAYS as d (d)}
+          <button
+            class:active={ps.lqz.lb === d}
+            aria-pressed={ps.lqz.lb === d}
+            data-testid={`lqz-lb-${d}`}
+            onclick={() => act.setLqz({ lb: d })}
+          >
+            {d} T
+          </button>
+        {/each}
+      </div>
+      <span class="sub">Halbwertszeit (ältere Positionen zählen weniger)</span>
+      <div class="row">
+        {#each LZ_HALF_LIFE_DAYS as d (d)}
+          <button
+            class:active={ps.lqz.hl === d}
+            aria-pressed={ps.lqz.hl === d}
+            data-testid={`lqz-hl-${d}`}
+            onclick={() => act.setLqz({ hl: d })}
+          >
+            {d === 0 ? 'aus' : `${d} T`}
+          </button>
+        {/each}
+      </div>
+      <span class="sub">Darstellung</span>
+      <div class="row">
+        <select
+          aria-label="Schwelle der Zonen"
+          data-testid="lqz-min"
+          title="Zellen unter diesem Anteil des Bezugs (p99 der sichtbaren Zellen) bleiben leer"
+          value={String(ps.lqz.min)}
+          onchange={(e) => act.setLqz({ min: Number(e.currentTarget.value) })}
+        >
+          {#each withStep(LQZ_MIN_STEPS, ps.lqz.min) as v (v)}<option value={String(v)}>
+              ab {v} %
+            </option>{/each}
+        </select>
+        <button
+          class:active={ps.lqz.scale === 'sqrt'}
+          aria-pressed={ps.lqz.scale === 'sqrt'}
+          data-testid="lqz-sqrt"
+          onclick={() => act.setLqz({ scale: 'sqrt' })}
+        >
+          Wurzel
+        </button>
+        <button
+          class:active={ps.lqz.scale === 'lin'}
+          aria-pressed={ps.lqz.scale === 'lin'}
+          data-testid="lqz-lin"
+          onclick={() => act.setLqz({ scale: 'lin' })}
+        >
+          linear
+        </button>
+      </div>
+      <div class="row">
+        <select
+          aria-label="Deckkraft der Zonen"
+          data-testid="lqz-opacity"
+          value={String(ps.lqz.opacity)}
+          onchange={(e) => act.setLqz({ opacity: Number(e.currentTarget.value) })}
+        >
+          {#each withStep(LQZ_OPACITY_STEPS, ps.lqz.opacity) as v (v)}<option value={String(v)}>
+              Deckkraft {v} %
+            </option>{/each}
+        </select>
+        <select
+          aria-label="Labels je Seite"
+          data-testid="lqz-n"
+          title="Labels der stärksten offenen Zonen je Seite am rechten Rand"
+          value={String(ps.lqz.n)}
+          onchange={(e) => act.setLqz({ n: Number(e.currentTarget.value) })}
+        >
+          {#each Array.from({ length: LQZ_N_MAX + 1 }, (_, i) => i) as v (v)}<option
+              value={String(v)}
+            >
+              {v === 0 ? 'keine Labels' : `${v} Labels je Seite`}
+            </option>{/each}
+        </select>
+      </div>
+      <span class="hint-small" data-testid="lq-estimated">
+        {LQZ_NOTE}. Bänder beginnen, wo Positionen entstanden, und enden in der Kerze, die sie
+        abräumt.
+      </span>
+    {/if}
     <span class="hint-small">{LIQ_INCOMPLETE_NOTE}.</span>
   </SplitButton>
   <SplitButton
@@ -1500,6 +1655,29 @@
   }
   .adv .stat-rows {
     margin-top: 6px;
+  }
+  /* Etappe B2c: Hebelprofil der geschätzten Zonen (4 × 2) und Farbskala */
+  .lev-grid {
+    display: grid;
+    grid-template-columns: repeat(4, auto);
+    gap: 4px 8px;
+  }
+  .lev {
+    display: flex;
+    gap: 3px;
+    align-items: center;
+    font-size: 11px;
+  }
+  .lev span {
+    min-width: 30px;
+    color: #b3bac4;
+    text-align: right;
+  }
+  .ramp {
+    display: inline-block;
+    width: 44px;
+    height: 9px;
+    border: 1px solid #2b3340;
   }
   .hint-small {
     max-width: 360px;
