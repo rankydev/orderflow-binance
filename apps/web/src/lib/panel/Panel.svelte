@@ -133,6 +133,8 @@
   const NO_DATA_MS = 15_000;
   /** Farbskala der geschätzten Liq-Zonen (Legende) */
   const GLOW = glowCss();
+  /** unter dieser Panelbreite (px) zeigt die Legende die Liq-Zonen-Zeile gekürzt */
+  const LQZ_SHORT_PX = 1100;
   let root: HTMLDivElement;
   let el: HTMLDivElement;
   let width = $state(1400);
@@ -1396,6 +1398,25 @@
   const standTitle = (d: DataStand, to: number) =>
     `${d.kind === 'trade' ? 'Zeit des letzten Live-Trades' : d.kind === 'minute' ? 'Letzte belegte volle Minute (geladene Bars bzw. Live-Strom)' : 'Kein minutengenauer Beleg (Live getrennt, Ansicht in der Historie) – nur der Tag'} · Server-Datenende tagesgenau: ${new Date(to).toISOString().slice(0, 10)} (UTC, exklusiv)`;
 
+  /** Liq-Zonen-Zeile der Legende kürzen (Split View, schmale Panels; D4) */
+  const lqzShort = $derived(width > 0 && width < LQZ_SHORT_PX);
+  /** Langtext der Liq-Zonen-Zeile für den Tooltip der gekürzten Fassung */
+  const lqzLongText = (z: NonNullable<typeof ps.lzro>) =>
+    [
+      `Liq-Zonen (geschätzt) · W ${z.lb} T${z.hl ? ` · H ${z.hl} T` : ''}`,
+      z.explainedL !== null
+        ? `erklärt L ${fmtShare(z.explainedL)} / S ${fmtShare(z.explainedS)}`
+        : '',
+      z.processedTo !== null ? `gerechnet bis ${fmtShown(z.processedTo)}` : '',
+      z.gridNote,
+      z.warmup,
+      z.coverageNote,
+      z.error,
+      LQZ_NOTE,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
   const compactTitle = $derived.by(() => {
     const ro = ps.ro;
     const pro = ps.pro;
@@ -1646,9 +1667,25 @@
         {/if}
         {#if ps.lqz.on && ps.lzro}
           {@const z = ps.lzro}
-          <span class="lqz-info" data-testid="lqz-legend" data-state={z.state} title={LQZ_NOTE}>
+          {@const short = lqzShort && (z.state === 'ok' || z.state === 'loading')}
+          <span
+            class="lqz-info"
+            class:short
+            data-testid="lqz-legend"
+            data-state={z.state}
+            title={short ? lqzLongText(z) : LQZ_NOTE}
+          >
             <b><span class="ramp" style:background={GLOW}></span> Liq-Zonen (geschätzt)</b>
-            {#if z.state === 'old'}
+            {#if short}
+              <!-- schmales Panel (Split View): eine Zeile, Langtext im Tooltip (D4) -->
+              · W {z.lb} T{#if z.processedTo !== null}&nbsp;<span data-testid="lqz-upto">
+                  · bis {fmtShown(z.processedTo).slice(11, 16)}
+                </span>{/if}{#if z.state === 'loading'}&nbsp;<span class="muted">
+                  · rechnet …
+                </span>{/if}{#if z.error || z.coverageNote || z.warmup}&nbsp;<span class="cov">
+                  · Hinweise ⓘ
+                </span>{/if}
+            {:else if z.state === 'old'}
               · Server ohne Liq-Zonen
             {:else if z.state === 'unavailable'}
               · für {ps.sym} nicht verfügbar (keine OI-Daten)
@@ -1668,7 +1705,7 @@
               {#if z.coverageNote}<span class="cov">· {z.coverageNote}</span>{/if}
               {#if z.error}<span class="err">· {z.error}</span>{/if}
             {/if}
-            <span class="warn">· {LQZ_NOTE}</span>
+            {#if !short}<span class="warn">· {LQZ_NOTE}</span>{/if}
           </span>
         {/if}
         {#if ps.dp.on && ps.dro}
