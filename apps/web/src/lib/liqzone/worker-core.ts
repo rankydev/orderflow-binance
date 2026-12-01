@@ -99,7 +99,11 @@ export const LZW_REFRESH_DELAYS_S: readonly number[] = [60, 100, 150, 210];
  * (Nachreview N4): eine Prüfung ist eine bedingte Anfrage (304), die Erholung dauert höchstens so lange.
  */
 export const LZW_BACKOFF_MIN: readonly number[] = [5, 10];
-/** ältere nicht finale Blöcke höchstens so oft neu prüfen */
+/**
+ * Ältere nicht finale Blöcke höchstens so oft neu prüfen. Jede Runde geprüft werden nur der offene Block
+ * und – am ersten Tag des offenen Blocks – der davor (sein letzter Tag ist dann gestern: Tagesabschluss,
+ * Randpunkt und erster OI-Punkt danach, Nachreview N7).
+ */
 export const LZW_OLD_REVALIDATE_MS = 30 * 60_000;
 /** vorübergehender Fehler (Netz, 503, Zeitgrenze): Sicht nach so langer Zeit erneut rechnen */
 export const LZW_RETRY_MS = 30_000;
@@ -1735,7 +1739,12 @@ export class LzWorkerCore {
     const before = this.latestOi(sym);
     await Promise.allSettled(
       list
-        .filter((b) => b.B >= openB - span || now - b.checkedAt >= LZW_OLD_REVALIDATE_MS)
+        .filter(
+          (b) =>
+            b.B >= openB ||
+            (b.B === openB - span && now < openB + LZ_DAY_MS) ||
+            now - b.checkedAt >= LZW_OLD_REVALIDATE_MS,
+        )
         .map((b) => this.block(m, v0.base, b.B, { revalidate: true, signal, urgent: false })),
     );
     // nächste Prüfung: nur die aktuelle Kette (release → view während dieser Prüfung: neue Kette)

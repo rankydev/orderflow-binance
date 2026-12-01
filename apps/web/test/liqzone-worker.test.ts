@@ -529,6 +529,27 @@ describe('H1: echte Versionssemantik (Version = Inhalt, ETag/304)', { timeout: 6
     expect(t - t0).toBeLessThanOrEqual(11 * MIN);
   });
 
+  it('Nachreview N7: Block vor dem offenen nur am ersten Tag jede Runde, sonst höchstens alle 30 min', async () => {
+    for (const [now, every] of [
+      [NOW, false],
+      [T0 + 28 * DAY + 3 * 3_600_000, true],
+    ] as const) {
+      const srv = new RealServer(market(40, 11), now);
+      srv.dataNow = now; // Inhalt steht
+      const { core, run } = makeCore(srv);
+      core.handle(view({ from: now - 2 * DAY, to: now + DAY }));
+      await core.idle();
+      const n0 = srv.calls.length;
+      await run(now + 60 * MIN);
+      const calls = srv.calls.slice(n0);
+      const open = calls.filter((c) => c.from === blockOf(now)).length;
+      const prev = calls.filter((c) => c.from === blockOf(now) - 7 * DAY).length;
+      expect(open).toBeGreaterThanOrEqual(6);
+      if (every) expect(prev).toBe(open);
+      else expect(prev).toBeLessThanOrEqual(2);
+    }
+  });
+
   it('Blockvergleich: Anhängen ändert ab dem Ende, ein nachgefüllter Punkt davor', () => {
     const srv = new RealServer(market(40, 11), NOW);
     const B = blockOf(NOW);
