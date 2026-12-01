@@ -334,6 +334,8 @@ interface RunState {
   startAt: number;
   fresh: boolean;
   chainS: number;
+  /** Kennung dieser Rechenkette (neu bei jedem frischen bzw. aus einem Prüfpunkt begonnenen Lauf) */
+  chain: number;
   /** Blockversionen im Kern (für Prüfpunkte) */
   deps: Map<number, string>;
   /** nächster zu verarbeitender Block (bei pending: dieser Block) */
@@ -376,7 +378,11 @@ interface Watch {
   ac: AbortController;
 }
 
-class Restart extends Error {}
+class Restart extends Error {
+  constructor() {
+    super('Rechenplan geändert (Blöcke fehlen), erneut versuchen');
+  }
+}
 
 export class LzWorkerCore {
   private readonly env: LzWorkerEnv;
@@ -406,6 +412,7 @@ export class LzWorkerCore {
   private readonly waiting: { go: () => void; fail: (e: unknown) => void }[] = [];
   private tick = 0;
   private gen = 0;
+  private chainSeq = 0;
   /** Sitzung: entpackte bzw. übertragene Bytes, Anfragen, Läufe, Prüfungen */
   readonly session = {
     bytes: 0,
@@ -426,16 +433,22 @@ export class LzWorkerCore {
   handle(msg: LzToWorker): void {
     if (msg.type === 'view') {
       const old = this.views.get(msg.id);
-      if (old && old.meta.sym !== msg.meta.sym) this.live.delete(msg.id);
-      this.runAc.get(msg.id)?.abort();
-      this.runAc.set(msg.id, new AbortController());
+      // Abrufe nur beim Symbolwechsel abbrechen: beim Schwenken braucht die neue Sicht meist dieselben
+      // Blöcke und hängt sich an die laufenden Abrufe (die alte Sicht ist über stale() trotzdem überholt)
+      if (!old || old.meta.sym !== msg.meta.sym || !this.runAc.has(msg.id)) {
+        this.live.delete(msg.id);
+        this.runAc.get(msg.id)?.abort();
+        this.runAc.set(msg.id, new AbortController());
+      }
       this.views.set(msg.id, msg);
       this.enqueueView(msg.id);
       if (old && old.meta.sym !== msg.meta.sym) this.ensureWatch(old.meta.sym);
       this.ensureWatch(msg.meta.sym);
     } else if (msg.type === 'origin') {
-      this.origins.get(msg.id)?.ac.abort();
-      const o = { req: msg, ac: new AbortController() };
+      const prev = this.origins.get(msg.id);
+      const same = prev && prev.req.meta.sym === msg.meta.sym && !prev.ac.signal.aborted;
+      if (prev && !same) prev.ac.abort();
+      const o = { req: msg, ac: same ? prev.ac : new AbortController() };
       this.origins.set(msg.id, o);
       this.track(this.runOrigin(o));
     } else if (msg.type === 'release') {
@@ -803,7 +816,7 @@ export class LzWorkerCore {
     // Laufzustände (am Live-Rand bzw. in Arbeit): nur mit unverändertem Verbrauchtem weiterrechnen
     for (const rs of new Set([...this.live.values(), ...this.active])) {
       if (rs.req.meta.sym !== sym || !rs.deps.has(B)) continue;
-      if (d.engine < rs.e.minutesTo) {
+      if (!lzCheckpointUsable(rs.e, d.engine)) {
         rs.invalid = true;
         if (this.live.get(rs.req.id) === rs) this.live.delete(rs.req.id);
       } else rs.deps.set(B, nu.version);
@@ -937,7 +950,7 @@ export class LzWorkerCore {
         }
     }
     for (const rs of new Set([...this.live.values(), ...this.active]))
-      if (rs.req.meta.sym === sym && changedFrom < rs.e.minutesTo) {
+      if (rs.req.meta.sym === sym && !lzCheckpointUsable(rs.e, changedFrom)) {
         rs.invalid = true;
         if (this.live.get(rs.req.id) === rs) this.live.delete(rs.req.id);
       }
@@ -1044,6 +1057,7 @@ export class LzWorkerCore {
         startAt: Number.NaN,
         fresh: false,
         continued: false,
+        chain: 0,
         days: 0,
         consumedTo: Number.NaN,
         blocks: 0,
@@ -1199,6 +1213,7 @@ export class LzWorkerCore {
           startAt,
           fresh,
           chainS,
+          chain: ++this.chainSeq,
           deps,
           nextB: startAt,
           pendingB: null,
@@ -1277,6 +1292,8 @@ export class LzWorkerCore {
         if (stale()) return null;
       }
       const c2 = this.env.perf();
+      // während des Laufs wurde Verbrauchtes geändert (onChanged): nicht mit alten Eingaben antworten
+      if (rs.invalid) throw new Restart();
       const res = this.result(rs, pl.lastB, got.blocks, {
         computeMs,
         fetchMs,
@@ -1410,6 +1427,7 @@ export class LzWorkerCore {
         startAt: s.startAt,
         fresh: rs.fresh && !s.continued,
         continued: s.continued,
+        chain: rs.chain,
         days: Number.isNaN(pt) ? 0 : Math.max(0, pt - s.startAt) / LZ_DAY_MS,
         consumedTo: e.minutesTo,
         blocks: s.blocks,

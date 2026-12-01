@@ -518,3 +518,39 @@ describe('Sicht freigeben, Herkunft, Labels, Budget', () => {
     expect(layer.readout().gridNote).toMatch(/gröber/);
   });
 });
+
+describe('Gewichtung fortgesetzter Ergebnisse', () => {
+  it('übernimmt alte Zellwerte nur aus derselben Rechenkette (Review-Nachtrag)', () => {
+    const sc = scenario();
+    const { host: h, spy } = host(sc.data);
+    const layer = new LiqZoneLayer(h);
+    layer.set({ ...LQZ_DEFAULT, on: true });
+    const L = layer as unknown as LayerPriv & { weighted(): Float32Array };
+    // erste Anfrage, damit die Ebene registriert ist
+    L.sentAt = -1e9;
+    L.drawHeat(scope());
+    const res = (q: number, chain: number, continued: boolean): LzViewResult => ({
+      ...sc.data,
+      seq: L.seq,
+      nCols: 2,
+      off: Int32Array.from([0, 1, 1, 2, 2]),
+      rows: Int32Array.from([5500, 5500]),
+      q: new Float32Array(16).fill(q),
+      stats: { ...sc.data.stats, continued, chain },
+    });
+    spy.listener!(res(1, 1, false));
+    expect(L.weighted()[0]).toBeCloseTo(1, 6);
+    // fortgesetzt, aber aus einer anderen Kette (z. B. nach einem verworfenen Ergebnis): neu gewichten
+    spy.listener!(res(2, 2, true));
+    expect(L.weighted()[0]).toBeCloseTo(2, 6);
+    // dieselbe Kette: alte Zellen übernommen, neue gerechnet
+    spy.listener!({
+      ...res(2, 2, true),
+      nCols: 3,
+      off: Int32Array.from([0, 1, 1, 2, 2, 3, 3]),
+      rows: Int32Array.from([5500, 5500, 5500]),
+      q: new Float32Array(24).fill(2),
+    });
+    expect(Array.from(L.weighted())).toEqual([2, 2, 2].map((x) => Math.fround(x)));
+  });
+});

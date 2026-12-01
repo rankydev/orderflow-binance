@@ -92,6 +92,8 @@ export interface LzViewStats {
   fresh: boolean;
   /** am Live-Rand mit dem gehaltenen Kern weitergerechnet (nur das Endstück) */
   continued: boolean;
+  /** Rechenkette: ein fortgesetztes Ergebnis gehört nur zu Ergebnissen derselben Kette */
+  chain: number;
   /** gerechnete Tage */
   days: number;
   /** Ende der Minuten im Kern (ms) */

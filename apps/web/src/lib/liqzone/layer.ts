@@ -290,6 +290,7 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
   private liveBars: readonly LiveBar[] | null = null;
   /** gröbere Zeilen (Vielfaches der Darstellungszeile) nach einem Zellbudget-Fehler */
   private coarsen = 1;
+  private coarsenKey = '';
   private viewActive = false;
   private requestUpdate: (() => void) | null = null;
   private readonly views: IPanePrimitivePaneView[];
@@ -481,6 +482,12 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
     const tf = this.host.tfSec();
     const step = tf * 1000;
     const G = s.liqZones.gridUnits;
+    // gröbere Zeilen gelten nur für den Zeitrahmen und die Chart-Zeile, bei denen das Budget riss
+    const ck = `${this.host.tfSec()}|${this.host.rowUnits()}`;
+    if (ck !== this.coarsenKey) {
+      this.coarsenKey = ck;
+      this.coarsen = 1;
+    }
     const D = displayRowUnits(this.host.rowUnits(), G).D * this.coarsen;
     const pd = 10 ** s.priceDecimals;
     const pTop = this.host.coordinateToPrice(0);
@@ -644,6 +651,7 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
       prev.seq === r.seq &&
       prev.key === r.key &&
       r.stats.continued &&
+      r.stats.chain === prev.stats.chain &&
       r.nCols >= prev.nCols &&
       r.rows.length >= prev.rows.length &&
       prev.nCols > 0 &&

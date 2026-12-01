@@ -110,6 +110,12 @@ class RealServer {
   fail = new Map<number, number>();
   netError = false;
   aborted = 0;
+  /** hängende Abrufe fortsetzen */
+  waiters: (() => void)[] = [];
+  resume(): void {
+    this.hang.clear();
+    for (const w of this.waiters.splice(0)) w();
+  }
   constructor(mk: Market, now: number) {
     this.mk = mk;
     this.now = now;
@@ -218,12 +224,13 @@ class RealServer {
     const to = Number(u.searchParams.get('to'));
     this.calls.push({ url, cache, from, sym });
     if (this.hang.has(from))
-      await new Promise((_, rej) =>
+      await new Promise<void>((res, rej) => {
+        this.waiters.push(res);
         signal.addEventListener('abort', () => {
           this.aborted++;
           rej(new DOMException('Aborted', 'AbortError'));
-        }),
-      );
+        });
+      });
     if (this.netError) throw new TypeError('Failed to fetch');
     const st = this.fail.get(from);
     if (st) return { status: st, etag: '', final: false, body: null };
@@ -563,6 +570,25 @@ describe('M1/M3/L2/L8: Läufe, Abbruch, Fehler', { timeout: 60_000 }, () => {
     const n = srv.calls.length;
     await run(NOW + 6 * MIN);
     expect(srv.calls.slice(n).every((c) => c.sym === 'ETHUSDT')).toBe(true);
+  });
+
+  it('Schwenken (gleiches Symbol): laufende Abrufe werden nicht abgebrochen, die neue Sicht hängt sich an', async () => {
+    const srv = new RealServer(market(40, 11), NOW);
+    srv.dataNow = NOW;
+    const { core, views } = makeCore(srv);
+    for (let B = blockOf(T0 + 19 * DAY); B <= blockOf(NOW); B += 7 * DAY) srv.hang.add(B);
+    core.handle(view({ seq: 1 }));
+    await new Promise((r) => setTimeout(r, 5));
+    core.handle(view({ seq: 2, from: T0 + 27 * DAY + 3_600_000 }));
+    await new Promise((r) => setTimeout(r, 5));
+    srv.resume();
+    await core.idle();
+    expect(srv.aborted).toBe(0);
+    // jeder Block genau einmal geholt (geteilt), nur das Ergebnis der neuen Sicht
+    const per = new Map<number, number>();
+    for (const c of srv.calls) per.set(c.from, (per.get(c.from) ?? 0) + 1);
+    for (const v of per.values()) expect(v).toBe(1);
+    expect(views().map((v) => v.seq)).toEqual([2]);
   });
 
   it('release während einer Prüfung, dann wieder view: genau eine Prüfkette (L2)', async () => {
