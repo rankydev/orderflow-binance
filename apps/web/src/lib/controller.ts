@@ -522,8 +522,8 @@ export class ChartController {
         barsCoverFinal: (fromMs, toMs) => this.barsCoverFinal(fromMs, toMs),
         // H-1: Modus vom Gestenende, nicht die Detailstufe je Frame (sonst springt die Profilbreite)
         footprintActive: () => this.mode === 'footprint',
-        // B2c D1: über den Liq-Zonen ohne deckenden Kastenhintergrund
-        zonesBelow: () => this.liqZones.showing,
+        // B2c D1: über den Liq-Zonen ohne deckenden Kastenhintergrund – nur wenn sie Zellen zeichnen
+        zonesBelow: () => this.liqZones.drawingCells,
         gestureActive: () => this.gestureActive,
         limits: () => this.profileLimits,
         // W-4: Kacheln und Bars zuerst (die API hat 4 Datenbank-Slots)

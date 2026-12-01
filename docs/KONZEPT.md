@@ -2065,8 +2065,8 @@ API, echte Daten):**
 - „Jetzt" des Kerns ist processedTo. Auf dem öffentlichen Server endeten die OI-Punkte am 2026-11-29 23:55
   UTC (zum Zeitpunkt der Messung ≈ 30 h alt): Die Ebene rechnete bis dahin und zeigte danach nur das
   Abräumen. Das ist eine Frage des oi-recorders auf dem Server, nicht des Clients.
-- Die Profil-Ebene liegt über den Zonen. Mit Zonen zeichnet sie keinen Kastenhintergrund der Value Area
-  (D1); ihre Balken (Deckkraft 0,4–0,55) und Linien liegen weiter darüber. Wer die Zonen ohne Profil sehen
+- Die Profil-Ebene liegt über den Zonen. Zeichnen die Zonen Zellen (nicht beim Laden, nicht ohne Daten),
+  lässt sie den Kastenhintergrund der Value Area weg (D1); ihre Balken (Deckkraft 0,4–0,55) und Linien liegen weiter darüber. Wer die Zonen ohne Profil sehen
   will, schaltet das Profil aus. Die dunklen Flächen in der Preisspanne vergangener Tage sind Abräumen
   (der Kurs hat die Zonen dort berührt), kein Kasten.
 - Die gemeldeten Liquidationen (Pane-Primitive) liegen wie bisher unter den Kerzen, aber über den Zonen.

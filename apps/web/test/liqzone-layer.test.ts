@@ -491,6 +491,24 @@ describe('Endstück (Review M4)', () => {
 });
 
 describe('Sicht freigeben, Herkunft, Labels, Budget', () => {
+  it('Review 3: drawingCells nur, wenn die Ebene Zellen zeichnet (nicht beim Laden, nicht aus)', () => {
+    const sc = scenario();
+    vi.useFakeTimers({ toFake: ['Date'], now: sc.end + 30 * MIN });
+    const { host: h } = host(sc.data);
+    const layer = new LiqZoneLayer(h);
+    layer.set({ ...LQZ_DEFAULT, on: true });
+    const L = layer as unknown as LayerPriv;
+    L.sentAt = performance.now() + 1e9;
+    // an, aber noch keine Daten (lädt): Profil behält seine Value-Area-Fläche
+    L.drawHeat(scope());
+    expect(layer.drawingCells).toBe(false);
+    L.data = sc.data;
+    L.drawHeat(scope());
+    expect(layer.drawingCells).toBe(true);
+    layer.set({ ...LQZ_DEFAULT, on: false });
+    expect(layer.drawingCells).toBe(false);
+  });
+
   const sc = scenario();
 
   it('Aussetzen (TPO), Ebene aus, Symbolwechsel und Symbol ohne Zonen geben die Sicht frei (M5)', () => {

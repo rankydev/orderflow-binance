@@ -319,6 +319,8 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
   readonly counters = { requests: 0, results: 0, images: 0, tails: 0, tailFull: 0, draws: 0 };
   /** Dauer des letzten Endstück-Aufbaus (ms) */
   tailMs = 0;
+  /** letzter drawHeat-Durchgang hat Zellen gezeichnet (drawingCells) */
+  private drewCells = false;
 
   constructor(host: LzHost) {
     this.host = host;
@@ -400,9 +402,12 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
     return this.enabled && !this.susp && this.available();
   }
 
-  /** Ebene sichtbar (an, nicht ausgesetzt, Symbol mit Zonen) – für Ebenen darüber (Profil, D1). */
-  get showing(): boolean {
-    return this.on;
+  /**
+   * Zeichnet die Ebene gerade Zellen (letzter Durchgang von drawHeat; nicht beim Laden, ohne Daten oder
+   * Werte) – für Ebenen darüber (Profil lässt dann die Value-Area-Fläche weg, D1).
+   */
+  get drawingCells(): boolean {
+    return this.on && this.drewCells;
   }
 
   /** Sicht im Worker beenden (Läufe abbrechen, keine Live-Prüfung mehr); nächste Anfrage neu. */
@@ -1063,6 +1068,7 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
   }
 
   private drawHeat(scope: Scope): void {
+    this.drewCells = false;
     if (!this.on) {
       // aus, ausgesetzt oder Symbol ohne Zonen: Sicht im Worker freigeben (Review M5)
       if (this.viewActive) this.releaseView();
@@ -1181,6 +1187,7 @@ export class LiqZoneLayer implements IPanePrimitive<Time> {
         const yb = dy + Math.round((im.y0 / rowsAll) * dh);
         const hbPx = dy + Math.round(((im.y0 + im.h) / rowsAll) * dh) - yb;
         ctx.drawImage(im.canvas, a - im.j0, 0, z - a, im.h, X, yb, Wd, hbPx);
+        this.drewCells = true;
       }
     }
     ctx.globalAlpha = 1;
