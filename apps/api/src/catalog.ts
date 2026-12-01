@@ -32,6 +32,7 @@ import { BAR_TABLES, barTableFor, FP_TABLE_NAMES, type BarTable, type RowsOn } f
 import { DAY_MS, SYMBOL_RE } from './params.ts';
 import { minuteCount } from './minutes.ts';
 import { BIG_LADDER_USDT } from './bigtrades-plan.ts';
+import { LZ_NX_SEC } from './liqzone-plan.ts';
 
 /** Größte angebotene Zeilengröße einer Footprint-Kachel in Ticks (wie die Fixtures). */
 export const TILE_MAX_R = 10_000;
@@ -147,8 +148,11 @@ export interface OiInfo {
   last: number | null;
   /** Manifest oi_day je UTC-Tag: Status und Fingerabdruck (Status, SHA256, Importzeit). */
   days: Map<number, { status: string; fp: string }>;
-  /** Punkte je UTC-Tag und ob der Punkt um 00:00 vorhanden ist. */
-  counts: Map<number, { n: number; first: boolean }>;
+  /**
+   * Punkte je UTC-Tag, ob der Punkt um 00:00 vorhanden ist und der erste Punkt nach 00:00 bis 00:30
+   * (Sekunden im Tag oder null; Nachbar nach `to` eines Zeitraums, der am Vortag endet, Nachreview N3).
+   */
+  counts: Map<number, { n: number; first: boolean; nx: number | null }>;
 }
 
 export interface SymbolState {
@@ -568,10 +572,16 @@ export class Catalog extends EventEmitter {
     if (conds.length === 0) return;
     for (const r of await tx.rows(
       `SELECT sym_id, (extract(epoch FROM ts)::int8 / 86400)::int, count(*)::int,
-              bool_or(extract(epoch FROM ts)::int8 % 86400 = 0)
+              bool_or(extract(epoch FROM ts)::int8 % 86400 = 0),
+              min(extract(epoch FROM ts)::int8 % 86400)
+                FILTER (WHERE extract(epoch FROM ts)::int8 % 86400 BETWEEN 1 AND ${LZ_NX_SEC})
          FROM oi_5m WHERE ${conds.join(' OR ')} GROUP BY 1, 2`,
     ))
-      byId.get(int(r[0]))?.oi?.counts.set(int(r[1]), { n: int(r[2]), first: r[3] === true });
+      byId.get(int(r[0]))?.oi?.counts.set(int(r[1]), {
+        n: int(r[2]),
+        first: r[3] === true,
+        nx: r[4] === null ? null : int(r[4]),
+      });
   }
 
   /**

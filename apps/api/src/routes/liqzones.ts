@@ -18,6 +18,7 @@ import { badRequest, unprocessable } from '../errors.ts';
 import { makeResponse } from '../http.ts';
 import {
   LZ_CODE,
+  LZ_NX_SEC,
   lzCodes,
   lzSpans,
   lzVersion,
@@ -67,7 +68,13 @@ function catalogOiDay(oi: OiInfo, d: number): OiDayState | undefined {
   const c = oi.counts.get(d);
   const m = oi.days.get(d);
   if (!c && !m) return undefined;
-  return { n: c?.n ?? 0, first: c?.first ?? false, status: m?.status ?? null, fp: m?.fp ?? null };
+  return {
+    n: c?.n ?? 0,
+    first: c?.first ?? false,
+    nx: c?.nx ?? null,
+    status: m?.status ?? null,
+    fp: m?.fp ?? null,
+  };
 }
 
 export function registerLiqZoneRoutes(app: FastifyInstance, deps: Deps): void {
@@ -167,7 +174,11 @@ export function registerLiqZoneRoutes(app: FastifyInstance, deps: Deps): void {
         for (let d = d0 - 1; d <= d1 + 1; d++) {
           const c = oi.counts.get(d);
           const x = r.oiDays.get(d);
-          if ((c?.n ?? 0) !== (x?.n ?? 0) || (c?.first ?? false) !== (x?.first ?? false)) {
+          if (
+            (c?.n ?? 0) !== (x?.n ?? 0) ||
+            (c?.first ?? false) !== (x?.first ?? false) ||
+            (c?.nx ?? null) !== (x?.nx ?? null)
+          ) {
             deps.catalog.markOiDirty(s.name, d);
             break;
           }
@@ -279,12 +290,20 @@ async function readInputs(
   const oiDays = new Map<number, OiDayState>();
   for (const r of await tx.rows(
     `SELECT (extract(epoch FROM ts)::int8 / 86400)::int, count(*)::int,
-            bool_or(extract(epoch FROM ts)::int8 % 86400 = 0)
+            bool_or(extract(epoch FROM ts)::int8 % 86400 = 0),
+            min(extract(epoch FROM ts)::int8 % 86400)
+              FILTER (WHERE extract(epoch FROM ts)::int8 % 86400 BETWEEN 1 AND ${LZ_NX_SEC})
        FROM oi_5m WHERE sym_id = $1 AND ts >= ${tsLit((d0 - 1) * DAY_MS)}
         AND ts < ${tsLit((d1 + 2) * DAY_MS)} GROUP BY 1`,
     [s.symId],
   ))
-    oiDays.set(int(r[0]), { n: int(r[1]), first: r[2] === true, status: null, fp: null });
+    oiDays.set(int(r[0]), {
+      n: int(r[1]),
+      first: r[2] === true,
+      nx: r[3] === null ? null : int(r[3]),
+      status: null,
+      fp: null,
+    });
   for (const r of await tx.rows(
     `SELECT (day - DATE '1970-01-01')::int, status,
             status || '|' || coalesce(sha256, '') || '|' || (extract(epoch FROM imported_at) * 1000)::int8
@@ -293,7 +312,7 @@ async function readInputs(
     [s.symId],
   )) {
     const d = int(r[0]);
-    const o = oiDays.get(d) ?? { n: 0, first: false, status: null, fp: null };
+    const o = oiDays.get(d) ?? { n: 0, first: false, nx: null, status: null, fp: null };
     o.status = String(r[1]);
     o.fp = String(r[2]);
     oiDays.set(d, o);

@@ -147,6 +147,8 @@ export interface OiDayState {
   n: number;
   /** Punkt um 00:00 vorhanden. */
   first: boolean;
+  /** erster Punkt nach 00:00 bis 00:30 (Sekunden im Tag) oder null (Nachreview N3) */
+  nx: number | null;
   /** oi_day.status oder null. */
   status: string | null;
   /** Fingerabdruck des Manifests (Status, SHA256, Importzeit) oder null. */
@@ -212,9 +214,12 @@ export interface LzVersionInput {
  * des letzten Fensters festlegt (oiWindowKind: > 30 min ist immer `oi_gap`).
  */
 export const LZ_OI_NEIGHBOR_MS = 30 * MINUTE_MS;
+/** dasselbe in Sekunden im Tag (Katalog und Route lesen den ersten Punkt nach 00:00 bis dorthin) */
+export const LZ_NX_SEC = LZ_OI_NEIGHBOR_MS / 1000;
 
 /**
- * dataVersion: Hash über den INHALT – Parameter, Tagesstände (Kerzen) d0 − 1 … d1, OI-Tagesstände d0 − 1 … d1 + 1,
+ * dataVersion: Hash über den INHALT – Parameter, Tagesstände (Kerzen) d0 − 1 … d1, OI-Tagesstände d0 − 1 … d1
+ * (d1 + 1 nur Punkt um 00:00, erster Punkt bis 00:30 und Manifest),
  * `final` und den jüngsten OI-Punkt, soweit er den Inhalt bestimmen kann (bis to + 30 min; ein späterer
  * ist für den Bereich nur „danach"). Keine Uhrzeit: Ein unveränderter nicht finaler Zeitraum behält seine
  * Version (304), Review B2c H1. Neue Minuten des Live-Tages ändern dessen Tagesversion (der Recorder
@@ -231,10 +236,16 @@ export function lzVersion(x: LzVersionInput): string {
     const v = x.barDay(d);
     h.update(v ? `${v.version}${v.immutable ? 'i' : 'm'}${v.holes ?? 0},` : '-,');
   }
-  for (let d = x.d0 - 1; d <= x.d1 + 1; d++) {
+  for (let d = x.d0 - 1; d <= x.d1; d++) {
     const o = x.oiDay(d);
     h.update(o ? `${o.n}${o.first ? 'f' : ''}:${o.fp ?? '-'};` : '-;');
   }
+  // d1 + 1 nur so weit, wie er den Inhalt bestimmen kann (Nachreview N3): Punkt um 00:00 (= to, im
+  // Bereich), der erste Punkt danach bis to + 30 min (Nachbar: Art des letzten Fensters) und das Manifest
+  // (final). Weitere Punkte des Tages ändern den Inhalt nicht – sonst bekäme der Block vor dem offenen am
+  // ersten Tag mit jedem neuen OI-Punkt eine neue Version.
+  const o = x.oiDay(x.d1 + 1);
+  h.update(o ? `n${o.first ? 'f' : ''}${o.nx ?? '-'}:${o.fp ?? '-'};` : '-;');
   if (x.final) h.update('final');
   else {
     const last =

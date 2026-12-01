@@ -90,12 +90,12 @@ describe('lzCodes/lzSpans', () => {
 });
 
 describe('oiSlotsFinal und Version', () => {
-  const full: OiDayState = { n: 288, first: true, status: null, fp: null };
+  const full: OiDayState = { n: 288, first: true, nx: null, status: null, fp: null };
   const OLD = T + 40 * DAY; // „jetzt" weit hinter dem REST-Horizont
   it('vollständig oder bestätigt; Slot `to` nötig', () => {
     const m = new Map<number, OiDayState>([
       [D, full],
-      [D + 1, { n: 1, first: true, status: null, fp: null }],
+      [D + 1, { n: 1, first: true, nx: null, status: null, fp: null }],
     ]);
     const f = (now = OLD) => oiSlotsFinal(T, T + DAY, (d) => m.get(d), now);
     expect(f()).toBe(true);
@@ -106,10 +106,10 @@ describe('oiSlotsFinal und Version', () => {
     m.set(D, { ...full, n: 287, status: 'rejected' });
     expect(f()).toBe(false);
     m.set(D, full);
-    m.set(D + 1, { n: 5, first: false, status: null, fp: null });
+    m.set(D + 1, { n: 5, first: false, nx: null, status: null, fp: null });
     expect(f()).toBe(false);
     // 00:00 des Folgetags fehlt: Folgetag UND Tag D (Datei von D kann den Slot liefern) bestätigt
-    m.set(D + 1, { n: 5, first: false, status: 'missing', fp: null });
+    m.set(D + 1, { n: 5, first: false, nx: null, status: 'missing', fp: null });
     expect(f()).toBe(false);
     m.set(D, { ...full, status: 'ok' });
     expect(f()).toBe(true);
@@ -118,7 +118,7 @@ describe('oiSlotsFinal und Version', () => {
   it('bestätigt erst jenseits des REST-Horizonts (30 Tage), sonst kann REST noch nachfüllen', () => {
     const m = new Map<number, OiDayState>([
       [D, { ...full, n: 287, status: 'ok' }],
-      [D + 1, { n: 1, first: true, status: null, fp: null }],
+      [D + 1, { n: 1, first: true, nx: null, status: null, fp: null }],
     ]);
     const slotMax = T + DAY - 5 * MIN;
     expect(oiSlotsFinal(T, T + DAY, (d) => m.get(d), slotMax + 30 * DAY)).toBe(false);
@@ -127,8 +127,8 @@ describe('oiSlotsFinal und Version', () => {
 
   it('fehlender 00:00-Slot am Anfang braucht auch die Bestätigung von d0 − 1', () => {
     const m = new Map<number, OiDayState>([
-      [D, { n: 287, first: false, status: 'ok', fp: null }],
-      [D + 1, { n: 1, first: true, status: null, fp: null }],
+      [D, { n: 287, first: false, nx: null, status: 'ok', fp: null }],
+      [D + 1, { n: 1, first: true, nx: null, status: null, fp: null }],
     ]);
     expect(oiSlotsFinal(T, T + DAY, (d) => m.get(d), OLD)).toBe(false);
     m.set(D - 1, { ...full, status: 'ok' });
@@ -208,5 +208,26 @@ describe('oiSlotsFinal und Version', () => {
     expect(v(3)).toBe(v(3));
     expect(v(3)).not.toBe(v(4));
     expect(v(null)).not.toBe(v(3));
+  });
+
+  it('Nachreview N3: weitere Punkte am Tag d1 + 1 ändern die Version nicht, der Nachbar bis 00:30 schon', () => {
+    const to = (D + 1) * DAY;
+    const v = (next: OiDayState) =>
+      lzVersion({
+        parts: ['x'],
+        d0: D,
+        d1: D,
+        to,
+        barDay: () => ({ version: 1, immutable: false }),
+        oiDay: (d) => (d === D + 1 ? next : full),
+        final: false,
+        oiLast: to + 3 * DAY,
+      });
+    const a = { n: 10, first: true, nx: 300, status: null, fp: null };
+    expect(v({ ...a, n: 11 })).toBe(v(a)); // ein neuer Punkt am Nachmittag
+    expect(v({ ...a, nx: null })).not.toBe(v(a)); // Nachbar fehlt (Fenster > 30 min)
+    expect(v({ ...a, nx: 600 })).not.toBe(v(a));
+    expect(v({ ...a, first: false })).not.toBe(v(a)); // Punkt um 00:00 = to
+    expect(v({ ...a, fp: 'ok|x|1' })).not.toBe(v(a)); // Manifest (final)
   });
 });

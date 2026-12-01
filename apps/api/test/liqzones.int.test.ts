@@ -341,6 +341,26 @@ describe('GET /api/v1/liqzones/input', () => {
     }
   });
 
+  it('Nachreview N3: neuer OI-Punkt am Tag d1 + 1 nach to + 30 min ändert die Version nicht', async () => {
+    // Block DD+1 … DD+2 (nicht final, oi_gap unbestätigt); DD+3 hat Punkte bis 18:00
+    const u = url(D0 + DAY, D0 + 3 * DAY);
+    const a = await get(u);
+    expect(a.decode().meta.final).toBe(false);
+    const etag = a.res.headers.get('etag')!;
+    const t = new Date(D0 + 3 * DAY + 18 * H + 5 * MIN);
+    await admin`INSERT INTO oi_5m (sym_id, ts, oi, oi_val, src) VALUES (1, ${t}, 8000777, 1, 2)`;
+    try {
+      // Katalog (pollMs 100) und Server-Cache (nonFinalTtlMs) haben den neuen Punkt sicher gesehen
+      await new Promise((r) => setTimeout(r, 1500));
+      expect((await get(u, { headers: { 'if-none-match': etag } })).res.status).toBe(304);
+      const b = await get(u);
+      expect(b.res.headers.get('etag')).toBe(etag);
+      expect(b.buf).toEqual(a.buf);
+    } finally {
+      await admin`DELETE FROM oi_5m WHERE sym_id = 1 AND ts = ${t}`;
+    }
+  });
+
   it('Katalog: Neuzähl-Marke wird auch bei zwei parallelen Aktualisierungen verbraucht, Zählung stimmt', async () => {
     const sql = createPool(apiCfg());
     const cat = new Catalog(sql, {
