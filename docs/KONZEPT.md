@@ -1925,8 +1925,8 @@ Ebene „Liq-Zonen (geschätzt)" im Menü „Liquidationen" (Abschnitt „gesch�
 - **Legende:** Farbskala, W/H, „erklärt" L/S (Σ g_L · offene Menge / OI bei processedTo), „gerechnet bis",
   Raster-Hinweis, Einschwingen (erste W Tage ab Datenbeginn = max(oiSince, dataFrom); im Chart schraffiert),
   Abdeckung (`oi_gap`, `bars_missing`, `not_available`: Band unten, Hinweis, Hover). In schmalen Panels
-  (< 1 100 px, Split View) nur „W … T · bis HH:MM", der Langtext steht im Tooltip (D4). Der Text an der
-  Linie „gerechnet bis" steht im Chartbereich links der Tiefenleiste (D2).
+  (< 1 100 px, Split View) nur „W … T · bis HH:MM" und ein Fehler, der Langtext steht im Tooltip (D4). Der
+  Text an der Linie „gerechnet bis" steht im Chartbereich links der Tiefenleiste (D2).
 - In TPO aus (wie die anderen Liquidations-Ebenen). Ohne `liqZones` in `/symbols` (älterer Server) bleibt
   die Ebene aus („Server ohne Liq-Zonen"), ohne OI-Daten ebenfalls.
 - **URL je Panel:** `lqz=1`, `lqzlev=10:25,25:25,50:25,100:25`, `lqzlb=30`, `lqzmin=10`, `lqzs=sqrt|lin`,

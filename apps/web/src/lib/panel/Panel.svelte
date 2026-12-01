@@ -1677,12 +1677,14 @@
           >
             <b><span class="ramp" style:background={GLOW}></span> Liq-Zonen (geschätzt)</b>
             {#if short}
-              <!-- schmales Panel (Split View): eine Zeile, Langtext im Tooltip (D4) -->
+              <!-- schmales Panel (Split View): eine Zeile, Langtext im Tooltip (D4); ein Fehler bleibt sichtbar -->
               · W {z.lb} T{#if z.processedTo !== null}&nbsp;<span data-testid="lqz-upto">
                   · bis {fmtShown(z.processedTo).slice(11, 16)}
                 </span>{/if}{#if z.state === 'loading'}&nbsp;<span class="muted">
                   · rechnet …
-                </span>{/if}{#if z.error || z.coverageNote || z.warmup}&nbsp;<span class="cov">
+                </span>{/if}{#if z.error}&nbsp;<span class="err" data-testid="lqz-error">
+                  · {z.error}
+                </span>{/if}{#if z.coverageNote || z.warmup}&nbsp;<span class="cov">
                   · Hinweise ⓘ
                 </span>{/if}
             {:else if z.state === 'old'}
