@@ -1873,3 +1873,147 @@ Worker in B2c). Keine Web-UI in dieser Etappe.
     Tag); die Gegenprobe (Beginn genau um Mitternacht ohne den Punkt 00:00) weicht ab.
 - B2c: Worker-Anbindung, Zeichnen (Bänder halbtransparent unter den gemeldeten Liquidationen, §13.11),
   Kennzeichnung von Einschwingen und Abdeckung, URL-Namensraum `lqz…`.
+  Umgesetzt in §13.14.
+
+### 13.14 Etappe B2c: geschätzte Liquidationszonen im Chart (2026-12-01)
+
+Ebene „Liq-Zonen (geschätzt)" im Menü „Liquidationen" (Abschnitt „geschätzt"): Heatmap des Modells LZ1
+(§13.13) unter Kerzen/Footprint, Labels der stärksten offenen Zonen am rechten Rand. Es bleibt eine
+**Schätzung** – Hover, Legende und Menü sagen es immer dazu („geschätzt – Modell LZ1, keine Börsendaten").
+
+**Darstellung** (`apps/web/src/lib/liqzone/layer.ts`, reine Teile in `model.ts`):
+
+- Pane-Primitive als **erste** Ebene der Hauptpane. lightweight-charts 5.3 zeichnet Pane-Primitive vor
+  allen Serien und ignoriert dort `zOrder` (gemessen im Quelltext, `PanePrimitiveWrapper`). Die Heatmap
+  liegt damit unter Kerzen/Footprint, unter dem Profil und unter den gemeldeten Liquidationen (die später
+  angehängt sind). Die **Labels** sind deshalb eine eigene Serien-Primitive mit `zOrder 'top'` an beiden
+  Serien (nur die sichtbare zeichnet) – sonst lägen sie unter den Kerzen.
+- Zeilen: die Chart-Zeile, wenn sie ein Vielfaches des Modellrasters G ist; feiner als G → G mit Hinweis
+  „Raster … (Modellraster, feiner nicht)"; gröber, aber kein Vielfaches → nächstes Vielfaches von G.
+- **Zwei Pixelspalten je Bar**: links der Zustand zu Beginn des Bars, rechts am Ende. Ein Band beginnt so
+  in der Mitte der Kerze, in der die Positionen entstanden, und endet hart in der Mitte der Kerze, deren
+  Low/High die Zeile berührt (LZ1 Regel 7). Bild über ImageData (einmal je Daten-/Einstellungsänderung),
+  je Frame nur `drawImage` je zusammenhängendem Lauf von Bars, ohne Glättung. Der weiche senkrechte
+  Verlauf kommt allein aus dem Dreieckskern.
+- **Farbskala „Glut"**: Stützstellen in OKLCH (dunkles Indigo L 0,22 → gedämpftes Violett 0,38 →
+  Bernstein 0,64 → helles Gold 0,80), dazwischen linear in OKLab (der Übergang läuft über ein
+  entsättigtes Mauve, nie über ein kräftiges Magenta), als LUT mit 256 Stufen. Die Deckkraft steigt mit
+  der Stufe (0,3 … 1) und wird mit der eingestellten Deckkraft multipliziert. Eine Skala für beide Seiten:
+  die Seite ergibt sich aus der Lage zum Kurs und den Labels.
+- **Lesbarkeit der Footprint-Zahlen:** Zeigt der Footprint Zahlen (LOD 3), legt die Ebene in der
+  Preisspanne jedes Bars den Chart-Hintergrund mit der kleinsten Deckkraft darüber, bei der die
+  Zellschrift über jeder Zellfarbe (bis 0,62) und jeder Stufe ≥ 4,5 : 1 behält (`fpDampAlpha`, Test wie
+  W9 für Deckkraft 10/30/70/100 %). Abweichung von „Helligkeit deckeln": Eine globale Kappung hätte das
+  Gold zu Braun gemacht (Grenze Y ≤ 0,15 unter einer Zellfarbe); gedämpft wird nur dort, wo Zahlen stehen.
+- Gemeldete Liquidationen (magenta ▼ / cyan ▲, dunkler Rand) heben sich auf jeder Stufe ab: Farbabstand
+  ΔE_OK ≥ 0,22, Helligkeitskontrast über Rand oder Füllung ≥ 2,3 : 1 (magenta) bzw. ≥ 3,1 : 1 (cyan).
+  Mehr geht mit dunklem Rand und hellem Magenta auf einer mittleren Stufe (Y ≈ 0,08) nicht.
+- **Intensität:** Bezug = p99 der Zellen im sichtbaren Ausschnitt (logarithmisches Histogramm, ≤ 120 000
+  Zellen je Bestimmung), neu erst bei > 15 % Abweichung (kein Flackern beim Scrollen). Wurzel (Standard)
+  oder linear, Schwelle 10 % des Bezugs (lqzmin).
+- **Labels** am rechten Rand, links neben der Tiefenleiste: „S ≈161,0 Mio." (Short-Liquidationen,
+  oberhalb, cyan Rahmen), „L ≈256,5 Mio." (Long, unterhalb, magenta Rahmen), Notional in USDT. Zone =
+  zusammenhängende Zeilen, an Tälern geteilt, die unter 70 % des kleineren Gipfels liegen (das Rauschen
+  des Kerns teilt keine Zone); Label an der Zeile des Gipfels, Wert = Summe der Zone. Je Seite die N
+  stärksten (0–10, Standard 3), ohne Überlappung (Gruppen um den Mittelwert ihrer Wünsche, bei Platzmangel
+  fallen die schwächsten), unterhalb der Legenden-Box und oberhalb von „aktuell »". Zustand: rechter Rand
+  des Ausschnitts bzw. live.
+- **Hover:** Notional der Zeile, Anteile je Hebelstufe, Entstehungszeitraum (UTC-Tage, mit dem Tag der
+  größten Menge; asynchron aus dem Worker, `LzEngine.rowOrigins`), Stand. Über einem Label zusätzlich die
+  Zone und ihre Summe.
+- **Legende:** Farbskala, W/H, „erklärt" L/S (Σ g_L · offene Menge / OI bei processedTo), „gerechnet bis",
+  Raster-Hinweis, Einschwingen (erste W Tage ab Datenbeginn = max(oiSince, dataFrom); im Chart schraffiert),
+  Abdeckung (`oi_gap`, `bars_missing`, `not_available`: Band unten, Hinweis, Hover).
+- In TPO aus (wie die anderen Liquidations-Ebenen). Ohne `liqZones` in `/symbols` (älterer Server) bleibt
+  die Ebene aus („Server ohne Liq-Zonen"), ohne OI-Daten ebenfalls.
+- **URL je Panel:** `lqz=1`, `lqzlev=10:25,25:25,50:25,100:25`, `lqzlb=30`, `lqzmin=10`, `lqzs=sqrt|lin`,
+  `lqzo=70`, `lqzn=3`, `lqzhl=0`. Standardwerte stehen nicht in der URL, kaputte Werte fallen einzeln auf
+  den Standard zurück. Das Hebelprofil wird auf 100 % normiert.
+
+**Worker** (`worker-core.ts`, `worker.ts`, `hub.ts`; ein Worker app-weit über `LiqZoneHub` in
+`services.ts`, mehrere Panels/Symbole teilen ihn):
+
+- Eingaben in 7-Tage-Blöcken (Vielfache von 7 Tagen seit der Epoche, an UTC-Tagen), HTTP-Cache, höchstens
+  2 Anfragen gleichzeitig, dekodierte Blöcke im Speicher (LRU 64 MB).
+- Rechenbeginn: Blockbeginn S ≤ from − (W + 1) Tage, nie vor dem Block des Datenbeginns.
+- Ergebnis: Spalten im Raster des Charts (Zeitpunkt = Bar-Beginn) und im Zeilenfenster (sichtbar ± eine
+  Höhe), **je Hebelstufe** (8 × Float32 je Zelle). Die Gewichte wendet die Ebene an: Profil, Skala,
+  Schwelle, Deckkraft und Labels rechnen nichts neu (getestet: keine Anfrage), nur W und H.
+- **Prüfpunkte** nach `process()` an jeder vollständigen Blockgrenze, mit dem Beginn ihrer Rechenkette.
+  Eine Sicht nimmt den jüngsten Prüfpunkt ≤ from, ab dem sie exakt ist (Kette ab Datenbeginn bzw. from ≥
+  Kettenbeginn + W + 1 Tage). Gespeichert werden nur Prüfpunkte ab zwei Blöcken vor der Sicht (frühere wären
+  nie die besten), LRU 96 MB. Scrollen, andere Zeitrahmen und Zeilenfenster rechnen so ≤ 7 Tage + Sicht.
+- **Neu rechnen:** neue `dataVersion` eines nicht finalen Blocks ab B → Prüfpunkte mit `minutesTo` oder
+  `oiTo` > B verwerfen (`lzCheckpointUsable`), Sichten neu. `LzInputChangedError(t)` → Blöcke um t mit
+  `no-cache` neu laden, Änderung ab dem Block vor t (getestet mit geändertem Randpunkt).
+- **Live:** Abräumen sofort: Nach processedTo zeigt die Ebene den Stand bei processedTo (Raster G, je
+  Stufe), abgeräumt durch die Minuten danach (Blöcke plus Live-Strom, `LiveBook`), nach derselben Regel wie
+  der Kern. Neue Zugänge erst mit neuen OI-Punkten: Der offene Block wird 60 s nach jeder 5-min-Grenze neu
+  geprüft (ETag/304), ohne neuen Punkt erneut nach 100/150/210 s; ältere nicht finale Blöcke höchstens
+  alle 30 min. Ehrlich gekennzeichnet: Legende „gerechnet bis …", gestrichelte Linie im Chart, Hover „Stand
+  … (gerechnet bis; danach nur Abräumen)".
+- Kern-Nacharbeiten (§13.13 Review): `pushMinutes`/`pushOi` in `onSample` → `LzBusyError`; Prüfpunkt
+  Format 2 mit `minutesTo`/`oiTo` und Regel `lzCheckpointUsable`; feste Prüfsumme eines Referenzlaufs je
+  `LZ_CORE_REVISION` (eine Rechenänderung ohne neue Revision fällt im Test auf, geprüft mit
+  `LZ_KERNEL_FRACTION` 0,1 → 0,1000001).
+
+**Prüfung gegen den Kern** (Browser, echte Daten, 1m, Zeile = G): Abräum-Ereignis des Kerns → Spalte am
+Bar-Beginn enthält die Menge, Spalte am Bar-Ende nicht; Low/High des Bars berührt die Zeile, der Vorgänger
+nicht; im Bild ist die linke Hälfte farbig, die rechte leer; Chart-Pixel am linken bzw. rechten Rand des
+Bar-Platzes auf Höhe der Zeile farbig bzw. Hintergrund. 12 von 12 Stellen stimmen, u. a.:
+
+| Minute (UTC) | Seite | Zeile | Bar Low / High | Menge vorher → nachher (Lots, gewichtet) |
+|---|---|---|---|---|
+| BTC 2026-11-24 14:01 | S | 60 230–60 240 | – / 60 355,6 | 12 459 → 0 |
+| BTC 2026-11-18 07:53 | S | 64 890–64 900 | – / 64 899,9 | 11 886 → 0 (High in der Zeile) |
+| BTC 2026-11-21 15:16 | L | 59 930–59 940 | 59 831,6 / – | 10 017 → 0 |
+| BTC 2026-11-21 15:15 | L | 60 120–60 130 | 60 085,1 / – | 1 020 → 0 |
+| ETH 2026-11-19 20:01 | L | 1 763–1 764 | 1 763,72 / – | 631 665 → 0 (Low in der Zeile) |
+| ETH 2026-11-19 20:05 | L | 1 762–1 763 | 1 761,68 / – | 548 837 → 0 |
+| ETH 2026-11-19 20:10 | L | 1 760–1 761 | 1 758,89 / – | 441 469 → 0 |
+
+**Ausrichtung an der Preisachse:** Zeilengrenzen im Bild der Ebene gegen `priceToCoordinate` (BTC 1m, DPR 2):
+1,5 px über bzw. unter der Grenze ist der Chart-Pixel Hintergrund bzw. Zone, 6 von 6 Stellen vor und 6 von 6
+nach Rad-Zoom, Strecken der Preisachse und Scrollen.
+
+**Messung (2026-12-01, Mac, Chromium headless, DPR 2, Vite-Dev-Server mit Proxy auf die öffentliche
+API, echte Daten):**
+
+| | BTC W 30 | BTC W 180 | ETH W 30 | ETH W 180 |
+|---|---|---|---|---|
+| Zeit bis zum ersten Bild (Einschalten, Browser-Cache leer) | 0,52 s | 1,98 s | 0,47 s | 1,71 s |
+| … davon Rechnen im Worker / Warten auf Blöcke | 0,16 / 0,30 s | 0,67 / 1,26 s | 0,09 / 0,34 s | 0,40 / 1,24 s |
+| … Blöcke, gerechnete Tage | 5, 28 | 25, 168 (Daten ab 2026-06-10) | 5, 28 | 25, 168 |
+| Ausschnitt einen Tag früher (Prüfpunkt, Cache) | 0,12 s (Rechnen 77 ms) | 0,16 s (106 ms) | 0,09 s (45 ms) | 0,11 s (58 ms) |
+| Zustand des Kerns | 1,9 MB | 8,3 MB | 0,9 MB | 4,1 MB |
+| Prüfpunkte (3) | 4,9 MB | 23,9 MB | 2,3 MB | 12,3 MB |
+| Blöcke im Worker (entpackt) | 1,4 MB | 6,9 MB | 1,4 MB | 6,9 MB |
+| Spalten im Hauptthread (5m, ±1 Höhe) | 5–13 MB | 5–13 MB | 1,6–4,9 MB | 1,6–4,9 MB |
+| übertragen (gzip) / entpackt | 0,67 / 1,37 MB | 3,2 / 6,9 MB | 0,72 / 1,37 MB | 3,4 / 6,9 MB |
+
+- Der offene Block kommt mit `no-cache` und ETag; finale Blöcke liegen eine Woche im Browser-Cache. Eine
+  Sitzung lädt also einmal W + 1 Tage plus den sichtbaren Bereich, danach je 5 min eine Revalidierung
+  (304 ohne Inhalt, solange sich nichts ändert).
+- Scrollen (Ziehen, 6 × 500 px, Frame-Arbeit im rAF in ms, Median / P95 / Max):
+
+| Ansicht | Ebene aus | Ebene an | Zeichnen der Ebene |
+|---|---|---|---|
+| Footprint 1m, Zahlen (LOD 3) | 1,6 / 2,5 / 5,0 | 1,7 / 2,9 / 4,2 | 0,2 / 0,5 / 0,6 |
+| Footprint 5m (LOD 2) | 1,7 / 2,7 / 4,6 | 1,9 / 3,4 / 5,5 | 0,3 / 1,4 / 3,5 |
+| Kerzen 1h (≈ 2 Wochen) | 1,8 / 2,6 / 4,2 | 2,3 / 4,3 / 5,9 | 1,9 / 2,6 / 3,0 |
+
+  Neuaufbau des Bilds 1–7 ms (nur bei neuen Daten, anderem Bezug oder anderen Einstellungen); kein
+  spürbarer Einbruch. Chart-Höhe mit und ohne Ebene gleich (733 px), Split View ebenso.
+
+**Grenzen und offene Punkte:**
+
+- „Jetzt" des Kerns ist processedTo. Auf dem öffentlichen Server endeten die OI-Punkte am 2026-11-29 23:55
+  UTC (zum Zeitpunkt der Messung ≈ 30 h alt): Die Ebene rechnete bis dahin und zeigte danach nur das
+  Abräumen. Das ist eine Frage des oi-recorders auf dem Server, nicht des Clients.
+- Nach einer neuen Version des offenen Blocks rechnet der Worker ab dem jüngsten Prüfpunkt vor der Sicht
+  (≤ 7 Tage + Sicht, gemessen ≈ 50–110 ms), nicht nur den offenen Block; die Spalten davor entstehen dabei
+  bitgleich neu.
+- Die Profil-Ebene zeichnet ihre Tageskästen über den Zonen (sie liegt darüber); wer die Zonen ohne
+  Unterbrechung sehen will, schaltet das Profil aus.
+- Die gemeldeten Liquidationen (Pane-Primitive) liegen wie bisher unter den Kerzen, aber über den Zonen.
+- Screenshots: `docs/ux-review/b2c/`.

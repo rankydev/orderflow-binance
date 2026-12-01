@@ -117,6 +117,8 @@ stimmen Vorab-Version und Antwort wieder überein (`304` ohne Datenbank, geteste
 
 ## Laden im Client
 
+Umgesetzt in `apps/web/src/lib/liqzone/worker-core.ts` (Web Worker, KONZEPT §13.14).
+
 - **Blöcke:** 7 Tage, an UTC-Tagen ausgerichtet. Ältere Blöcke sind nach dem Import final und dauerhaft
   gecacht. Nur der jüngste Block ist offen.
 - **Rückblick:** Für den Zustand zum Zeitpunkt t braucht der Kern mindestens `W + 1` Tage davor (siehe
