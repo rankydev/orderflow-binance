@@ -15,6 +15,7 @@ import { blockOf } from '../src/lib/liqzone/model.ts';
 import {
   lzBlockDiff,
   LZW_FETCH_TIMEOUT_MS,
+  LZW_ORPHAN_HOLD_MS,
   LZW_RETRY_MS,
   LzWorkerCore,
   type LzWorkerEnv,
@@ -589,6 +590,50 @@ describe('M1/M3/L2/L8: Läufe, Abbruch, Fehler', { timeout: 60_000 }, () => {
     for (const c of srv.calls) per.set(c.from, (per.get(c.from) ?? 0) + 1);
     for (const v of per.values()) expect(v).toBe(1);
     expect(views().map((v) => v.seq)).toEqual([2]);
+  });
+
+  it('Nachreview M1: gleiche Ebene schwenkt weg von hängenden Abrufen – neue Sicht rechnet sofort', async () => {
+    const srv = new RealServer(market(40, 11), NOW);
+    srv.dataNow = NOW;
+    const { core, views, run } = makeCore(srv);
+    // Region A (Tag 9–10) braucht die Blöcke T0 und T0+7d: beide hängen und belegen beide Plätze
+    srv.hang.add(T0);
+    srv.hang.add(T0 + 7 * DAY);
+    core.handle(view({ seq: 1, from: T0 + 9 * DAY, to: T0 + 10 * DAY }));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(srv.calls.map((c) => c.from).sort()).toEqual([T0, T0 + 7 * DAY]);
+    // dieselbe Ebene schwenkt auf Tag 27–28 (braucht nur spätere Blöcke)
+    core.handle(view({ seq: 2, from: T0 + 27 * DAY, to: T0 + 28 * DAY }));
+    await new Promise((r) => setTimeout(r, 100));
+    const r2 = views().find((v) => v.seq === 2);
+    expect(r2?.error).toBe('');
+    expect(views().some((v) => v.seq === 1)).toBe(false);
+    expect(srv.calls.some((c) => c.from >= T0 + 14 * DAY)).toBe(true);
+    // die überholten Abrufe laufen noch kurz (Übernahme möglich), danach abgebrochen
+    expect(srv.aborted).toBe(0);
+    await run(NOW + LZW_ORPHAN_HOLD_MS);
+    expect(srv.aborted).toBe(2);
+    expect(core.stats.blocks).toBeGreaterThan(0);
+  });
+
+  it('Nachreview M1: Schwenk zurück übernimmt den gehaltenen Abruf (kein zweiter Abruf)', async () => {
+    const srv = new RealServer(market(40, 11), NOW);
+    srv.dataNow = NOW;
+    const { core, views, run } = makeCore(srv);
+    srv.hang.add(T0 + 7 * DAY);
+    core.handle(view({ seq: 1, from: T0 + 9 * DAY, to: T0 + 10 * DAY }));
+    await new Promise((r) => setTimeout(r, 5));
+    core.handle(view({ seq: 2, from: T0 + 27 * DAY, to: T0 + 28 * DAY }));
+    await new Promise((r) => setTimeout(r, 50));
+    core.handle(view({ seq: 3, from: T0 + 9 * DAY + 3_600_000, to: T0 + 10 * DAY }));
+    await new Promise((r) => setTimeout(r, 5));
+    srv.resume();
+    await core.idle();
+    await run(NOW + 2 * LZW_ORPHAN_HOLD_MS);
+    expect(srv.aborted).toBe(0);
+    expect(srv.calls.filter((c) => c.from === T0 + 7 * DAY).length).toBe(1);
+    expect(views().at(-1)!.seq).toBe(3);
+    expect(views().at(-1)!.error).toBe('');
   });
 
   it('release während einer Prüfung, dann wieder view: genau eine Prüfkette (L2)', async () => {

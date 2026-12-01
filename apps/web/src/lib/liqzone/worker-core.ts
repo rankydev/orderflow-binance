@@ -4,9 +4,11 @@
 // Hauptthreads, HTTP-Cache), rechnet mit dem gemeinsamen Kern (packages/core/src/liqzone) und schickt
 // Spalten JE HEBELSTUFE zurück – die Gewichte wendet die Ebene beim Zeichnen an.
 //
-// Ablauf eines Laufs (Review B2c M1): erst alle Blöcke holen (ohne Sperre; Abrufe mit Zeitgrenze und
-// abbrechbar, wenn die Sicht überholt ist), dann unter der Rechensperre rechnen (Sichten vor Herkunft),
-// zwischen den Blöcken kurz unterbrechen. Ein hängender Abruf hält so keinen anderen Lauf auf.
+// Ablauf eines Laufs (Review B2c M1): erst alle Blöcke holen (ohne Sperre; Abrufe mit Zeitgrenze), dann
+// unter der Rechensperre rechnen (Sichten vor Herkunft), zwischen den Blöcken kurz unterbrechen. Ein
+// hängender Abruf hält so keinen anderen Lauf auf. Jede neue Sicht einer Ebene bricht den Lauf der alten
+// ab (auch beim Schwenken, Nachreview M1); deren Abrufe ohne Abnehmer laufen noch LZW_ORPHAN_HOLD_MS
+// weiter (die neue Sicht übernimmt sie, wenn sie denselben Block braucht) und belegen keinen Platz.
 //
 // Prüfpunkte: nach process() an jeder vollständigen Blockgrenze, nur wenn der Zustand dort exakt ist
 // (Rechenbeginn ≥ W + 1 Tage davor oder Datenbeginn). Jeder Prüfpunkt merkt die Versionen der Blöcke,
@@ -70,6 +72,12 @@ export interface LzWorkerEnv {
 }
 
 export const LZW_FETCH_PARALLEL = 2;
+/**
+ * Abruf ohne Abnehmer (Sicht überholt) so lange halten, bevor er abbricht (ms): die neue Sicht derselben
+ * Ebene übernimmt ihn, wenn sie denselben Block braucht (Review B2c M1, wie ABORT_RELEASE_MS im
+ * Begrenzer). Er belegt währenddessen keinen der LZW_FETCH_PARALLEL Plätze.
+ */
+export const LZW_ORPHAN_HOLD_MS = 1_000;
 /** Zeitgrenze eines Abrufs (ms, ab dem Start inkl. Warten im Begrenzer) */
 export const LZW_FETCH_TIMEOUT_MS = 30_000;
 /** Speicher für Prüfpunkte bzw. dekodierte Blöcke (Bytes, LRU). */
@@ -365,7 +373,18 @@ interface Waiter {
 interface Flight {
   p: Promise<Block>;
   ac: AbortController;
+  sym: string;
   users: number;
+  /** ohne Abnehmer: Zeitgeber bis zum Abbruch (eine neue Sicht kann den Abruf übernehmen) */
+  hold: unknown;
+  /** belegt einen der LZW_FETCH_PARALLEL Plätze */
+  hasSlot: boolean;
+}
+
+interface SlotWaiter {
+  f: Flight;
+  seq: number;
+  go: () => void;
 }
 
 interface Watch {
@@ -409,7 +428,8 @@ export class LzWorkerCore {
   private readonly lockQ: Waiter[] = [];
   private lockSeq = 0;
   private slots = LZW_FETCH_PARALLEL;
-  private readonly waiting: { go: () => void; fail: (e: unknown) => void }[] = [];
+  private readonly slotQ: SlotWaiter[] = [];
+  private slotSeq = 0;
   private tick = 0;
   private gen = 0;
   private chainSeq = 0;
@@ -433,14 +453,15 @@ export class LzWorkerCore {
   handle(msg: LzToWorker): void {
     if (msg.type === 'view') {
       const old = this.views.get(msg.id);
-      // Abrufe nur beim Symbolwechsel abbrechen: beim Schwenken braucht die neue Sicht meist dieselben
-      // Blöcke und hängt sich an die laufenden Abrufe (die alte Sicht ist über stale() trotzdem überholt)
-      if (!old || old.meta.sym !== msg.meta.sym || !this.runAc.has(msg.id)) {
-        this.live.delete(msg.id);
-        this.runAc.get(msg.id)?.abort();
-        this.runAc.set(msg.id, new AbortController());
-      }
+      // Jede neue Sicht bricht den Lauf der alten ab (Review B2c M1): sonst wartete sie auf deren
+      // Abrufe. Gemeinsame Abrufe ohne Abnehmer hält block() kurz (LZW_ORPHAN_HOLD_MS), die neue Sicht
+      // übernimmt sie beim Schwenken; beim Symbolwechsel brechen sie sofort ab. Erst die Sicht setzen,
+      // dann abbrechen: so sieht der Abbruch, ob das Symbol noch gebraucht wird.
+      const prevAc = this.runAc.get(msg.id);
       this.views.set(msg.id, msg);
+      this.runAc.set(msg.id, new AbortController());
+      if (!old || old.meta.sym !== msg.meta.sym) this.live.delete(msg.id);
+      prevAc?.abort();
       this.enqueueView(msg.id);
       if (old && old.meta.sym !== msg.meta.sym) this.ensureWatch(old.meta.sym);
       this.ensureWatch(msg.meta.sym);
@@ -561,35 +582,83 @@ export class LzWorkerCore {
 
   // ---------------------------------------------------------------- Blöcke
 
-  private async slot(signal: AbortSignal): Promise<void> {
-    if (signal.aborted) throw abortError();
-    if (this.slots > 0) {
-      this.slots--;
-      return;
-    }
-    await new Promise<void>((go, fail) => {
-      const w = {
+  /**
+   * Einen der LZW_FETCH_PARALLEL Plätze für den Abruf f. Ein Abruf ohne Abnehmer (überholt, gehalten)
+   * bekommt keinen und gibt seinen sofort ab (orphan).
+   */
+  private slot(f: Flight): Promise<void> {
+    const signal = f.ac.signal;
+    if (signal.aborted) return Promise.reject(abortError());
+    return new Promise<void>((go, fail) => {
+      const w: SlotWaiter = {
+        f,
+        seq: ++this.slotSeq,
         go: () => {
           signal.removeEventListener('abort', onAbort);
           go();
         },
-        fail,
       };
       const onAbort = () => {
-        const i = this.waiting.indexOf(w);
+        const i = this.slotQ.indexOf(w);
         if (i >= 0) {
-          this.waiting.splice(i, 1);
+          this.slotQ.splice(i, 1);
           fail(abortError());
         }
       };
-      this.waiting.push(w);
+      this.slotQ.push(w);
       signal.addEventListener('abort', onAbort, { once: true });
+      this.pumpSlots();
     });
   }
-  private unslot(): void {
-    const w = this.waiting.shift();
-    if (w) w.go();
-    else this.slots++;
+
+  /** Freie Plätze vergeben: nur an Abrufe mit Abnehmern, in Ankunftsreihenfolge. */
+  private pumpSlots(): void {
+    while (this.slots > 0) {
+      let bi = -1;
+      for (let i = 0; i < this.slotQ.length; i++) {
+        const w = this.slotQ[i]!;
+        if (w.f.users === 0) continue;
+        if (bi < 0 || this.slotBefore(w, this.slotQ[bi]!)) bi = i;
+      }
+      if (bi < 0) return;
+      const w = this.slotQ.splice(bi, 1)[0]!;
+      this.slots--;
+      w.f.hasSlot = true;
+      w.go();
+    }
+  }
+
+  private slotBefore(a: SlotWaiter, b: SlotWaiter): boolean {
+    return a.seq < b.seq;
+  }
+
+  private unslot(f: Flight): void {
+    if (!f.hasSlot) return;
+    f.hasSlot = false;
+    this.slots++;
+    this.pumpSlots();
+  }
+
+  /** Wird das Symbol noch von einer Sicht gebraucht? */
+  private symWanted(sym: string): boolean {
+    for (const v of this.views.values()) if (v.meta.sym === sym) return true;
+    return false;
+  }
+
+  /**
+   * Letzter Abnehmer weg: Platz sofort frei; abbrechen erst nach LZW_ORPHAN_HOLD_MS (eine neue Sicht
+   * desselben Symbols übernimmt den Abruf), ohne Sicht des Symbols sofort.
+   */
+  private orphan(key: string, f: Flight): void {
+    this.unslot(f);
+    const drop = () => {
+      f.hold = null;
+      if (f.users > 0) return;
+      f.ac.abort();
+      if (this.inflight.get(key) === f) this.inflight.delete(key);
+    };
+    if (!this.symWanted(f.sym)) drop();
+    else if (f.hold === null) f.hold = this.env.setTimer(drop, LZW_ORPHAN_HOLD_MS);
   }
 
   private blockKey(m: LzSymMeta, B: number) {
@@ -606,8 +675,8 @@ export class LzWorkerCore {
 
   /**
    * Block [B, B + span) aus dem Speicher bzw. laden (revalidate: am Server neu prüfen, ETag). Abbruch über
-   * `signal`: ein gemeinsamer Abruf bricht erst ab, wenn alle Wartenden abgebrochen haben. Zeitgrenze
-   * LZW_FETCH_TIMEOUT_MS.
+   * `signal`: ein gemeinsamer Abruf ohne Abnehmer gibt seinen Platz ab und bricht nach
+   * LZW_ORPHAN_HOLD_MS ab (orphan). Zeitgrenze LZW_FETCH_TIMEOUT_MS.
    */
   block(
     m: LzSymMeta,
@@ -627,29 +696,32 @@ export class LzWorkerCore {
       return Promise.reject(e);
     }
     let fl = this.inflight.get(key);
-    if (!fl) {
+    if (!fl || fl.ac.signal.aborted) {
       fl = this.startFetch(m, base, B, key, !!o.revalidate, o.urgent ?? true);
       this.inflight.set(key, fl);
     }
     const f = fl;
     const signal = o.signal;
     return new Promise<Block>((res, rej) => {
+      if (signal?.aborted) {
+        rej(abortError());
+        if (f.users === 0) this.orphan(key, f);
+        return;
+      }
       f.users++;
+      if (f.hold !== null) {
+        // gehaltener Abruf einer überholten Sicht: übernehmen
+        this.env.clearTimer(f.hold);
+        f.hold = null;
+      }
+      this.pumpSlots();
       let done = false;
       const onAbort = () => {
         if (done) return;
         done = true;
         rej(abortError());
-        if (--f.users === 0) {
-          // niemand wartet mehr: abbrechen und nicht mehr teilen (ein neuer Abnehmer holt neu)
-          f.ac.abort();
-          if (this.inflight.get(key) === f) this.inflight.delete(key);
-        }
+        if (--f.users === 0) this.orphan(key, f);
       };
-      if (signal?.aborted) {
-        onAbort();
-        return;
-      }
       signal?.addEventListener('abort', onAbort, { once: true });
       f.p.then(
         (b) => {
@@ -680,12 +752,21 @@ export class LzWorkerCore {
   ): Flight {
     const ac = new AbortController();
     const span = m.blockDays * LZ_DAY_MS;
-    const f: Flight = { ac, users: 0, p: Promise.resolve(null as never) };
+    const f: Flight = {
+      ac,
+      sym: m.sym,
+      users: 0,
+      hold: null,
+      hasSlot: false,
+      p: Promise.resolve(null as never),
+    };
     f.p = (async () => {
       let timedOut = false;
       let timer: unknown = null;
       try {
-        await this.slot(ac.signal);
+        // erst nach dem Anmelden des ersten Abnehmers (block() zählt synchron danach)
+        await Promise.resolve();
+        await this.slot(f);
         try {
           timer = this.env.setTimer(() => {
             timedOut = true;
@@ -725,7 +806,7 @@ export class LzWorkerCore {
           return this.accept(m, key, B, d, buf.byteLength);
         } finally {
           if (timer !== null) this.env.clearTimer(timer);
-          this.unslot();
+          this.unslot(f);
         }
       } catch (e) {
         if (timedOut) {
@@ -734,6 +815,8 @@ export class LzWorkerCore {
         }
         throw e;
       } finally {
+        if (f.hold !== null) this.env.clearTimer(f.hold);
+        f.hold = null;
         if (this.inflight.get(key) === f) this.inflight.delete(key);
       }
     })();
@@ -1096,7 +1179,10 @@ export class LzWorkerCore {
     }
   }
 
-  /** Blöcke [a, z] holen (parallel, höchstens LZW_FETCH_PARALLEL gleichzeitig); Fehler werfen. */
+  /**
+   * Blöcke [a, z] holen (parallel, höchstens LZW_FETCH_PARALLEL gleichzeitig); Fehler werfen. Mit `signal`
+   * (Sicht überholt) lehnen alle Abnehmer sofort ab: der Lauf wartet nicht auf hängende Abrufe.
+   */
   private async fetchRange(
     m: LzSymMeta,
     base: string,
@@ -1113,6 +1199,7 @@ export class LzWorkerCore {
     const got = await Promise.allSettled(
       want.map((B) => this.block(m, base, B, { signal, urgent })),
     );
+    if (signal.aborted) throw abortError();
     const blocks = new Map<number, Block>();
     for (let i = 0; i < want.length; i++) {
       const g = got[i]!;
