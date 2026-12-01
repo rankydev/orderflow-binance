@@ -1944,9 +1944,10 @@ Ebene „Liq-Zonen (geschätzt)" im Menü „Liquidationen" (Abschnitt „gesch�
   Jede neue Sicht einer Ebene (Scrollen, Zoomen, Symbolwechsel) und die Freigabe brechen den Lauf der alten
   ab; sie wartet nie auf deren Abrufe (Nachreview M1, getestet mit zwei hängenden Blöcken). Ein Abruf ohne
   Abnehmer gibt seinen Platz sofort frei und läuft noch 1 s weiter: Braucht die neue Sicht denselben Block,
-  übernimmt sie ihn (kein zweiter Abruf), sonst bricht er ab; ohne Sicht des Symbols sofort. Die zwei
-  Plätze gehen zuerst an Abrufe für Sichten, dann an Prüfungen und Herkunft (N5). Hängt sich eine Sicht an
-  eine laufende Prüfung, stellt der Hub dieselbe Abfrage dringend in den Begrenzer; er bündelt sie mit der
+  übernimmt sie ihn (kein zweiter Abruf) und er belegt den nächsten freien Platz vor allen anderen wieder
+  (getestet; bis dahin kann kurz ein Abruf mehr laufen, die harte Grenze ist der `FetchLimiter`), sonst
+  bricht er ab; ohne Sicht des Symbols sofort. Die zwei Plätze gehen zuerst an Abrufe für Sichten, dann an
+  Prüfungen und Herkunft (N5). Hängt sich eine Sicht an eine laufende Prüfung, stellt der Hub dieselbe Abfrage dringend in den Begrenzer; er bündelt sie mit der
   wartenden und vergibt so den Rang der Sicht. Eine 422 (keine OI-Daten) gilt 10 min, ohne erneute Abfrage.
 - Ablauf eines Laufs: erst alle Blöcke holen (ohne Sperre), dann unter einer Rechensperre rechnen, zwischen
   den Blöcken kurz unterbrechen (neue Nachrichten, Abbruch). Ein hängender Abruf hält so keine andere Sicht

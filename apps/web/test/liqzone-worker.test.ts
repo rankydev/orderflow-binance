@@ -286,6 +286,29 @@ describe('M1/M3/L2/L8: Läufe, Abbruch, Fehler', { timeout: 60_000 }, () => {
     expect(views().at(-1)!.error).toBe('');
   });
 
+  it('Review 3: übernommener laufender Abruf belegt wieder einen Platz (höchstens 2 Worker-Abrufe)', async () => {
+    const srv = new RealServer(market(40, 11), NOW);
+    srv.dataNow = NOW;
+    const { core, views } = makeCore(srv);
+    srv.hang.add(T0);
+    srv.hang.add(T0 + 7 * DAY);
+    core.handle(view({ seq: 1, from: T0 + 9 * DAY, to: T0 + 10 * DAY }));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(srv.calls.map((c) => c.from).sort()).toEqual([T0, T0 + 7 * DAY]);
+    // neue Sicht derselben Ebene braucht beide (Übernahme) und einen dritten Block
+    core.handle(view({ seq: 2, from: T0 + 9 * DAY, to: T0 + 15 * DAY, step: 1_800_000 }));
+    await new Promise((r) => setTimeout(r, 50));
+    // beide Plätze gehören wieder den übernommenen Abrufen: der dritte wartet
+    expect(srv.calls.some((c) => c.from === T0 + 14 * DAY)).toBe(false);
+    srv.resume();
+    await core.idle();
+    expect(srv.calls.filter((c) => c.from === T0 + 14 * DAY).length).toBe(1);
+    expect(srv.calls.filter((c) => c.from === T0).length).toBe(1);
+    expect(srv.aborted).toBe(0);
+    expect(views().at(-1)!.seq).toBe(2);
+    expect(views().at(-1)!.error).toBe('');
+  });
+
   it('release während einer Prüfung, dann wieder view: genau eine Prüfkette (L2)', async () => {
     const srv = new RealServer(market(40, 11), NOW);
     const { core, timers, run } = makeCore(srv);

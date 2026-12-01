@@ -393,6 +393,8 @@ interface Flight {
   hold: unknown;
   /** belegt einen der LZW_FETCH_PARALLEL Plätze */
   hasSlot: boolean;
+  /** Anfrage läuft (Platz bekommen, noch nicht fertig) – auch ohne Platz, wenn gehalten (orphan) */
+  running: boolean;
   /** Abnehmer für sichtbare Sichten (Vorrang bei den Plätzen, Nachreview N5) */
   urgentUsers: number;
   /** Abruf läuft im Hintergrund (urgent = false): Rang anheben, wenn eine Sicht dazukommt */
@@ -448,6 +450,8 @@ export class LzWorkerCore {
   private slots = LZW_FETCH_PARALLEL;
   private readonly slotQ: SlotWaiter[] = [];
   private slotSeq = 0;
+  /** übernommene laufende Abrufe ohne Platz: bekommen vor allen anderen den nächsten freien */
+  private readonly owed = new Set<Flight>();
   private tick = 0;
   private gen = 0;
   private chainSeq = 0;
@@ -629,8 +633,19 @@ export class LzWorkerCore {
     });
   }
 
-  /** Freie Plätze vergeben: nur an Abrufe mit Abnehmern, Sichten zuerst (slotBefore). */
+  /**
+   * Freie Plätze vergeben: zuerst an übernommene laufende Abrufe (owed: sie laufen schon und zählen
+   * gegen das Limit, sobald ein Platz frei ist), dann nur an Abrufe mit Abnehmern, Sichten zuerst
+   * (slotBefore).
+   */
   private pumpSlots(): void {
+    for (const f of this.owed) {
+      if (this.slots <= 0) return;
+      this.owed.delete(f);
+      if (f.users === 0 || !f.running || f.hasSlot) continue;
+      this.slots--;
+      f.hasSlot = true;
+    }
     while (this.slots > 0) {
       let bi = -1;
       for (let i = 0; i < this.slotQ.length; i++) {
@@ -671,6 +686,7 @@ export class LzWorkerCore {
    * desselben Symbols übernimmt den Abruf), ohne Sicht des Symbols sofort.
    */
   private orphan(key: string, f: Flight): void {
+    this.owed.delete(f);
     this.unslot(f);
     const drop = () => {
       f.hold = null;
@@ -741,6 +757,9 @@ export class LzWorkerCore {
         this.env.clearTimer(f.hold);
         f.hold = null;
       }
+      // läuft er schon ohne Platz (orphan gab ihn ab), belegt er den nächsten freien wieder; bis dahin
+      // kann kurz ein Abruf mehr laufen (harte Grenze bleibt der FetchLimiter des Hauptthreads)
+      if (f.running && !f.hasSlot) this.owed.add(f);
       this.pumpSlots();
       let done = false;
       const onAbort = () => {
@@ -787,6 +806,7 @@ export class LzWorkerCore {
       users: 0,
       hold: null,
       hasSlot: false,
+      running: false,
       urgentUsers: 0,
       raise: null,
       p: Promise.resolve(null as never),
@@ -798,6 +818,7 @@ export class LzWorkerCore {
         // erst nach dem Anmelden des ersten Abnehmers (block() zählt synchron danach)
         await Promise.resolve();
         await this.slot(f);
+        f.running = true;
         try {
           timer = this.env.setTimer(() => {
             timedOut = true;
@@ -842,6 +863,8 @@ export class LzWorkerCore {
           return this.accept(m, key, B, d, buf.byteLength);
         } finally {
           if (timer !== null) this.env.clearTimer(timer);
+          f.running = false;
+          this.owed.delete(f);
           this.unslot(f);
         }
       } catch (e) {
