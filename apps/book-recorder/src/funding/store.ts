@@ -5,7 +5,7 @@
 // und of_oi hat CONNECTION LIMIT 2 (eine davon belegt der oi-recorder). Je Durchgang eine kurze
 // Verbindung; Einfügen in einer Transaktion mit Transaktions-Advisory-Lock (zwei gleichzeitige Läufe
 // schreiben nacheinander; ON CONFLICT DO NOTHING macht Wiederholungen unschädlich).
-import type { DbConfig, FundingRow, SymbolSpec } from '@orderflow/core';
+import { canonNumericText, type DbConfig, type FundingRow, type SymbolSpec } from '@orderflow/core';
 import { connect, type Sql } from '@orderflow/db';
 
 export const FUNDING_LOCK_KEY = 7_042_031;
@@ -25,12 +25,6 @@ export interface FundingSink {
   last(symId: number): Promise<FundingLast | null>;
   insert(symId: number, rows: readonly FundingRow[]): Promise<FundingInsert>;
 }
-
-const canon = (s: string) => {
-  if (!s.includes('.')) return s;
-  const t = s.replace(/0+$/, '').replace(/\.$/, '');
-  return t === '-0' ? '0' : t;
-};
 
 export class FundingStore implements FundingSink {
   private readonly cfg: DbConfig;
@@ -109,11 +103,12 @@ export class FundingStore implements FundingSink {
             FROM funding_rate WHERE sym_id = ${symId} AND ts = ANY(${ts}::timestamptz[])`;
         const by = new Map(rows.map((r) => [r.ts, r.rate]));
         const differing = have.filter(
-          (h) => by.get(Number(h.ts)) !== canon(h.rate as string),
+          (h) => by.get(Number(h.ts)) !== canonNumericText(h.rate as string),
         ).length;
+        // src bleibt beim Standard 2 (REST): of_oi hat kein INSERT-Recht auf die Spalte src (0021)
         const n = await tx`
-          INSERT INTO funding_rate (sym_id, ts, calc_time, rate, interval_h, mark_price, src)
-          SELECT ${symId}, t, c, v, h, m, 2
+          INSERT INTO funding_rate (sym_id, ts, calc_time, rate, interval_h, mark_price)
+          SELECT ${symId}, t, c, v, h, m
             FROM unnest(${ts}::timestamptz[], ${rows.map((r) => new Date(r.calcTime))}::timestamptz[],
                         ${rows.map((r) => r.rate)}::numeric[], ${rows.map((r) => r.intervalH)}::smallint[],
                         ${rows.map((r) => r.markPrice)}::numeric[]) AS u(t, c, v, h, m)

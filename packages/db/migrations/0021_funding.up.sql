@@ -1,6 +1,6 @@
 -- Setup-Labor LAB-1 (KONZEPT-DAILY-BIAS §5.1, §7.3, §10): Funding-Sätze je Symbol und Abrechnung.
 -- Quellen: Binance-Archiv futures/um/monthly/fundingRate (Importer `funding`, als of_admin) und
--- REST /fapi/v1/fundingRate (Importer `funding-rest` bzw. Dienst funding-recorder, Rolle of_oi).
+-- REST /fapi/v1/fundingRate (Dienst funding-recorder bzw. `book-recorder funding-sync --db`, Rolle of_oi).
 --
 -- Rein additiv: zwei neue, kleine Tabellen (≈ 1 100 Zeilen je Symbol und Jahr bei 8 h), keine
 -- Hypertables, keine Änderung an bestehenden Tabellen. Einzige Berührung bestehender Objekte sind
@@ -19,7 +19,8 @@ CREATE TABLE funding_rate (
   interval_h  smallint    NOT NULL CHECK (interval_h IN (1, 2, 4, 8)),
   -- Mark-Preis bei der Abrechnung, nur REST (Archiv: NULL)
   mark_price  numeric     CHECK (mark_price > 0),
-  src         smallint    NOT NULL CHECK (src IN (1, 2)),   -- 1 = Archiv (monthly), 2 = REST fundingRate
+  -- 1 = Archiv (monthly), 2 = REST fundingRate; of_oi darf die Spalte nicht setzen (immer 2)
+  src         smallint    NOT NULL DEFAULT 2 CHECK (src IN (1, 2)),
   inserted_at timestamptz NOT NULL DEFAULT now(),           -- zuletzt geschrieben (Einfügen oder Ersetzen)
   PRIMARY KEY (sym_id, ts)
 );
@@ -52,9 +53,11 @@ CREATE TABLE funding_month (
 );
 
 -- Rolle of_oi (Dienst funding-recorder, wie oi-recorder): liest symbol und funding_month, fügt
--- REST-Sätze ein (INSERT … ON CONFLICT DO NOTHING – nie überschreiben). Kein UPDATE/DELETE.
--- Die Rolle selbst, ihr Passwort und ihre Grenzen stammen aus 0020.
-GRANT SELECT, INSERT ON funding_rate TO of_oi;
+-- REST-Sätze ein (INSERT … ON CONFLICT DO NOTHING – nie überschreiben). Kein UPDATE/DELETE. INSERT nur
+-- auf die Spalten außer src/inserted_at: ihre Zeilen sind damit immer src 2 (REST) und werden vom
+-- Archivimport nie für Archivzeilen gehalten. Die Rolle, ihr Passwort und ihre Grenzen stammen aus 0020.
+GRANT SELECT ON funding_rate TO of_oi;
+GRANT INSERT (sym_id, ts, calc_time, rate, interval_h, mark_price) ON funding_rate TO of_oi;
 GRANT SELECT ON funding_month TO of_oi;
 
 -- API (spätere Etappen) liest beide Tabellen.

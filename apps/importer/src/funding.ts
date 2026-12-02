@@ -15,6 +15,7 @@
 //     (gezählt, Beispiele ausgegeben), gleich → rest_same. Ihr Mark-Preis bleibt erhalten.
 //   - funding_month: Manifest/Lückenprotokoll des Monats.
 import {
+  canonNumericText,
   expectedSettlements,
   FundingError,
   fundingGaps,
@@ -60,6 +61,11 @@ export interface FundingDbResult {
   restDiff: number;
   restSame: number;
   restDiffSamples: { ts: string; rest: string; archive: string }[];
+  /**
+   * Grund, warum ein gelesener Monat NICHT geschrieben wurde (die Datei hat weniger Sätze als der
+   * gespeicherte erfolgreiche Import – ein gekürzter Neuabzug löscht nie geprüfte Sätze); sonst null
+   */
+  refused: string | null;
 }
 
 export function fundingRef(spec: SymbolSpec, month: string): FileRef {
@@ -71,7 +77,8 @@ const iso = (t: number) => new Date(t).toISOString();
 /**
  * Fehlende Abrechnungen eines Monats: innere Lücken (fundingGaps) und die Ränder – die erste
  * Abrechnung muss am Monatsbeginn liegen, die letzte ein Intervall vor dem Monatsende (Raster ab
- * 00:00 UTC; für ungerade Intervalle ohne Raster werden die Ränder nicht gezählt).
+ * 00:00 UTC). Abstände, die kein Vielfaches des Intervalls sind, und Ränder neben dem Raster zählen je
+ * als eine fehlende Abrechnung (Zahl unbekannt, aber nie 0).
  */
 export function monthGaps(
   month: string,
@@ -90,19 +97,23 @@ export function monthGaps(
   const first = rows[0]!;
   const last = rows[rows.length - 1]!;
   const step0 = (first.intervalH ?? 8) * HOUR_MS;
-  if (first.ts > from && (first.ts - from) % step0 === 0) {
-    const n = (first.ts - from) / step0;
+  if (first.ts > from) {
+    const off = (first.ts - from) % step0 === 0;
+    const n = off ? (first.ts - from) / step0 : 1;
     missing += n;
-    gaps.push(`Beginn: ${n} vor ${iso(first.ts)}`);
+    gaps.push(
+      off ? `Beginn: ${n} vor ${iso(first.ts)}` : `Beginn neben dem Raster: ${iso(first.ts)}`,
+    );
   }
   const step1 = (last.intervalH ?? 8) * HOUR_MS;
-  if (last.ts < to - step1 && (to - step1 - last.ts) % step1 === 0) {
-    const n = (to - step1 - last.ts) / step1;
+  if (last.ts !== to - step1) {
+    const off = last.ts < to - step1 && (to - step1 - last.ts) % step1 === 0;
+    const n = off ? (to - step1 - last.ts) / step1 : 1;
     missing += n;
-    gaps.push(`Ende: ${n} nach ${iso(last.ts)}`);
+    gaps.push(off ? `Ende: ${n} nach ${iso(last.ts)}` : `Ende neben dem Raster: ${iso(last.ts)}`);
   }
   for (const g of fundingGaps(rows)) {
-    if (g.missing > 0) missing += g.missing;
+    missing += g.missing > 0 ? g.missing : g.missing < 0 ? 1 : 0;
     gaps.push(
       g.missing >= 0
         ? `${g.missing} zwischen ${iso(g.after)} und ${iso(g.before)}`
@@ -159,6 +170,8 @@ export async function readFundingMonth(
   try {
     const text = await zipText(absPath(dataDir, ref), `${spec.name}-fundingRate-${month}.csv`);
     const p = parseFundingCsv(text, month);
+    // eine Datei ohne Sätze ist kein gültiger Monat (sie würde gespeicherte Sätze löschen)
+    if (!p.rows.length) throw new FundingError('Datei ohne Sätze');
     if (p.dupConflict)
       throw new FundingError(
         `widersprüchliche Duplikate: ${p.conflicts.map((c) => `${iso(c.ts)} ${c.kept.rate}/${c.dropped.rate}`).join(', ')}`,
@@ -218,6 +231,7 @@ export class FundingDbWriter {
       restDiff: 0,
       restSame: 0,
       restDiffSamples: [],
+      refused: null,
     };
     const [a, b] = monthRange(r.month);
     const monthDate = `${r.month}-01`;
@@ -249,6 +263,16 @@ export class FundingDbWriter {
         return;
       }
       const p = r.parse;
+      const [old] =
+        await tx`SELECT status, rows FROM funding_month WHERE sym_id = ${spec.symId} AND month = ${monthDate}::date`;
+      if (old?.status === 'ok' && p.rows.length < Number(old.rows)) {
+        res.refused = `Datei hat ${p.rows.length} Sätze, gespeichert sind ${old.rows as number} – nicht geschrieben`;
+        const msg = `letzter Versuch ${new Date().toISOString()}: verweigert – ${res.refused}`;
+        await tx`
+          UPDATE funding_month SET note = left(${msg} || coalesce('; ' || note, ''), 1000)
+           WHERE sym_id = ${spec.symId} AND month = ${monthDate}::date`;
+        return;
+      }
       // gegen den funding-recorder (INSERT … ON CONFLICT DO NOTHING) wie beim oi-Import
       await tx`LOCK TABLE funding_rate IN SHARE ROW EXCLUSIVE MODE`;
       const rows = await tx`
@@ -261,7 +285,7 @@ export class FundingDbWriter {
       for (const x of rows)
         ex.set(Number(x.ts), {
           ts: Number(x.ts),
-          rate: canon(x.rate as string),
+          rate: canonNumericText(x.rate as string),
           intervalH: Number(x.interval_h),
           calcTime: Number(x.calc),
           src: Number(x.src),
@@ -340,13 +364,6 @@ export class FundingDbWriter {
   }
 }
 
-/** numeric-Text aus der DB → kanonische Form wie im Parser (keine abschließenden Nullen). */
-function canon(s: string): string {
-  if (!s.includes('.')) return s === '-0' ? '0' : s;
-  const t = s.replace(/0+$/, '').replace(/\.$/, '');
-  return t === '-0' ? '0' : t;
-}
-
 /** Zeile je Monat für das Protokoll. */
 export function fundingMonthLine(
   spec: SymbolSpec,
@@ -357,6 +374,7 @@ export function fundingMonthLine(
     return `FUNDING ${spec.name} ${r.month} ${r.status}: ${r.note ?? ''}`;
   const p = r.parse;
   const iv = [...new Set(p.rows.map((x) => x.intervalH))].join('/');
+  if (db?.refused) return `FUNDING ${spec.name} ${r.month} refused: ${db.refused}`;
   let s = `FUNDING ${spec.name} ${r.month} ok rows=${p.rows.length} lines=${p.dataLines} dup=${p.dupIdentical} exp=${p.expNotation} interval=${iv}h missing=${r.missing}`;
   if (r.gaps.length) s += ` [${r.gaps.join('; ')}]`;
   if (db)

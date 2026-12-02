@@ -11,7 +11,7 @@
 //   OF_FUNDING_OFFSET_S     Durchgang so viele Sekunden nach jeder vollen Stunde (Standard 120)
 //   OF_FUNDING_RETRIES / OF_FUNDING_RETRY_S   Wiederholungen, solange ein fälliger Satz fehlt (3 × 60 s)
 //   OF_FUNDING_REQ_PER_MIN  eigenes Anfrage-Budget (Standard 10; Binance: 500 / 5 min je IP)
-//   OF_FUNDING_MAX_AGE_S    Health ungesund, wenn der jüngste Satz älter ist (Standard 32 400 = 9 h)
+//   OF_FUNDING_MAX_AGE_S    Health ungesund, wenn der jüngste Satz älter ist (Standard 36 000 = 10 h)
 //   OF_FUNDING_HTTP_PORT / _HOST   Health (Standard 7704 auf 127.0.0.1; 0 = aus)
 //   OF_FUNDING_HEALTH_FILE  Herzschlag-Datei für den Docker-Healthcheck (Standard aus)
 //   OF_BINANCE_REST_BASE    Standard https://fapi.binance.com
@@ -57,7 +57,7 @@ export function fundingConfig(env: Env): FundingConfig {
   const symbols = (env.OF_FUNDING_SYMBOLS ?? 'BTCUSDT,ETHUSDT')
     .split(',')
     .map((x) => x.trim())
-    .filter(Boolean)
+    .filter((x, i, a) => x && a.indexOf(x) === i)
     .map(getSymbol);
   if (!symbols.length) throw new Error('OF_FUNDING_SYMBOLS leer');
   return {
@@ -67,7 +67,7 @@ export function fundingConfig(env: Env): FundingConfig {
     retries: num('OF_FUNDING_RETRIES', 3, 0, 10),
     retryMs: num('OF_FUNDING_RETRY_S', 60, 5, 600) * 1000,
     reqPerMin: num('OF_FUNDING_REQ_PER_MIN', 10, 1, 60),
-    maxAgeMs: num('OF_FUNDING_MAX_AGE_S', 32_400, 3_600, 7 * 86_400) * 1000,
+    maxAgeMs: num('OF_FUNDING_MAX_AGE_S', 36_000, 3_600, 7 * 86_400) * 1000,
     httpPort: num('OF_FUNDING_HTTP_PORT', 7704, 0, 65535),
     httpHost: env.OF_FUNDING_HTTP_HOST?.trim() || '127.0.0.1',
     healthFile: env.OF_FUNDING_HEALTH_FILE?.trim() || '',

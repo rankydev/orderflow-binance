@@ -81,6 +81,15 @@ export function canonSignedDecimal(s: string, what: string): string {
   return out === '0' ? '0' : sign + out;
 }
 
+/**
+ * Text einer PostgreSQL-numeric-Spalte (nie Exponent) → dieselbe kanonische Form wie der Parser
+ * (keine abschließenden Nullen, kein „-0").
+ */
+export function canonNumericText(s: string): string {
+  const t = s.includes('.') ? s.replace(/0+$/, '').replace(/\.$/, '') : s;
+  return t === '-0' ? '0' : t;
+}
+
 /** Volle Stunde zu calc_time; wirft, wenn calc_time mehr als die Toleranz davon abweicht. */
 export function settlementTs(calcTime: number, what = 'calc_time'): number {
   if (!Number.isSafeInteger(calcTime) || calcTime <= 0)
@@ -211,12 +220,14 @@ export function parseFundingRest(d: RawFundingRest, spec: SymbolSpec): FundingRo
   const mp = d.markPrice === undefined || d.markPrice === '' ? null : String(d.markPrice);
   if (mp !== null && !/^\d+(\.\d+)?$/.test(mp))
     throw new FundingError(`fundingRate: markPrice ${JSON.stringify(mp)}`);
+  const mark = mp === null ? null : canonSignedDecimal(mp, 'markPrice');
   return {
     ts,
     calcTime: d.fundingTime,
     rate: checkRate(canonSignedDecimal(String(d.fundingRate), 'fundingRate'), 'fundingRate'),
     intervalH: null,
-    markPrice: mp === null ? null : canonSignedDecimal(mp, 'markPrice'),
+    // „0.00000000" wie leer: kein Mark-Preis (funding_rate verlangt mark_price > 0)
+    markPrice: mark === '0' ? null : mark,
   };
 }
 

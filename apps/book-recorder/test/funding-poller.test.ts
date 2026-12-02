@@ -25,6 +25,15 @@ class Clock {
   };
 }
 
+const mk = (n: number, from: number) =>
+  Array.from({ length: n }, (_, i) => ({
+    symbol: 'BTCUSDT',
+    fundingTime: from + i * H8 + 3,
+    fundingRate: '0.00010000',
+    markPrice: '1.5',
+    rateType: 'Regular',
+  }));
+
 const rate = (ts: number) => ((ts / H8) % 7 === 0 ? '-0.00001' : '0.0001');
 
 /** Binance-Nachbildung: Satz ts erscheint ab ts + delay; `holes` werden nie geliefert. */
@@ -172,6 +181,16 @@ describe('completeRows', () => {
     });
     expect(out.map((x) => x.intervalH)).toEqual([4, 4]);
   });
+  it('Lücke tarnt sich nicht als Intervall: 4 h mit fehlendem Satz bleibt 4 h', () => {
+    const H = HOUR_MS;
+    const out = completeRows([r(D0 + 8 * H), r(D0 + 12 * H)], { ts: D0, intervalH: 4 });
+    expect(out.map((x) => x.intervalH)).toEqual([4, 4]);
+  });
+  it('längeres Intervall nur mit Bestätigung durch den nächsten Abstand', () => {
+    const H = HOUR_MS;
+    const out = completeRows([r(D0 + 8 * H), r(D0 + 16 * H)], { ts: D0, intervalH: 4 });
+    expect(out.map((x) => x.intervalH)).toEqual([8, 8]);
+  });
   it('unpassender Abstand übernimmt das vorige Intervall', () => {
     const out = completeRows([r(D0 + 24 * HOUR_MS)], { ts: D0, intervalH: 8 });
     expect(out[0]!.intervalH).toBe(8);
@@ -179,14 +198,6 @@ describe('completeRows', () => {
 });
 
 describe('FundingRest', () => {
-  const mk = (n: number, from: number) =>
-    Array.from({ length: n }, (_, i) => ({
-      symbol: 'BTCUSDT',
-      fundingTime: from + i * H8 + 3,
-      fundingRate: '0.00010000',
-      markPrice: '1.5',
-      rateType: 'Regular',
-    }));
   it('blättert mit startTime UND endTime, bis eine Seite nicht voll ist', async () => {
     const urls: string[] = [];
     const pages = [mk(FUNDING_PAGE_LIMIT, D0), mk(3, D0 + FUNDING_PAGE_LIMIT * H8)];
@@ -219,7 +230,18 @@ describe('FundingRest', () => {
 });
 
 describe('fundingConfig', () => {
+  it('Mark-Preis 0 wird null', async () => {
+    const rest = new FundingRest(
+      'https://x',
+      new BookWeightBudget(100, 2400),
+      async () =>
+        new Response(JSON.stringify(mk(1, D0).map((x) => ({ ...x, markPrice: '0.00000000' })))),
+      async () => {},
+    );
+    expect((await rest.page(BTC, D0, D0 + H8))[0]!.markPrice).toBeNull();
+  });
   it('Standard aus, Werte geprüft', () => {
+    expect(fundingConfig({ OF_FUNDING_SYMBOLS: 'BTCUSDT,BTCUSDT' }).symbols).toHaveLength(1);
     expect(fundingConfig({}).enabled).toBe(false);
     expect(fundingConfig({ OF_FUNDING: '1' }).enabled).toBe(true);
     expect(() => fundingConfig({ OF_FUNDING: 'ja' })).toThrow(/OF_FUNDING/);

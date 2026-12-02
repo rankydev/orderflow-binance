@@ -579,6 +579,7 @@ async function runFunding(argv: string[]): Promise<number> {
         tot.unchanged += res.unchanged;
         tot.restDiff += res.restDiff;
         tot.restSame += res.restSame;
+        if (res.refused) tot.rejected.push(`${r.month}: ${res.refused}`);
         for (const x of res.restDiffSamples)
           console.log(
             `FUNDING ${spec.name} REST≠Archiv ${x.ts}: REST ${x.rest} Archiv ${x.archive}`,

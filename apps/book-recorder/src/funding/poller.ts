@@ -54,26 +54,39 @@ const iso = (t: number) => new Date(t).toISOString();
 const allowed = (h: number) => (FUNDING_INTERVALS_H as readonly number[]).includes(h);
 
 /**
- * REST-Zeilen nach dem gespeicherten Stand `last` vervollständigen: Intervall aus dem Abstand (der
- * erste Punkt zum gespeicherten); unpassende Abstände (Lücke) übernehmen das vorige Intervall.
+ * REST-Zeilen nach dem gespeicherten Stand `last` vervollständigen. REST liefert kein Intervall; es
+ * folgt aus den Abständen, aber vorsichtig, damit sich eine Lücke nicht als Intervall tarnt:
+ *   - Abstand = laufendes Intervall → unverändert;
+ *   - kleinerer erlaubter Abstand → Intervallwechsel (kürzer);
+ *   - Vielfaches des laufenden Intervalls → Lücke, Intervall bleibt – außer der nächste Abstand in
+ *     derselben Antwort bestätigt ihn (Wechsel auf längeres Intervall);
+ *   - sonst → Lücke, Intervall bleibt.
+ * Ohne Stand beginnt die Reihe mit dem ersten Abstand (falls erlaubt), sonst 8 h. Bleibt ein längeres
+ * Intervall unbestätigt (z. B. je Durchgang nur ein neuer Satz), erscheint jeder Satz als Lücke
+ * (Health gapSettlements); der Archivimport setzt das Intervall dann aus der Archivspalte.
  */
 export function completeRows(
   rows: readonly FundingRow[],
   last: { ts: number; intervalH: number } | null,
 ): FundingRow[] {
-  const fresh = rows.filter((r) => !last || r.ts > last.ts);
+  const fresh = normalizeRest(rows.filter((r) => !last || r.ts > last.ts));
   if (!fresh.length) return [];
-  let first: number | undefined;
-  if (last) {
-    const g = (fresh[0]!.ts - last.ts) / HOUR_MS;
-    first = allowed(g) ? g : last.intervalH;
+  const gapH = (i: number) => (fresh[i]!.ts - (i === 0 ? last!.ts : fresh[i - 1]!.ts)) / HOUR_MS;
+  let cur: number;
+  if (last) cur = last.intervalH;
+  else {
+    const g = fresh.length > 1 ? gapH(1) : 8;
+    cur = allowed(g) ? g : 8;
   }
-  const n = normalizeRest(fresh, first);
-  let prev = last?.intervalH ?? 8;
-  return n.map((r) => {
-    const h = r.intervalH ?? prev;
-    prev = h;
-    return { ...r, intervalH: h };
+  return fresh.map((r, i) => {
+    if (i > 0 || last) {
+      const g = gapH(i);
+      if (g !== cur) {
+        if (allowed(g) && g < cur) cur = g;
+        else if (allowed(g) && g % cur === 0 && i + 1 < fresh.length && gapH(i + 1) === g) cur = g;
+      }
+    }
+    return { ...r, intervalH: cur };
   });
 }
 

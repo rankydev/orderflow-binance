@@ -512,8 +512,8 @@ services:
       OF_FUNDING_RETRIES: '3'
       OF_FUNDING_RETRY_S: '60'
       OF_FUNDING_REQ_PER_MIN: '10'
-      # ungesund, wenn der jüngste Satz älter als 9 h ist (Intervall 8 h)
-      OF_FUNDING_MAX_AGE_S: '32400'
+      # ungesund, wenn der jüngste Satz älter als 10 h ist (Intervall 8 h, Reserve für späte Lieferung)
+      OF_FUNDING_MAX_AGE_S: '36000'
       OF_FUNDING_HTTP_HOST: 127.0.0.1
       OF_FUNDING_HTTP_PORT: '7704'
       OF_FUNDING_HEALTH_FILE: /tmp/funding-healthy

@@ -165,6 +165,24 @@ describe('Archivimport funding', () => {
     putMonth('2026-01', M1, 93);
   });
 
+  it('leere Datei wird verworfen; gekürzte Datei löscht keine gespeicherten Sätze', async () => {
+    putMonth('2026-02', M2, 0);
+    const [e] = await importMonths(['2026-02']);
+    expect(e!.r.status).toBe('rejected');
+    expect(e!.r.note).toMatch(/ohne Sätze/);
+    putMonth('2026-02', M2, 40);
+    const [f] = await importMonths(['2026-02']);
+    expect(f!.r.status).toBe('ok');
+    expect(f!.res.refused).toMatch(/40 Sätze, gespeichert sind 82/);
+    const [c] =
+      await sql`SELECT count(*)::int AS n FROM funding_rate WHERE ts >= ${new Date(M2)} AND ts < '2026-03-01'`;
+    expect(c!.n).toBe(82);
+    const [m] = await sql`SELECT status, rows, note FROM funding_month WHERE month = '2026-02-01'`;
+    expect(m).toMatchObject({ status: 'ok', rows: 82 });
+    expect(m!.note).toMatch(/verweigert/);
+    putMonth('2026-02', M2, 84, { drop: [10, 11] });
+  });
+
   it('monthGaps zählt Ränder', () => {
     const r = (ts: number): FundingRow => ({
       ts,
@@ -175,6 +193,12 @@ describe('Archivimport funding', () => {
     });
     expect(monthGaps('2026-02', [r(M2 + H8), r(M2 + 2 * H8)]).missing).toBe(1 + 81);
     expect(monthGaps('2026-02', []).missing).toBe(84);
+    // Abstand kein Vielfaches, Ende neben dem Raster: je eine
+    const full = Array.from({ length: 84 }, (_, i) => r(M2 + i * H8));
+    full[83] = r(M2 + 83 * H8 - 3 * 3_600_000);
+    const g = monthGaps('2026-02', full);
+    expect(g.missing).toBe(2);
+    expect(g.gaps.join(' ')).toMatch(/passt nicht zum Intervall.*|Ende neben dem Raster/);
   });
 });
 
@@ -190,6 +214,8 @@ describe('Rollen (0021)', () => {
         o`TRUNCATE funding_rate`,
         o`INSERT INTO funding_month (sym_id, month, status, path, importer_version) VALUES (1, '2026-05-01', 'missing', 'x', 'x')`,
         o`UPDATE funding_month SET rows = 0`,
+        // src nur per Standard (2): of_oi darf keine „Archivzeilen" anlegen
+        o`INSERT INTO funding_rate (sym_id, ts, calc_time, rate, interval_h, src) VALUES (1, '2027-02-01', '2027-02-01', 0, 8, 1)`,
       ])
         await expect(q).rejects.toMatchObject({ code: '42501' });
     } finally {
@@ -235,7 +261,7 @@ describe('Migration 0021', () => {
     expect(g).toEqual({ a: null, b: null, oi: true });
     expect(await migrateUp(sql)).toEqual(['0021_funding']);
     const [h] = await sql`
-      SELECT has_table_privilege('of_oi', 'funding_rate', 'INSERT') AS i,
+      SELECT has_column_privilege('of_oi', 'funding_rate', 'rate', 'INSERT') AS i,
              has_table_privilege('of_oi', 'funding_rate', 'UPDATE') AS u,
              has_table_privilege('of_api', 'funding_rate', 'SELECT') AS a,
              has_table_privilege('of_oi', 'oi_5m', 'INSERT') AS oi`;

@@ -920,6 +920,9 @@ funding-import FROM TO [SYM]` (Erweiterung von `bin/book-ctl.sh`; kein neues Skr
   Funding-Historie für den Mac kommt aus dem Archiv bzw. `funding-sync` gegen eine lokale DB. Der Server
   braucht den Dienst erst für den Tagesplan (LAB-4).
 
+`funding-sync --db` (einmaliges Nachholen) nicht neben dem laufenden Dienst starten: beide nutzen die Rolle
+`of_oi` (CONNECTION LIMIT 2, eine Verbindung hält der oi-recorder) – sonst transienter Verbindungsfehler.
+
 Noch **nicht** angepasst (vor einem Dauerbetrieb nachziehen): `release.sh` stellt einen laufenden
 funding-recorder bei einem Release nicht um (er bliebe auf dem alten Image), `postcheck.sh` und der
 Monitor kennen ihn nicht.
@@ -940,7 +943,7 @@ Reihenfolge (wie Release B2a; jeder Schritt einzeln freizugeben):
    seit dem Archivende per REST (≈ 1 Seite je Symbol) und läuft dann stündlich.
 
 Prüfen (nur lesend): `deploy/book.sh funding-report` → `funding_month|…|ok|months=23|…|missing=0|rest_diff=0`,
-keine `funding_month_bad|`- und `funding_gap|`-Zeilen, `funding_last|…` jünger als 9 h (nur mit
+keine `funding_month_bad|`- und `funding_gap|`-Zeilen, `funding_last|…` jünger als 10 h (nur mit
 laufendem Dienst); `deploy/book.sh funding-health` → `healthy: true`, `errors` 0, `gapSettlements` 0.
 
 Abschalten / Rollback: `deploy/book.sh funding-stop` (Haltemarke `funding.stopped`). Migration 0021
