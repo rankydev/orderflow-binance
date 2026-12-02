@@ -234,6 +234,7 @@ SQL
     migrated 0021 || { say "Migration 0021 fehlt – zuerst release.sh … --migrate 0021"; exit 1; }
     wait_min=${1:-5}
     grep -qE '^[0-9]+$' <<<"$wait_min" && [ "$wait_min" -ge 1 ] || { say "funding-start [MIN]: MIN ≥ 1"; exit 2; }
+    say "Hinweis: release.sh stellt den funding-recorder bei einem Release NICHT um (er bliebe auf dem alten Image), postcheck.sh und der Monitor überwachen ihn nicht – bis das nachgezogen ist (LAB-4), nach jedem Release funding-stop + funding-start und funding-health selbst prüfen"
     rm -f "$R/funding.stopped"
     $C --profile funding up -d --no-deps funding-recorder </dev/null
     st=missing

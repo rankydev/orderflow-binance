@@ -925,7 +925,8 @@ funding-import FROM TO [SYM]` (Erweiterung von `bin/book-ctl.sh`; kein neues Skr
 
 Noch **nicht** angepasst (vor einem Dauerbetrieb nachziehen): `release.sh` stellt einen laufenden
 funding-recorder bei einem Release nicht um (er bliebe auf dem alten Image), `postcheck.sh` und der
-Monitor kennen ihn nicht.
+Monitor kennen ihn nicht. `funding-start` gibt das als Hinweis aus; bis es nachgezogen ist, nach jedem
+Release `funding-stop` + `funding-start` und `funding-health` selbst prüfen.
 
 Reihenfolge (wie Release B2a; jeder Schritt einzeln freizugeben):
 

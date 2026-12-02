@@ -198,8 +198,11 @@ bleiben `edge_pending`); `--sidecar`/`--sidecar-dir` schreibt das Manifest-Sidec
 ```bash
 # Forschungsdateien je Tag aus den Rohdateien (nur Mac, keine DB): Minuten-OHLC/Volumen (Klines und aggTrades),
 # Delta seit Hoch/Tief, Tagesprofil (100 Ticks), Minutenklassen, Manifest mit SHA-256 und Ausschlussgründen
-node apps/research/src/main.ts prepare --symbol BTCUSDT --from 2025-01-01 --to 2026-12-01 --quiet  # → data/research/v1/
-node apps/research/src/main.ts tailfill --symbol BTCUSDT --day 2025-01-03   # Tail-Fills: Profil aus trades-Dump vs. aggTrades
+# (je Tag auch tailLossPct = Kline- minus aggTrades-Volumen). manifest.jsonl wird angehängt, die letzte Zeile je Tag gilt:
+# ein späterer Teillauf am Datenende überschreibt so einen Tag (z. B. mit offener Randminute 1439)
+node apps/research/src/main.ts prepare --symbol BTCUSDT --from 2025-01-01 --to 2026-12-01 --quiet  # → data/research/v2/
+node apps/research/src/main.ts funding --symbol BTCUSDT --from 2025-01 --to 2026-11   # funding.jsonl aus dem Monatsarchiv
+node apps/research/src/main.ts tailfill --symbol BTCUSDT --day 2025-01-03   # Profil trades-Dump vs. aggTrades, Dump-ID-Lücken, Kline
 # Funding: Monatsarchiv (Dry-Run Standard; --db schreibt funding_rate/funding_month, Migration 0021)
 npm run import -- funding --symbol BTCUSDT --from 2025-01 --to 2026-11
 # REST-Nachholen bzw. laufende Fortschreibung (Rolle of_oi; ohne --db nur lesen und berichten)

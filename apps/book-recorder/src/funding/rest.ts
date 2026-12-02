@@ -44,6 +44,19 @@ export class FundingRest {
     endTime: number,
     signal?: AbortSignal,
   ): Promise<FundingRow[]> {
+    return (await this.pageRaw(spec, startTime, endTime, signal)).rows;
+  }
+
+  /**
+   * Seite samt Länge der ungefilterten Antwort: ob eine weitere Seite folgt, entscheidet die Zahl der
+   * gelieferten Zeilen, nicht die der Zeilen im Bereich (Review 11 H1).
+   */
+  private async pageRaw(
+    spec: SymbolSpec,
+    startTime: number,
+    endTime: number,
+    signal?: AbortSignal,
+  ): Promise<{ rows: FundingRow[]; raw: number; lastTime: number | null }> {
     for (let d = this.budget.waitFor(1); d > 0; d = this.budget.waitFor(1)) {
       if (signal?.aborted) throw new Error('abgebrochen');
       await this.sleep(Math.min(d, 5_000), signal);
@@ -79,11 +92,13 @@ export class FundingRest {
     }
     const body = (await r.json()) as unknown;
     if (!Array.isArray(body)) throw new Error('fundingRate: Antwort ist keine Liste');
-    const rows = (body as RawFundingRest[])
+    const all = body as RawFundingRest[];
+    const rows = all
       .filter((x) => x.fundingTime >= startTime && x.fundingTime <= endTime)
       .map((x) => parseFundingRest(x, spec));
     rows.sort((a, b) => a.calcTime - b.calcTime);
-    return rows;
+    const times = all.map((x) => x.fundingTime).filter((t) => Number.isSafeInteger(t));
+    return { rows, raw: all.length, lastTime: times.length ? Math.max(...times) : null };
   }
 
   /** Alle Sätze mit startTime ≤ fundingTime ≤ endTime (seitenweise). */
@@ -96,10 +111,10 @@ export class FundingRest {
     const out: FundingRow[] = [];
     let s = startTime;
     while (s <= endTime) {
-      const p = await this.page(spec, s, endTime, signal);
-      out.push(...p);
-      if (p.length < FUNDING_PAGE_LIMIT) break;
-      const next = p[p.length - 1]!.calcTime + 1;
+      const p = await this.pageRaw(spec, s, endTime, signal);
+      out.push(...p.rows);
+      if (p.raw < FUNDING_PAGE_LIMIT || p.lastTime === null) break;
+      const next = p.lastTime + 1;
       if (next <= s) throw new Error('fundingRate: Seite ohne Fortschritt');
       s = next;
     }

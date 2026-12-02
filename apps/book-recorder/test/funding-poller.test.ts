@@ -216,6 +216,18 @@ describe('FundingRest', () => {
     expect(urls[1]).toContain(`startTime=${D0 + 999 * H8 + 4}`);
     expect(rows[0]!.ts).toBe(D0);
   });
+  it('volle Seite mit Zeilen außerhalb des Bereichs: blättert trotzdem weiter (ungefilterte Länge zählt)', async () => {
+    const first = mk(FUNDING_PAGE_LIMIT, D0 - 10 * H8); // die ersten 10 liegen vor startTime
+    const pages = [first, mk(2, D0 + (FUNDING_PAGE_LIMIT - 10) * H8)];
+    const rest = new FundingRest(
+      'https://x',
+      new BookWeightBudget(100, 2400),
+      async () => new Response(JSON.stringify(pages.shift() ?? [])),
+      async () => {},
+    );
+    const rows = await rest.range(BTC, D0, D0 + 2000 * H8);
+    expect(rows).toHaveLength(FUNDING_PAGE_LIMIT - 10 + 2);
+  });
   it('429 sperrt das Budget und wirft RateLimitError', async () => {
     const b = new BookWeightBudget(100, 2400);
     const rest = new FundingRest(
