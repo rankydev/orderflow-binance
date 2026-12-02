@@ -27,5 +27,5 @@ export {
   safeNumber,
 } from './writer/postgres.ts';
 export type { DayWriter, StoredDay } from './writer/types.ts';
-export { streamSingleEntry, textBlocks } from './zip.ts';
+export { readSingleEntry, streamSingleEntry, textBlocks } from './zip.ts';
 export { verifyFile } from './files.ts';

@@ -1,0 +1,174 @@
+// Forschungs-CLI des Setup-Labors (KONZEPT-DAILY-BIAS §5.2, §7.3) – nur auf dem Mac, schreibt nie in
+// eine Datenbank. Aufruf aus dem Repo-Wurzelverzeichnis:
+//   node --env-file-if-exists=.env apps/research/src/main.ts <befehl> [optionen]
+// Befehle:
+//   prepare  --symbol S (--day D | --from D --to D) [--out DIR] [--data-dir DIR] [--prefer auto|daily|monthly] [--quiet]
+//            Forschungsdateien je Tag aus den Rohdateien (aggTrades + 1m-Klines) über die Importer-Pipeline
+//            mit Minutenabgleich; Ablage und Inhalt: writer.ts, day.ts. Standard --out: <OF_DATA_DIR>/research
+//   tailfill --symbol S --day D [--out DIR] [--data-dir DIR]
+//            Wirkung fehlender Tail-Fills: Tagesprofil aus dem trades-Dump gegen die Forschungsdatei
+//            (die vorher mit prepare erzeugt sein muss)
+import { formatDay, getSymbol, parseDay } from '@orderflow/core';
+import { Importer, IMPORTER_VERSION } from '@orderflow/importer';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { parseArgs } from 'node:util';
+import { gunzipSync } from 'node:zlib';
+import type { ResearchDay } from './day.ts';
+import { compareProfiles, tradesProfile } from './tailfill.ts';
+import { dayFile, ResearchWriter } from './writer.ts';
+
+export const USAGE = `Verwendung:
+  research prepare --symbol BTCUSDT (--day YYYY-MM-DD | --from YYYY-MM-DD --to YYYY-MM-DD)
+                   [--out DIR] [--data-dir DIR] [--prefer auto|daily|monthly] [--quiet]
+  research tailfill --symbol BTCUSDT --day YYYY-MM-DD [--out DIR] [--data-dir DIR]`;
+
+export class UsageError extends Error {}
+
+function dirs(v: { out?: string; 'data-dir'?: string }) {
+  const dataDir = v['data-dir'] ?? process.env.OF_DATA_DIR ?? 'data';
+  return { dataDir, out: v.out ?? join(dataDir, 'research') };
+}
+
+async function runPrepare(argv: string[]): Promise<number> {
+  const { values: v } = parseArgs({
+    args: argv,
+    options: {
+      symbol: { type: 'string' },
+      day: { type: 'string' },
+      from: { type: 'string' },
+      to: { type: 'string' },
+      out: { type: 'string' },
+      'data-dir': { type: 'string' },
+      prefer: { type: 'string' },
+      quiet: { type: 'boolean' },
+    },
+    strict: true,
+  });
+  if (!v.symbol) throw new UsageError('--symbol fehlt');
+  const spec = getSymbol(v.symbol);
+  if ((v.day === undefined) === (v.from === undefined && v.to === undefined))
+    throw new UsageError('genau eines von --day, --from/--to angeben');
+  if (v.day === undefined && (!v.from || !v.to))
+    throw new UsageError('--from und --to gehören zusammen');
+  const a = parseDay(v.day ?? v.from!);
+  const b = parseDay(v.day ?? v.to!);
+  if (b < a) throw new UsageError('--to liegt vor --from');
+  if (a < parseDay(spec.dataFrom))
+    throw new UsageError(`--from vor dem Datenbeginn ${spec.dataFrom}`);
+  const prefer = (v.prefer ?? 'auto') as 'auto' | 'daily' | 'monthly';
+  if (!['auto', 'daily', 'monthly'].includes(prefer))
+    throw new UsageError('--prefer auto|daily|monthly');
+  const { dataDir, out } = dirs(v);
+  const log = (s: string) => {
+    if (!v.quiet || s.startsWith('RESEARCH ')) console.log(s);
+  };
+  const writer = new ResearchWriter(out, spec, log);
+  const t0 = performance.now();
+  await writer.open();
+  try {
+    const imp = new Importer({
+      dataDir,
+      spec,
+      firstDay: a,
+      lastDay: b,
+      prefer,
+      neighbours: true,
+      writer,
+      importerVersion: IMPORTER_VERSION,
+      sidecar: false,
+      force: true,
+      log: (s) => {
+        if (!v.quiet) console.log(s);
+      },
+    });
+    await imp.run();
+  } finally {
+    await writer.close();
+  }
+  const w = writer.written;
+  const ex = w.filter((x) => !x.usable);
+  console.log(
+    `RESEARCH-SUMMARY ${JSON.stringify({
+      symbol: spec.name,
+      from: formatDay(a),
+      to: formatDay(b),
+      out,
+      days: w.length,
+      usable: w.length - ex.length,
+      excluded: ex.map((x) => `${x.day}: ${x.excluded.join('; ')}`),
+      mismatchDaysA: w.filter((x) => x.regime === 'A' && x.counts.mismatch > 0).length,
+      mismatchMinutesA: w
+        .filter((x) => x.regime === 'A')
+        .reduce((s, x) => s + x.counts.mismatch, 0),
+      edgePending: w.filter((x) => x.edgePending).map((x) => x.day),
+      bytes: w.reduce((s, x) => s + x.bytes, 0),
+      wallS: Math.round((performance.now() - t0) / 100) / 10,
+      rssMb: Math.round(process.resourceUsage().maxRSS / 1024),
+    })}`,
+  );
+  return 0;
+}
+
+export function readResearchDay(out: string, symbol: string, day: string): ResearchDay {
+  const path = dayFile(out, symbol, day);
+  if (!existsSync(path))
+    throw new UsageError(`Forschungsdatei fehlt: ${path} (zuerst research prepare)`);
+  return JSON.parse(gunzipSync(readFileSync(path)).toString('utf8')) as ResearchDay;
+}
+
+async function runTailfill(argv: string[]): Promise<number> {
+  const { values: v } = parseArgs({
+    args: argv,
+    options: {
+      symbol: { type: 'string' },
+      day: { type: 'string' },
+      out: { type: 'string' },
+      'data-dir': { type: 'string' },
+    },
+    strict: true,
+  });
+  if (!v.symbol || !v.day) throw new UsageError('--symbol und --day angeben');
+  const spec = getSymbol(v.symbol);
+  const day = parseDay(v.day);
+  const { dataDir, out } = dirs(v);
+  const d = readResearchDay(out, spec.name, formatDay(day));
+  const path = join(
+    dataDir,
+    'raw/binance-vision/futures/um/daily/trades',
+    spec.name,
+    `${spec.name}-trades-${formatDay(day)}.zip`,
+  );
+  if (!existsSync(path)) throw new UsageError(`trades-Dump fehlt: ${path}`);
+  const { profile, trades } = await tradesProfile(path, spec, day, d.units.vpRowPx);
+  console.log(`TAILFILL ${JSON.stringify(compareProfiles(d, profile, trades))}`);
+  return 0;
+}
+
+export async function main(argv: string[]): Promise<number> {
+  const [cmd, ...rest] = argv;
+  try {
+    if (cmd === 'prepare') return await runPrepare(rest);
+    if (cmd === 'tailfill') return await runTailfill(rest);
+    console.error(USAGE);
+    return 2;
+  } catch (e) {
+    if (e instanceof UsageError || (e instanceof TypeError && 'code' in e)) {
+      console.error(`${e.message}\n\n${USAGE}`);
+      return 2;
+    }
+    throw e;
+  }
+}
+
+if (import.meta.main) {
+  main(process.argv.slice(2)).then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (err: unknown) => {
+      console.error(err instanceof Error ? (err.stack ?? err.message) : err);
+      process.exitCode = 1;
+    },
+  );
+}

@@ -1,0 +1,18 @@
+{
+  "name": "@orderflow/research",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Setup-Labor (KONZEPT-DAILY-BIAS): Forschungsbasis aus den Rohdateien auf dem Mac (research prepare, tailfill); läuft nie auf dem Server",
+  "scripts": {
+    "start": "node --env-file-if-exists=../../.env src/main.ts",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2"
+  },
+  "dependencies": {
+    "@orderflow/core": "0.0.0",
+    "@orderflow/importer": "0.0.0"
+  }
+}
