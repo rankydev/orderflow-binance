@@ -1,7 +1,7 @@
 {
   "format": "ofb-lab-trials-head",
-  "lines": 0,
-  "n": 0,
+  "lines": 1,
+  "n": 1,
   "unlocks": 0,
-  "head": null
+  "head": "691102c24fa2572f7b587ad53af862f994f89c65860a7563a1eea4b3c4cc084d"
 }
