@@ -1,7 +1,8 @@
 # orderflow-binance – Konzept „Daily Bias": Setup-Labor und Tagesplan
 
-Stand: 2026-12-02 · Fassung 5 (Entwurf nach Nutzer-Rückmeldung und Review) · Status: **Vorschlag** – die offenen
-Entscheidungen in §1 trifft der Nutzer; vorher entsteht kein Code. Ergänzt [`KONZEPT.md`](KONZEPT.md).
+Stand: 2026-12-02 · Fassung 5 · Status: **entschieden** (alle Punkte in §1 am 2026-12-02 vom Nutzer
+entschieden); umgesetzt wird zunächst bis einschließlich LAB-2a. LAB-0 erledigt (Befunde §10), LAB-1 in
+Arbeit (Branch `feat/lab-0-1`). Ergänzt [`KONZEPT.md`](KONZEPT.md).
 
 Kennzeichnung: **[Code]** im Quelltext nachgesehen (`main`, `bcccb54`) · **[Doku]** nur aus
 `KONZEPT.md`/`deploy/RUNBOOK.md`, **in der Datenbank nicht nachgeprüft** · **[gerechnet]** nachgerechnet ·
@@ -48,7 +49,7 @@ Kosten" nebeneinander.
 
 | Etappe | Danach hast du | PT |
 |---|---|---|
-| LAB-0 | Entscheidungen getroffen, Datenbestand geprüft | 0,5–1 |
+| LAB-0 | Entscheidungen getroffen, Datenbestand geprüft – **erledigt 2026-12-02** (§10) | 0,5–1 |
 | LAB-1 | Forschungsbasis auf dem Mac: Kerzen, Volumenprofile und Orderflow-Kennzahlen ab 2025-01-01, Funding | 4–6 |
 | **LAB-2a** | **das Labor auf der Kommandozeile, erster Wurf:** Setup-Datei schreiben, auswerten, Tabelle und Ereignisliste als Datei – mit Zonen, Limit am Level, Standard-Invalidierung, Ziel in R und allen Leitplanken | 7–9 |
 | LAB-2b | die übrigen Bausteine v1: Kontextfilter, Absorption, Delta-Umkehr, die anderen Invalidierungen und Ziele; alle sechs Beispiel-Setups | 4–6 |
@@ -80,10 +81,15 @@ Vorwärts-Protokoll. Ein „auffälliges" Setup ist ein **Kandidat zum Beobachte
 | Zonen | VP- und TPO-VAH/VAL, überlappende zusammengelegt, plus Vortageshoch/-tief; Herkunft beschriftet |
 | Invalidierung | eine **Preisstelle**, keine reine Kerzen-/Zeitregel |
 | Funding | keine Festlegung auf eine Lesart; offen für Vorschläge → wird angezeigt und ist im Labor als Filter in beiden Lesarten wählbar (§2.2) |
+| Umfang (2026-12-02) | Umsetzung zunächst **bis einschließlich LAB-2a**; danach neue Entscheidung |
+| E1 (2026-12-02) | Standard-Invalidierung: **weiter Puffer** – ferne Zonenkante + 0,25 × ATR; der enge Puffer (0,15 × ATR) bleibt im Labor wählbar |
+| B2d (2026-12-02) | Das Labor **wartet nicht** auf B2d (Validierung der Liquidationszonen) |
+| E2–E9 (2026-12-02) | **nach Empfehlung** der folgenden Tabelle (E4: Variante a) |
 
-**Offen** – je mit Empfehlung:
+**Entschieden am 2026-12-02** – die Tabelle bleibt als Begründung stehen; gilt jeweils die Spalte
+„Empfehlung":
 
-| # | Entscheidung | Optionen | Empfehlung | Begründung |
+| # | Entscheidung | Optionen | Empfehlung (= entschieden) | Begründung |
 |---|---|---|---|---|
 | **E1** | Standard-Invalidierung | ferne Zonenkante + Puffer, und zwar **eng** (0,15 × ATR) oder **weiter** (0,25 × ATR) – Tabelle unten. Daneben als wählbare Bausteine: nächstes Strukturlevel jenseits; Extrem der Bestätigungskerze | **Zonenkante + 0,25 × ATR** | steht vor dem Ereignis fest, im Chart sichtbar, für jeden Auslöser gleich. Der weitere Puffer kostet in R rund 30 % weniger und übersteht kurze Stiche über die Zone; er bleibt eine Preisstelle hinter dem Level (im Beispiel ≈ 1 %, je nach ATR ≈ 0,7–1,75 %, §2.5), keine Wartezeit |
 | **E2** | Standard-Ziel | 1 R · 2 R · nächstes Level | **1 R**; die anderen als Bausteine | bei gleich weitem Ziel und Stop ist „ohne Vorteil ≈ 0 R" direkt lesbar |
