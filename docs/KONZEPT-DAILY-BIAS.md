@@ -42,7 +42,7 @@ und 1 R bei 0,75 $ bzw. 0,95 $ – das ist die Wahl in E1. Die frühere Regel �
 **Kosten, greifbar:** Je enger die Preisstelle, desto schwerer wiegen Gebühren und Slippage. Bei Ziel 1 R
 braucht ein Setup **allein zum Ausgleich der Kosten** eine Trefferquote von grob 51–56 % (Limit am Level)
 bzw. 53–59 % (Markteinstieg nach Auslöser); mit dem engen Puffer 51,5–59 % bzw. 54–63 % **[gerechnet auf
-angenommener ATR und ungeprüften Gebühren, §3.6]**. Jede Auswertung zeigt deshalb „vor Kosten | nach
+angenommener ATR; Gebühren geprüft (§10), Slippage angenommen, §3.6]**. Jede Auswertung zeigt deshalb „vor Kosten | nach
 Kosten" nebeneinander.
 
 **Etappen – was du danach hast** (Aufwand in Personentagen, grobe Schätzung; Details §8):
@@ -102,7 +102,7 @@ Vorwärts-Protokoll. Ein „auffälliges" Setup ist ein **Kandidat zum Beobachte
 | **E9** | Buchdaten für die Zonen | – | **Buch-Kennzahlen je Ereignis beim Schreiben ins Protokoll übernehmen; für `book_1m` gilt danach die allgemeine Aufbewahrungsentscheidung** | Buch-Bausteine sind nur vorwärts prüfbar; die Platte reicht laut Messung vom 2026-12-01 bis etwa April 2027 (**Projektnotiz, nicht im Repo**) |
 
 **Zu E1 – eng oder weiter** (Zone aus einem Level, Ziel 1 R; ATR 2–3,5 % BTC bzw. 3–5 % ETH **[Annahme]**;
-Gebühren und Slippage nach §3.6 **[ungeprüft]**; alles **[gerechnet]**):
+Gebühren nach §3.6 (geprüft, §10), Slippage **[Annahme]**; alles **[gerechnet]**):
 
 | Puffer | Stelle im Beispiel | 1 R | 1 R in Bp vom Preis | Kosten Limit am Level | Kosten Markt nach Auslöser | Trefferquote nur für die Kosten |
 |---|---|---|---|---|---|---|
@@ -401,7 +401,7 @@ Kein Etikett heißt „bestätigt" oder „belegt". Das gibt es nur über den st
 
 | Posten | Annahme | Status |
 |---|---|---|
-| Gebühren Binance USDⓈ-M, VIP 0, ohne BNB-Rabatt | Maker 0,02 %, Taker 0,05 % je Seite: Limit rein/Limit raus 4 Bp, Limit rein/Markt raus 7 Bp, Markt rein/Limit raus 7 Bp, Markt rein/raus 10 Bp | **aus dem Gedächtnis der Vorarbeit, vor Nutzung prüfen**; konfigurierbar, im Bericht ausgegeben |
+| Gebühren Binance USDⓈ-M, VIP 0, ohne BNB-Rabatt | Maker 0,02 %, Taker 0,05 % je Seite: Limit rein/Limit raus 4 Bp, Limit rein/Markt raus 7 Bp, Markt rein/Limit raus 7 Bp, Markt rein/raus 10 Bp | **geprüft 2026-12-02 (Binance-FAQ, §10)**; konfigurierbar, im Bericht ausgegeben |
 | Slippage | 1 Bp je Marktausführung, 2 Bp an der Invalidierung; Gegenprobe ×2 und ×4 | **Annahme**; ab 2026-11-30 aus `book_1m` messbar |
 | Funding | je Abrechnung, über die die Position offen ist | historische Sätze |
 
@@ -746,6 +746,57 @@ auch entfallen oder später kommen.
   ungeprüft; Slippage und Limit-Füllungen sind Annahmen; der gesperrte Zeitraum ist dem Nutzer bekannt.
 - **Analysewerkzeug, keine Anlageempfehlung.** Die Software handelt nicht und gibt keine Handlungsanweisung.
 
+## 10. Befunde LAB-0 (2026-12-02)
+
+**[geprüft]** = an diesem Tag nachgesehen (Quelle genannt) · **[offen]** = noch nicht geprüft.
+
+**Rohdatenarchiv auf dem Mac** (`data/raw/binance-vision/futures/um/`, Hauptarbeitskopie) **[geprüft]**:
+
+| Bestand | BTCUSDT | ETHUSDT |
+|---|---|---|
+| aggTrades monatlich | 2025-01 … 2026-10, 22 Dateien, 12,37 GB | 2025-01 … 2026-10, 22 Dateien, 15,87 GB |
+| aggTrades täglich | 2026-11-01 … 2026-12-01 lückenlos (dazu 2026-10-01, -15, -27, -31) | 2026-11-01 … 2026-12-01 lückenlos |
+| Klines 1m täglich | 2025-01-01 … 2026-12-01, 700 Tage, keine Lücke, jede Datei 1 440 Zeilen | ebenso |
+| trades-Dumps (Stichproben) | 11 Tage: 2025-01-03, -01-14, -01-29, -03-10, 2026-06-04, -06-09, -10-27, -11-20 … -11-23 | 6 Tage: 2025-08-29, 2026-06-04, -06-09, -10-27, -11-21, -11-22 |
+
+- Alle 1 527 ZIP-Dateien gegen ihre `.CHECKSUM` (SHA-256) geprüft: 0 Abweichungen, keine `.part`-Reste.
+- Damit liegt der ganze Zeitraum 2025-01-01 … 2026-12-01 für beide Coins aggTrades- und Kline-seitig
+  vor – **mehr als angenommen** (§5.2 nannte 2026-11-23). „Nachladen" in LAB-1 entfällt bis 2026-12-01;
+  Entwicklung und gesperrter Zeitraum (§3.5) sind vollständig abgedeckt. Gesamt ≈ 29,6 GB.
+- Klines vollständig heißt nicht fehlerfrei: die Inhaltsdefekte 2025-01-14, -01-29, -03-10 **[Doku]**
+  zeigt erst der Minutenabgleich (`research-prepare`, LAB-1).
+
+**Produktions-DB (VPS):** **[offen]** – nicht abgefragt (kein Serverzugriff in LAB-0). Die lesenden Befehle
+stehen im LAB-1-Bericht; die DB ist für Entwicklung und gesperrten Zeitraum nicht nötig (E7: Rohdateien),
+erst für die Gleichheitsprüfung Rohdatei/DB in LAB-2a.
+
+**Funding-Historie** **[geprüft]**:
+
+- **Archiv:** `https://data.binance.vision/data/futures/um/monthly/fundingRate/<S>/<S>-fundingRate-YYYY-MM.zip`
+  mit `.CHECKSUM` (SHA-256). Vorhanden für BTCUSDT und ETHUSDT ab **2020-01** bis zum Vormonat (2026-11
+  erschien am 2026-12-01 ≈ 08:09 UTC; 2019-12 und früher 404). Kein Tagesarchiv (`daily/fundingRate` → 404).
+- **Format:** Kopf `calc_time,funding_interval_hours,last_funding_rate`; `calc_time` in ms mit einigen ms
+  Versatz zur vollen Stunde (gemessen bis 26 ms, z. B. `1735689600015`); Intervall `8`; Satz als Dezimaltext,
+  **kleine Werte in Exponentenschreibweise** (`9.8E-7`, `5.9E-7`). Kein Mark-Preis.
+- **REST:** `GET https://fapi.binance.com/fapi/v1/fundingRate?symbol=&startTime=&endTime=&limit≤1000` liefert
+  die **ganze Historie** (BTCUSDT ab 2019-09-10, also mehr als ein Monat zurück), Felder `symbol`,
+  `fundingTime` (identisch mit `calc_time`), `fundingRate` (Dezimaltext), `markPrice` (vor 2020 leer),
+  `rateType` (`Regular`). 2025-01-01 … 2026-12-02 16:00: je Coin 2 103 Punkte, alle Abstände 8 h, nur
+  `Regular`. Stichprobe Archiv ↔ REST (BTC 2025-01, 2026-11; ETH 2026-11): alle Sätze gleich bis auf die
+  Schreibweise (`9.8E-7` ↔ REST-Dezimal). `GET /fapi/v1/fundingInfo`: beide Coins 8 h, Deckel ±0,3 %.
+- **8-h-Intervall im ganzen Zeitraum** 2025-01-01 … heute: bestätigt (REST, alle Abstände). Bleibt Teil
+  jedes Imports als Prüfung (Spalte `interval_h`).
+
+**Gebühren** (USDⓈ-M, reguläre Stufe) **[geprüft, mit Einschränkung]**: Binance-FAQ „Binance Futures Fee
+Structure & Fee Calculations" (https://www.binance.com/en/support/faq/360033544231, aktualisiert
+2026-05-01, abgerufen 2026-12-02): „a Regular User’s maker fee is 0.02% and a Regular User’s taker fee is
+0.05%", BNB-Zahlung −10 %. Die Tabelle https://www.binance.com/en/fee/futureFee wird per JavaScript
+geladen und war ohne Browser nicht lesbar. Die Annahme in §3.6 (Maker 0,02 %, Taker 0,05 %, ohne
+BNB-Rabatt) ist damit belegt; vor jeder veröffentlichten Auswertung im Konto gegenprüfen.
+
+**Abweichung von den Annahmen:** keine wesentliche – Rohdaten länger als angenommen, Funding-Archiv
+vorhanden. LAB-1 beginnt.
+
 ---
 
 # Anhang
@@ -845,8 +896,7 @@ in LAB-2a. Die Tageswertungen der Vorarbeiten (Anhang B) sind nicht mehr Teil de
 
 ## F. Nicht verifiziert
 
-- **Datenumfang** in der DB und im Rohdatenarchiv (Beginn, Tage je Coin, Lücken): nur aus der Doku; erste
-  Aufgabe in LAB-0.
+- **Datenumfang** in der DB: nur aus der Doku (Rohdatenarchiv in LAB-0 geprüft, §10).
 - **Ereigniszahlen je Setup**, Einstiegs- und Auslöserquoten, `σ_R`, ATR in Prozent, Anteil mehrdeutiger
   Minuten, Korrelation der Coins: ungemessen (LAB-2a/2b). §2.5, §3.6 und §3.8 rechnen mit Annahmen.
 - **Puffer 0,25 × ATR, Mindestfallzahl 30/20 (gesperrt: 10), Budget von zehn Öffnungen, Schwellen der
@@ -857,7 +907,7 @@ in LAB-2a. Die Tageswertungen der Vorarbeiten (Anhang B) sind nicht mehr Teil de
   Review, nicht simuliert.
 - **Plattenstand (`book_1m` bis etwa April 2027):** Projektnotiz, nicht im Repo.
 - **Wirkung der Tail-Fills auf VAH/VAL**, Laufzeit und Aufwand von `research-prepare`: Annahme (LAB-1).
-- **Binance-Angaben:** Funding-Archiv/-Endpunkt, Gebührensätze, 8-h-Intervall im ganzen Zeitraum.
+- **Binance-Angaben:** in LAB-0 geprüft (§10); die Gebührentabelle selbst nur über die FAQ.
 - **Gleichheit Rohdatei-Sicht gegen DB-Sicht:** wird erst in LAB-2a an 10 Tagen geprüft.
 - **Lokale Umgebung:** Ob der lokale Entwicklungs-Chart die Tage ab 2026-06-10 mit Trades enthält (für
   den Chart-Sprung auf dem Mac), ist nicht geprüft; sonst führt der Sprung auf den Produktions-Chart.
@@ -907,7 +957,7 @@ Methodik-Vorarbeit wurde laut ihrem eigenen Hinweis nicht online nachgeprüft.
 - Holm (1979); Benjamini, Hochberg (1995); Pesaran, Timmermann (1992); Brown, Cai, DasGupta (2001). (ungeprüft)
 - Moskowitz, Ooi, Pedersen (2012); Dawes (1979); DeMiguel, Garlappi, Uppal (2009). (ungeprüft)
 - Dalton: Mind over Markets; Markets in Profile. Steidlmayer/CBOT. (ungeprüft)
-- Binance: Gebührenübersicht USDⓈ-M Futures, https://www.binance.com/en/fee/futureFee – Sätze (ungeprüft).
+- Binance: Gebührenübersicht USDⓈ-M Futures, https://www.binance.com/en/fee/futureFee – Tabelle per Skript nicht lesbar; Sätze über die FAQ https://www.binance.com/en/support/faq/360033544231 geprüft (§10).
 
 Vorarbeiten und Review zu diesem Konzept (nicht im Repo): Code-/Dateninventar, Merkmalsbewertung,
 Backtest-Methodik, unabhängiges Review der Fassung 1; alle Stand 2026-12-02.
