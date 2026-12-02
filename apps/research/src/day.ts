@@ -33,7 +33,8 @@ import {
 
 export const RESEARCH_FORMAT = 'ofb-research-day';
 /** Version des Dateiinhalts; ändert sich bei jeder inhaltlichen Änderung (alte Dateien neu erzeugen). */
-export const RESEARCH_VERSION = 1;
+// 2: Qualitätsfeld tailLossPct (Review 11, S2)
+export const RESEARCH_VERSION = 2;
 /** Erster Tag von Regime B (KONZEPT §3.1). */
 export const REGIME_B_FROM = parseDay('2026-06-10');
 /** Zeilengröße des Tagesprofils in Ticks (fp_1d_b100, E6). */
@@ -67,6 +68,13 @@ export interface ResearchDay {
     counts: Record<'exact' | 'shift' | 'mismatch' | 'missing' | 'edge_pending', number>;
     klineMissing: number;
     aggMinutes: number;
+    /**
+     * Tail-Verlust des Tages: (Σ Kline-Volumen − Σ aggTrades-Volumen) / Σ Kline-Volumen in %, über alle
+     * Minuten (null ohne Kline-Volumen). In Regime A der Anteil fehlender Tail-Fills (an den
+     * Dump-Tagen gleich dem Dump-Fehlbetrag); in Regime B ≈ 0. Schließt nicht aus – die Schwelle für
+     * die vp_*-Level legt LAB-2a fest.
+     */
+    tailLossPct: number | null;
     extraBad: string[];
     /**
      * Randminute offen: Minute 0 (Vortag nicht gelesen, z. B. erster Datentag) bzw. Minute 1439
@@ -157,6 +165,10 @@ export function buildResearchDay(x: DayInput): ResearchDay {
     a.dFromHigh[m] = b.dFromHigh;
     a.dFromLow[m] = b.dFromLow;
   }
+  let kSum = 0;
+  for (const v of k.v) kSum += v ?? 0;
+  let aSum = 0;
+  for (const b of x.bars) aSum += b.buyQ + b.sellQ;
   const vp = { px: [] as number[], buy: [] as number[], sell: [] as number[] };
   for (let i = 0; i < x.vp.n; i++) {
     if (x.vp.ts[i] !== t0) throw new Error('Tagesprofil mit fremdem Zeitpunkt');
@@ -181,6 +193,7 @@ export function buildResearchDay(x: DayInput): ResearchDay {
       counts: { exact: 0, shift: 0, mismatch: 0, missing: 0, edge_pending: 0 },
       klineMissing,
       aggMinutes: x.bars.length,
+      tailLossPct: kSum > 0 ? ((kSum - aSum) / kSum) * 100 : null,
       extraBad: [...x.extraBad],
       edge0Pending: false,
       edge1439Pending: false,

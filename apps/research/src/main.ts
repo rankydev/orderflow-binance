@@ -93,6 +93,14 @@ async function runPrepare(argv: string[]): Promise<number> {
   }
   const w = writer.written;
   const ex = w.filter((x) => !x.usable);
+  const tl = (r: 'A' | 'B') =>
+    w
+      .filter((x) => x.usable && x.regime === r && x.tailLossPct !== null)
+      .sort((p, q) => Math.abs(q.tailLossPct!) - Math.abs(p.tailLossPct!));
+  const top = (r: 'A' | 'B') =>
+    tl(r)
+      .slice(0, 3)
+      .map((x) => `${x.day}:${x.tailLossPct!.toFixed(4)}%`);
   console.log(
     `RESEARCH-SUMMARY ${JSON.stringify({
       symbol: spec.name,
@@ -106,6 +114,9 @@ async function runPrepare(argv: string[]): Promise<number> {
       mismatchMinutesA: w
         .filter((x) => x.regime === 'A')
         .reduce((s, x) => s + x.counts.mismatch, 0),
+      tailLossTopA: top('A'),
+      tailLossOver01PctA: tl('A').filter((x) => x.tailLossPct! > 0.1).length,
+      tailLossTopB: top('B'),
       edgePending: w
         .filter((x) => x.edge0Pending || x.edge1439Pending)
         .map((x) => `${x.day}:${x.edge0Pending ? '0' : ''}${x.edge1439Pending ? '1439' : ''}`),
@@ -147,8 +158,8 @@ async function runTailfill(argv: string[]): Promise<number> {
     `${spec.name}-trades-${formatDay(day)}.zip`,
   );
   if (!existsSync(path)) throw new UsageError(`trades-Dump fehlt: ${path}`);
-  const { profile, trades } = await tradesProfile(path, spec, day, d.units.vpRowPx);
-  console.log(`TAILFILL ${JSON.stringify(compareProfiles(d, profile, trades))}`);
+  const { profile, trades, ids } = await tradesProfile(path, spec, day, d.units.vpRowPx);
+  console.log(`TAILFILL ${JSON.stringify(compareProfiles(d, profile, trades, ids))}`);
   return 0;
 }
 

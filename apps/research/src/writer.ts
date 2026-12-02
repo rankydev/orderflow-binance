@@ -31,6 +31,7 @@ export interface ManifestLine {
   regime: 'A' | 'B';
   counts: ResearchDay['quality']['counts'];
   klineMissing: number;
+  tailLossPct: number | null;
   edge0Pending: boolean;
   edge1439Pending: boolean;
   aggSha256: string;
@@ -143,6 +144,7 @@ export class ResearchWriter implements DayWriter {
       regime: d.regime,
       counts: d.quality.counts,
       klineMissing: d.quality.klineMissing,
+      tailLossPct: d.quality.tailLossPct,
       edge0Pending: d.quality.edge0Pending,
       edge1439Pending: d.quality.edge1439Pending,
       aggSha256: d.sources.agg.sha256,

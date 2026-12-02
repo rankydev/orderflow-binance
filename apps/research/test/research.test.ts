@@ -75,7 +75,25 @@ describe('research prepare (synthetisch, Regime B)', () => {
       expect(d.units.vpRowPx).toBe(1000);
       expect(d.vp.px.every((p) => p % 1000 === 0)).toBe(true);
       expect(m.aggSha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(d.quality.tailLossPct).toBe(0);
+      expect(m.tailLossPct).toBe(0);
     }
+  });
+
+  it('ist deterministisch: zwei Läufe → gleiche Inhalts- und Datei-Prüfsummen', async () => {
+    const dir = archive({ monthly: true });
+    const a = await prepare(dir, '2026-09-10', '2026-09-12');
+    const b = await prepare(dir, '2026-09-10', '2026-09-12');
+    const h = (m: ManifestLine[]) => m.map((x) => [x.day, x.sha256, x.fileSha256]);
+    expect(h(b.manifest)).toEqual(h(a.manifest));
+  });
+
+  it('tailLossPct: fehlende aggTrades-Menge relativ zur Kline', async () => {
+    const dir = archive({ monthly: true, dropAggMinute: { day: '2026-09-11', minute: 500 } });
+    const { read } = await prepare(dir, '2026-09-10', '2026-09-12');
+    const { d } = read('2026-09-11');
+    const kv = (d.kline.v as number[]).reduce((x, y) => x + y, 0);
+    expect(d.quality.tailLossPct).toBeCloseTo(((d.kline.v[500] as number) / kv) * 100, 10);
   });
 
   it('missing-Minute im Abgleich → Tag ausgeschlossen mit Grund', async () => {
@@ -126,6 +144,7 @@ function day(o: Partial<ResearchDay> & { cls?: number[] }): ResearchDay {
       counts: { exact: 0, shift: 0, mismatch: 0, missing: 0, edge_pending: 0 },
       klineMissing: 0,
       aggMinutes: 1440,
+      tailLossPct: 0,
       extraBad: [],
       edge0Pending: false,
       edge1439Pending: false,
@@ -156,6 +175,7 @@ describe('Ausschlussregeln', () => {
       counts: { exact: 0, shift: 0, mismatch: 0, missing: 0, edge_pending: 0 },
       klineMissing: k,
       aggMinutes: 1440,
+      tailLossPct: 0,
       extraBad,
       edge0Pending: false,
       edge1439Pending: false,
@@ -200,8 +220,9 @@ describe('Tagesprofil-Level und Tail-Fill-Vergleich', () => {
       'futures/um/daily/trades/BTCUSDT/BTCUSDT-trades-2025-01-03.zip',
       lines.join('\n') + '\n',
     );
-    const { profile, trades } = await tradesProfile(path, BTC, parseDay('2025-01-03'), 1000);
+    const { profile, trades, ids } = await tradesProfile(path, BTC, parseDay('2025-01-03'), 1000);
     expect(trades).toBe(4);
+    expect(ids).toEqual({ gaps: 0, missing: 0, maxGap: 0, nonAscending: 0 });
     // 96967.6 / 96962.0 → Zeile 9696000 (96960 $), 96990.0 → 9699000
     expect(profile).toEqual({ px: [9696000, 9699000], buy: [110, 0], sell: [2, 1] });
     const d = {
@@ -210,13 +231,47 @@ describe('Tagesprofil-Level und Tail-Fill-Vergleich', () => {
       regime: 'A',
       units: { vpRowPx: 1000 },
       vp: { px: [9696000, 9699000], buy: [100, 0], sell: [2, 1] }, // ein Tail-Fill (10 Lots) fehlt
+      kline: { v: [113, null] },
+      quality: { tailLossPct: (10 / 113) * 100 },
     } as unknown as ResearchDay;
-    const r = compareProfiles(d, profile, trades);
+    const r = compareProfiles(d, profile, trades, ids);
+    expect(r.reference).toBe('dump=kline');
+    expect(r.klineVol).toBe(113);
     expect(r.aggVol).toBe(103);
     expect(r.tradesVol).toBe(113);
     expect(r.missingPct).toBeCloseTo((10 / 113) * 100, 10);
     expect(r.rowsDiffer).toBe(1);
     expect(r.shiftRows).toEqual({ poc: 0, val: 0, vah: 0 });
+  });
+
+  it('Dump mit ID-Lücke und weniger Volumen als die Kline: Referenz unvollständig', async () => {
+    const dir = tmpDir('trades-');
+    const t0 = parseDay('2026-11-23') * 86_400_000;
+    const path = putVisionFile(
+      dir,
+      'futures/um/daily/trades/BTCUSDT/BTCUSDT-trades-2026-11-23.zip',
+      [
+        TRADES_HEADER,
+        `10,96967.6,0.010,1,${t0 + 1},false`,
+        `11,96967.6,0.010,1,${t0 + 2},false`,
+        `15,96967.6,0.010,1,${t0 + 3},true`, // IDs 12–14 fehlen im Dump
+      ].join('\n') + '\n',
+    );
+    const { profile, trades, ids } = await tradesProfile(path, BTC, parseDay('2026-11-23'), 1000);
+    expect(ids).toEqual({ gaps: 1, missing: 3, maxGap: 3, nonAscending: 0 });
+    const d = {
+      symbol: 'BTCUSDT',
+      day: '2026-11-23',
+      regime: 'B',
+      units: { vpRowPx: 1000 },
+      vp: { px: [9696000], buy: [50], sell: [10] }, // aggTrades vollständig
+      kline: { v: [60] },
+      quality: { tailLossPct: 0 },
+    } as unknown as ResearchDay;
+    const r = compareProfiles(d, profile, trades, ids);
+    expect(r.reference).toBe('dump-incomplete');
+    expect(r.missingPct).toBeLessThan(0);
+    expect(r.dumpVsKlinePct).toBeCloseTo(50, 10);
   });
 
   it('tradesProfile verwirft Zeiten außerhalb des Tages', async () => {
