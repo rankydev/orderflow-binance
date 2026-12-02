@@ -20,6 +20,7 @@
 //   --trials FILE   Versuchszähler (<research>/trials.jsonl)  --head FILE   Kettenkopf (setups/TRIALS-HEAD)
 import {
   appendLine,
+  canonicalJson,
   ChainError,
   chanceZ,
   chainState,
@@ -201,6 +202,74 @@ function writeAtomic(path: string, text: string): void {
   renameSync(`${path}.part`, path);
 }
 
+/** Vom Zählerstand unabhängiger Inhalt von summary.json (für den Wächter). */
+function summaryCore(x: {
+  setupHash: string;
+  coreRevision: string;
+  seed: number;
+  costs: unknown;
+  data: { fingerprint: string };
+  development: unknown;
+  locked: unknown;
+}): string {
+  return canonicalJson(
+    JSON.parse(
+      JSON.stringify({
+        setupHash: x.setupHash,
+        coreRevision: x.coreRevision,
+        seed: x.seed,
+        costs: x.costs,
+        fingerprint: x.data.fingerprint,
+        development: x.development,
+        locked: x.locked,
+      }),
+    ),
+  );
+}
+
+const RESULT_FILES = ['summary.json', 'events.jsonl', 'days.jsonl', 'report.txt'] as const;
+
+/**
+ * Prüft einen vorhandenen Ergebnisordner desselben Versuchs (Nachreview S-A/G1); wirft ResultChangedError, wenn er
+ * unvollständig/beschädigt ist oder sich Ereignisse, Tagesreihe oder Kurzergebnis unterscheiden. Kein Ordner: ok.
+ */
+function checkExistingResult(
+  dir: string,
+  eventsText: string,
+  daysText: string,
+  core: string,
+  fp: string,
+): void {
+  if (!existsSync(dir)) return;
+  const repair =
+    `Zum bewussten Neuschreiben den Ordner ${dir} umbenennen oder entfernen (er gehört zum selben Versuch; ` +
+    'der Zähler bleibt unverändert) und lab run wiederholen.';
+  const missing = RESULT_FILES.filter((f) => !existsSync(join(dir, f)));
+  if (missing.length)
+    throw new ResultChangedError(
+      `${dir} ist unvollständig (fehlt: ${missing.join(', ')}) – nichts geschrieben. ${repair}`,
+    );
+  let old: string;
+  try {
+    old = summaryCore(JSON.parse(readFileSync(join(dir, 'summary.json'), 'utf8')));
+  } catch (e) {
+    throw new ResultChangedError(
+      `${join(dir, 'summary.json')} ist beschädigt (${(e as Error).message}) – nichts geschrieben. ${repair}`,
+    );
+  }
+  for (const [name, a, b] of [
+    ['events.jsonl', readFileSync(join(dir, 'events.jsonl'), 'utf8'), eventsText],
+    ['days.jsonl', readFileSync(join(dir, 'days.jsonl'), 'utf8'), daysText],
+    ['summary.json (Inhalt ohne Zählerstand)', old, core],
+  ] as const)
+    if (a !== b)
+      throw new ResultChangedError(
+        `${join(dir, name)} hat sich bei gleichem Versuch (Kern ${LAB_CORE_REVISION}, Daten ${fp}) geändert – nichts ` +
+          'geschrieben. Soll sich das Ergebnis ändern: LAB_CORE_REVISION in packages/core/src/lab/setup.ts erhöhen ' +
+          '(dann neuer, gezählter Versuch). Sonst ist die Änderung ein Fehler (Kern oder Lader) – zurücknehmen.',
+      );
+}
+
 /** Kurzergebnis (summary.json) – ohne Uhrzeit, deterministisch. */
 function summaryOf(s: Setup, r: LabRunResult, trial: TrialInfo, fingerprint: string, note: string) {
   return {
@@ -280,24 +349,20 @@ async function runOne(file: string, p: ReturnType<typeof paths>, dry: boolean, i
   };
   add(setup, hash, 'setup', null);
   for (const x of extra) add(x.s, x.r.setupHash, x.role, hash);
-  // Wächter (Nachreview S-A): derselbe Versuch darf ein vorhandenes Ergebnis nur bitgleich überschreiben –
-  // sonst hat sich das Ergebnis ohne neue Kern-Revision oder ohne neue Daten geändert. Geprüft, bevor etwas
-  // geschrieben wird.
+  // Wächter (Nachreview S-A, G1): derselbe Versuch darf ein vorhandenes Ergebnis nur gleich überschreiben –
+  // Ereignisse, Tagesreihe und der vom Zähler unabhängige Inhalt von summary.json. Ein vorhandener, aber
+  // unvollständiger oder beschädigter Ordner wird nicht still neu geschrieben. Geprüft, bevor etwas geschrieben wird.
   const dir = resultDir(p.results, hash, LAB_CORE_REVISION, fp, unlocked);
   const eventsText = result.events.map((e) => JSON.stringify(e) + '\n').join('');
   const daysText = result.dayRows.map((d) => JSON.stringify(d) + '\n').join('');
-  for (const [name, text] of [
-    ['events.jsonl', eventsText],
-    ['days.jsonl', daysText],
-  ] as const) {
-    const f = join(dir, name);
-    if (existsSync(f) && readFileSync(f, 'utf8') !== text)
-      throw new ResultChangedError(
-        `${f} hat sich bei gleichem Versuch (Kern ${LAB_CORE_REVISION}, Daten ${fp}) geändert – nichts geschrieben. ` +
-          'Soll sich das Ergebnis ändern: LAB_CORE_REVISION in packages/core/src/lab/setup.ts erhöhen (dann neuer, ' +
-          'gezählter Versuch). Sonst ist die Änderung ein Fehler (Kern oder Lader) – zurücknehmen.',
-      );
-  }
+  const summary = summaryOf(
+    setup,
+    result,
+    { k: null, n: 0, unlocksUsed: 0, unlockNo: null },
+    fp,
+    data.note,
+  );
+  checkExistingResult(dir, eventsText, daysText, summaryCore(summary), fp);
   appendTrials(p.trials, fresh);
   lines = [...lines, ...fresh];
   const st = chainState(lines);
@@ -482,7 +547,11 @@ async function cmdCompare(argv: string[], io: LabIo): Promise<number> {
     const [, rev, fp] = key.split('|') as [string, string, string];
     const dir = resultDir(p.results, h, rev, fp, isUnlocked(st, h));
     if (!existsSync(join(dir, 'summary.json')))
-      throw new LabUsageError(`kein Ergebnis für ${h} (zuerst lab run)`);
+      throw new LabUsageError(
+        isUnlocked(st, h)
+          ? `${h.slice(0, 12)}: der gesperrte Zeitraum ist geöffnet, aber seit der Öffnung wurde noch nicht gerechnet – zuerst lab run (das Ergebnis vor der Öffnung liegt in ${resultDir(p.results, h, rev, fp, false)})`
+          : `kein Ergebnis für ${h} (zuerst lab run)`,
+      );
     const s = JSON.parse(readFileSync(join(dir, 'summary.json'), 'utf8')) as ReturnType<
       typeof summaryOf
     >;

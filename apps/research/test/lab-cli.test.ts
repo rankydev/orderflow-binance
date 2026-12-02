@@ -348,6 +348,56 @@ describe('lab run', () => {
     expect(readFileSync(join(w, 'trials.jsonl'), 'utf8')).toBe(trials);
   }, 120_000);
 
+  it('vorhandener Ordner unvollständig, beschädigt oder mit anderem Kurzergebnis: Abbruch Exit 5 (G1)', async () => {
+    const w = tmpDir('labw-');
+    const f = setupFile(w);
+    expect(await labMain(['run', f, ...opts(base, w)], io().x)).toBe(0);
+    const hash = JSON.parse(readFileSync(join(w, 'trials.jsonl'), 'utf8')).setupHash as string;
+    const dir = only(join(w, 'results', hash));
+    const sum = join(dir, 'summary.json');
+    const good = readFileSync(sum, 'utf8');
+    // Kurzergebnis anders (z. B. Bootstrap), Ereignisse gleich
+    const j = JSON.parse(good);
+    j.development.boot.blockLen = 11;
+    writeFileSync(sum, JSON.stringify(j));
+    const a = io();
+    expect(await labMain(['run', f, ...opts(base, w)], a.x)).toBe(5);
+    expect(a.err.join()).toMatch(/summary\.json \(Inhalt ohne Zählerstand\)/);
+    // nur zählerabhängige Angaben anders (N, Etikett-Stand): erlaubt
+    const k = JSON.parse(good);
+    k.trial.n = 99;
+    k.verdict.atN = 99;
+    writeFileSync(sum, JSON.stringify(k));
+    expect(await labMain(['run', f, ...opts(base, w)], io().x)).toBe(0);
+    // beschädigt
+    writeFileSync(sum, '{kaputt');
+    const b = io();
+    expect(await labMain(['run', f, ...opts(base, w)], b.x)).toBe(5);
+    expect(b.err.join()).toMatch(/beschädigt.*umbenennen oder entfernen/s);
+    expect(readFileSync(sum, 'utf8')).toBe('{kaputt');
+    // unvollständig
+    writeFileSync(sum, good);
+    rmSync(join(dir, 'report.txt'));
+    const c = io();
+    expect(await labMain(['run', f, ...opts(base, w)], c.x)).toBe(5);
+    expect(c.err.join()).toMatch(/unvollständig \(fehlt: report\.txt\)/);
+    expect(existsSync(join(dir, 'report.txt'))).toBe(false);
+    // bewusst repariert: Ordner entfernt → neu geschrieben, Zähler unverändert
+    rmSync(dir, { recursive: true });
+    expect(await labMain(['run', f, ...opts(base, w)], io().x)).toBe(0);
+    expect(readFileSync(join(w, 'trials.jsonl'), 'utf8').trim().split('\n')).toHaveLength(1);
+  }, 120_000);
+
+  it('compare nach einer Öffnung ohne neuen Lauf: verständliche Meldung', async () => {
+    const w = tmpDir('labw-');
+    expect(await labMain(['run', setupFile(w), ...opts(base, w)], io().x)).toBe(0);
+    const hash = JSON.parse(readFileSync(join(w, 'trials.jsonl'), 'utf8')).setupHash as string;
+    expect(await labMain(['unlock', hash, '--yes', ...opts(base, w)], io().x)).toBe(0);
+    const c = io();
+    expect(await labMain(['compare', hash, hash, ...opts(base, w)], c.x)).toBe(2);
+    expect(c.err.join()).toMatch(/seit der Öffnung wurde noch nicht gerechnet/);
+  }, 120_000);
+
   it('Trockenlauf: zählt nicht, zeigt und schreibt kein Ergebnis', async () => {
     const w = tmpDir('labw-');
     const a = io();
