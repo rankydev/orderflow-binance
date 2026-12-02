@@ -2,7 +2,7 @@
 
 Stand: 2026-12-02 · Fassung 5 · Status: **entschieden** (alle Punkte in §1 am 2026-12-02 vom Nutzer
 entschieden); umgesetzt wird zunächst bis einschließlich LAB-2a. LAB-0 erledigt (Befunde §10), LAB-1 umgesetzt
-(Branch `feat/lab-0-1`, Stand §11, nicht ausgerollt). Ergänzt [`KONZEPT.md`](KONZEPT.md).
+(Stand §11), LAB-2a umgesetzt (Branch `feat/lab-2a`, Stand §12; läuft nur auf dem Mac). Ergänzt [`KONZEPT.md`](KONZEPT.md).
 
 Kennzeichnung: **[Code]** im Quelltext nachgesehen (`main`, `bcccb54`) · **[Doku]** nur aus
 `KONZEPT.md`/`deploy/RUNBOOK.md`, **in der Datenbank nicht nachgeprüft** · **[gerechnet]** nachgerechnet ·
@@ -51,7 +51,7 @@ Kosten" nebeneinander.
 |---|---|---|
 | LAB-0 | Entscheidungen getroffen, Datenbestand geprüft – **erledigt 2026-12-02** (§10) | 0,5–1 |
 | LAB-1 | Forschungsbasis auf dem Mac: Kerzen, Volumenprofile und Orderflow-Kennzahlen ab 2025-01-01, Funding – **umgesetzt 2026-12-02** (§11) | 4–6 |
-| **LAB-2a** | **das Labor auf der Kommandozeile, erster Wurf:** Setup-Datei schreiben, auswerten, Tabelle und Ereignisliste als Datei – mit Zonen, Limit am Level, Standard-Invalidierung, Ziel in R und allen Leitplanken | 7–9 |
+| **LAB-2a** | **das Labor auf der Kommandozeile, erster Wurf:** Setup-Datei schreiben, auswerten, Tabelle und Ereignisliste als Datei – mit Zonen, Limit am Level, Standard-Invalidierung, Ziel in R und allen Leitplanken – **umgesetzt 2026-12-02** (§12) | 7–9 |
 | LAB-2b | die übrigen Bausteine v1: Kontextfilter, Absorption, Delta-Umkehr, die anderen Invalidierungen und Ziele; alle sechs Beispiel-Setups | 4–6 |
 | **LAB-3** | **Berichtsseite:** Tabelle aller Setups, Verlauf und Verteilung je Setup, Ereignisliste mit Sprung in den Chart (Ereignisse ab 2026-06-10) | 4–6 |
 | LAB-3b | Minutenansicht für ältere Ereignisse, die der Chart nicht hat | 2–3 |
@@ -923,8 +923,74 @@ Lesart:
 - **Nicht vorgezogen** (laut §8 LAB-2a bzw. LAB-5): `PointInTimeView` mit Verfälschungstest, Umzug von
   `computeTpo` (LAB-2a) und `firstTouch` (LAB-5).
 
-**Offen für LAB-2a:** Schwelle auf `tailLossPct` für `vp_*`-Level (oben); Level-Definition je VP-Zeile (Kante/Mitte) und Gleichheit mit `fp_1d_b100` der DB;
+**Offen für LAB-2a** (erledigt in §12): Schwelle auf `tailLossPct` für `vp_*`-Level (oben); Level-Definition je VP-Zeile (Kante/Mitte) und Gleichheit mit `fp_1d_b100` der DB;
 REST-Klines für 2025-01-14/-29 (P7); `release.sh`/`postcheck`/Monitor kennen den funding-recorder noch nicht.
+
+---
+
+## 12. Stand LAB-2a (2026-12-02, Branch `feat/lab-2a`, nur Mac)
+
+**Gebaut** (`npm test`, typecheck, lint, build, `npm run test:db:throwaway` grün; Bedienung im README):
+
+| Teil | Wo | Inhalt |
+|---|---|---|
+| Umzug TPO | `packages/core/src/tpo/model.ts` | `computeTpo`, `tpoDayStart`, `tpoDayOf`, `blockOf` unverändert; Web reicht sie weiter, Web-Tests unverändert; alt = neu auf Zufallstagen (unit) und auf echten Tagen (golden) |
+| Rechenkern | `packages/core/src/lab/` | `view.ts` (Sicht, In-Memory), `session.ts`, `zones.ts` (Level, Band, Zusammenlegen, Plan), `setup.ts`, `trigger/touch.ts`, `invalidation.ts`, `target.ts`, `costs.ts`, `engine.ts`, `placebo.ts`, `stats.ts`, `chain.ts`, `periods.ts`, `run.ts`, `report.ts`; ESLint verbietet dort I/O-Importe, Uhr und `Math.random` |
+| CLI | `apps/research/src/lab.ts`, `lab/store.ts`, `lab/trials.ts` | `lab validate | run [--dry-run] | trials | unlock | compare`; Ergebnis `data/research/results/<hash>/` |
+| Gleichheit | `apps/research/src/equality.ts`, `scripts/lab-equality-throwaway.sh` | `research equality --db | --export` |
+| Beispiel-Setup | `setups/va-edge-touch.json`, `setups/TRIALS-HEAD` | Zähler startete leer; der erste echte Lauf ist Versuch 1 (N = 1) |
+
+**Festlegungen dieser Etappe** (wo das Konzept offen war):
+
+- **Level-Preis** einer Profilzeile = Zeilenmitte (wie die Linien im Chart, `rowMidY`); TPO mit derselben
+  Zeilengröße wie das Volumenprofil (100 Ticks).
+- **Tail-Verlust:** Schranke gemessen statt Dumps nachgeladen – je Tag mit `tailLossPct` > 0,05 % (25 Tage) das fehlende
+  Volumen jeder mismatch-Minute ganz ans Minutenhoch, ans Minutentief, an den Schluss bzw. gleichmäßig über die
+  Spanne gelegt. VAH/VAL verschieben sich dabei an allen 25 Tagen um höchstens 2 Zeilen (≈ 0,1 der halben Bandbreite:
+  BTC 17–26 Zeilen, ETH 7–10); die Methode trifft die Dump-Messung (BTC 2026-06-04 VAL 2, ETH VAH 2). Der POC kippt an
+  einem Tag (BTC 2026-06-07, 0,201 %, zwei fast gleiche Gipfel) um 41 Zeilen. **Regel:** Vorsitzung mit
+  `tailLossPct` > 0,1 % → `vp_vah`/`vp_val` bleiben, tragen die Markierung `tail` (im Ereignis und als Zahl im Bericht),
+  `vp_poc` entfällt. Kein Tag wird ausgeschlossen.
+- **ATR** verlangt die Sitzungen d−15 … d−1 nutzbar (keine Ersatzwerte). Kostet in der Entwicklung BTC 28, ETH 14
+  Sitzungen ohne Plan.
+- **Lücken der laufenden Sitzung:** keine Auswahl über die erst am Sitzungsende bekannte Qualität; fehlt eine Minute,
+  während ein Szenario offen ist, wird es `gap` („unbekannt", §6.1) – zeitlich korrekt, kein Ereignis.
+- **Engine:** Einstieg und Invalidierung in derselben Minute → invalidiert (mehrdeutig); liegt das Ziel schon in der
+  Einstiegsminute, zählt es dort nicht (ausgewiesen); MFE/MAE ab der Minute nach dem Einstieg; Zeit-Ausstieg Eröffnung
+  23:58 (fehlt sie: Schluss 23:57). Funding je Abrechnung in (Einstiegs-, Ausgangsminute], Nominal ≈ Einstiegspreis.
+  Ein Ergebnis ist endgültig 5 min nach Schluss der Ausgangskerze (Funding-Verfügbarkeit).
+- **Placebo-Pool:** Mindestgröße 60 Sitzungen mit Plan – damit gibt es Placebo erst ab etwa Mitte April 2025, nicht
+  ab 2025-03-02 (60 Sitzungen Aufwärmzeit reichen für ATR + 60 Spender nicht). Tage ohne Pool zählt der Bericht.
+- **D_t** und Zufallsschwelle auf R nach Kosten; Standardfehler = Streuung der Bootstrap-Mittel von D.
+- **Versuchszähler:** eine Zeile je *neuem* Hash (Wiederholungen zählen nicht erneut, ändern N nicht);
+  `--dry-run` rechnet ohne Zählung und ohne Ergebnisanzeige (für Laufzeiten).
+
+**Gemessen** (Versuch 1 `va-edge-touch`, Entwicklung 2025-03-02 … 2026-08-31, beide Coins; Bericht
+`results/5c4832bf…/report.txt`):
+
+| Größe | Wert |
+|---|---|
+| Ereignisse / Ereignistage | 475 / 289 (Etikett „unauffällig“; die Zahlen selbst stehen nur im Bericht) |
+| ATR in % vom Preis (Median, 10–90 %) | BTC 3,06 (2,25–4,85), ETH 5,06 (3,37–8,12) – ETH über der Annahme in §2.5 |
+| 1 R in % vom Preis (Median) | BTC 1,49, ETH 2,31 |
+| Kosten je Ereignis (Mittel) | BTC 0,049 R, ETH 0,032 R (Limit am Level) |
+| mehrdeutige Minuten | 1 von 475 (0,2 %) |
+| Ereignisse je Zonenart | vp_vah 226, vp_val 226, tpo_vah 219, tpo_val 215 (Zonen mit mehreren Arten mehrfach) |
+| Laufzeit (Mac) | Laden 1,2 s, Rechnen 0,4–0,5 s, gesamt ≈ 1,7 s; Bericht bei Wiederholung bitgleich |
+
+**Gleichheit Rohdatei ↔ DB:** (a) Wegwerf-DB, Tage mit dem unveränderten Importer geladen: alle 21 Symbol-Tage
+gleich (Zeilen von `fp_1d_b100`, VP-Level, `bar_1d`). (b) Export der Produktions-DB: **offen** (Abfrage liegt dem
+Nutzer zur Freigabe vor). Pläne und Ereignisse über eine DB-Sicht kommen mit deren Umsetzung (LAB-4).
+
+**Verfälschungstest:** synthetisch in `npm test` (50 Sitzungen zum Sitzungsbeginn, 50 zufällige Minuten, ganzer Lauf,
+Leck-Köder) und auf echten Entwicklungstagen als Golden-Test – alles bitgleich.
+
+**Abweichungen vom Konzept:** Sicht synchron und spaltenweise statt `Promise<Candle[]>` (Forschungsbasis im Speicher),
+dazu `sessionQuality`; `openInterest`/`footprint1m` erst mit den Bausteinen, die sie brauchen. Auslöser, Invalidierung
+und Ziel liegen in `trigger/`, `invalidation.ts`, `target.ts`. Ein zusätzlicher Gleichheitstag (BTC 2026-10-30, N1).
+
+**Offen:** Export (b); Auflösung mehrdeutiger Minuten über Einzeltrades (Gegenprobe, §2.5); `release.sh`/Monitor und
+funding-recorder (aus §11); Pläne/Ereignisse über die DB-Sicht (LAB-4).
 
 ---
 
