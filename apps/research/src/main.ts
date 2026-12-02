@@ -5,6 +5,9 @@
 //   prepare  --symbol S (--day D | --from D --to D) [--out DIR] [--data-dir DIR] [--prefer auto|daily|monthly] [--quiet]
 //            Forschungsdateien je Tag aus den Rohdateien (aggTrades + 1m-Klines) über die Importer-Pipeline
 //            mit Minutenabgleich; Ablage und Inhalt: writer.ts, day.ts. Standard --out: <OF_DATA_DIR>/research
+//   funding  --symbol S --from YYYY-MM --to YYYY-MM [--out DIR] [--data-dir DIR]
+//            Funding-Sätze aus dem Monatsarchiv als Datei der Forschungsbasis (funding.ts); lädt fehlende
+//            Monatsdateien vom Binance-Archiv nach <data-dir>/raw/binance-vision (≈ 1 kB je Monat)
 //   tailfill --symbol S --day D [--out DIR] [--data-dir DIR]
 //            Wirkung fehlender Tail-Fills: Tagesprofil aus dem trades-Dump gegen die Forschungsdatei
 //            (die vorher mit prepare erzeugt sein muss)
@@ -15,12 +18,14 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import type { ResearchDay } from './day.ts';
+import { prepareFunding } from './funding.ts';
 import { compareProfiles, tradesProfile } from './tailfill.ts';
 import { dayFile, ResearchWriter } from './writer.ts';
 
 export const USAGE = `Verwendung:
   research prepare --symbol BTCUSDT (--day YYYY-MM-DD | --from YYYY-MM-DD --to YYYY-MM-DD)
                    [--out DIR] [--data-dir DIR] [--prefer auto|daily|monthly] [--quiet]
+  research funding --symbol BTCUSDT --from YYYY-MM --to YYYY-MM [--out DIR] [--data-dir DIR]
   research tailfill --symbol BTCUSDT --day YYYY-MM-DD [--out DIR] [--data-dir DIR]`;
 
 export class UsageError extends Error {}
@@ -163,11 +168,41 @@ async function runTailfill(argv: string[]): Promise<number> {
   return 0;
 }
 
+async function runFundingCmd(argv: string[]): Promise<number> {
+  const { values: v } = parseArgs({
+    args: argv,
+    options: {
+      symbol: { type: 'string' },
+      from: { type: 'string' },
+      to: { type: 'string' },
+      out: { type: 'string' },
+      'data-dir': { type: 'string' },
+    },
+    strict: true,
+  });
+  if (!v.symbol || !v.from || !v.to) throw new UsageError('--symbol, --from und --to angeben');
+  getSymbol(v.symbol);
+  const { dataDir, out } = dirs(v);
+  const r = await prepareFunding({ symbol: v.symbol, from: v.from, to: v.to, dataDir, out });
+  if (!r.written) {
+    for (const b of r.bad)
+      console.error(`FUNDING ${v.symbol} ${b.month} ${b.status}: ${b.note ?? ''}`);
+    console.error('nichts geschrieben: nicht alle Monate gelesen und geprüft');
+    return 3;
+  }
+  const m = r.manifest!;
+  console.log(
+    `RESEARCH-FUNDING ${JSON.stringify({ symbol: m.symbol, from: m.from, to: m.to, rows: m.rows, intervals: m.intervals, gaps: m.gaps.length, seriesGaps: m.seriesGaps.length, sha256: m.sha256 })}`,
+  );
+  return m.gaps.length || m.seriesGaps.length ? 3 : 0;
+}
+
 export async function main(argv: string[]): Promise<number> {
   const [cmd, ...rest] = argv;
   try {
     if (cmd === 'prepare') return await runPrepare(rest);
     if (cmd === 'tailfill') return await runTailfill(rest);
+    if (cmd === 'funding') return await runFundingCmd(rest);
     console.error(USAGE);
     return 2;
   } catch (e) {
