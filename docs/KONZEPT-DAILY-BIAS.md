@@ -349,8 +349,11 @@ verschiedenen Versuche. Ändern sich Rechenregeln oder Daten, ist ein erneuter L
 gezählter Versuch; sein Ergebnis liegt in einem eigenen Ordner, das alte bleibt, der Bericht nennt den Vorgänger.
 Eine reine Wiederholung (alles gleich) zählt nicht. Wächter (Nachreview LAB-2a S-A): ein eingefrorener Ergebnis-Hash je Kern-Revision
 (synthetisches Setup, synthetische Daten) macht einen Test rot, wenn sich ein Ergebnis ohne Revisionserhöhung
-ändert; `lab run` bricht mit Exit 5 ab, statt ein vorhandenes Ergebnis desselben Versuchs mit anderen Ereignissen
-oder Tagesreihen zu überschreiben. Mit Zähler/Kopf außerhalb des Standards (Testpfade) ist ein eigenes `--results`
+ändert – die synthetischen Daten enthalten Tail-Verlust über/unter der Schwelle, nicht nutzbare Sitzungen,
+fehlende Minuten und einen Lauf mit geöffnetem gesperrten Zeitraum (Review Guards G2); `lab run` bricht mit Exit 5
+ab, statt ein vorhandenes Ergebnis desselben Versuchs mit anderen Ereignissen, Tagesreihen oder anderem
+Kurzergebnis (`summary.json` ohne Zählerstand) zu überschreiben, und ebenso bei einem unvollständigen oder
+beschädigten Ergebnisordner (G1; bewusst reparieren: Ordner umbenennen oder entfernen, der Zähler bleibt). Mit Zähler/Kopf außerhalb des Standards (Testpfade) ist ein eigenes `--results`
 Pflicht (S-B). Nach einer Öffnung liegt das Ergebnis im Ordner mit Zusatz `_geoeffnet`.
 
 - **Kern-Revision:** wird erhöht, sobald sich irgendein Ergebnis eines Setups ändern kann (Zahl, Ereignisliste,
