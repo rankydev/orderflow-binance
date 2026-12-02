@@ -530,34 +530,36 @@ in LAB-6; er schreibt dieselben Dateien.
 |---|---|---|
 | Trades/Footprint/Bars in der DB (`fp_*`, `bar_*`, `kline_1m`, `big_order`) | **2026-06-10** | **[Doku]**, in der DB zu verifizieren; ≈ 175 Tage je Coin bis 2026-12-01 |
 | Open Interest (`oi_5m`) | 2025-01-01 | **[Doku]** |
-| Kline-Rohdateien 1m (OHLC, Volumen, Taker-Kauf), 87 MB | 2025-01-01, Mac | **[Doku]** |
-| aggTrades-Rohdateien, 29,2 GB | 2025-01-01, Mac | **[Doku]**; bis 2026-06-09 „Regime A": Tail-Fills fehlen an 352 von 692 gescannten Tagen, typisch 0,02–0,05 % des Tagesvolumens, höchstens 0,25 % |
+| Kline-Rohdateien 1m (OHLC, Volumen, Taker-Kauf), 92 MB | 2025-01-01 … 2026-12-01, Mac | **[geprüft §10]**: 700 Tage je Coin, lückenlos, Prüfsummen ok |
+| aggTrades-Rohdateien, 29,6 GB | 2025-01-01 … 2026-12-01, Mac | **[geprüft §10]** Bestand und Prüfsummen; bis 2026-06-09 „Regime A": Tail-Fills fehlen an 351 Tagen je Coin (Doku: 352 von 692), Median 0,0000 %, **höchstens 0,316 % (BTC 2026-06-02) bzw. 0,305 % (ETH 2026-05-19)**, je 9 Tage über 0,1 %, alle Mai/Juni 2026 (**[gemessen §11]**, `tailLossPct`) |
 | Gemeldete Liquidationen, Orderbuch | 2026-11-30 | **[Doku]**; nur vorwärts |
 | Funding | 2020-01 (Archiv), 2019-09 (REST) | ab LAB-1: `funding_rate` (Migration 0021), Import und Fortschreibung (§11) |
 
 ### 5.2 Forschungsbasis aus den Rohdateien (E7)
 
-`research-prepare` liest auf dem Mac die ZIPs direkt (kein Import in die Produktions-DB) und schreibt je
-Tag Forschungsdateien unter `data/research/`:
+`research prepare` liest auf dem Mac die ZIPs direkt (kein Import in die Produktions-DB) und schreibt je
+Tag Forschungsdateien unter `data/research/` (umgesetzt in LAB-1, Format und Ergebnisse §11):
 
 | Inhalt | Quelle | Wofür |
 |---|---|---|
 | Minuten-OHLC, Kauf/Verkauf je Minute | Kline-ZIPs | TPO-Level, Vortagesextreme, Kontext, Ausgänge, `absorption`, Minutenansicht |
 | Volumen je Preiszeile und Tag | aggTrades-ZIPs (Parser in `packages/core/src/parser/` **[Code]**) | VP-VAH/VAL/POC |
 | Delta seit Hoch/Tief je Minute | aggTrades-ZIPs | `delta_reversal`; Auflösung mehrdeutiger Minuten |
+| Funding je Abrechnung (`funding.jsonl`, `research funding`) | fundingRate-Monatsarchiv | `funding_sign`, `funding_extreme`, Funding-Kosten |
 | ab LAB-5: Volumen je Preiszeile und Minute nahe den Zonen, Big Trades | aggTrades-ZIPs | `zone_delta`, `big_trades`, `stacked_imbalance` |
 
 - **Prüfung:** der vorhandene Minutenabgleich (`buildReconcileInput` in
   `packages/core/src/classifier/input.ts`, vom Importer benutzt **[Code]**) klassifiziert jede Minute (`exact`/`shift`/`mismatch`/
   `missing`); Tage mit `missing`-Minuten liefern keine Level. Bekannte Kline-Defekte **[Doku]**:
   2025-01-14 und 2025-01-29 (REST-Klines nehmen oder ausschließen), 2025-03-10 (ausschließen).
-- **Regime A ist ungeprüft.** Die Wirkung der fehlenden Tail-Fills auf VAH/VAL wird an Stichprobentagen
-  mit trades-Dump gemessen. Ist das Volumenprofil aus Rohdateien unbrauchbar, fallen die `vp_*`-Level vor
-  2026-06-10 weg (TPO und Vortagesextreme bleiben).
+- **Regime A gemessen (LAB-1, §11):** Tail-Verlust je Tag als `tailLossPct` (Kline − aggTrades) in jeder
+  Tagesdatei; Wirkung auf VAH/VAL an den Stichprobentagen mit trades-Dump. Ob und ab welchem Verlust die
+  `vp_*`-Level vor 2026-06-10 wegfallen oder markiert werden, entscheidet LAB-2a (TPO und Vortagesextreme
+  bleiben in jedem Fall).
 - **Gleichheit mit der Produktion:** An 10 Tagen ab 2026-06-10 müssen VP-Level aus der Rohdatei und aus
   `fp_1d_b100` identisch sein (gleiche Zeilenzuordnung), ebenso Pläne und Ereignisse.
-- **Nachladen:** Die Rohdateien reichen laut Doku bis 2026-11-23; neuere Tage kommen mit
-  `importer download` **[Code]**.
+- **Nachladen:** Die Rohdateien reichen bis 2026-12-01 (§10); neuere Tage kommen mit
+  `importer download` **[Code]** – für das Labor nicht nötig (Vorwärts-Zeitraum, §3.5).
 - Aufwand ≈ 3–4 PT, Laufzeit einige Stunden **[Annahme]**. Ergebnis ist nur Forschung: nicht in der DB,
   nie im Produktions-Chart. Die Historien-Reparatur P7 (KONZEPT §4.11, 6–10 PT) ist keine Voraussetzung.
 - Nicht gewählt: Kline-Import in die Produktionstabelle `kline_1m` (Hypertable mit Columnstore, Teil der
@@ -599,7 +601,9 @@ interface PointInTimeView {
 }
 ```
 
-Jede Methode wirft bei `to > asOf`. Drei Implementierungen: Forschungsdateien (Labor, Mac), DB (Protokoll,
+Jede Methode wirft bei `to > asOf`. `funding()` liest im Labor `data/research/v<n>/<S>/funding.jsonl`
+(LAB-1, `research funding`, aus dem Monatsarchiv, ohne DB; `availableAt` = Abrechnung + 5 min steht je
+Zeile). Drei Implementierungen: Forschungsdateien (Labor, Mac), DB (Protokoll,
 VPS), In-Memory (Tests). Der **Plan** wird mit `asOf = S_d` gerechnet; die **Ereignis-Auswertung** läuft
 die Sitzung Minute für Minute durch und sieht je Schritt nur die Vergangenheit. Durchsetzung über ESLint
 `no-restricted-imports` (gibt es im Repo heute nicht) und ohne `Date.now()`.
@@ -659,7 +663,7 @@ Ohne Verhaltensänderung, je eigener Commit; Web importiert danach aus `@orderfl
   Nutzer ausgelöst) und auf dem Server `lab plan --db`,
   `lab events --db`, `lab verify-chain` (systemd-Timer kurz nach 00:00 UTC).
 - **Importer:** `importer funding` nach dem Muster `importer oi`; Quelle Monatsarchive `fundingRate` von
-  Binance Vision und REST `/fapi/v1/fundingRate` **[Annahme, vor Bau prüfen]**; Fortschreibung im
+  Binance Vision und REST `/fapi/v1/fundingRate` **[geprüft §10, gebaut §11]**; Fortschreibung im
   `book-recorder`.
 - **Dateien (Mac):** `setups/*.json` und `setups/TRIALS-HEAD` im Repo; `data/research/` (Forschungsbasis,
   Ergebnisse, `trials.jsonl`) außerhalb des Repos.
@@ -792,7 +796,8 @@ Structure & Fee Calculations" (https://www.binance.com/en/support/faq/3600335442
 2026-05-01, abgerufen 2026-12-02): „a Regular User’s maker fee is 0.02% and a Regular User’s taker fee is
 0.05%", BNB-Zahlung −10 %. Die Tabelle https://www.binance.com/en/fee/futureFee wird per JavaScript
 geladen und war ohne Browser nicht lesbar. Die Annahme in §3.6 (Maker 0,02 %, Taker 0,05 %, ohne
-BNB-Rabatt) ist damit belegt; vor jeder veröffentlichten Auswertung im Konto gegenprüfen.
+BNB-Rabatt) ist damit **gestützt** (FAQ-Beispiel, die Tabelle selbst nicht gelesen); vor jeder
+veröffentlichten Auswertung im Konto gegenprüfen.
 
 **Abweichung von den Annahmen:** keine wesentliche – Rohdaten länger als angenommen, Funding-Archiv
 vorhanden. LAB-1 beginnt.
@@ -807,7 +812,7 @@ vorhanden. LAB-1 beginnt.
 | Funding-Parser | `packages/core/src/funding/rate.ts` | Archiv-CSV und REST, Exponentenschreibweise exakt aufgelöst, Lückenprüfung, `FUNDING_AVAIL_DELAY_MS` = 5 min (§6.1) |
 | Archivimport | `importer funding --symbol S --from YYYY-MM --to YYYY-MM [--db]` | 2025-01 … 2026-11: je Coin 23 Monate, **2 097 Sätze, 0 fehlend, nur 8 h**; Wegwerf-DB: REST vorab, dann Archiv → alle 2 097 Sätze je Coin gleich (`rest_diff` 0) |
 | Fortschreibung | `book-recorder funding-run` / `funding-sync` (Dienst `funding-recorder`, Profil `funding`, Standard aus) | REST stündlich nach Bestand; ohne Bestand ab 2025-01-01 (je Coin 3 Anfragen); Lücken gezählt, nie überschrieben |
-| Forschungsbasis | `apps/research`: `research prepare`, `research tailfill` | je Symbol und Tag eine Datei (`data/research/v1/<S>/<JJJJ>/<S>-<Tag>.json.gz`) + `manifest.jsonl` mit SHA-256 und Ausschlussgrund; Rechenweg = unveränderte Importer-Pipeline mit Minutenabgleich (§5.2) |
+| Forschungsbasis | `apps/research`: `research prepare`, `research funding`, `research tailfill` | je Symbol und Tag eine Datei (`data/research/v2/<S>/<JJJJ>/<S>-<Tag>.json.gz`, Format 2 mit `tailLossPct`) + `manifest.jsonl` mit SHA-256 und Ausschlussgrund; Rechenweg = unveränderte Importer-Pipeline mit Minutenabgleich (§5.2); dazu `funding.jsonl` + `funding-manifest.json` aus dem Monatsarchiv (2 097 Sätze je Coin, ohne DB, §6.2); deterministisch (Test: zwei Läufe → gleiche Prüfsummen) |
 
 **Forschungsbasis 2025-01-01 … 2026-12-01** (je 700 Tage; Laufzeit auf dem Mac BTC 11,5 min, ETH 10 min; 39 bzw. 43 MB):
 
@@ -818,36 +823,58 @@ vorhanden. LAB-1 beginnt.
 | Regime A: Tage mit mismatch-Minuten (Tail-Verlust) | 351 Tage, 2 834 Minuten | 351 Tage, 2 502 Minuten |
 | offene Randminute | 2025-01-01 Minute 0 (kein Vortag), 2026-12-01 Minute 1439 (kein Folgetag) | ebenso |
 
-**Wirkung der Tail-Fills auf das Tagesprofil** (`research tailfill`, Zeilen 10 USDT BTC / 1 USDT ETH, VA 70 %):
+**Tail-Verlust je Tag** (`tailLossPct` = (Σ Kline-Volumen − Σ aggTrades-Volumen) / Σ Kline-Volumen, jede
+Tagesdatei; gemessen 2026-12-02 über alle nutzbaren Tage):
 
-| Symbol | Tag | Regime | aggTrades fehlen ggü. Dump (%) | Zeilen ≠ | größte Zeilenabweichung (%) | Verschiebung POC / VAL / VAH (Zeilen) |
-|---|---|---|---:|---:|---:|---|
-| BTCUSDT | 2025-01-03 | A | 0.0203 | 19 | 2.05 | 0 / 0 / 0 |
-| BTCUSDT | 2025-01-14 | A | 0.0425 | 51 | 1.57 | 0 / 0 / 0 |
-| BTCUSDT | 2025-01-29 | A | 0.0001 | 1 | 0.01 | 0 / 0 / 0 |
-| BTCUSDT | 2025-03-10 | A | 0.0000 | 2 | 0.01 | 0 / 0 / 0 |
-| BTCUSDT | 2026-06-04 | A | 0.2472 | 284 | 13.27 | 0 / 2 / 0 |
-| BTCUSDT | 2026-06-09 | A | 0.0033 | 7 | 0.22 | 0 / 0 / 0 |
-| BTCUSDT | 2026-10-27 | B | 1.2658 | 17 | 16.10 | 0 / -2 / 0 |
-| BTCUSDT | 2026-11-20 | B | -0.1248 | 116 | 2.70 | 0 / 0 / 0 |
-| BTCUSDT | 2026-11-21 | B | 0.0000 | 1 | 0.00 | 0 / 0 / 0 |
-| BTCUSDT | 2026-11-22 | B | -0.0000 | 1 | 0.00 | 0 / 0 / 0 |
-| BTCUSDT | 2026-11-23 | B | -1.6799 | 89 | 10.87 | -10 / 0 / -2 |
-| ETHUSDT | 2025-08-29 | A | 0.0031 | 26 | 0.55 | 0 / 0 / 0 |
-| ETHUSDT | 2026-06-04 | A | 0.2442 | 92 | 4.09 | 0 / 0 / -2 |
-| ETHUSDT | 2026-06-09 | A | 0.0003 | 5 | 0.01 | 0 / 0 / 0 |
-| ETHUSDT | 2026-10-27 | B | 1.1097 | 8 | 12.89 | 0 / 0 / 0 |
-| ETHUSDT | 2026-11-21 | B | 0.0000 | 0 | 0.00 | 0 / 0 / 0 |
-| ETHUSDT | 2026-11-22 | B | 0.0000 | 0 | 0.00 | 0 / 0 / 0 |
+| | BTCUSDT | ETHUSDT |
+|---|---|---|
+| Regime A: Median | 0,0000 % | 0,0000 % |
+| Regime A: Maximum | **0,316 % (2026-06-02)** | **0,305 % (2026-05-19)** |
+| Regime A: Tage > 0,1 % (alle 2026-05-09 … 06-07) | 9 (06-02 0,316; 06-03 0,253; 06-04 0,247; 06-07 0,201; 05-20 0,157; 05-09 0,154; 06-05 0,149; 05-15 0,146; 05-30 0,127) | 9 (05-19 0,305; 06-04 0,244; 05-20 0,214; 06-03 0,167; 06-05 0,151; 06-06 0,130; 06-02 0,128; 05-18 0,124; 06-07 0,109) |
+| Regime A: Tage > 0,05 % | 15 | 10 |
+| Regime B: größter Betrag | 0,0006 % | 0,0006 % |
 
-Lesart: In Regime A fehlen den aggTrades an den 9 Stichprobentagen 0,0000–0,25 % des Volumens
-(Doku: typisch 0,02–0,05 %). Der POC war an allen Regime-A-Tagen gleich; VAL bzw. VAH wichen nur am
-2026-06-04 (größter Fehlbetrag, 0,25 %) um 2 Zeilen ab (BTC VAL 20 USDT, ETH VAH 2 USDT), sonst 0. **Einschränkung:** Die
-trades-Dumps sind selbst nicht immer vollständig – in Regime B lag das aggTrades-Volumen an
-2026-11-20 um 0,12 % und an 2026-11-23 um 1,68 % **über** dem Dump (dort auch POC 10 Zeilen verschoben).
-Die Regime-A-Werte sind deshalb eine Untergrenze des Fehlbetrags, und der Dump taugt nicht als
-alleinige Wahrheit. Entscheidung für die `vp_*`-Level vor 2026-06-10 bleibt LAB-2a (Gleichheit
-Rohdatei/DB an 10 Tagen, Placebo-Vergleich); nach diesen Stichproben spricht nichts dafür, sie zu streichen.
+**Wirkung auf das Tagesprofil an den Tagen mit trades-Dump** (`research tailfill`, Zeilen 10 USDT BTC / 1 USDT ETH,
+VA 70 %; der Dump wird gegen die Kline als zweite Referenz geprüft):
+
+| Symbol | Tag | Regime | `tailLossPct` (Kline − agg) | agg fehlt ggü. Dump (%) | Dump ggü. Kline | fehlende Trade-IDs im Dump | Verschiebung POC / VAL / VAH (Zeilen, agg − Dump) |
+|---|---|---|---:|---:|---|---:|---|
+| BTCUSDT | 2025-01-03 | A | 0.0203 | 0.0203 | Dump = Kline | 464 | 0 / 0 / 0 |
+| BTCUSDT | 2025-01-14 | A | -1.6170 | 0.0425 | Dump ≠ Kline | 600 | 0 / 0 / 0 |
+| BTCUSDT | 2025-01-29 | A | -0.6628 | 0.0001 | Dump ≠ Kline | 573 | 0 / 0 / 0 |
+| BTCUSDT | 2025-03-10 | A | -0.0162 | 0.0000 | Dump ≠ Kline | 1467 | 0 / 0 / 0 |
+| BTCUSDT | 2026-06-04 | A | 0.2472 | 0.2472 | Dump = Kline | 8929 | 0 / 2 / 0 |
+| BTCUSDT | 2026-06-09 | A | 0.0033 | 0.0033 | Dump = Kline | 5095 | 0 / 0 / 0 |
+| BTCUSDT | 2026-10-27 | B | 1.2658 | 1.2658 | Dump = Kline | 9705 | 0 / -2 / 0 |
+| BTCUSDT | 2026-11-20 | B | 0.0000 | -0.1248 | **Dump unvollständig** | 16885 | 0 / 0 / 0 |
+| BTCUSDT | 2026-11-21 | B | 0.0000 | 0.0000 | Dump = Kline | 2265 | 0 / 0 / 0 |
+| BTCUSDT | 2026-11-22 | B | -0.0000 | -0.0000 | Dump = Kline | 707 | 0 / 0 / 0 |
+| BTCUSDT | 2026-11-23 | B | 0.0000 | -1.6799 | **Dump unvollständig** | 166704 | -10 / 0 / -2 |
+| ETHUSDT | 2025-08-29 | A | 0.0031 | 0.0031 | Dump ≠ Kline | 7453 | 0 / 0 / 0 |
+| ETHUSDT | 2026-06-04 | A | 0.2442 | 0.2442 | Dump = Kline | 15662 | 0 / 0 / -2 |
+| ETHUSDT | 2026-06-09 | A | 0.0003 | 0.0003 | Dump = Kline | 11027 | 0 / 0 / 0 |
+| ETHUSDT | 2026-10-27 | B | 1.1097 | 1.1097 | Dump = Kline | 12120 | 0 / 0 / 0 |
+| ETHUSDT | 2026-11-21 | B | 0.0000 | 0.0000 | Dump = Kline | 2030 | 0 / 0 / 0 |
+| ETHUSDT | 2026-11-22 | B | 0.0000 | 0.0000 | Dump = Kline | 417 | 0 / 0 / 0 |
+
+Lesart:
+
+- **Regime A: die Werte sind exakt.** An allen Regime-A-Dumptagen ohne Kline-Defekt ist Dump-Volumen =
+  Kline-Volumen, und der Fehlbetrag der aggTrades gegenüber dem Dump ist gleich `tailLossPct` (z. B. BTC
+  2026-06-04: 0,2472 % beides; nachgerechnet 2026-12-02, bestätigt die Nachrechnung über Trade-IDs im Review).
+  Die ID-Lücken dieser Dumps (bis zu ≈ 9 000 je Tag, je 1–3 IDs) tragen dort kein Volumen. An den
+  Kline-Defekttagen 2025-01-14/-29 und 2025-03-10 liegt die Kline **unter** dem Dump – das ist der bekannte
+  Kline-Defekt; die Tage sind ausgeschlossen.
+- **Regime B: die Dumps 2026-11-20 und 2026-11-23 sind unvollständig** (16 885 bzw. 166 704 fehlende Trade-IDs,
+  0,12 % bzw. 1,65 % weniger Volumen als die Kline). Die aggTrades stimmen dort mit der Kline überein
+  (`tailLossPct` 0,0000 %), die Forschungsbasis ist an diesen Tagen richtig; die Verschiebung „POC −10
+  Zeilen" am 2026-11-23 ist ein Fehler des Dumps. 2026-10-27 ist das bekannte echte Loch (ausgeschlossen).
+- **Wirkung auf die Level:** POC an allen Regime-A-Dumptagen gleich; VAL bzw. VAH nur am 2026-06-04 um 2 Zeilen
+  verschoben (BTC VAL 20 USDT, ETH VAH 2 USDT), sonst 0. Für die Tage mit noch größerem Verlust
+  (BTC 2026-06-02/-03, ETH 2026-05-19/-20) gibt es keinen Dump; die Wirkung dort ist ungemessen.
+- **Offen für LAB-2a (nicht hier festgelegt):** eine Schwelle auf `tailLossPct`, ab der `vp_*`-Level eines
+  Regime-A-Tages wegfallen oder markiert werden (Kandidaten z. B. 0,05 % oder 0,1 %), oder die Dumps der
+  schlimmsten Tage nachladen und `tailfill` dort laufen lassen. Bis dahin schließt `tailLossPct` keinen Tag aus.
 
 **Abweichungen vom Konzept (begründet):**
 
@@ -856,12 +883,14 @@ Rohdatei/DB an 10 Tagen, Placebo-Vergleich); nach diesen Stichproben spricht nic
   der laufende Book-Recorder bleibt unberührt. Rolle `of_oi` statt neuer Rolle (kein neues Secret);
   je Durchgang eine kurze Verbindung wegen `CONNECTION LIMIT 2`.
 - REST-Nachholen als `book-recorder funding-sync` statt als Importer-Befehl (REST-Code nur an einer Stelle).
+- Funding für das Labor als Datei (`research funding`, nur Monatsarchiv): das Labor rechnet nie Tage ab dem
+  Vorwärts-Zeitraum 2026-12-01 (§3.5), REST ist dafür nicht nötig; die DB-Tabelle dient Server und Tagesplan.
 - Ausschlussregel ergänzt: aggId-Löcher und in Regime B jede mismatch-Minute schließen aus; in Regime A
   nicht (Tail-Verlust erwartet, oben beziffert). Bekannte Kline-Defekte sind zusätzlich fest eingetragen.
 - **Nicht vorgezogen** (laut §8 LAB-2a bzw. LAB-5): `PointInTimeView` mit Verfälschungstest, Umzug von
   `computeTpo` (LAB-2a) und `firstTouch` (LAB-5).
 
-**Offen für LAB-2a:** Level-Definition je VP-Zeile (Kante/Mitte) und Gleichheit mit `fp_1d_b100` der DB;
+**Offen für LAB-2a:** Schwelle auf `tailLossPct` für `vp_*`-Level (oben); Level-Definition je VP-Zeile (Kante/Mitte) und Gleichheit mit `fp_1d_b100` der DB;
 REST-Klines für 2025-01-14/-29 (P7); `release.sh`/`postcheck`/Monitor kennen den funding-recorder noch nicht.
 
 ---
@@ -973,7 +1002,7 @@ in LAB-2a. Die Tageswertungen der Vorarbeiten (Anhang B) sind nicht mehr Teil de
 - **„Verträglich" im gesperrten Zeitraum ohne Vorteil in 25–50 % der Fälle:** Größenordnung aus dem
   Review, nicht simuliert.
 - **Plattenstand (`book_1m` bis etwa April 2027):** Projektnotiz, nicht im Repo.
-- **Wirkung der Tail-Fills auf VAH/VAL:** an 17 Stichprobentagen gemessen (§11); Laufzeit `research prepare` ≈ 10–12 min je Coin.
+- **Wirkung der Tail-Fills:** Tail-Verlust je Tag für alle Tage gemessen, Wirkung auf VAH/VAL an 17 Dump-Tagen (§11); Laufzeit `research prepare` ≈ 10–12 min je Coin.
 - **Binance-Angaben:** in LAB-0 geprüft (§10); die Gebührentabelle selbst nur über die FAQ.
 - **Gleichheit Rohdatei-Sicht gegen DB-Sicht:** wird erst in LAB-2a an 10 Tagen geprüft.
 - **Lokale Umgebung:** Ob der lokale Entwicklungs-Chart die Tage ab 2026-06-10 mit Trades enthält (für
