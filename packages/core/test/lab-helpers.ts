@@ -96,9 +96,12 @@ export function randomWalkDays(
   sdPerMin = 0.0006,
 ): Bar[][] {
   const r = rng(seed);
+  // näherungsweise normalverteilt ohne transzendente Funktionen (Summe von 12 Gleichverteilten − 6): nur
+  // exakt gerundete Grundrechenarten, damit die Testdaten über Node-/V8-Versionen bitgleich bleiben
   const gauss = () => {
-    const u = Math.max(r(), 1e-12);
-    return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * r());
+    let x = -6;
+    for (let k = 0; k < 12; k++) x += r();
+    return x;
   };
   const days: Bar[][] = [];
   let p = start;
