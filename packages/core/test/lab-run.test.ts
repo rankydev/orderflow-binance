@@ -14,7 +14,7 @@ import {
   setupHash,
   validateSetup,
   type LabData,
-} from '../src/index.ts';
+} from './lab-all.ts';
 import { data, fundingSeries, labDay, randomWalkDays, series, synthData } from './lab-helpers.ts';
 
 const SETUP = validateSetup({

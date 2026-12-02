@@ -28,7 +28,7 @@ import {
   type DayRow,
   type TrialBody,
   type TrialLine,
-} from '../src/index.ts';
+} from './lab-all.ts';
 
 describe('Zufallsschwelle', () => {
   it('Φ⁻¹(1 − 0,05/N) wie in der Tabelle §3.3', () => {

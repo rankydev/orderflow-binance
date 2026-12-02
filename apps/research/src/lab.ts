@@ -46,7 +46,7 @@ import {
   type TrialBody,
   type TrialInfo,
   type TrialLine,
-} from '@orderflow/core';
+} from '@orderflow/core/lab';
 import {
   existsSync,
   mkdirSync,

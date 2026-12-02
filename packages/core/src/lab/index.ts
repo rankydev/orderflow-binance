@@ -1,5 +1,5 @@
-// Setup-Labor, Rechenkern (KONZEPT-DAILY-BIAS §7.1): rein, ohne I/O. Nur über @orderflow/core (Node),
-// nicht im Browser-Teil.
+// Setup-Labor, Rechenkern (KONZEPT-DAILY-BIAS §7.1): rein, ohne I/O. Eigener Unterpfad `@orderflow/core/lab`
+// (Review H3): nicht im Haupteinstieg, damit API und Recorder ihn nicht laden; nicht im Browser-Teil.
 export * from './periods.ts';
 export * from './view.ts';
 export * from './session.ts';

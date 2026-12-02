@@ -16,7 +16,7 @@ import {
   vpLevelPrices,
   zoneEdges,
   type ZoneLevel,
-} from '../src/index.ts';
+} from './lab-all.ts';
 import { data, DAYMS, flatBars, labDay, MIN, series, type Bar } from './lab-helpers.ts';
 
 const D0 = parseDay('2025-05-01');

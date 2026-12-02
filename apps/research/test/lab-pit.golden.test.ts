@@ -5,7 +5,8 @@
 // Ergebnisse werden nur verglichen, nicht ausgegeben.
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { DEV_FROM, DEV_TO, memoryView, parseDay, rng, validateSetup } from '@orderflow/core';
+import { parseDay } from '@orderflow/core';
+import { DEV_FROM, DEV_TO, memoryView, rng, validateSetup } from '@orderflow/core/lab';
 import { describe, expect, it } from 'vitest';
 import { defaultResearchDir } from '../src/paths.ts';
 import { DAYMS, J, MIN, snapshot, tamper } from '../../../packages/core/test/lab-helpers.ts';

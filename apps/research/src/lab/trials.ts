@@ -1,7 +1,7 @@
 // Versuchszähler auf der Platte (KONZEPT-DAILY-BIAS §3.3): `trials.jsonl` (nur anfügen, Hash-Kette; außerhalb
 // des Repos unter data/research/) und der Kettenkopf `setups/TRIALS-HEAD` (im Repo, wird mitcommittet).
 // Die Rechenregeln der Kette stehen in packages/core/src/lab/chain.ts.
-import { ChainError, verifyChain, type TrialLine, type TrialsHead } from '@orderflow/core';
+import { ChainError, verifyChain, type TrialLine, type TrialsHead } from '@orderflow/core/lab';
 import { execFileSync } from 'node:child_process';
 import {
   appendFileSync,

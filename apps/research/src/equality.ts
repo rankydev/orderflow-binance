@@ -4,7 +4,8 @@
 //   --db      eine Datenbank aus OF_DB_* (die Wegwerf-DB, in die der Importer die Tage geladen hat)
 //   --export  eine Exportdatei aus der Produktions-DB (nur lesende Abfrage, Format siehe parseExport)
 // Verglichen wird nur (keine Setup-Auswertung) – darum dürfen hier auch Tage des gesperrten Zeitraums stehen.
-import { formatDay, parseDay, vpLevelPrices } from '@orderflow/core';
+import { formatDay, parseDay } from '@orderflow/core';
+import { vpLevelPrices } from '@orderflow/core/lab';
 import type { Sql } from '@orderflow/db';
 import type { ResearchDay } from './day.ts';
 

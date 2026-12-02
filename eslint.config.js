@@ -40,11 +40,25 @@ export default tseslint.config(
               message: 'Labor-Kern ohne I/O: nur node:crypto erlaubt (Daten über PointInTimeView).',
             },
             {
+              // Node-Module auch ohne Präfix (Review S5)
+              regex:
+                '^(fs|path|zlib|child_process|net|http|http2|https|os|worker_threads|dgram|dns|tls|readline|stream|process|cluster|vm|module|url|v8|perf_hooks|inspector|timers)(/.*)?$',
+              message: 'Labor-Kern ohne I/O (Daten über PointInTimeView).',
+            },
+            {
               regex: '^(@orderflow/(db|importer|research)|postgres)$',
               message: 'Labor-Kern ohne Datenzugriff (Daten über PointInTimeView).',
             },
           ],
         },
+      ],
+      'no-restricted-globals': [
+        'error',
+        { name: 'process', message: 'Labor-Kern ohne Prozess-/Umgebungszugriff.' },
+        { name: 'fetch', message: 'Labor-Kern ohne Netz.' },
+        { name: 'XMLHttpRequest', message: 'Labor-Kern ohne Netz.' },
+        { name: 'WebSocket', message: 'Labor-Kern ohne Netz.' },
+        { name: 'require', message: 'Labor-Kern: keine dynamischen Importe.' },
       ],
       'no-restricted-properties': [
         'error',
@@ -53,6 +67,14 @@ export default tseslint.config(
       ],
       'no-restricted-syntax': [
         'error',
+        {
+          selector: "CallExpression[callee.name='Date']",
+          message: 'Labor-Kern ohne Uhr (asOf der Sicht).',
+        },
+        {
+          selector: 'ImportExpression',
+          message: 'Labor-Kern: keine dynamischen Importe.',
+        },
         {
           selector: "NewExpression[callee.name='Date'][arguments.length=0]",
           message: 'Labor-Kern ohne Uhr (asOf der Sicht).',

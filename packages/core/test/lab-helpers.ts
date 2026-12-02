@@ -18,7 +18,7 @@ import {
   type LabDay,
   type LabSeries,
   type RowVolume,
-} from '../src/index.ts';
+} from './lab-all.ts';
 
 export const TICK = 10;
 export const ROW = 1000;

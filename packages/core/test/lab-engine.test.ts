@@ -20,7 +20,7 @@ import {
   type TriggerStep,
   type Zone,
   type ZoneLevel,
-} from '../src/index.ts';
+} from './lab-all.ts';
 import { data, DAYMS, flatBars, labDay, MIN, series, type Bar } from './lab-helpers.ts';
 
 const D = parseDay('2025-06-02');

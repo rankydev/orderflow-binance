@@ -15,7 +15,7 @@ import {
   validateSetup,
   ViewLeakError,
   type PointInTimeView,
-} from '../src/index.ts';
+} from './lab-all.ts';
 import { DAYMS, J, MIN, snapshot, synthData, tamper } from './lab-helpers.ts';
 
 const SETUP = validateSetup({
