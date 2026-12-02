@@ -30,7 +30,7 @@ VAL laut Volumenprofil und TPO bei 103 → Zone 102,7–103,3; Kurs kommt von 10
 
 | | Einstieg | Invalidierung (Preisstelle) | 1 R | Ziel bei 1 R |
 |---|---|---|---|---|
-| ohne Auslöser (Limit am Level) | 103,00 | **104,05** = ferne Zonenkante 103,3 + Puffer 0,75 (0,25 × ATR) | 1,05 $ (0,35 × ATR, ≈ 1,0 % vom Preis) | 101,95 |
+| ohne Auslöser (Limit am Level) | 103,00 | **104,05** = ferne Zonenkante 103,3 + Puffer 0,75 (0,25 × ATR) | 1,05 $ (0,35 × ATR; im Beispiel ≈ 1,0 % vom Preis) | 101,95 |
 | mit Absorption (Einstieg nach der Bestätigungskerze, angenommen 102,80) | 102,80 | **104,05** (dieselbe Stelle) | 1,25 $ | 101,55 |
 
 Wird 104,05 gehandelt, ist das Szenario sofort invalidiert – keine Kerzen-Wartezeit. **1 R ist immer der
@@ -85,7 +85,7 @@ Vorwärts-Protokoll. Ein „auffälliges" Setup ist ein **Kandidat zum Beobachte
 
 | # | Entscheidung | Optionen | Empfehlung | Begründung |
 |---|---|---|---|---|
-| **E1** | Standard-Invalidierung | ferne Zonenkante + Puffer, und zwar **eng** (0,15 × ATR) oder **weiter** (0,25 × ATR) – Tabelle unten. Daneben als wählbare Bausteine: nächstes Strukturlevel jenseits; Extrem der Bestätigungskerze | **Zonenkante + 0,25 × ATR** | steht vor dem Ereignis fest, im Chart sichtbar, für jeden Auslöser gleich. Der weitere Puffer kostet in R rund 30 % weniger und übersteht kurze Stiche über die Zone; er bleibt eine Preisstelle ≈ 1 % hinter dem Level, keine Wartezeit |
+| **E1** | Standard-Invalidierung | ferne Zonenkante + Puffer, und zwar **eng** (0,15 × ATR) oder **weiter** (0,25 × ATR) – Tabelle unten. Daneben als wählbare Bausteine: nächstes Strukturlevel jenseits; Extrem der Bestätigungskerze | **Zonenkante + 0,25 × ATR** | steht vor dem Ereignis fest, im Chart sichtbar, für jeden Auslöser gleich. Der weitere Puffer kostet in R rund 30 % weniger und übersteht kurze Stiche über die Zone; er bleibt eine Preisstelle hinter dem Level (im Beispiel ≈ 1 %, je nach ATR ≈ 0,7–1,75 %, §2.5), keine Wartezeit |
 | **E2** | Standard-Ziel | 1 R · 2 R · nächstes Level | **1 R**; die anderen als Bausteine | bei gleich weitem Ziel und Stop ist „ohne Vorteil ≈ 0 R" direkt lesbar |
 | **E3** | Kontextseite des Tagesplans | Trend (absolut) · Trend + Funding · keine | **7-Tage-Trend mit fester Totzone**; Funding, OI und Eröffnungslage daneben angezeigt | einziges Merkmal mit Beleg (auf Wochensicht); keine zusätzliche Stellschraube |
 | **E4** | Gesperrter Zeitraum (Holdout) | (a) 2026-09-01 … 2026-11-30 · (b) ab 2026-06-20 · (c) keiner | **(a)**: drei Monate gesperrt, zehn Öffnungen insgesamt (§3.5) | bei (a) liegen 83 Tage der Entwicklung (2026-06-10 … 08-31) im Chart mit vollem Footprint – du kannst Ereignisse dort nachschauen; (b) sperrte fast alles, was der Chart zeigt; (c) nähme den einzigen schnellen Schutz gegen Zufallstreffer |
@@ -141,8 +141,7 @@ den gesperrten Zeitraum (§3.5).
 `lab validate` weist **ungültige Kombinationen** ab: `trigger_extreme` ohne Kerzen-Auslöser (also mit
 `touch`); mehr als zwei Kontextfilter; derselbe Filter doppelt oder mit widersprüchlicher Lesart; Werte
 außerhalb der Stufen; `acceptance` zusammen mit `trigger_extreme` (die Kerzenregel bezieht sich auf die
-ferne Zonenkante, die dann jenseits der Invalidierung liegen kann); leere `kinds`; `minConfluence: 2` mit
-nur einer Level-Art.
+ferne Zonenkante, die dann jenseits der Invalidierung liegen kann); leere `kinds`.
 
 Feste Grundlagen für alle Setups (E6):
 
@@ -189,7 +188,8 @@ Regeln (gelten für alle Setups):
 2. **Zusammenlegen:** Level mit überlappenden Bändern bilden eine Zone; ihr Band ist die Hülle. Die Zone
    trägt alle beteiligten Level (Herkunft „VP-VAL + TPO-VAL") und die Konfluenz-Zahl.
 3. Ein Setup **passt** auf eine Zone, wenn sie mindestens ein Level seiner `kinds` enthält und
-   `minConfluence` (1 oder 2) erfüllt.
+   `minConfluence` (1 oder 2) erfüllt. Die Konfluenz zählt **alle** Level der Zone, nicht nur die aus
+   `kinds` (VP-VAL neben dem Vortagestief ist Konfluenz 2).
 4. **Annäherung:** `P_ref` unter dem Band → Zone wird von unten erreicht → **Short**-Szenario;
    darüber → **Long**; im Band → Zone für die Sitzung nicht definiert. `approach`: `from_below`,
    `from_above` oder `both`. v1 kennt nur die Reaktion **gegen** die Annäherung; „mit dem Ausbruch" kommt
@@ -333,7 +333,8 @@ eigenen Hashes mitgezählt. `N` = Zahl der verschiedenen Setup-Hashes, die je ge
 
 - **Kettenkopf im Repo:** Jeder `lab run` schreibt den letzten Hash und `N` nach `setups/TRIALS-HEAD`
   (wird mitcommittet). Ein Lauf, dessen lokaler Zähler kürzer ist als der Kopf im Repo, wird verweigert –
-  ein gelöschter oder zweiter Zähler fällt so auf.
+  ein gelöschter oder zweiter Zähler fällt so auf. Der Schutz greift nur, wenn der Kopf committet ist;
+  `lab run` warnt deshalb, wenn `TRIALS-HEAD` uncommittete Änderungen hat.
 - **Was das ist und was nicht:** ein **Selbstschutz für einen Einzelnutzer**, der sich nicht versehentlich
   selbst täuschen will. Es ist kein Manipulationsschutz: wer die Datei und den Kopf absichtlich
   zurücksetzt, kann das. Und Ideen, die aus dem Blick auf den Chart stammen, zählt niemand.
@@ -357,7 +358,7 @@ Jede Ausgabe trägt den Satz „Versuch k von N; ohne jeden Vorteil läge das be
 | **zu wenige Fälle** | unter 30 Ereignissen oder unter 20 Ereignistagen (E5) – Zahlen grau |
 | **unauffällig** | Vorsprung vor Placebo unter der Zufallsschwelle, oder mittleres R nach Kosten ≤ 0 |
 | **auffällig – Kandidat** | Vorsprung vor Placebo über der Zufallsschwelle **und** mittleres R nach Kosten > 0 |
-| Zusatz nach dem Öffnen (§3.5): **gesperrter Zeitraum: verträglich (n = …)** | dort mindestens 10 Ereignisse, mittleres R nach Kosten > 0 und über Placebo |
+| Zusatz nach dem Öffnen (§3.5), immer mit „Öffnung u von 10" daneben: **gesperrter Zeitraum: verträglich (n = …)** | dort mindestens 10 Ereignisse, mittleres R nach Kosten > 0 und über Placebo |
 | … **gesperrter Zeitraum: Zusammenbruch (n = …)** | dort mindestens 10 Ereignisse, Kriterium verfehlt |
 | … **zu wenige Fälle im gesperrten Zeitraum** | dort unter 10 Ereignisse – die Öffnung ist trotzdem verbraucht |
 | im Protokoll: n Ereignisse seit … | laufender Vorwärts-Stand (§3.7), immer getrennt ausgewiesen |
@@ -418,6 +419,11 @@ Preisstellen kosten in R viel.** Die Standard-Ansicht zeigt deshalb überall „
   auf den Server. Das ist ein **Schreibzugriff auf den Server und damit ein vom Nutzer bewusst ausgelöster,
   freigabepflichtiger Schritt** – Standard ist ein Probelauf, der zeigt, was geschrieben würde; kein Lauf
   veröffentlicht von selbst.
+- **Transportweg (vor LAB-4 zu klären und freizugeben):** `lab publish` erzeugt auf dem Mac nur eine
+  kleine Datei (Setup, Markierungen, Kurzergebnis). Der Nutzer überträgt sie per SSH auf den Server und
+  spielt sie dort mit `lab publish --db <datei>` ein. Es gibt **keinen offenen DB-Port** und keine
+  DB-Zugangsdaten auf dem Mac. Das Einspielen läuft unter einer eigenen Rolle `of_lab_publish`, die nur
+  INSERT auf `lab_setup` und `lab_result` hat.
 - Veröffentlichte Setups mit `watch` werden ab der nächsten Sitzung täglich kurz nach 00:00 UTC als Plan
   geschrieben (`lab_plan`: Kontext, Zonen einschließlich Placebo-Zonen, Szenarien je Setup) – nur
   anfügbar, mit Hash-Kette; der schreibenden Rolle fehlen `UPDATE`/`DELETE`.
@@ -454,7 +460,8 @@ lab run setups/                         # alle; Tabelle im Terminal
 lab compare <hash> <hash>               # zwei Setups nebeneinander, gemeinsame Ereignistage
 lab unlock <hash>                       # gesperrten Zeitraum öffnen (Rückfrage; zeigt „Öffnung u von 10")
 lab trials                              # was wurde wann gerechnet
-lab publish <hash>                      # ab LAB-4: Setup + Kurzergebnis auf den Server (Probelauf; --db schreibt)
+lab publish <hash>                      # ab LAB-4: erzeugt die Veröffentlichungsdatei (Mac); per SSH übertragen,
+                                        # auf dem Server: lab publish --db <datei> (schreibt)
 ```
 
 Ein Setup ändern heißt: Datei kopieren, Stufe ändern, Version erhöhen, `lab run`. Ergebnis je Lauf:
@@ -642,7 +649,8 @@ Ohne Verhaltensänderung, je eigener Commit; Web importiert danach aus `@orderfl
 ### 7.3 CLI, Importer, Daten
 
 - **Neues Workspace `apps/research/`** nach dem Importer-Muster: `research-prepare` (§5.2), `lab …` (§4.1),
-  dazu `lab publish` (Mac → Server, vom Nutzer ausgelöst) und auf dem Server `lab plan --db`,
+  dazu `lab publish` (Datei auf dem Mac erzeugen, per SSH übertragen, auf dem Server einspielen – vom
+  Nutzer ausgelöst) und auf dem Server `lab plan --db`,
   `lab events --db`, `lab verify-chain` (systemd-Timer kurz nach 00:00 UTC).
 - **Importer:** `importer funding` nach dem Muster `importer oi`; Quelle Monatsarchive `fundingRate` von
   Binance Vision und REST `/fapi/v1/fundingRate` **[Annahme, vor Bau prüfen]**; Fortschreibung im
@@ -659,8 +667,9 @@ Ohne Verhaltensänderung, je eigener Commit; Web importiert danach aus `@orderfl
 | `lab_plan` | `sym_id, session_day, zone_no` (0 = Kontext-Zeile) | `planned_at`, `late`, `core_revision`, `p_ref`, `atr`, Kontextwerte (JSON), `placebo`, `donor_day`, `levels` (JSON), `band_lo`, `band_hi`, `confluence`, `side`, Szenarien je beobachtetem Setup (JSON: Setup-Hash, Invalidierung, Ziel), `inputs` (JSON), `prev_hash`, `row_hash` |
 | `lab_event` | `sym_id, session_day, zone_no, setup_hash` | `state`, `touch_at`, `entry_at`, `entry`, `inval`, `target`, `outcome`, `exit_at`, `exit_px`, `r_gross`, `cost_r`, `r_net`, `mfe_r`, `mae_r`, `ambiguous`, `extra` (JSON: Buch, Liquidationen), `computed_at`, `core_revision` |
 
-  Neue Rolle `of_lab` (SELECT auf die Quelltabellen, INSERT auf `lab_plan`, `lab_setup`, `lab_result`,
-  INSERT/UPDATE auf `lab_event`). `lab plan --db` liest die zu beobachtenden Setups aus `lab_setup`, nicht
+  Neue Rollen: `of_lab` für den Timer (SELECT auf die Quelltabellen und `lab_setup`, INSERT auf
+  `lab_plan`, INSERT/UPDATE auf `lab_event`) und `of_lab_publish` nur für das Einspielen (INSERT auf
+  `lab_setup`, `lab_result`). `lab plan --db` liest die zu beobachtenden Setups aus `lab_setup`, nicht
   aus dem Repo – so braucht eine neue Markierung kein Release.
 
 ### 7.4 API und Web
@@ -692,7 +701,7 @@ ist Aufwand, nicht Kalenderzeit. Nach jeder Etappe unabhängiges Review durch ei
 | **LAB-2b Bausteine v1** | fünf Kontextfilter, `absorption`, `delta_reversal`, Invalidierungen (b) und (c), Ziele `next_level`/`none`, Zusatz `acceptance`; Liste ungültiger Kombinationen; die übrigen fünf Beispiel-Setups | je Baustein Tests samt Rückfallregeln und Verfälschungstest; alle sechs Beispiel-Setups ausgewertet; gemessen: Lauflängen der Filterseiten, Auslöserquoten | 4–6 |
 | **LAB-3 Berichtsseite** | lokale API für Ergebnisse; Ansicht `view=lab`; Ereignisliste; Chart-Sprung für Ereignisse ab 2026-06-10 | Seite zeigt dieselben Zahlen wie die CLI; Sprung trifft Ort und Zeit | 4–6 |
 | **LAB-3b Minutenansicht** | Endpunkt für Forschungskerzen; eingebettete Ansicht mit Kerzen, Delta, Zone und Linien für ältere Ereignisse | Ansicht stimmt an den Tagen ab 2026-06-10 mit dem Chart überein | 2–3 |
-| **LAB-4 Tagesplan + Protokoll** | `lab publish` mit `lab_setup`/`lab_result`; `lab_plan`/`lab_event`, Timer, Hash-Kette, Wiedergabe-Gleichheit; Plan-Ebene im Chart; `/symbols`-Feld | Veröffentlichen nur nach Probelauf und Freigabe; Protokoll < 2 % fehlend/verspätet; Anzeige = Protokoll; alt/neu verträglich | 7–10 |
+| **LAB-4 Tagesplan + Protokoll** | vorab: Transportweg und Rolle für `lab publish` klären und freigeben (§3.7); `lab publish` mit `lab_setup`/`lab_result`; `lab_plan`/`lab_event`, Timer, Hash-Kette, Wiedergabe-Gleichheit; Plan-Ebene im Chart; `/symbols`-Feld | Veröffentlichen nur nach Probelauf und Freigabe; Protokoll < 2 % fehlend/verspätet; Anzeige = Protokoll; alt/neu verträglich | 7–10 |
 | **LAB-5 Orderflow-Bausteine II** | `zone_delta`, `big_trades`, `stacked_imbalance`; naked Level; Ziele an Strukturleveln; Modus „mit dem Ausbruch"; Forschungsbasis erweitern | je Baustein Tests und Verfälschungstest; Gleichheit mit der Chart-Darstellung | 5–8 |
 | **LAB-6 Editor** | Setup-Editor in der Oberfläche (schreibt dieselben Dateien, löst Läufe aus) | – | 4–7 |
 | *optional: strenger Weg* | Vorab-Registrierung und Stichtagsprüfung für ein einzelnes Setup (Anhang H) | – | 2–4 |
@@ -907,7 +916,8 @@ Für ein Setup, das der Nutzer ernsthaft prüfen will. Kein Teil der Etappen LAB
 2. **Statistik:** Mittel der Tagesdifferenzen `D_t` (§3.2); einseitiger p-Wert aus dem stationären
    Block-Bootstrap über Tage (10 000 Ziehungen), Blocklänge nach derselben Regel wie in §3.1. Bei mehreren
    Setups zugleich: Holm.
-3. **Entwicklung, dann gesperrter Zeitraum:** Kriterium auf der Entwicklung; danach einmaliges Öffnen. Der
+3. **Entwicklung, dann gesperrter Zeitraum:** Kriterium auf der Entwicklung; danach einmaliges Öffnen – es
+   verbraucht eine der zehn Öffnungen (§3.5). Der
    gesperrte Zeitraum kann wegen seiner Kürze nur einen Zusammenbruch zeigen.
 4. **Vorwärts-Protokoll mit Stichtagen:** Auswertung nur an vorab festgelegten Stichtagen (z. B. nach 180
    und 365 Ereignistagen, Niveau je 2,5 %). Erst ein bestandener Stichtag erlaubt das Etikett „im
