@@ -11,7 +11,12 @@
 //   tailfill --symbol S --day D [--out DIR] [--data-dir DIR]
 //            Wirkung fehlender Tail-Fills: Tagesprofil aus dem trades-Dump gegen die Forschungsdatei
 //            (die vorher mit prepare erzeugt sein muss)
-import { formatDay, getSymbol, parseDay } from '@orderflow/core';
+//   equality (--db | --export DATEI) [--symbol S] [--days D,D,…] [--out DIR]
+//            Gleichheit Forschungsbasis ↔ DB an den Gleichheitstagen (equality.ts): fp_1d_b100 (Volumen je
+//            Zeile, VP-Level) und bar_1d; --db liest OF_DB_* (Wegwerf-DB), --export eine Exportdatei der
+//            Produktions-DB. Exit 0 = alle gleich, 3 = Abweichung oder fehlender Tag
+import { formatDay, getSymbol, parseConfig, parseDay } from '@orderflow/core';
+import { connect } from '@orderflow/db';
 import { Importer, IMPORTER_VERSION } from '@orderflow/importer';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -19,6 +24,14 @@ import { parseArgs } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import type { ResearchDay } from './day.ts';
 import { prepareFunding } from './funding.ts';
+import {
+  compareDay,
+  dbKey,
+  EQUALITY_DAYS,
+  parseExport,
+  readDbDays,
+  type DbDay,
+} from './equality.ts';
 import { compareProfiles, tradesProfile } from './tailfill.ts';
 import { dayFile, ResearchWriter } from './writer.ts';
 
@@ -26,7 +39,8 @@ export const USAGE = `Verwendung:
   research prepare --symbol BTCUSDT (--day YYYY-MM-DD | --from YYYY-MM-DD --to YYYY-MM-DD)
                    [--out DIR] [--data-dir DIR] [--prefer auto|daily|monthly] [--quiet]
   research funding --symbol BTCUSDT --from YYYY-MM --to YYYY-MM [--out DIR] [--data-dir DIR]
-  research tailfill --symbol BTCUSDT --day YYYY-MM-DD [--out DIR] [--data-dir DIR]`;
+  research tailfill --symbol BTCUSDT --day YYYY-MM-DD [--out DIR] [--data-dir DIR]
+  research equality (--db | --export DATEI) [--symbol BTCUSDT] [--days YYYY-MM-DD,…] [--out DIR]`;
 
 export class UsageError extends Error {}
 
@@ -197,9 +211,55 @@ async function runFundingCmd(argv: string[]): Promise<number> {
   return m.gaps.length || m.seriesGaps.length ? 3 : 0;
 }
 
+async function runEquality(argv: string[]): Promise<number> {
+  const { values: v } = parseArgs({
+    args: argv,
+    options: {
+      db: { type: 'boolean' },
+      export: { type: 'string' },
+      symbol: { type: 'string' },
+      days: { type: 'string' },
+      out: { type: 'string' },
+      'data-dir': { type: 'string' },
+    },
+    strict: true,
+  });
+  if (!!v.db === !!v.export) throw new UsageError('genau eines von --db, --export angeben');
+  const syms = v.symbol ? [getSymbol(v.symbol).name] : Object.keys(EQUALITY_DAYS);
+  const only = v.days?.split(',').map((d) => formatDay(parseDay(d.trim())));
+  const { out } = dirs(v);
+  let dbDays = new Map<string, DbDay>();
+  if (v.export) dbDays = parseExport(readFileSync(v.export, 'utf8'));
+  else {
+    const sql = connect(parseConfig(process.env).db, undefined, {
+      applicationName: 'research-equality',
+    });
+    try {
+      for (const s of syms)
+        for (const [k, d] of await readDbDays(sql, s, only ?? EQUALITY_DAYS[s]!)) dbDays.set(k, d);
+    } finally {
+      await sql.end();
+    }
+  }
+  let bad = 0;
+  for (const s of syms)
+    for (const day of only ?? EQUALITY_DAYS[s]!) {
+      const c = compareDay(readResearchDay(out, s, day), dbDays.get(dbKey(s, day)));
+      if (!c.equal) bad++;
+      console.log(
+        `EQUALITY ${c.equal ? 'GLEICH ' : 'ANDERS '} ${s} ${day} Zeilen ${c.rows.research}/${c.rows.db} abweichend ${c.rows.differing} · VP-Level ${JSON.stringify(c.levels.research)}${JSON.stringify(c.levels.research) === JSON.stringify(c.levels.db) ? '' : ` ≠ DB ${JSON.stringify(c.levels.db)}`} · bar_1d ${c.bar}${c.notes.length ? ` · ${c.notes.join(' · ')}` : ''}`,
+      );
+    }
+  console.log(
+    `EQUALITY-SUMMARY ${JSON.stringify({ source: v.export ? `export ${v.export}` : 'db', days: syms.reduce((n, s) => n + (only ?? EQUALITY_DAYS[s]!).length, 0), differing: bad })}`,
+  );
+  return bad ? 3 : 0;
+}
+
 export async function main(argv: string[]): Promise<number> {
   const [cmd, ...rest] = argv;
   try {
+    if (cmd === 'equality') return await runEquality(rest);
     if (cmd === 'prepare') return await runPrepare(rest);
     if (cmd === 'tailfill') return await runTailfill(rest);
     if (cmd === 'funding') return await runFundingCmd(rest);
