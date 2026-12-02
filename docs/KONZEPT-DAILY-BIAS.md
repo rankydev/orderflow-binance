@@ -200,8 +200,12 @@ Regeln (gelten für alle Setups):
    darüber → **Long**; im Band → Zone für die Sitzung nicht definiert. `approach`: `from_below`,
    `from_above` oder `both`. v1 kennt nur die Reaktion **gegen** die Annäherung; „mit dem Ausbruch" kommt
    in LAB-5.
-5. **Szenario-Level `L*`:** das Level der Zone, das `P_ref` am nächsten liegt. Nahe/ferne Kante = die
-   Bandkanten der Hülle von `P_ref` aus gesehen.
+5. **Szenario-Level `L*`:** unter den Leveln der Zone, deren Art in `kinds` des Setups steht, das `P_ref`
+   nächste. Fremde Level verbreitern die Zone und zählen zur Konfluenz, sind aber nie `L*`. Nahe/ferne Kante = die
+   Bandkanten der Hülle von `P_ref` aus gesehen (die Invalidierung bleibt an der fernen Hüllkante).
+   *Geändert 2026-12-03 nach Empfehlung (Review LAB-2a, E2) – Empfehlung des Koordinators, keine ausdrückliche
+   Nutzerentscheidung; der Nutzer ist informiert und kann widersprechen. Vorher: „das Level der Zone, das `P_ref` am
+   nächsten liegt" (bei `va-edge-touch` lag `L*` so in 131 von 475 Ereignissen auf POC/pdh/pdl).*
 
 Für Market-Profile-Level gibt es keine begutachtete Evidenz. Genau deshalb steht bei jeder Auswertung der
 Vergleich mit Zufallspreisen daneben (§3.2).
@@ -327,15 +331,27 @@ weit sind. Maßgeblich ist das mittlere R im Vergleich zum Placebo.
   angewandt auf heutiges `P_ref` und `A_d`. Das erhält die Verteilung der Entfernungen.
 - Für Placebo-Zonen gelten dieselben Regeln (Zusammenlegen, Annäherung, Auslöser, Invalidierung, Ziel).
 - Placebo-Zonen, die eine echte Zone des Tages überlappen, werden markiert, nicht verworfen.
-- Vergleichsgröße: je Tag mit echtem Ereignis `D_t` = mittleres R der echten Ereignisse − mittleres R
-  aller Placebo-Ereignisse des Tages; berichtet wird das Mittel der `D_t` mit Unsicherheitsbereich aus
-  demselben Bootstrap. Tage ohne Placebo-Ereignis werden ausgelassen; ihre Zahl wird ausgewiesen.
+- Vergleichsgröße (je Coin, Review LAB-2a S4): je Tag und Coin mit echtem und Placebo-Ereignis `D_t,c` =
+  mittleres R (nach Kosten) der echten Ereignisse − mittleres R der Placebo-Ereignisse **desselben Coins**;
+  `D_t` = Mittel der `D_t,c` des Tages. Berichtet wird das Mittel der `D_t` mit Unsicherheitsbereich aus
+  demselben Bootstrap über Tage. Symbol-Tage mit echtem, aber ohne Placebo-Ereignis gehen nicht ein; ihre Zahl
+  und die der Tage ganz ohne `D_t` werden ausgewiesen.
+- Pool kleiner als 60 (am Beginn der Entwicklung, bis ≈ Mitte April 2025): an diesen Symbol-Tagen kein Placebo,
+  Zahl im Bericht – *entschieden 2026-12-03 nach Empfehlung (Review LAB-2a, E1)*.
 
 ### 3.3 Versuchszähler und Zufallsschwelle
 
-Jede Auswertung eines neuen Setup-Hashes schreibt eine Zeile in eine nur anfügbare Datei mit Hash-Kette
-(`data/research/trials.jsonl`); die Nachbar-Setups „ohne Filter" und „ohne Auslöser" werden mit ihren
-eigenen Hashes mitgezählt. `N` = Zahl der verschiedenen Setup-Hashes, die je gerechnet wurden.
+Ein **Versuch** ist (Setup-Hash, Kern-Revision `LAB_CORE_REVISION`, Fingerabdruck der Entwicklungsdaten) –
+*entschieden 2026-12-03 nach Empfehlung (Review LAB-2a, E4)*. Jeder neue Versuch schreibt eine Zeile in eine nur
+anfügbare Datei mit Hash-Kette (`<Hauptrepo>/data/research/trials.jsonl`, für alle Worktrees dieselbe); die
+Nachbar-Setups „ohne Filter" und „ohne Auslöser" werden mit ihren eigenen Hashes mitgezählt. `N` = Zahl der
+verschiedenen Versuche. Ändern sich Rechenregeln oder Daten, ist ein erneuter Lauf desselben Setups ein neuer,
+gezählter Versuch; sein Ergebnis liegt in einem eigenen Ordner, das alte bleibt, der Bericht nennt den Vorgänger.
+Eine reine Wiederholung (alles gleich) zählt nicht.
+
+- **Kern-Revision:** wird erhöht, sobald sich irgendein Ergebnis eines Setups ändern kann (Zahl, Ereignisliste,
+  Tagesreihe, Placebo, Bootstrap, Etikett). Nicht nötig für Änderungen, die nachweislich kein Ergebnis ändern
+  (Berichtstext, Meldungen, Tests, Umbau mit bitgleichem Ergebnis).
 
 - **Kettenkopf im Repo:** Jeder `lab run` schreibt den letzten Hash und `N` nach `setups/TRIALS-HEAD`
   (wird mitcommittet). Ein Lauf, dessen lokaler Zähler kürzer ist als der Kopf im Repo, wird verweigert –
@@ -470,9 +486,10 @@ lab publish <hash>                      # ab LAB-4: erzeugt die Veröffentlichun
                                         # auf dem Server: lab publish --db <datei> (schreibt)
 ```
 
-Ein Setup ändern heißt: Datei kopieren, Stufe ändern, Version erhöhen, `lab run`. Ergebnis je Lauf:
-`results/<setup_hash>/summary.json`, `events.jsonl`, `days.jsonl` (Tagesreihe) – daraus liest die
-Berichtsseite.
+Ein Setup ändern heißt: Datei kopieren, Stufe ändern, Version erhöhen, `lab run`. Ergebnis je Versuch:
+`results/<setup_hash>/<kern-revision>_<daten-fingerabdruck>/summary.json`, `events.jsonl`, `days.jsonl`
+(Tagesreihe), `report.txt` – daraus liest die Berichtsseite. Das Etikett hängt von `N` ab; `summary.json` nennt das
+`N` seines Stands, `lab compare` (und später die Berichtsseite) rechnet es mit dem aktuellen `N` neu.
 
 ### 4.2 Berichtsseite (LAB-3)
 
@@ -928,7 +945,7 @@ REST-Klines für 2025-01-14/-29 (P7); `release.sh`/`postcheck`/Monitor kennen de
 
 ---
 
-## 12. Stand LAB-2a (2026-12-02, Branch `feat/lab-2a`, nur Mac)
+## 12. Stand LAB-2a (2026-12-02, Korrekturen nach Review 2026-12-03; Branch `feat/lab-2a`, nur Mac)
 
 **Gebaut** (`npm test`, typecheck, lint, build, `npm run test:db:throwaway` grün; Bedienung im README):
 
@@ -936,9 +953,9 @@ REST-Klines für 2025-01-14/-29 (P7); `release.sh`/`postcheck`/Monitor kennen de
 |---|---|---|
 | Umzug TPO | `packages/core/src/tpo/model.ts` | `computeTpo`, `tpoDayStart`, `tpoDayOf`, `blockOf` unverändert; Web reicht sie weiter, Web-Tests unverändert; alt = neu auf Zufallstagen (unit) und auf echten Tagen (golden) |
 | Rechenkern | `packages/core/src/lab/` | `view.ts` (Sicht, In-Memory), `session.ts`, `zones.ts` (Level, Band, Zusammenlegen, Plan), `setup.ts`, `trigger/touch.ts`, `invalidation.ts`, `target.ts`, `costs.ts`, `engine.ts`, `placebo.ts`, `stats.ts`, `chain.ts`, `periods.ts`, `run.ts`, `report.ts`; ESLint verbietet dort I/O-Importe, Uhr und `Math.random` |
-| CLI | `apps/research/src/lab.ts`, `lab/store.ts`, `lab/trials.ts` | `lab validate`, `run [--dry-run]`, `trials`, `unlock`, `compare`; Ergebnis `data/research/results/<hash>/` |
+| CLI | `apps/research/src/lab.ts`, `lab/store.ts`, `lab/trials.ts`, `paths.ts` | `lab validate`, `run [--dry-run]`, `trials`, `unlock`, `compare`; Daten unter `<Hauptrepo>/data/research/` (s. u.) |
 | Gleichheit | `apps/research/src/equality.ts`, `scripts/lab-equality-throwaway.sh` | `research equality --db` bzw. `--export` |
-| Beispiel-Setup | `setups/va-edge-touch.json`, `setups/TRIALS-HEAD` | Zähler startete leer; der erste echte Lauf ist Versuch 1 (N = 1) |
+| Beispiel-Setup | `setups/va-edge-touch.json`, `setups/TRIALS-HEAD` | Zähler startete leer; Versuch 1 (Kern `lab-2a.1`), nach dem Review Versuch 2 (Kern `lab-2a.2`), N = 2 |
 
 **Festlegungen dieser Etappe** (wo das Konzept offen war):
 
@@ -952,7 +969,11 @@ REST-Klines für 2025-01-14/-29 (P7); `release.sh`/`postcheck`/Monitor kennen de
   `tailLossPct` > 0,1 % → `vp_vah`/`vp_val` bleiben, tragen die Markierung `tail` (im Ereignis und als Zahl im Bericht),
   `vp_poc` entfällt. Kein Tag wird ausgeschlossen.
 - **ATR** verlangt die Sitzungen d−15 … d−1 nutzbar (keine Ersatzwerte). Kostet in der Entwicklung BTC 28, ETH 14
-  Sitzungen ohne Plan.
+  Sitzungen ohne Plan – *entschieden 2026-12-03 nach Empfehlung (Review LAB-2a, E3)*.
+- **Ablage der Daten** (Review M1): Forschungsbasis, Ergebnisse und Versuchszähler liegen für Hauptrepo und alle
+  Worktrees unter `<Hauptrepo>/data/research/` (git-ignoriert; gefunden über das gemeinsame git-Verzeichnis,
+  überschreibbar mit `OF_RESEARCH_DIR` bzw. `--research`); Rohdateien unter `OF_DATA_DIR`, sonst `<Hauptrepo>/data`.
+  Am 2026-12-03 aus dem Worktree dorthin verschoben (SHA-256 aller 1 411 Dateien vorher = nachher).
 - **Lücken der laufenden Sitzung:** keine Auswahl über die erst am Sitzungsende bekannte Qualität; fehlt eine Minute,
   während ein Szenario offen ist, wird es `gap` („unbekannt", §6.1) – zeitlich korrekt, kein Ereignis.
 - **Engine:** Einstieg und Invalidierung in derselben Minute → invalidiert (mehrdeutig); liegt das Ziel schon in der
@@ -962,35 +983,49 @@ REST-Klines für 2025-01-14/-29 (P7); `release.sh`/`postcheck`/Monitor kennen de
 - **Placebo-Pool:** Mindestgröße 60 Sitzungen mit Plan – damit gibt es Placebo erst ab etwa Mitte April 2025, nicht
   ab 2025-03-02 (60 Sitzungen Aufwärmzeit reichen für ATR + 60 Spender nicht). Tage ohne Pool zählt der Bericht.
 - **D_t** und Zufallsschwelle auf R nach Kosten; Standardfehler = Streuung der Bootstrap-Mittel von D.
-- **Versuchszähler:** eine Zeile je *neuem* Hash (Wiederholungen zählen nicht erneut, ändern N nicht);
-  `--dry-run` rechnet ohne Zählung und ohne Ergebnisanzeige (für Laufzeiten).
+- **Versuchszähler:** eine Zeile je neuem Versuch (§3.3); `--dry-run` rechnet ohne Zählung und ohne
+  Ergebnisanzeige (für Laufzeiten). Zähler/Kopf außerhalb des Standards (Testpfade) → Warnung und Bericht mit
+  „nicht gezählt – Testpfad".
 
-**Gemessen** (Versuch 1 `va-edge-touch`, Entwicklung 2025-03-02 … 2026-08-31, beide Coins; Bericht
-`results/5c4832bf…/report.txt`):
+**Gemessen** (`va-edge-touch`, Entwicklung 2025-03-02 … 2026-08-31, beide Coins; Berichte unter
+`results/5c4832bf…/<kern>_46af4d7fd256c7a6/report.txt`; Etikett beide Male „unauffällig“):
 
-| Größe | Wert |
-|---|---|
-| Ereignisse / Ereignistage | 475 / 289 (Etikett „unauffällig“; die Zahlen selbst stehen nur im Bericht) |
-| ATR in % vom Preis (Median, 10–90 %) | BTC 3,06 (2,25–4,85), ETH 5,06 (3,37–8,12) – ETH über der Annahme in §2.5 |
-| 1 R in % vom Preis (Median) | BTC 1,49, ETH 2,31 |
-| Kosten je Ereignis (Mittel) | BTC 0,049 R, ETH 0,032 R (Limit am Level) |
-| mehrdeutige Minuten | 1 von 475 (0,2 %) |
-| Ereignisse je Zonenart | vp_vah 226, vp_val 226, tpo_vah 219, tpo_val 215 (Zonen mit mehreren Arten mehrfach) |
-| Laufzeit (Mac) | Laden 1,2 s, Rechnen 0,4–0,5 s, gesamt ≈ 1,7 s; Bericht bei Wiederholung bitgleich |
+| Größe | Versuch 1 (`lab-2a.1`) | Versuch 2 (`lab-2a.2`: L* nur Setup-Arten, D_t je Coin) |
+|---|---|---|
+| Ereignisse / Ereignistage | 475 / 289 | 445 / 277 (L* tiefer in der Zone → öfter nicht gefüllt: ohne Einstieg 103 → 133) |
+| Art von L* | 28 % POC/pdh/pdl (131) | nur vp_vah 131, vp_val 108, tpo_vah 93, tpo_val 113 |
+| ATR in % vom Preis (Median, 10–90 %) | BTC 3,06 (2,25–4,85), ETH 5,06 (3,37–8,12) – ETH über der Annahme in §2.5 | gleich |
+| 1 R in % vom Preis (Median) | BTC 1,49, ETH 2,31 | BTC 1,38, ETH 2,12 (Einstieg näher an der fernen Kante → 1 R kleiner) |
+| Kosten je Ereignis (Mittel) | BTC 0,049 R, ETH 0,032 R | BTC 0,052 R, ETH 0,034 R |
+| mehrdeutige Minuten | 1 von 475 | 1 von 445 |
+| Laufzeit (Mac) | Laden 1,2 s, Rechnen 0,4–0,5 s, gesamt ≈ 1,7 s; Bericht bei Wiederholung bitgleich | gleich |
 
 **Gleichheit Rohdatei ↔ DB:** (a) Wegwerf-DB, Tage mit dem unveränderten Importer geladen: alle 21 Symbol-Tage
-gleich (Zeilen von `fp_1d_b100`, VP-Level, `bar_1d`). (b) Export der Produktions-DB: **offen** (Abfrage liegt dem
-Nutzer zur Freigabe vor). Pläne und Ereignisse über eine DB-Sicht kommen mit deren Umsetzung (LAB-4).
+gleich (Zeilen von `fp_1d_b100`, VP-Level, `bar_1d`) – weitgehend zirkulär (dieselbe Importer-Pipeline, Review H6).
+(b) Export der Produktions-DB: **offen** (nur lesende Abfrage als Rolle `of_api`, in einer Wegwerf-DB geprüft; liegt
+dem Nutzer zur Freigabe vor). Aussagekräftig nur, wenn die Produktionstage nicht selbst per Vision-Backfill entstanden.
 
-**Verfälschungstest:** synthetisch in `npm test` (50 Sitzungen zum Sitzungsbeginn, 50 zufällige Minuten, ganzer Lauf,
-Leck-Köder) und auf echten Entwicklungstagen als Golden-Test – alles bitgleich.
+**Verfälschungstest:** synthetisch in `npm test` (50 Sitzungen zum Sitzungsbeginn, 50 zufällige Minuten, Leck-Köder;
+ganzer Lauf mit Ereignissen **und** Tagesreihe samt Placebo, 2 Schnitte × verfälscht/gelöscht/Lücken) und auf echten
+Entwicklungstagen als Golden-Test – alles bitgleich. Ein absichtlich eingebautes Leck (Placebo-Spender aus der
+Zukunft) macht den Ganzlauf-Test rot (Review S1, geprüft und wieder entfernt).
 
 **Abweichungen vom Konzept:** Sicht synchron und spaltenweise statt `Promise<Candle[]>` (Forschungsbasis im Speicher),
 dazu `sessionQuality`; `openInterest`/`footprint1m` erst mit den Bausteinen, die sie brauchen. Auslöser, Invalidierung
 und Ziel liegen in `trigger/`, `invalidation.ts`, `target.ts`. Ein zusätzlicher Gleichheitstag (BTC 2026-10-30, N1).
 
-**Offen:** Export (b); Auflösung mehrdeutiger Minuten über Einzeltrades (Gegenprobe, §2.5); `release.sh`/Monitor und
-funding-recorder (aus §11); Pläne/Ereignisse über die DB-Sicht (LAB-4).
+**Offen** (mit Etappe):
+
+- Export (b) aus der Produktions-DB – Freigabe des Nutzers; dabei die Herkunft der Produktionstage festhalten (H6).
+- **H1 (LAB-4):** Die Randminute 1439 von d−1 wird in der Forschungsbasis mit Minute 0 von d entschieden und fließt
+  über `usable` in den Plan von d – formal Information aus [S_d, S_d + 1 min). Heute ohne Wirkung; für das Protokoll
+  (dort ist `data_day.state` um 00:00 noch provisorisch) nur Ausschlussgründe verwenden, die ohne Minute 1439 feststehen.
+- **H5 (LAB-2b):** Nachbar-Setups mit dem `unlocked` des Haupt-Setups gerechnet und nicht berichtet – vor den ersten
+  Filtern/Auslösern klären.
+- **H6 (b / LAB-3b):** Gleichheit (a) zirkulär; TPO (Kline im Labor, `bar_1m` im Chart) durch keinen Weg gedeckt.
+- **H7 (LAB-3):** Placebo-Überlappung je Placebo-Ereignis markieren (heute nur als Summe).
+- Auflösung mehrdeutiger Minuten über Einzeltrades (Gegenprobe, §2.5); `release.sh`/Monitor und funding-recorder
+  (aus §11); Pläne/Ereignisse über die DB-Sicht (LAB-4).
 
 ---
 

@@ -227,15 +227,20 @@ npm run lab -- compare <setup_hash> <setup_hash>           # zwei Ergebnisse neb
 npm run lab -- unlock <setup_hash>                         # gesperrten Zeitraum öffnen (Rückfrage, Budget 10, je Familie 1)
 ```
 
-- **Ergebnis** je Lauf unter `data/research/results/<setup_hash>/`: `summary.json`, `events.jsonl`, `days.jsonl`,
-  `report.txt` (Textbericht, auch auf stdout). Gleicher Setup-Hash + gleiche Daten + gleicher Zählerstand → bitgleicher
-  Bericht (fester Startwert, keine Uhrzeit im Ergebnis).
-- **Jeder echte Lauf eines neuen Setup-Hashes zählt als Versuch:** eine Zeile in `data/research/trials.jsonl` (nur
-  anfügen, Hash-Kette, außerhalb des Repos) und der Kettenkopf in `setups/TRIALS-HEAD` – **diesen nach jedem Lauf
-  committen**. Ein Zähler, der kürzer ist als der Kopf im Repo, wird verweigert; `lab run` warnt bei uncommittetem Kopf.
-  Tests benutzen eigene Pfade (`--trials`, `--head`); den Kopf im Repo dürfen sie nicht anfassen.
+- **Ablage:** Forschungsbasis, Ergebnisse und Versuchszähler liegen für das Hauptrepo und **alle Worktrees** unter
+  `<Hauptrepo>/data/research/` (git-ignoriert; über `git rev-parse --git-common-dir` gefunden, überschreibbar mit
+  `OF_RESEARCH_DIR` oder `--research`). Einen Worktree kann man daher löschen, ohne Zähler oder Ergebnisse zu verlieren.
+- **Ergebnis** je Versuch unter `results/<setup_hash>/<kern-revision>_<daten-fingerabdruck>/`: `summary.json`,
+  `events.jsonl`, `days.jsonl`, `report.txt` (Textbericht, auch auf stdout). Gleicher Versuch → bitgleicher Bericht
+  (fester Startwert, keine Uhrzeit im Ergebnis); ältere Versuche bleiben liegen.
+- **Ein Versuch ist (Setup-Hash, Kern-Revision, Daten):** jeder echte Lauf eines neuen Versuchs schreibt eine Zeile in
+  `trials.jsonl` (nur anfügen, Hash-Kette) und den Kettenkopf `setups/TRIALS-HEAD` – **diesen nach jedem Lauf
+  committen**. Neue Kern-Revision oder andere Daten → neuer, gezählter Versuch mit Hinweis auf den Vorgänger.
+  Ein Zähler, der kürzer ist als der Kopf im Repo, wird verweigert; `lab run` warnt bei uncommittetem Kopf.
+  Tests benutzen eigene Pfade (`--trials`, `--head`); solche Läufe werden als „nicht gezählt – Testpfad" markiert,
+  den Kopf im Repo dürfen sie nicht anfassen.
 - **Sperre:** ohne `lab unlock` liest das Labor keine Tage ab 2026-09-01; Tage ab 2026-12-01 (Vorwärts-Zeitraum) nie.
-- Optionen: `--research DIR` (Standard `<OF_DATA_DIR>/research`), `--results DIR`, `--trials FILE`, `--head FILE`.
+- Optionen: `--research DIR`, `--results DIR`, `--trials FILE`, `--head FILE`. Der Kern liegt unter `@orderflow/core/lab`.
 - Gleichheit Forschungsbasis ↔ DB an den Gleichheitstagen (§10): `node apps/research/src/main.ts equality --db`
   (Wegwerf-DB, komplett: `scripts/lab-equality-throwaway.sh <data-dir mit raw/>`) oder `… equality --export <datei>`
   (Export der Produktions-DB, nur lesend).
