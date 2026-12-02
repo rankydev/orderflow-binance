@@ -188,8 +188,9 @@ export function sideOf(zone: Zone, pRef: number): TradeSide | null {
 
 /**
  * Szenario-Level L* (§2.3 Regel 5, geändert 2026-12-03 nach Review LAB-2a E2): unter den Leveln der Zone, deren
- * Art in `kinds` des Setups steht, das P_ref nächste (Short: das tiefste, Long: das höchste; bei gleichem Preis
- * das erste nach Art). Fremde Level verbreitern die Zone und zählen zur Konfluenz, sind aber nie L*. Ohne
+ * Art in `kinds` des Setups steht, das P_ref nächste (Short: das tiefste, Long: das höchste). Bei gleichem Preis
+ * nimmt Short das erste, Long das letzte Level in der Reihenfolge von LEVEL_KINDS (Preis und Ergebnis gleich, nur
+ * die Statistik „Art von L*“ hängt daran). Fremde Level verbreitern die Zone und zählen zur Konfluenz, sind aber nie L*. Ohne
  * `kinds` (oder ohne passendes Level) gilt das nächste Level der Zone.
  */
 export function scenarioLevel(

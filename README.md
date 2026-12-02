@@ -238,7 +238,10 @@ npm run lab -- unlock <setup_hash>                         # gesperrten Zeitraum
   committen**. Neue Kern-Revision oder andere Daten → neuer, gezählter Versuch mit Hinweis auf den Vorgänger.
   Ein Zähler, der kürzer ist als der Kopf im Repo, wird verweigert; `lab run` warnt bei uncommittetem Kopf.
   Tests benutzen eigene Pfade (`--trials`, `--head`); solche Läufe werden als „nicht gezählt – Testpfad" markiert,
-  den Kopf im Repo dürfen sie nicht anfassen.
+  den Kopf im Repo dürfen sie nicht anfassen. Mit solchen Pfaden ist ein eigenes `--results` Pflicht.
+- **Wächter:** würde ein vorhandenes Ergebnis desselben Versuchs mit anderen Ereignissen/Tagesreihen überschrieben,
+  bricht `lab run` mit Exit 5 ab (Kern-Revision vergessen?); `packages/core/test/lab-revision.test.ts` friert den
+  Ergebnis-Hash je `LAB_CORE_REVISION` ein.
 - **Sperre:** ohne `lab unlock` liest das Labor keine Tage ab 2026-09-01; Tage ab 2026-12-01 (Vorwärts-Zeitraum) nie.
 - Optionen: `--research DIR`, `--results DIR`, `--trials FILE`, `--head FILE`. Der Kern liegt unter `@orderflow/core/lab`.
 - Gleichheit Forschungsbasis ↔ DB an den Gleichheitstagen (§10): `node apps/research/src/main.ts equality --db`

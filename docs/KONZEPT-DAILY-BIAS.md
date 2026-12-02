@@ -347,7 +347,11 @@ anfügbare Datei mit Hash-Kette (`<Hauptrepo>/data/research/trials.jsonl`, für 
 Nachbar-Setups „ohne Filter" und „ohne Auslöser" werden mit ihren eigenen Hashes mitgezählt. `N` = Zahl der
 verschiedenen Versuche. Ändern sich Rechenregeln oder Daten, ist ein erneuter Lauf desselben Setups ein neuer,
 gezählter Versuch; sein Ergebnis liegt in einem eigenen Ordner, das alte bleibt, der Bericht nennt den Vorgänger.
-Eine reine Wiederholung (alles gleich) zählt nicht.
+Eine reine Wiederholung (alles gleich) zählt nicht. Wächter (Nachreview LAB-2a S-A): ein eingefrorener Ergebnis-Hash je Kern-Revision
+(synthetisches Setup, synthetische Daten) macht einen Test rot, wenn sich ein Ergebnis ohne Revisionserhöhung
+ändert; `lab run` bricht mit Exit 5 ab, statt ein vorhandenes Ergebnis desselben Versuchs mit anderen Ereignissen
+oder Tagesreihen zu überschreiben. Mit Zähler/Kopf außerhalb des Standards (Testpfade) ist ein eigenes `--results`
+Pflicht (S-B). Nach einer Öffnung liegt das Ergebnis im Ordner mit Zusatz `_geoeffnet`.
 
 - **Kern-Revision:** wird erhöht, sobald sich irgendein Ergebnis eines Setups ändern kann (Zahl, Ereignisliste,
   Tagesreihe, Placebo, Bootstrap, Etikett). Nicht nötig für Änderungen, die nachweislich kein Ergebnis ändern
@@ -1024,6 +1028,9 @@ und Ziel liegen in `trigger/`, `invalidation.ts`, `target.ts`. Ein zusätzlicher
   Filtern/Auslösern klären.
 - **H6 (b / LAB-3b):** Gleichheit (a) zirkulär; TPO (Kline im Labor, `bar_1m` im Chart) durch keinen Weg gedeckt.
 - **H7 (LAB-3):** Placebo-Überlappung je Placebo-Ereignis markieren (heute nur als Summe).
+- **H-B (bewusst konservativ, Nachreview LAB-2a):** Der Daten-Fingerabdruck enthält den SHA-256 der ganzen
+  `funding.jsonl`, also auch Sätze nach 2026-08-31. Wird die Funding-Datei verlängert, zählt derselbe Lauf als neuer
+  Versuch, obwohl die Entwicklungsdaten gleich sind – zählt eher zu viel, nie zu wenig; so belassen.
 - Auflösung mehrdeutiger Minuten über Einzeltrades (Gegenprobe, §2.5); `release.sh`/Monitor und funding-recorder
   (aus §11); Pläne/Ereignisse über die DB-Sicht (LAB-4).
 
