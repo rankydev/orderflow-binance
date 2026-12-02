@@ -936,8 +936,8 @@ REST-Klines für 2025-01-14/-29 (P7); `release.sh`/`postcheck`/Monitor kennen de
 |---|---|---|
 | Umzug TPO | `packages/core/src/tpo/model.ts` | `computeTpo`, `tpoDayStart`, `tpoDayOf`, `blockOf` unverändert; Web reicht sie weiter, Web-Tests unverändert; alt = neu auf Zufallstagen (unit) und auf echten Tagen (golden) |
 | Rechenkern | `packages/core/src/lab/` | `view.ts` (Sicht, In-Memory), `session.ts`, `zones.ts` (Level, Band, Zusammenlegen, Plan), `setup.ts`, `trigger/touch.ts`, `invalidation.ts`, `target.ts`, `costs.ts`, `engine.ts`, `placebo.ts`, `stats.ts`, `chain.ts`, `periods.ts`, `run.ts`, `report.ts`; ESLint verbietet dort I/O-Importe, Uhr und `Math.random` |
-| CLI | `apps/research/src/lab.ts`, `lab/store.ts`, `lab/trials.ts` | `lab validate | run [--dry-run] | trials | unlock | compare`; Ergebnis `data/research/results/<hash>/` |
-| Gleichheit | `apps/research/src/equality.ts`, `scripts/lab-equality-throwaway.sh` | `research equality --db | --export` |
+| CLI | `apps/research/src/lab.ts`, `lab/store.ts`, `lab/trials.ts` | `lab validate`, `run [--dry-run]`, `trials`, `unlock`, `compare`; Ergebnis `data/research/results/<hash>/` |
+| Gleichheit | `apps/research/src/equality.ts`, `scripts/lab-equality-throwaway.sh` | `research equality --db` bzw. `--export` |
 | Beispiel-Setup | `setups/va-edge-touch.json`, `setups/TRIALS-HEAD` | Zähler startete leer; der erste echte Lauf ist Versuch 1 (N = 1) |
 
 **Festlegungen dieser Etappe** (wo das Konzept offen war):
