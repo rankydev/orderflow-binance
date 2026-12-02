@@ -21,7 +21,7 @@ const SYM = 'BTCUSDT';
 function only(dir: string): string {
   const xs = readdirSync(dir);
   expect(xs).toHaveLength(1);
-  expect(xs[0]).toMatch(/^lab-[0-9a-z.]+_[0-9a-f]{16}$/);
+  expect(xs[0]).toMatch(/^lab-[0-9a-z.]+_[0-9a-f]{16}(_geoeffnet)?$/);
   return join(dir, xs[0]!);
 }
 
@@ -309,6 +309,43 @@ describe('lab run', () => {
     // Wiederholung mit den ersten Daten zählt nicht erneut
     expect(await labMain(['run', f, ...opts(base, w)], io().x)).toBe(0);
     expect(readFileSync(join(w, 'trials.jsonl'), 'utf8').trim().split('\n')).toHaveLength(2);
+  }, 120_000);
+
+  it('Testpfade ohne eigenes --results: Abbruch, bevor etwas geschrieben wird (Nachreview S-B)', async () => {
+    const w = tmpDir('labw-');
+    const a = io();
+    const args = [
+      'run',
+      setupFile(w),
+      '--research',
+      base.research,
+      '--trials',
+      join(w, 't.jsonl'),
+      '--head',
+      join(w, 'H'),
+    ];
+    expect(await labMain(args, a.x)).toBe(2);
+    expect(a.err.join()).toMatch(/eigenes --results Pflicht/);
+    expect(existsSync(join(w, 't.jsonl'))).toBe(false);
+    expect(existsSync(join(w, 'H'))).toBe(false);
+    expect(existsSync(join(base.research, 'results'))).toBe(false);
+  });
+
+  it('geändertes Ergebnis bei gleichem Versuch: Abbruch Exit 5, nichts überschrieben (Nachreview S-A)', async () => {
+    const w = tmpDir('labw-');
+    const f = setupFile(w);
+    expect(await labMain(['run', f, ...opts(base, w)], io().x)).toBe(0);
+    const hash = JSON.parse(readFileSync(join(w, 'trials.jsonl'), 'utf8')).setupHash as string;
+    const ev = join(only(join(w, 'results', hash)), 'events.jsonl');
+    const changed = readFileSync(ev, 'utf8').replace(/"rGross":/, '"rGross":0.5+');
+    writeFileSync(ev, changed);
+    const trials = readFileSync(join(w, 'trials.jsonl'), 'utf8');
+    const b = io();
+    expect(await labMain(['run', f, ...opts(base, w)], b.x)).toBe(5);
+    expect(b.err.join()).toMatch(/LAB_CORE_REVISION/);
+    expect(b.out.join()).toBe('');
+    expect(readFileSync(ev, 'utf8')).toBe(changed);
+    expect(readFileSync(join(w, 'trials.jsonl'), 'utf8')).toBe(trials);
   }, 120_000);
 
   it('Trockenlauf: zählt nicht, zeigt und schreibt kein Ergebnis', async () => {

@@ -7,6 +7,8 @@
 //                                     Auswertung auf dem ganzen Entwicklungszeitraum; schreibt Ergebnis
 //                                     (results/<hash>/summary.json, events.jsonl, days.jsonl, report.txt) und
 //                                     – für neue Setup-Hashes – eine Zeile in den Versuchszähler samt Kettenkopf.
+//                                     Exit 5: ein vorhandenes Ergebnis desselben Versuchs würde mit anderen
+//                                     Ereignissen/Tagesreihen überschrieben (Kern-Revision vergessen?)
 //                                     --dry-run: rechnet alles, zählt nicht, zeigt und schreibt kein Ergebnis
 //                                     (nur Laufzeit und geladene Tage) – für Technik- und Zeitmessungen.
 //   trials                            was wurde wann gerechnet (Versuchszähler, Öffnungen)
@@ -60,7 +62,7 @@ import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { parseArgs } from 'node:util';
 import { loadLabData, StoreError } from './lab/store.ts';
-import { defaultResearchDir } from './paths.ts';
+import { defaultResearchDir, mainRepoRoot } from './paths.ts';
 import {
   appendTrials,
   guardTestPaths,
@@ -77,9 +79,13 @@ export const LAB_USAGE = `Verwendung:
   lab trials
   lab unlock <setup_hash> [--yes]
   lab compare <setup_hash> <setup_hash>
-Optionen: --research DIR  --results DIR  --trials FILE  --head FILE`;
+Optionen: --research DIR  --results DIR  --trials FILE  --head FILE
+(mit --trials/--head außerhalb des Standards ist --results Pflicht)`;
 
 export class LabUsageError extends Error {}
+
+/** Ein vorhandenes Ergebnis desselben Versuchs würde mit anderen Ereignissen/Tagesreihen überschrieben (Exit 5). */
+export class ResultChangedError extends Error {}
 
 export interface LabIo {
   out: (s: string) => void;
@@ -101,6 +107,9 @@ const OPTS = {
 
 function paths(v: { research?: string; results?: string; trials?: string; head?: string }) {
   const research = v.research ?? defaultResearchDir();
+  /** Forschungsbasis am Standardort, aber kein Hauptrepo gefunden (ohne git) – für eine verständliche Meldung */
+  const noRepo =
+    v.research === undefined && !process.env.OF_RESEARCH_DIR && mainRepoRoot() === null;
   const p = {
     research,
     results: v.results ?? join(research, 'results'),
@@ -108,6 +117,9 @@ function paths(v: { research?: string; results?: string; trials?: string; head?:
     head: v.head ?? REPO_HEAD,
     /** Zähler oder Kopf nicht am Standardort (Review S2): Ergebnis wird als „nicht gezählt – Testpfad" gekennzeichnet */
     offRepo: false,
+    /** --results ausdrücklich angegeben */
+    ownResults: v.results !== undefined,
+    noRepo,
   };
   p.offRepo =
     resolve(p.head) !== REPO_HEAD ||
@@ -139,7 +151,16 @@ function setupFiles(target: string): string[] {
 /** Zähler lesen, gegen den Kopf prüfen, bei uncommittetem Kopf warnen. */
 function openChain(p: ReturnType<typeof paths>, io: LabIo): TrialLine[] {
   const lines = readTrials(p.trials);
-  checkAgainstHead(lines, readHead(p.head));
+  try {
+    checkAgainstHead(lines, readHead(p.head));
+  } catch (e) {
+    if (e instanceof ChainError && p.noRepo)
+      throw new ChainError(
+        `Hauptrepo nicht gefunden (git nicht verfügbar oder kein .git) – Versuchszähler am Ersatzort ${p.trials}. ` +
+          `OF_RESEARCH_DIR oder --research auf <Hauptrepo>/data/research setzen. (${e.message})`,
+      );
+    throw e;
+  }
   const g = headGitState(p.head);
   if (g === 'dirty' || g === 'untracked')
     io.err(
@@ -158,12 +179,21 @@ function openChain(p: ReturnType<typeof paths>, io: LabIo): TrialLine[] {
 
 const fmtMs = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
 
-/** Ergebnis eines Versuchs: results/<setup_hash>/<kern-revision>_<daten-fingerabdruck>/ (ältere bleiben erhalten). */
-function resultDir(results: string, hash: string, rev: string, fp: string): string {
+/**
+ * Ergebnis eines Versuchs: results/<setup_hash>/<kern-revision>_<daten-fingerabdruck>/ (ältere bleiben erhalten);
+ * nach einer Öffnung mit Zusatz `_geoeffnet` (das Ergebnis enthält dann den gesperrten Zeitraum).
+ */
+function resultDir(
+  results: string,
+  hash: string,
+  rev: string,
+  fp: string,
+  unlocked: boolean,
+): string {
   if (!/^[0-9a-f]{64}$/.test(hash)) throw new LabUsageError(`kein Setup-Hash: ${hash}`);
   if (!/^[a-z0-9.-]+$/.test(rev) || !/^[0-9a-f]{16}$/.test(fp))
     throw new LabUsageError(`Versuch ungültig: ${rev} ${fp}`);
-  return join(results, hash, `${rev}_${fp}`);
+  return join(results, hash, `${rev}_${fp}${unlocked ? '_geoeffnet' : ''}`);
 }
 
 function writeAtomic(path: string, text: string): void {
@@ -250,6 +280,24 @@ async function runOne(file: string, p: ReturnType<typeof paths>, dry: boolean, i
   };
   add(setup, hash, 'setup', null);
   for (const x of extra) add(x.s, x.r.setupHash, x.role, hash);
+  // Wächter (Nachreview S-A): derselbe Versuch darf ein vorhandenes Ergebnis nur bitgleich überschreiben –
+  // sonst hat sich das Ergebnis ohne neue Kern-Revision oder ohne neue Daten geändert. Geprüft, bevor etwas
+  // geschrieben wird.
+  const dir = resultDir(p.results, hash, LAB_CORE_REVISION, fp, unlocked);
+  const eventsText = result.events.map((e) => JSON.stringify(e) + '\n').join('');
+  const daysText = result.dayRows.map((d) => JSON.stringify(d) + '\n').join('');
+  for (const [name, text] of [
+    ['events.jsonl', eventsText],
+    ['days.jsonl', daysText],
+  ] as const) {
+    const f = join(dir, name);
+    if (existsSync(f) && readFileSync(f, 'utf8') !== text)
+      throw new ResultChangedError(
+        `${f} hat sich bei gleichem Versuch (Kern ${LAB_CORE_REVISION}, Daten ${fp}) geändert – nichts geschrieben. ` +
+          'Soll sich das Ergebnis ändern: LAB_CORE_REVISION in packages/core/src/lab/setup.ts erhöhen (dann neuer, ' +
+          'gezählter Versuch). Sonst ist die Änderung ein Fehler (Kern oder Lader) – zurücknehmen.',
+      );
+  }
   appendTrials(p.trials, fresh);
   lines = [...lines, ...fresh];
   const st = chainState(lines);
@@ -271,20 +319,13 @@ async function runOne(file: string, p: ReturnType<typeof paths>, dry: boolean, i
     familyHash: fam,
   };
   const report = renderReport(setup, result, trial, meta, DEFAULT_COSTS);
-  const dir = resultDir(p.results, hash, LAB_CORE_REVISION, fp);
   mkdirSync(dir, { recursive: true });
   writeAtomic(
     join(dir, 'summary.json'),
     JSON.stringify(summaryOf(setup, result, trial, data.fingerprint, data.note), null, 2) + '\n',
   );
-  writeAtomic(
-    join(dir, 'events.jsonl'),
-    result.events.map((e) => JSON.stringify(e) + '\n').join(''),
-  );
-  writeAtomic(
-    join(dir, 'days.jsonl'),
-    result.dayRows.map((d) => JSON.stringify(d) + '\n').join(''),
-  );
+  writeAtomic(join(dir, 'events.jsonl'), eventsText);
+  writeAtomic(join(dir, 'days.jsonl'), daysText);
   writeAtomic(join(dir, 'report.txt'), report);
   io.out(report);
   io.err(
@@ -303,6 +344,12 @@ async function cmdRun(argv: string[], io: LabIo): Promise<number> {
   if (positionals.length !== 1)
     throw new LabUsageError('run braucht genau eine Setup-Datei oder ein Verzeichnis');
   const p = paths(v);
+  // Nachreview S-B: Testpfade dürfen nicht in den gemeinsamen Ergebnisordner schreiben (sie würden gezählte
+  // Ergebnisse durch „nicht gezählt"-Fassungen ersetzen) – Abbruch, bevor irgendetwas geschrieben wird
+  if (p.offRepo && !p.ownResults && !v['dry-run'])
+    throw new LabUsageError(
+      'Versuchszähler/Kettenkopf außerhalb des Standards (--trials/--head): dann ist ein eigenes --results Pflicht',
+    );
   const files = setupFiles(positionals[0]!);
   const rows: string[] = [];
   for (const f of files) {
@@ -433,7 +480,7 @@ async function cmdCompare(argv: string[], io: LabIo): Promise<number> {
     const key = [...st.trials].reverse().find((k) => k.startsWith(`${h}|`));
     if (!key) throw new LabUsageError(`kein gezählter Versuch für ${h} (zuerst lab run)`);
     const [, rev, fp] = key.split('|') as [string, string, string];
-    const dir = resultDir(p.results, h, rev, fp);
+    const dir = resultDir(p.results, h, rev, fp, isUnlocked(st, h));
     if (!existsSync(join(dir, 'summary.json')))
       throw new LabUsageError(`kein Ergebnis für ${h} (zuerst lab run)`);
     const s = JSON.parse(readFileSync(join(dir, 'summary.json'), 'utf8')) as ReturnType<
@@ -505,6 +552,10 @@ export async function labMain(
     if (e instanceof ChainError || e instanceof StoreError || e instanceof LockedPeriodError) {
       io.err(`Abbruch: ${e.message}`);
       return 4;
+    }
+    if (e instanceof ResultChangedError) {
+      io.err(`Abbruch: ${e.message}`);
+      return 5;
     }
     throw e;
   }
