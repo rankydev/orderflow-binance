@@ -18,7 +18,10 @@ import {
   LockedPeriodError,
   lockedLabelOf,
   periodOf,
+  predecessorOf,
   rng,
+  resolveTrialKey,
+  trialKey,
   trialNo,
   unlockProblems,
   verifyChain,
@@ -118,7 +121,10 @@ describe('Versuchszähler', () => {
     verifyChain(ls);
     const s = chainState(ls);
     expect(s.trials).toHaveLength(2);
-    expect(trialNo(s, 'b'.padEnd(64, '0'))).toBe(2);
+    // Zeilen ohne Fingerabdruck (alt): passen zu jedem Fingerabdruck derselben Kern-Revision
+    const kb = resolveTrialKey(s, 'b'.padEnd(64, '0'), 'r', '0123456789abcdef');
+    expect(kb).toBe(trialKey('b'.padEnd(64, '0'), 'r', '*'));
+    expect(trialNo(s, kb)).toBe(2);
     expect(headOf(s)).toEqual({
       format: 'ofb-lab-trials-head',
       lines: 3,
@@ -158,6 +164,41 @@ describe('Versuchszähler', () => {
       many.push(body(`h${i}`, 'run', `F${i}`), body(`h${i}`, 'unlock', `F${i}`));
     const u = chainState(chain(...many, body('z', 'run', 'Z')));
     expect(unlockProblems(u, 'z'.padEnd(64, '0'), 'Z'.padEnd(64, '0')).join()).toMatch(/Budget/);
+  });
+});
+
+describe('Versuch = (Setup-Hash, Kern-Revision, Daten) (Review E4)', () => {
+  const b = (rev: string, fp: string): TrialBody => ({
+    kind: 'run',
+    setupHash: 'a'.padEnd(64, '0'),
+    familyHash: 'f'.padEnd(64, '0'),
+    role: 'setup',
+    of: null,
+    id: 'x',
+    version: 1,
+    coreRevision: rev,
+    dataFingerprint: fp,
+    at: '2026-12-03T00:00:00.000Z',
+  });
+  it('neue Kern-Revision oder neue Daten = neuer Versuch mit Vorgänger; Wiederholung = derselbe', () => {
+    const ls: TrialLine[] = [];
+    for (const x of [
+      b('r1', '1'.repeat(16)),
+      b('r1', '1'.repeat(16)),
+      b('r2', '1'.repeat(16)),
+      b('r2', '2'.repeat(16)),
+    ])
+      ls.push(appendLine(ls, x));
+    const s = chainState(ls);
+    expect(s.trials).toHaveLength(3);
+    const k3 = trialKey('a'.padEnd(64, '0'), 'r2', '2'.repeat(16));
+    expect(trialNo(s, k3)).toBe(3);
+    expect(predecessorOf(s, k3)).toEqual({
+      k: 2,
+      coreRevision: 'r2',
+      dataFingerprint: '1'.repeat(16),
+    });
+    expect(predecessorOf(s, trialKey('a'.padEnd(64, '0'), 'r1', '1'.repeat(16)))).toBeNull();
   });
 });
 

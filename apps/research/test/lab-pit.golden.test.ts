@@ -1,5 +1,5 @@
 // Verfälschungstest auf echten Tagen (KONZEPT-DAILY-BIAS §6.3) – opt-in (`npm run test:golden`), liest nur die
-// Forschungsbasis (data/research/v2; OF_RESEARCH_DIR überschreibt) und nur den Entwicklungszeitraum (der
+// Forschungsbasis (<Hauptrepo>/data/research/v2, paths.ts; OF_RESEARCH_DIR überschreibt) und nur den Entwicklungszeitraum (der
 // Lader liest ohne Öffnung nichts ab 2026-09-01). Für 50 zufällige (Symbol, Sitzung): Plan, Zonen, Placebo
 // und Szenarien zum Sitzungsbeginn und zu einer zufälligen Minute – original = gelöscht = verfälscht.
 // Ergebnisse werden nur verglichen, nicht ausgegeben.
@@ -7,11 +7,11 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { DEV_FROM, DEV_TO, memoryView, parseDay, rng, validateSetup } from '@orderflow/core';
 import { describe, expect, it } from 'vitest';
+import { defaultResearchDir } from '../src/paths.ts';
 import { DAYMS, J, MIN, snapshot, tamper } from '../../../packages/core/test/lab-helpers.ts';
 import { loadLabData } from '../src/lab/store.ts';
 
-const RESEARCH =
-  process.env.OF_RESEARCH_DIR ?? new URL('../../../data/research', import.meta.url).pathname;
+const RESEARCH = defaultResearchDir();
 const have = existsSync(join(RESEARCH, 'v2', 'BTCUSDT', 'manifest.jsonl'));
 
 const ALL = validateSetup({

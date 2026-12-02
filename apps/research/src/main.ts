@@ -33,6 +33,7 @@ import {
   type DbDay,
 } from './equality.ts';
 import { compareProfiles, tradesProfile } from './tailfill.ts';
+import { defaultDataDir, defaultResearchDir } from './paths.ts';
 import { dayFile, ResearchWriter } from './writer.ts';
 
 export const USAGE = `Verwendung:
@@ -45,8 +46,12 @@ export const USAGE = `Verwendung:
 export class UsageError extends Error {}
 
 function dirs(v: { out?: string; 'data-dir'?: string }) {
-  const dataDir = v['data-dir'] ?? process.env.OF_DATA_DIR ?? 'data';
-  return { dataDir, out: v.out ?? join(dataDir, 'research') };
+  const dataDir = v['data-dir'] ?? defaultDataDir();
+  // Forschungsbasis: --out, sonst zum ausdrücklich genannten --data-dir, sonst der gemeinsame Ort (paths.ts)
+  return {
+    dataDir,
+    out: v.out ?? (v['data-dir'] ? join(v['data-dir'], 'research') : defaultResearchDir()),
+  };
 }
 
 async function runPrepare(argv: string[]): Promise<number> {

@@ -1,16 +1,16 @@
 // Umzug computeTpo nach core (KONZEPT-DAILY-BIAS §7.2, LAB-2a): alt (Web-Fassung vor dem Umzug, Kopie in
 // packages/core/test/fixtures) gegen neu (packages/core/src/tpo) auf echten Tagen der Forschungsbasis.
-// Opt-in (`npm run test:golden`), liest nur data/research/v2 (OF_RESEARCH_DIR überschreibt). Nur Tage
+// Opt-in (`npm run test:golden`), liest nur <Hauptrepo>/data/research/v2 (paths.ts; OF_RESEARCH_DIR überschreibt). Nur Tage
 // des Entwicklungszeitraums; es wird nichts ausgewertet, nur die Profilrechnung verglichen.
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { computeTpo, type TpoBars } from '@orderflow/core';
 import { describe, expect, it } from 'vitest';
+import { defaultResearchDir } from '../src/paths.ts';
 import * as legacy from '../../../packages/core/test/fixtures/tpo-legacy.ts';
 import { readResearchDay } from '../src/main.ts';
 
-const OUT =
-  process.env.OF_RESEARCH_DIR ?? new URL('../../../data/research', import.meta.url).pathname;
+const OUT = defaultResearchDir();
 const SYMS = ['BTCUSDT', 'ETHUSDT'];
 
 function days(): string[] {

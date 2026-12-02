@@ -24,6 +24,10 @@ export interface TrialInfo {
   unlocksUsed: number;
   /** Nummer der Öffnung dieses Setups (null = nicht geöffnet) */
   unlockNo: number | null;
+  /** früherer Versuch desselben Setups mit anderen Rechenregeln oder Daten */
+  predecessor?: { k: number; coreRevision: string; dataFingerprint: string } | null;
+  /** Zähler/Kopf nicht am Standardort (Test- oder Fremdpfad) */
+  offRepo?: boolean;
 }
 
 export interface Verdict {
@@ -130,6 +134,10 @@ export function renderReport(
   const few = v.label === 'zu wenige Fälle';
   const L: string[] = [];
   L.push('Setup-Labor – Bericht (Kommandozeile, LAB-2a). Analysewerkzeug, keine Anlageberatung.');
+  if (trials.offRepo)
+    L.push(
+      'ACHTUNG: nicht gezählt – Testpfad (Versuchszähler/Kettenkopf außerhalb des Repo-Standards; „Versuch k von N" gilt nur dort).',
+    );
   L.push('');
   L.push(`Setup        ${setup.id} v${setup.version}`);
   L.push(`Setup-Hash   ${meta.setupHash}`);
@@ -150,7 +158,11 @@ export function renderReport(
   L.push(
     `Versuch ${trials.k ?? '–'} von ${trials.n}; ohne jeden Vorteil läge das beste von ${trials.n} Setups nur selten über ${thr} R gegenüber Placebo (Zufallsschwelle ${fmt(v.z, 2)} Standardfehler).`,
   );
-  L.push(`Etikett: ${v.label.toUpperCase()}`);
+  if (trials.predecessor)
+    L.push(
+      `Vorgänger: Versuch ${trials.predecessor.k} desselben Setups mit Kern ${trials.predecessor.coreRevision}, Daten ${trials.predecessor.dataFingerprint || '–'} (Ergebnis bleibt erhalten).`,
+    );
+  L.push(`Etikett: ${v.label.toUpperCase()} (Stand N = ${trials.n})`);
   L.push(
     `Gesperrter Zeitraum ${LOCK_FROM} … ${LOCK_TO}: ${trials.unlockNo === null ? 'gesperrt' : `geöffnet (Öffnung ${trials.unlockNo} von ${UNLOCK_BUDGET})`}; verbraucht ${trials.unlocksUsed} von ${UNLOCK_BUDGET} Öffnungen.`,
   );

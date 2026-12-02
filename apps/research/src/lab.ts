@@ -13,12 +13,13 @@
 //   unlock <setup_hash> [--yes]       gesperrten Zeitraum für dieses Setup öffnen (Rückfrage; Budget 10,
 //                                     je Familie eine Öffnung)
 //   compare <hash> <hash>             zwei gerechnete Setups nebeneinander, gemeinsame Ereignistage
-// Gemeinsame Optionen (Standard in Klammern; OF_DATA_DIR = data):
-//   --research DIR  Forschungsbasis (<OF_DATA_DIR>/research)   --results DIR (<research>/results)
+// Gemeinsame Optionen (Standard in Klammern; Ablage für alle Worktrees gleich, paths.ts):
+//   --research DIR  Forschungsbasis (OF_RESEARCH_DIR, sonst <Hauptrepo>/data/research)   --results DIR (<research>/results)
 //   --trials FILE   Versuchszähler (<research>/trials.jsonl)  --head FILE   Kettenkopf (setups/TRIALS-HEAD)
 import {
   appendLine,
   ChainError,
+  chanceZ,
   chainState,
   checkAgainstHead,
   DEFAULT_COSTS,
@@ -26,12 +27,15 @@ import {
   headOf,
   isUnlocked,
   LAB_CORE_REVISION,
+  labelOf,
   LockedPeriodError,
   neighbours,
+  predecessorOf,
   renderReport,
   runSetup,
   SetupError,
   setupHash,
+  resolveTrialKey,
   trialNo,
   UNLOCK_BUDGET,
   unlockProblems,
@@ -52,10 +56,11 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { parseArgs } from 'node:util';
 import { loadLabData, StoreError } from './lab/store.ts';
+import { defaultResearchDir } from './paths.ts';
 import {
   appendTrials,
   guardTestPaths,
@@ -95,13 +100,18 @@ const OPTS = {
 } as const;
 
 function paths(v: { research?: string; results?: string; trials?: string; head?: string }) {
-  const research = v.research ?? join(process.env.OF_DATA_DIR ?? 'data', 'research');
+  const research = v.research ?? defaultResearchDir();
   const p = {
     research,
     results: v.results ?? join(research, 'results'),
     trials: v.trials ?? join(research, 'trials.jsonl'),
     head: v.head ?? REPO_HEAD,
+    /** Zähler oder Kopf nicht am Standardort (Review S2): Ergebnis wird als „nicht gezählt – Testpfad" gekennzeichnet */
+    offRepo: false,
   };
+  p.offRepo =
+    resolve(p.head) !== REPO_HEAD ||
+    resolve(p.trials) !== join(defaultResearchDir(), 'trials.jsonl');
   guardTestPaths(p.head);
   return p;
 }
@@ -135,14 +145,25 @@ function openChain(p: ReturnType<typeof paths>, io: LabIo): TrialLine[] {
     io.err(
       `Warnung: ${p.head} hat uncommittete Änderungen – der Schutz gegen einen gelöschten Zähler greift erst, wenn der Kopf committet ist.`,
     );
+  if (g === 'unknown')
+    io.err(
+      `Warnung: ${p.head} liegt nicht in einem git-Arbeitsbaum – der Kopf kann nicht committet werden.`,
+    );
+  if (p.offRepo)
+    io.err(
+      `Warnung: Versuchszähler/Kettenkopf außerhalb des Standards (${p.trials}, ${p.head}) – das ist nicht der Zähler im Repo; der Bericht wird als „nicht gezählt – Testpfad" gekennzeichnet.`,
+    );
   return lines;
 }
 
 const fmtMs = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
 
-function resultDir(results: string, hash: string): string {
+/** Ergebnis eines Versuchs: results/<setup_hash>/<kern-revision>_<daten-fingerabdruck>/ (ältere bleiben erhalten). */
+function resultDir(results: string, hash: string, rev: string, fp: string): string {
   if (!/^[0-9a-f]{64}$/.test(hash)) throw new LabUsageError(`kein Setup-Hash: ${hash}`);
-  return join(results, hash);
+  if (!/^[a-z0-9.-]+$/.test(rev) || !/^[0-9a-f]{16}$/.test(fp))
+    throw new LabUsageError(`Versuch ungültig: ${rev} ${fp}`);
+  return join(results, hash, `${rev}_${fp}`);
 }
 
 function writeAtomic(path: string, text: string): void {
@@ -163,7 +184,8 @@ function summaryOf(s: Setup, r: LabRunResult, trial: TrialInfo, fingerprint: str
     costs: r.costs,
     data: { fingerprint, note },
     trial,
-    verdict: verdictOf(r, trial),
+    /** Etikett und Schwelle zum Stand N = trial.n; lab compare rechnet sie mit dem aktuellen N neu (Review H4) */
+    verdict: { ...verdictOf(r, trial), atN: trial.n },
     development: r.development,
     locked: r.locked,
   };
@@ -201,12 +223,16 @@ async function runOne(file: string, p: ReturnType<typeof paths>, dry: boolean, i
     );
     return null;
   }
-  // zählen: neue Hashes (Setup und Nachbarn) als Zeilen der Kette, dann den Kopf schreiben
+  // zählen: neue Versuche (Setup und Nachbarn; Schlüssel Hash + Kern-Revision + Daten) als Zeilen der Kette,
+  // dann den Kopf schreiben
   const at = (io.now ?? (() => new Date()))().toISOString();
+  const fp = data.fingerprint;
+  const key = resolveTrialKey(state0, hash, LAB_CORE_REVISION, fp);
   const fresh: TrialLine[] = [];
   const add = (s: Setup, h: string, role: TrialBody['role'], of: string | null) => {
     const all = [...lines, ...fresh];
-    if (chainState(all).trials.includes(h)) return;
+    const st1 = chainState(all);
+    if (st1.trials.includes(resolveTrialKey(st1, h, LAB_CORE_REVISION, fp))) return;
     fresh.push(
       appendLine(all, {
         kind: 'run',
@@ -217,6 +243,7 @@ async function runOne(file: string, p: ReturnType<typeof paths>, dry: boolean, i
         id: s.id,
         version: s.version,
         coreRevision: LAB_CORE_REVISION,
+        dataFingerprint: fp,
         at,
       }),
     );
@@ -229,10 +256,12 @@ async function runOne(file: string, p: ReturnType<typeof paths>, dry: boolean, i
   writeHead(p.head, headOf(st));
   const unlockIdx = st.unlocks.findIndex((u) => u.setupHash === hash);
   const trial: TrialInfo = {
-    k: trialNo(st, hash),
+    k: trialNo(st, key),
     n: st.trials.length,
     unlocksUsed: st.unlocks.length,
     unlockNo: unlockIdx < 0 ? null : unlockIdx + 1,
+    predecessor: predecessorOf(st, key),
+    offRepo: p.offRepo,
   };
   const meta = {
     coreRevision: LAB_CORE_REVISION,
@@ -242,7 +271,7 @@ async function runOne(file: string, p: ReturnType<typeof paths>, dry: boolean, i
     familyHash: fam,
   };
   const report = renderReport(setup, result, trial, meta, DEFAULT_COSTS);
-  const dir = resultDir(p.results, hash);
+  const dir = resultDir(p.results, hash, LAB_CORE_REVISION, fp);
   mkdirSync(dir, { recursive: true });
   writeAtomic(
     join(dir, 'summary.json'),
@@ -259,7 +288,7 @@ async function runOne(file: string, p: ReturnType<typeof paths>, dry: boolean, i
   writeAtomic(join(dir, 'report.txt'), report);
   io.out(report);
   io.err(
-    `Ergebnis: ${dir} · Versuchszähler ${p.trials} (${fresh.length ? `neu: ${fresh.length} Zeile(n)` : 'Hash schon gezählt'}) · Kettenkopf ${p.head} · Laufzeit: Laden ${fmtMs(tLoad)}, Rechnen ${fmtMs(tRun)}, gesamt ${fmtMs(performance.now() - t0)}`,
+    `Ergebnis: ${dir} · Versuchszähler ${p.trials} (${fresh.length ? `neu: ${fresh.length} Zeile(n)` : 'Versuch schon gezählt'}) · Kettenkopf ${p.head} · Laufzeit: Laden ${fmtMs(tLoad)}, Rechnen ${fmtMs(tRun)}, gesamt ${fmtMs(performance.now() - t0)}`,
   );
   return { setup, result, trial };
 }
@@ -320,11 +349,11 @@ async function cmdTrials(argv: string[], io: LabIo): Promise<number> {
   const lines = openChain(p, io);
   const st = chainState(lines);
   io.out(
-    `Versuchszähler ${p.trials}: ${st.lines} Zeilen, N = ${st.trials.length} Setups, Öffnungen ${st.unlocks.length} von ${UNLOCK_BUDGET}`,
+    `Versuchszähler ${p.trials}: ${st.lines} Zeilen, N = ${st.trials.length} Versuche, Öffnungen ${st.unlocks.length} von ${UNLOCK_BUDGET}`,
   );
   for (const l of lines)
     io.out(
-      `${String(l.seq).padStart(4)} ${l.at} ${l.kind.padEnd(6)} ${l.setupHash.slice(0, 12)} ${l.id} v${l.version}${l.role && l.role !== 'setup' ? ` (${l.role} zu ${l.of?.slice(0, 12)})` : ''} · Kern ${l.coreRevision}`,
+      `${String(l.seq).padStart(4)} ${l.at} ${l.kind.padEnd(6)} ${l.setupHash.slice(0, 12)} ${l.id} v${l.version}${l.role && l.role !== 'setup' ? ` (${l.role} zu ${l.of?.slice(0, 12)})` : ''} · Kern ${l.coreRevision} · Daten ${l.dataFingerprint ?? '–'}`,
     );
   return 0;
 }
@@ -397,8 +426,14 @@ async function cmdCompare(argv: string[], io: LabIo): Promise<number> {
   });
   if (positionals.length !== 2) throw new LabUsageError('compare braucht zwei Setup-Hashes');
   const p = paths(v);
+  const st = chainState(openChain(p, io));
+  const n = st.trials.length;
   const load = (h: string) => {
-    const dir = resultDir(p.results, h);
+    // jüngster Versuch dieses Setups laut Zähler
+    const key = [...st.trials].reverse().find((k) => k.startsWith(`${h}|`));
+    if (!key) throw new LabUsageError(`kein gezählter Versuch für ${h} (zuerst lab run)`);
+    const [, rev, fp] = key.split('|') as [string, string, string];
+    const dir = resultDir(p.results, h, rev, fp);
     if (!existsSync(join(dir, 'summary.json')))
       throw new LabUsageError(`kein Ergebnis für ${h} (zuerst lab run)`);
     const s = JSON.parse(readFileSync(join(dir, 'summary.json'), 'utf8')) as ReturnType<
@@ -412,7 +447,17 @@ async function cmdCompare(argv: string[], io: LabIo): Promise<number> {
         .filter((e) => e.period === 'development')
         .map((e) => e.day),
     );
-    return { s, days };
+    // Etikett mit dem aktuellen N neu (Review H4)
+    const z = chanceZ(n);
+    const thr = s.development.boot.seD === null ? null : z * s.development.boot.seD;
+    const label = labelOf({
+      events: s.development.events,
+      eventDays: s.development.eventDays,
+      meanNet: s.development.meanNet,
+      meanD: s.development.placebo.meanD,
+      threshold: thr,
+    });
+    return { s, days, label, k: trialNo(st, key) };
   };
   const [a, b] = positionals.map(load) as [ReturnType<typeof load>, ReturnType<typeof load>];
   const common = [...a.days].filter((d) => b.days.has(d)).length;
@@ -425,8 +470,8 @@ async function cmdCompare(argv: string[], io: LabIo): Promise<number> {
   row('R vor Kosten', (x) => fmtR(x.s.development.meanGross));
   row('R nach Kosten', (x) => fmtR(x.s.development.meanNet));
   row('Vorsprung vor Placebo', (x) => fmtR(x.s.development.placebo.meanD));
-  row('Etikett', (x) => x.s.verdict.label);
-  row('Versuch', (x) => `${x.s.trial.k ?? '–'} von ${x.s.trial.n}`);
+  row(`Etikett (Stand N = ${n})`, (x) => x.label);
+  row('Versuch', (x) => `${x.k ?? '–'} von ${n}`);
   io.out(
     `Gemeinsame Ereignistage (Entwicklung): ${common} (nur A ${a.days.size - common}, nur B ${b.days.size - common})`,
   );

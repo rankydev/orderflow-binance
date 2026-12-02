@@ -1,9 +1,12 @@
 // Versuchszähler mit Hash-Kette (KONZEPT-DAILY-BIAS §3.3, §3.5) – rein; Lesen/Schreiben der Dateien
 // (`data/research/trials.jsonl`, `setups/TRIALS-HEAD`) macht die CLI.
 //
-// Jede Auswertung eines neuen Setup-Hashes schreibt eine Zeile (die Nachbar-Setups „ohne Filter" und „ohne
-// Auslöser" mit eigenen Hashes); jede Öffnung des gesperrten Zeitraums ebenso. N = Zahl der verschiedenen
-// Setup-Hashes, die je gerechnet wurden. Der Kettenkopf (letzter Hash, Zeilenzahl, N, Öffnungen) steht im
+// Ein Versuch ist (Setup-Hash, Kern-Revision, Daten-Fingerabdruck der Entwicklung) – Entscheidung nach Review
+// LAB-2a (E4): ändern sich Rechenregeln oder Daten, ist ein erneuter Lauf desselben Setups ein neuer, gezählter
+// Versuch; eine reine Wiederholung (alles gleich) zählt nicht. Jeder neue Versuch schreibt eine Zeile (die
+// Nachbar-Setups „ohne Filter" und „ohne Auslöser" mit eigenen Hashes); jede Öffnung des gesperrten Zeitraums
+// ebenso. N = Zahl der verschiedenen Versuche. Ältere Zeilen ohne Fingerabdruck (vor dieser Regel) zählen mit
+// leerem Fingerabdruck. Der Kettenkopf (letzter Hash, Zeilenzahl, N, Öffnungen) steht im
 // Repo; ein lokaler Zähler, der kürzer ist als der Kopf oder an dessen Stelle einen anderen Hash hat, wird
 // verweigert. Selbstschutz für einen Einzelnutzer, kein Manipulationsschutz.
 import { createHash } from 'node:crypto';
@@ -22,6 +25,8 @@ export interface TrialBody {
   id: string;
   version: number;
   coreRevision: string;
+  /** Fingerabdruck der Daten des Entwicklungszeitraums (fehlt in Zeilen vor Review LAB-2a E4) */
+  dataFingerprint?: string;
   /** Zeitpunkt (ISO, nur Protokoll – geht nie in ein Ergebnis ein) */
   at: string;
 }
@@ -63,23 +68,26 @@ export function verifyChain(lines: readonly TrialLine[]): void {
 export interface ChainState {
   lines: number;
   head: string | null;
-  /** verschiedene Setup-Hashes in Reihenfolge ihres ersten Laufs */
+  /** verschiedene Versuche (trialKey) in Reihenfolge ihres ersten Laufs */
   trials: string[];
+  /** je Versuch die erste Zeile */
+  firstLine: Map<string, TrialLine>;
   unlocks: { setupHash: string; familyHash: string }[];
 }
 
 export function chainState(lines: readonly TrialLine[]): ChainState {
   const trials: string[] = [];
-  const seen = new Set<string>();
+  const firstLine = new Map<string, TrialLine>();
   const unlocks: ChainState['unlocks'] = [];
   for (const l of lines) {
-    if (l.kind === 'run' && !seen.has(l.setupHash)) {
-      seen.add(l.setupHash);
-      trials.push(l.setupHash);
+    const k = trialKey(l.setupHash, l.coreRevision, l.dataFingerprint ?? LEGACY_FP);
+    if (l.kind === 'run' && !firstLine.has(k)) {
+      firstLine.set(k, l);
+      trials.push(k);
     }
     if (l.kind === 'unlock') unlocks.push({ setupHash: l.setupHash, familyHash: l.familyHash });
   }
-  return { lines: lines.length, head: lines.at(-1)?.hash ?? null, trials, unlocks };
+  return { lines: lines.length, head: lines.at(-1)?.hash ?? null, trials, firstLine, unlocks };
 }
 
 export function headOf(s: ChainState): TrialsHead {
@@ -110,9 +118,57 @@ export function appendLine(lines: readonly TrialLine[], body: TrialBody): TrialL
   return { ...body, seq, prev, hash: lineHash(seq, prev, body) };
 }
 
-/** „Versuch k von N": k = Stelle des Hashes unter den verschiedenen Setup-Hashes (1-basiert), sonst null. */
-export function trialNo(s: ChainState, setupHash: string): number | null {
-  const i = s.trials.indexOf(setupHash);
+/** Schlüssel eines Versuchs. */
+export const trialKey = (
+  setupHash: string,
+  coreRevision: string,
+  dataFingerprint: string,
+): string => `${setupHash}|${coreRevision}|${dataFingerprint}`;
+
+/** Fingerabdruck älterer Zeilen ohne dieses Feld: passt zu jedem Fingerabdruck derselben Kern-Revision. */
+export const LEGACY_FP = '*';
+
+/**
+ * Schlüssel des Versuchs (Hash, Kern-Revision, Daten): der genaue, wenn gezählt; sonst eine ältere Zeile
+ * derselben Kern-Revision ohne Fingerabdruck (zählt als derselbe Versuch); sonst der neue Schlüssel.
+ */
+export function resolveTrialKey(
+  s: ChainState,
+  setupHash: string,
+  coreRevision: string,
+  dataFingerprint: string,
+): string {
+  const exact = trialKey(setupHash, coreRevision, dataFingerprint);
+  if (s.trials.includes(exact)) return exact;
+  const legacy = trialKey(setupHash, coreRevision, LEGACY_FP);
+  return s.trials.includes(legacy) ? legacy : exact;
+}
+
+/** Gab es zu diesem Setup-Hash schon einen Versuch (gleich mit welchen Regeln/Daten)? */
+export const hasRun = (s: ChainState, setupHash: string): boolean =>
+  s.trials.some((k) => k.startsWith(`${setupHash}|`));
+
+/** Letzter früherer Versuch desselben Setups mit anderem Schlüssel (Vorgänger), sonst null. */
+export function predecessorOf(
+  s: ChainState,
+  key: string,
+): { k: number; coreRevision: string; dataFingerprint: string } | null {
+  const hash = key.split('|')[0]!;
+  const own = s.trials.indexOf(key);
+  const upto = own < 0 ? s.trials.length : own;
+  for (let i = upto - 1; i >= 0; i--) {
+    const k = s.trials[i]!;
+    if (k !== key && k.startsWith(`${hash}|`)) {
+      const [, rev, fp] = k.split('|');
+      return { k: i + 1, coreRevision: rev!, dataFingerprint: fp === LEGACY_FP ? '' : fp! };
+    }
+  }
+  return null;
+}
+
+/** „Versuch k von N": k = Stelle des Versuchs (trialKey) unter allen Versuchen (1-basiert), sonst null. */
+export function trialNo(s: ChainState, key: string): number | null {
+  const i = s.trials.indexOf(key);
   return i < 0 ? null : i + 1;
 }
 
@@ -122,7 +178,7 @@ export const isUnlocked = (s: ChainState, setupHash: string): boolean =>
 /** Gründe, warum eine Öffnung nicht erlaubt ist (leer = erlaubt): Budget 10, je Familie eine. */
 export function unlockProblems(s: ChainState, setupHash: string, familyHash: string): string[] {
   const p: string[] = [];
-  if (!s.trials.includes(setupHash))
+  if (!hasRun(s, setupHash))
     p.push('Setup wurde noch nicht auf der Entwicklung gerechnet (zuerst lab run)');
   if (isUnlocked(s, setupHash)) p.push('Setup ist bereits geöffnet');
   else if (s.unlocks.some((u) => u.familyHash === familyHash))

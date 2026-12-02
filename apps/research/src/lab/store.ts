@@ -7,6 +7,7 @@
 // Abbruch, Review 13 N3), SHA-256 der Datei, nur 8-h-Intervalle, Abdeckung bis zum letzten geladenen Tag.
 import {
   DAY_MS,
+  DEV_TO,
   FORWARD_FROM,
   formatDay,
   getSymbol,
@@ -30,8 +31,14 @@ export class StoreError extends Error {}
 
 export interface LoadResult {
   data: LabData;
-  /** SHA-256 über (Symbol, Tag, Inhalts-SHA-256) aller geladenen Tage und die Funding-Dateien (16 Zeichen) */
+  /**
+   * Fingerabdruck der Daten des Entwicklungszeitraums: SHA-256 über (Symbol, Tag, Inhalts-SHA-256) aller Tage bis
+   * DEV_TO und Funding (Datei-SHA, Zahl der Sätze bis DEV_TO), 16 Zeichen. Teil des Versuchs-Schlüssels; hängt
+   * nicht davon ab, ob der gesperrte Zeitraum geöffnet ist.
+   */
   fingerprint: string;
+  /** dasselbe über alle geladenen Tage (mit Öffnung inkl. gesperrtem Zeitraum) */
+  fingerprintLoaded: string;
   note: string;
   loaded: Record<
     string,
@@ -142,6 +149,8 @@ export function loadLabData(o: {
   const first = parseDay(LAB_DATA_FROM);
   const last = parseDay(until);
   const fp = createHash('sha256');
+  const fpAll = createHash('sha256');
+  const devLast = parseDay(DEV_TO);
   const series = new Map<string, LabSeries>();
   const loaded: LoadResult['loaded'] = {};
   for (const sym of [...o.symbols].sort()) {
@@ -160,12 +169,15 @@ export function loadLabData(o: {
       if (rd.units.tickRefUnits !== spec.tickRefUnits)
         throw new StoreError(`${sym}: Einheiten passen nicht`);
       days.push(toLabDay(rd));
-      fp.update(`${sym} ${m.day} ${m.sha256}\n`);
+      if (d <= devLast) fp.update(`${sym} ${m.day} ${m.sha256}\n`);
+      fpAll.update(`${sym} ${m.day} ${m.sha256}\n`);
       n++;
       if (rd.usable) usable++;
     }
     const f = readFunding(o.researchDir, sym, (last + 1) * DAY_MS);
-    fp.update(`${sym} funding ${f.sha256} ${f.rows.length}\n`);
+    const devEnd = (devLast + 1) * DAY_MS;
+    fp.update(`${sym} funding ${f.sha256} ${f.rows.filter((r) => r.ts < devEnd).length}\n`);
+    fpAll.update(`${sym} funding ${f.sha256} ${f.rows.length}\n`);
     const rowPx = days.find((x) => x)?.vp.rowPx ?? 100 * spec.tickRefUnits;
     series.set(sym, {
       sym,
@@ -179,6 +191,7 @@ export function loadLabData(o: {
   return {
     data: { series },
     fingerprint: fp.digest('hex').slice(0, 16),
+    fingerprintLoaded: fpAll.digest('hex').slice(0, 16),
     note: `Forschungsbasis v${RESEARCH_VERSION} ${LAB_DATA_FROM} … ${until} (${Object.entries(
       loaded,
     )

@@ -3,7 +3,7 @@
 // bitgleicher Bericht, Sperre (gesperrte/Vorwärts-Tage werden ohne Öffnung nicht einmal gelesen),
 // Öffnung mit Rückfrage und Budget, Kopf-Prüfung, Funding-Lücken (Review 13 N3), compare.
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { formatDay, parseDay, rng } from '@orderflow/core';
@@ -15,6 +15,14 @@ import { guardTestPaths, REPO_HEAD } from '../src/lab/trials.ts';
 import { dayFile, symbolDir } from '../src/writer.ts';
 
 const SYM = 'BTCUSDT';
+
+/** der einzige Versuchsordner results/<hash>/<kern>_<daten>/ */
+function only(dir: string): string {
+  const xs = readdirSync(dir);
+  expect(xs).toHaveLength(1);
+  expect(xs[0]).toMatch(/^lab-[0-9a-z.]+_[0-9a-f]{16}$/);
+  return join(dir, xs[0]!);
+}
 
 /** Irrfahrt-Tag als Forschungsdatei (Format 2). */
 function researchDay(day: string, start: number, seed: number): { d: ResearchDay; close: number } {
@@ -101,13 +109,13 @@ interface Base {
 }
 
 /** Forschungsbasis: 2025-01-01 … 2025-05-31 und 2026-08-01 … 2026-09-15 (dazu kaputte Vorwärts-Tage). */
-function makeBase(o: { fundingGap?: boolean; corruptLocked?: boolean } = {}): Base {
+function makeBase(o: { fundingGap?: boolean; corruptLocked?: boolean; start?: number } = {}): Base {
   const research = tmpDir('lab-');
   const dir = symbolDir(research, SYM);
   mkdirSync(dir, { recursive: true });
   const manifest: string[] = [];
   const days: string[] = [];
-  let px = 10_000_000;
+  let px = o.start ?? 10_000_000;
   const ranges: [string, string][] = [
     ['2025-01-01', '2025-05-31'],
     ['2026-08-01', '2026-09-15'],
@@ -249,18 +257,21 @@ describe('lab run', () => {
     expect(await labMain(['run', f, ...opts(base, w)], a.x)).toBe(0);
     const report = a.out.join('\n');
     expect(report).toMatch(/Versuch 1 von 1/);
+    // Testpfad außerhalb des Repo-Standards: gekennzeichnet und gewarnt (Review S2)
+    expect(report).toMatch(/nicht gezählt – Testpfad/);
+    expect(a.err.join()).toMatch(/außerhalb des Standards/);
     const trials = readFileSync(join(w, 'trials.jsonl'), 'utf8').trim().split('\n');
     expect(trials).toHaveLength(1);
     const head = JSON.parse(readFileSync(join(w, 'TRIALS-HEAD'), 'utf8'));
     expect(head).toMatchObject({ lines: 1, n: 1, unlocks: 0 });
     const hash = JSON.parse(trials[0]!).setupHash as string;
     for (const x of ['summary.json', 'events.jsonl', 'days.jsonl', 'report.txt'])
-      expect(existsSync(join(w, 'results', hash, x))).toBe(true);
+      expect(existsSync(join(only(join(w, 'results', hash)), x))).toBe(true);
     const b = io();
     expect(await labMain(['run', f, ...opts(base, w)], b.x)).toBe(0);
     expect(b.out.join('\n')).toBe(report);
     expect(readFileSync(join(w, 'trials.jsonl'), 'utf8').trim().split('\n')).toHaveLength(1);
-    expect(readFileSync(join(w, 'results', hash, 'report.txt'), 'utf8')).toBe(report);
+    expect(readFileSync(join(only(join(w, 'results', hash)), 'report.txt'), 'utf8')).toBe(report);
     // gleiche Logik unter anderem Namen = dasselbe Setup
     const c = io();
     expect(
@@ -280,6 +291,23 @@ describe('lab run', () => {
       ),
     ).toBe(0);
     expect(d.out.join('\n')).toMatch(/Versuch 2 von 2/);
+  }, 120_000);
+
+  it('andere Daten = neuer Versuch mit Vorgänger; altes Ergebnis bleibt (Review E4)', async () => {
+    const w = tmpDir('labw-');
+    const f = setupFile(w);
+    expect(await labMain(['run', f, ...opts(base, w)], io().x)).toBe(0);
+    const other = makeBase({ start: 10_500_000 });
+    const b = io();
+    expect(await labMain(['run', f, ...opts(other, w)], b.x)).toBe(0);
+    expect(b.out.join('\n')).toMatch(/Versuch 2 von 2/);
+    expect(b.out.join('\n')).toMatch(/Vorgänger: Versuch 1 desselben Setups/);
+    const hash = JSON.parse(readFileSync(join(w, 'trials.jsonl'), 'utf8').split('\n')[0]!)
+      .setupHash as string;
+    expect(readdirSync(join(w, 'results', hash))).toHaveLength(2);
+    // Wiederholung mit den ersten Daten zählt nicht erneut
+    expect(await labMain(['run', f, ...opts(base, w)], io().x)).toBe(0);
+    expect(readFileSync(join(w, 'trials.jsonl'), 'utf8').trim().split('\n')).toHaveLength(2);
   }, 120_000);
 
   it('Trockenlauf: zählt nicht, zeigt und schreibt kein Ergebnis', async () => {
@@ -321,7 +349,7 @@ describe('Sperre und Öffnung', () => {
     expect(await labMain(['run', setupFile(w), ...opts(g, w)], a.x)).toBe(0);
     expect(a.out.join('\n')).toMatch(/Gesperrter Zeitraum 2026-09-01 … 2026-11-30: gesperrt/);
     const hash = JSON.parse(readFileSync(join(w, 'trials.jsonl'), 'utf8')).setupHash as string;
-    const ev = readFileSync(join(w, 'results', hash, 'events.jsonl'), 'utf8');
+    const ev = readFileSync(join(only(join(w, 'results', hash)), 'events.jsonl'), 'utf8');
     expect(ev).not.toMatch(/"day":"2026-09/);
   }, 60_000);
 
@@ -367,7 +395,7 @@ describe('lab trials / compare / Schutz des Repo-Zählers', () => {
     ).toBe(0);
     const t = io();
     expect(await labMain(['trials', ...opts(base, w)], t.x)).toBe(0);
-    expect(t.out[0]).toMatch(/N = 2 Setups/);
+    expect(t.out[0]).toMatch(/N = 2 Versuche/);
     const hs = readFileSync(join(w, 'trials.jsonl'), 'utf8')
       .trim()
       .split('\n')
