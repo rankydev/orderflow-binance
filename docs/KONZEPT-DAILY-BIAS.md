@@ -1,6 +1,6 @@
 # orderflow-binance – Konzept „Daily Bias" als Tagesplan
 
-Stand: 2026-12-02 · Fassung 2 (Entwurf nach Review) · Status: **Vorschlag, nicht entschieden** – die
+Stand: 2026-12-02 · Fassung 3 (Entwurf nach Review und Nachreview) · Status: **Vorschlag, nicht entschieden** – die
 Entscheidungen E1–E13 (§1) trifft der Nutzer; vorher entsteht kein Code. Ergänzt [`KONZEPT.md`](KONZEPT.md).
 
 Kennzeichnung: **[Code]** im Quelltext nachgesehen (`main`, `bcccb54`) · **[Doku]** nur aus
@@ -19,17 +19,26 @@ Markt: Wird eine Zone nicht erreicht, gibt es kein Szenario.
 
 **Dein Beispiel als Regel** (Zahlen wie bei dir; ATR 3 $ nur zur Veranschaulichung angenommen):
 VAL des Vortags laut Volumenprofil *und* TPO bei 103 → eine Zone „VP-VAL + TPO-VAL" mit Band 102,7–103,3.
-Der Kurs steht vor Sitzungsbeginn bei 101, kommt also von unten → **Short-Szenario**. Kontext „bearish"
-(7-Tage-Trend negativ; negatives Funding wird angezeigt). **Bestätigung:** eine 5-min-Kerze mit Hoch im
-Band, Schluss unter 103 und deutlichem Kaufüberhang („Absorption"). **Invalidierung:** zwei geschlossene
-30-min-Kerzen über 103,3. Notstop 104,5, Referenz-Zielmarke 101,5, dazu das nächste Level als Strukturziel.
+Der Kurs steht vor Sitzungsbeginn bei 101, kommt also von unten → **Short-Szenario**.
+**Bestätigung:** eine 5-min-Kerze mit Hoch im Band, Schluss unter 103 und deutlichem Kaufüberhang
+(„Absorption"). **Invalidierung:** zwei geschlossene 30-min-Kerzen über 103,3.
+
+- **Referenz-Szenario** (ohne Bestätigung, misst das Level): Bereich 103, Notstop 104,5, Zielmarke 101,5.
+- **Bestätigtes Szenario:** ab Schluss der Bestätigungskerze (Preis dann unter 103); Notstop und Zielmarke
+  je 1,5 $ von diesem Preis. Das nächste Level als Strukturziel kommt erst mit Etappe 6.
+
+**Achtung, Kontext:** Bei dir war der Tag „bearish wegen negativem Funding". Mit den Empfehlungen E9 (c)
+und E10 bestimmt allein der **7-Tage-Trend** die Kontextseite; Funding wird nur angezeigt. Bei steigendem
+Trend und negativem Funding stünde im Plan also „long". Willst du deine Lesart, wähle E9 (a) – vor dem
+ersten Ergebnis.
 
 **Was du wann im Chart siehst.**
 
 | Wann | Was |
 |---|---|
 | nach BIAS-3 (≈ 19–29 PT) | Ebene „Plan" (Standard aus): Kontext mit Begründung in der Legende, Zonen als Bänder mit Herkunft, Szenario-Linien (Bereich, Invalidierung, Zielmarken) – alles mit festem Status **„nicht geprüft"**. Ab diesem Tag wird jeder Plan unveränderlich protokolliert |
-| nach BIAS-4/5 | derselbe Plan; der Status je Baustein (Level, Kontext, Bestätigung) wechselt auf „kein belegter Vorteil" oder „Tendenz, nicht belegt". Der Nachweis steuert **Hervorhebung und Wortlaut, nicht ob etwas angezeigt wird** |
+| nach BIAS-4 | derselbe Plan; Bausteine, die im Entwicklungszeitraum durchfallen, wechseln auf „kein belegter Vorteil" |
+| nach BIAS-5 | Bausteine, die Entwicklung **und** Holdout bestehen, wechseln auf „Tendenz, nicht belegt" – vorher nie. Der Nachweis steuert **Hervorhebung und Wortlaut, nicht ob etwas angezeigt wird** |
 | nach BIAS-6 | Strukturziele (nächstes Level, naked Level, Liquidationszonen), Berichtsseite |
 | Stichtage des Protokolls | frühestens dann „im Protokoll bestätigt" |
 
@@ -40,8 +49,9 @@ Sind die **Level** besser als zufällige Preise gleicher Entfernung (Placebo)? T
 Bestätigung an Placebo-Preisen?
 
 **Ehrliche Erwartung.** Für Market-Profile-Level gibt es keine begutachtete Evidenz; realistische
-Richtungsvorteile liegen bei 53–55 %. Mit ≈ 640 auswertbaren Tagen ist erst ein Vorteil von grob
-0,15–0,2 R je Ereignis nachweisbar, beim Kontext-Vergleich erst ≈ 0,4 R. Das wahrscheinlichste Urteil ist
+Richtungsvorteile liegen bei 53–55 % (≈ 0,06–0,10 R). Entschieden wird auf 465 Entwicklungstagen; dort
+ist erst ein Vorteil von grob 0,15–0,25 R je Ereignis nachweisbar (Level), beim Kontext-Vergleich erst
+≈ 0,4–0,7 R. Das wahrscheinlichste Urteil ist
 je Baustein „kein Vorteil nachweisbar". Der Plan ist dann trotzdem nützlich – als sauber definierte,
 ehrlich beschriftete Arbeitsgrundlage; den Beleg kann nur das Vorwärts-Protokoll liefern.
 
@@ -62,12 +72,12 @@ Die große Historien-Reparatur P7 ist dafür **nicht** nötig.
 | **E5** | Datenweg für die Historie vor 2026-06-10 | (a) warten auf P7 · **(b) Forschung direkt aus den Rohdateien** · (c) nur TPO aus Klines | **(b) jetzt; P7 bleibt eigene Phase und ist keine Voraussetzung** | Regime A fehlen typischerweise 0,02–0,05 % des Tagesvolumens (max. 0,25 %, **[Doku]**) – für Tagesprofile unerheblich; ungeprüfte Tage erscheinen nie im Chart |
 | **E6** | Anzeige vor dem Nachweis | (a) Linien erst nach Nachweis · **(b) Szenario-Linien ab v0, Status-gesteuert** | **(b)**: alles ab BIAS-3 sichtbar, Standard aus, Status „nicht geprüft"; UI-Wort „Szenario", nie „Einstieg" oder „Signal" | nach §9 käme der Nachweis wahrscheinlich nie; der ehrliche Status ist der Schutz, nicht das Weglassen |
 | **E7** | Sitzung | UTC-Tag · anderer Offset | **UTC fest (`offsetH = 0`)**; Chart-Offset bleibt frei | wirksamster versteckter Freiheitsgrad; Projektstandard |
-| **E8** | Referenz-Szenario | Abstände; Umgang mit „berührt, nicht gefüllt" (ausschließen · als 0 R zählen) | **Notstop 0,5 × ATR hinter, Referenzziel 0,5 × ATR vor dem Level; „Band berührt, Level nicht durchgehandelt" ist ein eigener Zustand, zählt nicht ins mittlere R, wird ausgewiesen** (für Placebos identisch) | gleich weite Abstände täuschen keinen Vorteil vor; nur gefüllte Szenarien haben ein Ergebnis |
+| **E8** | Referenz-Szenario | Abstände; Umgang mit „berührt, nicht gefüllt" (ausschließen · als 0 R zählen) | **Notstop 0,5 × ATR hinter, Referenzziel gleich weit vor dem Level (bei breiten Zonen Notstop mindestens eine Bandbreite hinter der fernen Zonenkante, §3.4); „Band berührt, Level nicht durchgehandelt" ist ein eigener Zustand, zählt nicht ins mittlere R, wird ausgewiesen** (für Placebos identisch) | gleich weite Abstände täuschen keinen Vorteil vor; nur gefüllte Szenarien haben ein Ergebnis |
 | **E9** | Funding im Kontext | (a) deine Lesart: negativ = bearish (trendfolgend) · (b) contrarian im Extrem · **(c) nur anzeigen** | **(c)**: Funding steht mit Wert in der Begründung, bestimmt die Seite nicht; (a) und (b) werden explorativ mitgerechnet. Details §3.2 | belegt ist nur, dass Funding dem Trend folgt – (a) misst dann weitgehend dasselbe wie der Trend, (b) ist unbelegt und selten aktiv |
 | **E10** | Kontextseite | relativ (Viertel der letzten 60 Tage) · **absolut** | **absolut: Vorzeichen des 7-Tage-Trends mit fester Totzone**; „neutral" dazwischen | bei relativer Regel hieße in einem stetigen Aufwärtstrend ein Viertel der Tage „short" – das wäre für „bearish" irreführend |
 | **E11** | Profilparameter | Zeilengröße, VA-Anteil, TPO-Block, Bandbreite | **10 USDT (BTC) / 1 USDT (ETH), VA 70 %, 30-min-Blöcke, Band ±0,10 × ATR** – je ein Wert, vorab | gezählte Freiheitsgrade; Konvention und vorhandene Tagesraster |
 | **E12** | Protokollstart, Update nach der ersten Stunde | sofort · nach Backtest | **Protokoll startet mit BIAS-3, vor jedem Backtest-Ergebnis; Kontext-Update nach der IB später als eigene Version** | ein früh protokollierter Plan ist der wertvollste Datenpunkt |
-| **E13** | Aufbewahrung `book_1m` | – | **Buch-Kennzahlen je Ereignis ins Protokoll schreiben; bis zur ersten Auswertung nichts an `book_1m` verdichten, was die Zonen betrifft** | die buch-gestützte Absorption ist nur vorwärts prüfbar; die Aufbewahrungsentscheidung ist laut Projektstand offen und hängt hieran |
+| **E13** | Buchdaten für die Zonen | alles in `book_1m` aufbewahren · **Kennzahlen ins Protokoll übernehmen** | **Buch-Kennzahlen je Ereignis werden beim Schreiben ins Protokoll übernommen (`bias_event.extra`); danach gilt für `book_1m` die allgemeine Aufbewahrungsentscheidung.** Optional: ein Fenster von ±N Preiszeilen um die Zonenbänder bis zur ersten Auswertung behalten | die buch-gestützte Absorption ist nur vorwärts prüfbar, die erste Auswertung liegt aber frühestens Mitte 2027 – die Platte reicht laut Messung vom 2026-12-01 nur bis etwa April 2027 **[Doku]**; das Konzept darf die Aufbewahrung nicht blockieren |
 
 ---
 
@@ -120,7 +130,7 @@ identische Parameter. Short-Fall ausgeschrieben, Long gespiegelt.
 | `A_d` (ATR) | arithmetisches Mittel der True Range der 14 abgeschlossenen Vorsitzungen; True Range = max(Hoch − Tief, \|Hoch − Vortagesschluss\|, \|Tief − Vortagesschluss\|) |
 | Aufwärmzeit | 60 Sitzungen (ATR, Quantile, Placebo-Spender); davor kein Plan |
 | OI zum Zeitpunkt `t` | letzter Punkt mit `ts + 5 min ≤ t` (§6.1) |
-| Lückenregel | fehlt in einer Vorsitzung mehr als eine Minute OHLC bzw. weicht das Tagesvolumen der Rohdatei um mehr als 0,5 % von den Klines ab, liefert sie keine Level (ausgewiesen) |
+| Lückenregel | Rohdatei-Weg: fehlt in einer Vorsitzung mehr als eine Minute OHLC, oder meldet der Minutenabgleich aggTrades gegen Klines (§5.2) eine `missing`-Minute, liefert sie keine Level (ausgewiesen). DB-Weg (Protokoll): es entscheidet `data_day.state`; nicht vollständige Tage liefern keine Level. Die Technik-Stichprobe prüft, dass beide Wege dieselben Tage ausschließen |
 
 ### 3.2 Kontext
 
@@ -129,7 +139,7 @@ identische Parameter. Short-Fall ausgeschrieben, Long gespiegelt.
 - `K4 = ln(C_{d−1} / C_{d−8}) / (√7 · A_d / C_{d−1})` – 7-Tage-Rendite in Einheiten der erwarteten
   7-Tage-Spanne; `C` = Sitzungsschluss.
 - Seite **long**, wenn `K4 ≥ +0,5`; **short**, wenn `K4 ≤ −0,5`; sonst **neutral**. Die Totzone 0,5 ist ein
-  Wert, vorab; der Anteil neutraler Tage ist **[zu messen]** (geplant wird mit ≈ 50 %).
+  Wert, vorab; der Anteil neutraler Tage ist **[zu messen]** (geplant wird mit 50–60 %: eine Tages-ATR entspricht grob 1,4–1,65 Tages-σ, `|K4| < 0,5` also etwa `|z| < 0,7–0,8` **[Annahme]**).
 - Jedes Szenario ist „mit Kontext", „gegen Kontext" oder „Kontext neutral". Gerechnet und protokolliert
   werden **alle** – sonst gäbe es den Kontext-Vergleich nicht.
 
@@ -179,7 +189,10 @@ Zonenregeln:
    `P_ref` über dem Band → **Long**-Szenario; **`P_ref` im Band → Zone für die Sitzung nicht definiert.**
 4. **Szenario-Level `L*`:** das Level der Zone, das `P_ref` am nächsten liegt (wird zuerst erreicht).
    **„Jenseits"** heißt jenseits der fernen Bandkante der Hülle.
-5. **Beschriftung** immer mit Herkunft: „VP-VAL", „TPO-VAL", „VP-VAL + TPO-VAL", „Vortageshoch".
+5. **Breite Zonen:** Das Zusammenlegen ist nicht gedeckelt. Damit der Notstop nie *in* der Zone liegt,
+   richtet er sich nach der fernen Kante (§3.4). Häufigkeit zusammengelegter Zonen, ihre Breite und der
+   Anteil mit vergrößertem Notstop werden in BIAS-4a ausgewiesen.
+6. **Beschriftung** immer mit Herkunft: „VP-VAL", „TPO-VAL", „VP-VAL + TPO-VAL", „Vortageshoch".
 
 ### 3.4 Szenario, Zustände, Ausgänge
 
@@ -189,8 +202,8 @@ Referenz-Szenario (misst das Ereignis, schreibt dem Nutzer keinen Einstieg vor),
 |---|---|
 | **Berührung** | erste 1-min-Kerze ab Gültigkeitsbeginn mit Hoch ≥ nahe Bandkante |
 | **Füllung** | erste Kerze ab der Berührung mit Hoch ≥ `L*` + 1 Tick („durchgehandelt"); Referenz-Einstieg `E = L*` (Limit) |
-| **Notstop** | `E + S`, `S = 0,5 · A_d`; ausgelöst, wenn Hoch ≥ `E + S`; Füllung `E + S` + 1 Tick + Slippage. **1 R = S** |
-| **Referenzziel** | `E − S`; erreicht, wenn Tief ≤ `E − S` − 1 Tick; Füllung `E − S` |
+| **Notstop** | Preis `N = max(E + S, ferne Bandkante + w)` mit `S = 0,5 · A_d`; ausgelöst, wenn Hoch ≥ `N`; Füllung `N` + 1 Tick + Slippage. **1 R = `N − E`** (bei einer Zone aus einem Level ist das `S`; nur bei Hüllen, die mehr als `0,3 · A_d` über `L*` hinausreichen, mehr) |
+| **Referenzziel** | `Z = E − (N − E)`, also gleich weit wie der Notstop; erreicht, wenn Tief ≤ `Z` − 1 Tick; Füllung `Z` |
 | **Invalidierung** | §3.5; Ausstieg am Markt zur Eröffnung der Minute nach dem Schluss der zweiten Kerze |
 | **Zeit-Ausstieg** | Markt zur Eröffnung der Minute 23:58 |
 | Mehrdeutige Minute | Notstop und Ziel in derselben Kerze, oder Füllung und Notstop in derselben Kerze: **Notstop zählt** (konservativ; Anteil ausgewiesen; Auflösung über Trades nur als Empfindlichkeit) |
@@ -209,7 +222,7 @@ Zustände je (Sitzung, Zone) – genau einer:
 Zusätzlich je berührter Zone: `confirmed` ja/nein (§3.6) – Grundlage für H3.
 
 Ausgänge je Ereignis – genau einer, der zeitlich erste: `target` (Reaktion), `invalidated` (Akzeptanz),
-`stop` (Notstop), `time`. Ergebnis in R = (Einstieg − Ausstieg)/S für Short, abzüglich Kosten (§4.7).
+`stop` (Notstop), `time`. Ergebnis in R = (Einstieg − Ausstieg)/(N − E) für Short, abzüglich Kosten (§4.7).
 
 Nicht in v1: das Gegen-Szenario „Akzeptanz → mit dem Ausbruch". Die Daten dafür fallen ohnehin an.
 
@@ -237,10 +250,11 @@ hinaus ist nicht belegt → **plausibel**. Deshalb mit eigener Kontrolle geprüf
   (3) ihr Delta (Kauf − Verkauf) **positiv** ist und (4) `|Delta|` ≥ dem 80-%-Quantil der 5-min-Beträge
   der letzten 30 **abgeschlossenen** Sitzungen.
 - Die erste solche Kerze zählt. Vor ihr darf weder zweimal in Folge eine 30-min-Kerze jenseits des Bands
-  geschlossen haben (Zählung ab der Berührung) noch `L* + S` gehandelt worden sein.
+  geschlossen haben (Zählung ab der Berührung) noch der Notstop-Preis `N` des Referenz-Szenarios gehandelt
+  worden sein.
 - **Bestätigtes Szenario:** Einstieg am Markt zur Eröffnung der nächsten Minute, Preis `E_c`;
-  **Notstop `E_c + S`, Ziel `E_c − S`** (relativ zum tatsächlichen Einstieg, damit 1 R = S in beiden
-  Varianten dieselbe Einheit ist). Invalidierung unverändert am Band; es zählen Kerzen, die nach `E_c`
+  **Notstop `N_c = max(E_c + S, ferne Bandkante + w)`, Ziel `E_c − (N_c − E_c)`**, 1 R = `N_c − E_c`
+  (dieselbe Regel wie im Referenz-Szenario, relativ zum tatsächlichen Einstieg). Invalidierung unverändert am Band; es zählen Kerzen, die nach `E_c`
   beginnen.
 
 Mitgerechnet bzw. mitprotokolliert, explorativ:
@@ -283,10 +297,26 @@ Rundpreis-Level (volle 1 000/100 USDT) als **eigene Level-Hypothese**, nicht als
 
 Jede Hypothese hat ihren eigenen Ausgang; keine ist Vorbedingung einer anderen (§8.3).
 
+**Teststatistik und Verfahren – je Hypothese genau eines:**
+
+| | Statistik | p-Wert (einseitig) |
+|---|---|---|
+| **H1, H3** | je Tag `t` mit mindestens einem echten Ereignis: `D_t` = mittleres R der echten Ereignisse des Tages − mittleres R **aller** Placebo-Ereignisse des Tages über die 20 Ziehungen (beide Coins zusammen; H3: nur bestätigte Szenarien). Statistik = Mittel der `D_t`. Tage ohne Placebo-Ereignis fallen heraus und werden gezählt | stationärer Block-Bootstrap der Reihe `D_t` über Tage, 10 000 Ziehungen, fester Startwert; p = Anteil der Ziehungen mit Mittel ≤ 0. Dasselbe Verfahren liefert das 90-%-Intervall |
+| **H2** | mittleres R der Szenarien mit Kontext − mittleres R der Szenarien gegen Kontext (echte Zonen, Ereignisse gepoolt) | **Block-Permutation der Kontextseite über Tage:** die Tagesreihe der Seite (long/short/neutral) wird in Blöcke zerlegt, die Blöcke werden 10 000-mal zufällig neu angeordnet, Ereignisse bleiben an ihren Tagen; p = Anteil der Anordnungen mit Differenz ≥ der beobachteten |
+
+**Blocklänge `b`** (für Bootstrap und Permutation dieselbe): Die Kontextseite beruht auf überlappenden
+7-Tage-Renditen und bleibt oft über Wochen gleich. Deshalb `b = max(10, aufgerundete mittlere Lauflänge
+der Kontextseite)`; die Lauflänge wird in BIAS-4a gemessen, **bevor** ein Ergebnis vorliegt, und mit dem
+Lauf in `bias_trial` festgehalten. Die Regel steht in der Spec, der Wert ist abgeleitet. `b/2` und `2b`
+laufen als ausgewiesene Empfindlichkeit, nicht als Urteil. Die kleinste erreichbare p-Zahl ist 1/10 001
+und liegt damit unter der schärfsten Holm-Schwelle (0,05/3 ≈ 0,0167).
+
 ### 4.3 Placebo-Zonen
 
-- Je Tag werden **Spendertage** aus den vorangegangenen 250 Sitzungen gezogen (im Backtest wie im
-  Protokoll nur Vergangenheit; fester Zufalls-Startwert je Tag; 20 Ziehungen je Tag).
+- Je Tag werden **Spendertage** aus den vorangegangenen bis zu 250 Sitzungen gezogen (im Backtest wie im
+  Protokoll nur Vergangenheit; fester Zufalls-Startwert je Tag; 20 Ziehungen je Tag). Der Pool wächst: am
+  Beginn der Entwicklung umfasst er die 60 Sitzungen der Aufwärmzeit (Mindestgröße), nach 250 Tagen ist
+  er voll.
 - Übertragen wird der **ganze Level-Vektor** des Spendertags: die Abstände `(L_i − P_ref)/A` aller seiner
   Level, angewandt auf heutiges `P_ref` und `A_d`. Das erhält die Verteilung der Entfernungen und die
   Abstände der Level untereinander.
@@ -294,8 +324,8 @@ Jede Hypothese hat ihren eigenen Ausgang; keine ist Vorbedingung einer anderen (
   Gültigkeit, `early`, Füllung, Ausgänge, Bestätigung.
 - Placebo-Zonen, deren Band eine echte Zone des Tages überlappt, werden **markiert, nicht verworfen**
   (Verwerfen würde die Entfernungsverteilung verzerren); die Auswertung ohne sie läuft als Empfindlichkeit.
-- p-Wert: Stellung des echten mittleren R in der Verteilung über die Placebo-Ziehungen, mit
-  Block-Bootstrap über Tage.
+- Die 20 Ziehungen dienen nur dazu, das Placebo-Mittel je Tag genau zu schätzen. Der p-Wert kommt **nicht**
+  aus der Stellung unter 20 Ziehungen (kleinster Wert wäre 1/21), sondern aus dem Verfahren in §4.2.
 
 ### 4.4 Kennzahlen
 
@@ -304,7 +334,7 @@ Jede Hypothese hat ihren eigenen Ausgang; keine ist Vorbedingung einer anderen (
 - **Abdeckung:** Anteil der Tage mit ≥ 1 Ereignis, Ereignisse je Tag, Anteile `untouched`,
   `touched_unfilled`, `early` je Zonentyp; Bestätigungsquote.
 - **Intervalle:** stationärer Block-Bootstrap über **Tage** (alle Ereignisse beider Coins eines Tages
-  zusammen; mittlere Blocklänge 5 und 10; 10 000 Ziehungen; fester Startwert). Ereignisse eines Tages und
+  zusammen; mittlere Blocklänge `b` nach §4.2; 10 000 Ziehungen; fester Startwert). Ereignisse eines Tages und
   beider Coins hängen zusammen – deshalb nie Ereignisse einzeln ziehen.
 - Je Coin, Long/Short, zeitlichem Viertel, Regime: **beschreibend**. Daraus keine Regeln ohne neue
   Registrierung.
@@ -333,9 +363,12 @@ mit dem Git-Commit in jedem Ergebnis und jeder Protokollzeile. **Versuchszähler
 der Kennzahlen ausgibt, schreibt seinen Eintrag selbst; die Zahl verschiedener Spec-Hashes ist `N` für
 Reality Check/Deflated Sharpe und steht im Bericht („Versuch k von N").
 
-**Kriterien je Baustein** (bestimmen Wortlaut und Hervorhebung, §8.3):
+**Kriterien je Baustein** (bestimmen Wortlaut und Hervorhebung, §8.3). Der Status „Tendenz, nicht belegt"
+wird **erst angezeigt, wenn der Baustein dieses Entwicklungskriterium und danach den Holdout (BIAS-5)
+bestanden hat**. Nach BIAS-4 allein gibt es nur „kein belegter Vorteil" (durchgefallen) oder weiterhin
+„nicht geprüft" (Entwicklung bestanden, Holdout steht aus).
 
-| Baustein | „Tendenz" (Entwicklungszeitraum) |
+| Baustein | Entwicklungskriterium (Voraussetzung für den Holdout) |
 |---|---|
 | Level | H1 bestanden **und** mittleres R nach Kosten an echten Zonen > 0 (untere Grenze des 90-%-Intervalls) |
 | Kontext | H2 bestanden **und** Szenarien mit Kontext nach Kosten > 0 (untere 90-%-Grenze) **und** nicht schlechter als der beste naive Kontext |
@@ -369,7 +402,8 @@ Zahl ohne dieses Problem.
   grob ± 0,3–0,4 R breit; ohne jeden Vorteil wird es mit grob 25–50 % Wahrscheinlichkeit erfüllt
   **[Annahme, Größenordnung]**. Die Fehlalarmrate der Kette liegt damit bei wenigen Prozent je Hypothese
   (5 % aus der Entwicklung mal 25–50 %), nicht bei null. Der Holdout kann einen Zusammenbruch zeigen,
-  nichts bestätigen – und ändert deshalb nur den Wortlaut („Tendenz, nicht belegt"), nie auf „bestätigt".
+  nichts bestätigen. Ein bestandener Holdout hebt den Status deshalb nur auf „Tendenz, nicht belegt", nie
+  auf „bestätigt"; ein nicht bestandener setzt ihn auf „kein belegter Vorteil".
 - Vorwissen: Der Nutzer kennt den Holdout-Zeitraum aus dem Chart. Der Holdout schützt nur gegen
   rechnerische Anpassung.
 
@@ -430,8 +464,12 @@ stimmt die Zeitzuordnung nicht. d) Ein unplausibel gutes Ergebnis → Leck suche
 | Weg | Was | Liefert | Aufwand | Risiko |
 |---|---|---|---|---|
 | **1 Kline-Dateien lesen** | Research-CLI liest die Kline-ZIPs direkt (Mac), kein DB-Import | OHLC, Kauf/Verkauf je Minute → TPO-Level, Vortagesextreme, Kontext, Ausgänge, B1 | ≈ 0,5–1 PT | bekannte Defekte: 2025-01-14 und 2025-01-29 (Dump weicht von REST ab → REST-Klines nehmen oder ausschließen), 2025-03-10 (fehlt auch in REST → ausschließen) **[Doku]** |
-| **2 Volumenprofil aus aggTrades-Rohdateien** | Research-CLI streamt die Tages-/Monats-ZIPs (Parser in `packages/core/src/parser/` **[Code]**) und schreibt je Tag das Volumen je Preiszeile in eine Forschungsdatei | VP-VAH/VAL/POC, dazu B2/B3 und die Trade-Auflösung mehrdeutiger Minuten als Empfindlichkeit | ≈ 2–3 PT, Laufzeit einige Stunden **[Annahme]** | Regime A ist **ungeprüft** (Tail-Fills, unentdeckte Löcher). Schutz: Tagesvolumen gegen Klines prüfen, Tage über 0,5 % Abweichung ausschließen; die Wirkung auf VAH/VAL an den Stichprobentagen mit trades-Dump messen. Ergebnis ist **nur Forschung**: nicht in der DB, nie im Chart |
+| **2 Volumenprofil aus aggTrades-Rohdateien** | Research-CLI streamt die Tages-/Monats-ZIPs (Parser in `packages/core/src/parser/` **[Code]**) und schreibt je Tag das Volumen je Preiszeile in eine Forschungsdatei | VP-VAH/VAL/POC, dazu B2/B3 und die Trade-Auflösung mehrdeutiger Minuten als Empfindlichkeit | ≈ 2–3 PT, Laufzeit einige Stunden **[Annahme]** | Regime A ist **ungeprüft** (Tail-Fills, unentdeckte Löcher). Schutz: den vorhandenen **Minutenabgleich des Importers** wiederverwenden (`buildReconcileInput`, `apps/importer/src/pipeline.ts` **[Code]**), Klassen je Minute (`exact`/`shift`/`mismatch`/`missing`) ausweisen und Tage mit `missing`-Minuten ausschließen – ein reiner Tagesvolumen-Vergleich übersähe Löcher von mehreren Minuten. Die Wirkung der Tail-Fills auf VAH/VAL an den Stichprobentagen mit trades-Dump messen. Die Zeilenzuordnung (Preis → 10-USDT-Zeile) muss exakt der von `fp_1d_b100` entsprechen. Ergebnis ist **nur Forschung**: nicht in der DB, nie im Chart |
 | **3 P7** | volle Historien-Reparatur (KONZEPT §4.11) | geprüfte Historie in DB und Chart | 6–10 PT, 30–50 GB | keines für dieses Konzept – P7 ist hier **keine Voraussetzung** |
+
+**Nachladen:** Die Rohdateien auf dem Mac reichen laut Doku bis 2026-11-23. Für den Holdout und die
+einheitliche Rechnung (§4.6) werden die neueren Tagesdateien (aggTrades, Klines) bis zum Tag vor
+Protokollstart mit `importer download` **[Code]** nachgeladen – ein Schritt in BIAS-1, zu wiederholen vor BIAS-5.
 
 Nicht gewählt: Kline-Import in die Produktionstabelle `kline_1m` (Hypertable mit Columnstore, Teil der
 Digest-Listen, von `/bars?stats=1` gelesen – ein Jahr Zeilen ohne `data_day` wäre ein unnötiges Risiko).
@@ -444,15 +482,20 @@ unabhängige Fälle): ein Kollektiv `≈ 2,8·σ_R/√n`; Differenz zweier Grupp
 - Wie oft Zonen erreicht werden, ist **[zu messen in BIAS-4a]**; die Tabelle ist eine Szenariorechnung.
 - Effektive Fälle liegen zwischen Ereignistagen und Ereignissen; konservativ **ein Fall je Ereignistag**.
   BTC und ETH sind fast eine Stichprobe (Anhang D).
-- H2 teilt die Stichprobe: bei ≈ 50 % neutralen Tagen und zwei Annäherungsseiten bleiben je Gruppe ≈ n/4.
+- H2 teilt die Stichprobe in mit/gegen Kontext: bei 50 % neutralen Tagen bleiben je Gruppe ≈ n/4, bei
+  60 % nur ≈ n/5. Der Neutral-Anteil ist **[zu messen]**; erwartet werden 50–60 % (§3.2).
 
-≈ 640 auswertbare Tage (Entwicklung + Holdout), `σ_R = 1` als Obergrenze **[Annahme]**:
+**Entschieden wird im Entwicklungszeitraum (465 Tage)** – der Holdout ist nur eine Verträglichkeitsprüfung.
+`σ_R = 1` als Obergrenze **[Annahme]**:
 
-| Tage mit ≥ 1 Ereignis **[Annahme]** | effektives n | nachweisbares mittleres R (ein Kollektiv; H1, H3 eher günstiger, weil Placebo vielfach gezogen wird) | nachweisbare Differenz H2 (je Gruppe n/4) |
-|---:|---:|---:|---:|
-| 30 % | ≈ 190 | ≈ 0,20 R | ≈ 0,58 R |
-| 50 % | ≈ 320 | ≈ 0,16 R | ≈ 0,44 R |
-| 80 % | ≈ 510 | ≈ 0,12 R | ≈ 0,35 R |
+| Tage mit ≥ 1 Ereignis **[Annahme]** | effektives n | nachweisbares mittleres R (ein Kollektiv: H1, H3) | nachweisbare Differenz H2 bei 50 % neutral (n/4 je Gruppe) | … bei 60 % neutral (n/5) |
+|---:|---:|---:|---:|---:|
+| 30 % | ≈ 140 | ≈ 0,24 R | ≈ 0,67 R | ≈ 0,75 R |
+| 50 % | ≈ 230 | ≈ 0,18 R | ≈ 0,52 R | ≈ 0,58 R |
+| 80 % | ≈ 370 | ≈ 0,15 R | ≈ 0,41 R | ≈ 0,46 R |
+
+Nur zur Einordnung, mit Holdout zusammen (≈ 640 Tage, n ≈ 190/320/510): ≈ 0,20/0,16/0,12 R bzw.
+≈ 0,58/0,44/0,35 R Differenz (50 % neutral). Darauf wird **nicht** entschieden.
 
 Zum Vergleich: 53–55 % Richtungsvorteil sind bei symmetrischem Ergebnis 0,06–0,10 R brutto. H3 hat weniger
 Fälle (Bestätigungsquote **[zu messen]**). Nur mit dem DB-Stand (115 auswertbare Tage) wären es ≈ 58 Fälle
@@ -601,7 +644,7 @@ interface PlanZone {
   levels: { kind: 'vp_vah' | 'vp_val' | 'tpo_vah' | 'tpo_val' | 'pdh' | 'pdl'; price: number }[];
   bandLo: number; bandHi: number; confluence: number;
   side: 'long' | 'short'; withContext: 'with' | 'against' | 'neutral';
-  level: number; stop: number; target: number;     // L*, L* ± S
+  level: number; stop: number; target: number;     // L*, Notstop N, Ziel (§3.4)
   targets2: { kind: string; price: number }[];     // Strukturziele, ab Etappe 6
 }
 ```
@@ -622,7 +665,7 @@ interface PlanZone {
 fundingOption}`, `profile {rowUsdt{…}, vaPct, tpoBlockMin}`, `zones {kinds[], bandAtr, merge}`,
 `scenario {stopAtr, targetAtr, fillTicks, ambiguous}`, `invalidation {tfMin, n}`, `confirmation {kind,
 tfMin, windowMin, quantile, lookbackSessions}`, `placebo {poolDays, draws, seed}`, `costs {…}`,
-`hypotheses[]`, `stats {alpha, bootstrap{…}}`, `ranges {dev, sample, holdout}`, `lzParamsHash`.
+`hypotheses[]`, `stats {alpha, draws, blockRule, seed}`, `ranges {dev, sample, holdout}`, `lzParamsHash`.
 
 **`bias-export`** schreibt zwei JSONL-Dateien: `plans.jsonl` (eine `DayPlan`-Zeile je Symbol und Sitzung)
 und `events.jsonl` (eine Zeile je Zone und Variante mit den Spalten von `bias_event`), dazu `meta.json`
@@ -682,17 +725,18 @@ P7 stammt aus KONZEPT §8). Nach jeder Etappe unabhängiges Review durch einen s
 | Etappe | Inhalt | Go-Kriterium | Bei No-go | PT |
 |---|---|---|---|---|
 | **BIAS-0 Entscheidungen + Registrierung** | E1–E13; `PREREG-v1.md`, `bias-spec-v1.json`; Datenumfang **in der DB und im Rohdatenarchiv verifizieren** | Spec committet, bevor irgendeine Kennzahl gerechnet wurde | – | 1–2 |
-| **BIAS-1 Daten** | `importer funding` + Fortschreibung + Migration; `research-prepare` (Wege 1 und 2, §5.2) inkl. Volumenabgleich | Funding lückenlos, Intervall geprüft; Forschungsdateien mit Prüfsummen; ausgeschlossene Tage mit Grund; Wirkung der Tail-Fills auf VAH/VAL an den Stichprobentagen beziffert | Tage ausschließen; ist VP aus Rohdateien unbrauchbar: E2 auf (a) nur TPO zurückfallen und das registrieren | 4–6 |
+| **BIAS-1 Daten** | `importer funding` + Fortschreibung + Migration; Rohdateien bis heute nachladen (`importer download`); `research-prepare` (Wege 1 und 2, §5.2) mit dem Minutenabgleich des Importers | Funding lückenlos, Intervall geprüft; Rohdateien bis zum Vortag vorhanden; Forschungsdateien mit Prüfsummen; Minutenklassen je Tag, ausgeschlossene Tage mit Grund; Wirkung der Tail-Fills auf VAH/VAL an den Stichprobentagen beziffert | Tage ausschließen; ist VP aus Rohdateien unbrauchbar: E2 auf (a) nur TPO zurückfallen und das registrieren | 4–6 |
 | **BIAS-2a Kern I** | `view.ts`, `session.ts`, `context.ts`; Umzug `computeTpo`; drei Sicht-Implementierungen; Verfälschungstest, Leck-Köder | Tests grün; Umzug ohne Ausgabeänderung | Fehler beheben | 3–4 |
-| **BIAS-2b Kern II** | Zonen, Szenario, Ereignisse, B1, Placebo, `stats.ts`, Spec/Hash, `bias-export`, `bias-backtest` mit `bias_trial`/`bias_trial_day`/`holdout_access` | Testkriterien §7.1 grün; Irrfahrt ≈ 0 R und echte = Placebo; Kette läuft auf der Technik-Stichprobe (10 Tage) gegen DB-Daten identisch zur Rohdatei-Sicht. **Keine Kennzahl auf echten Daten außerhalb der Stichprobe** | Fehler beheben | 5–8 |
+| **BIAS-2b Kern II** | Zonen, Szenario, Ereignisse, B1, Placebo, `stats.ts`, Spec/Hash, `bias-export`, `bias-backtest` mit `bias_trial`/`bias_trial_day`/`holdout_access` | Testkriterien §7.1 grün; Irrfahrt ≈ 0 R und echte = Placebo; auf der Technik-Stichprobe (10 Tage): **VP-Level aus der Rohdatei = VP-Level aus `fp_1d_b100` an allen 10 Tagen**, Pläne und Ereignisse beider Sichten identisch, dieselben Tage ausgeschlossen. Geprüft wird dort nur Gleichheit; **es wird keine R-Kennzahl ausgegeben**, auch nicht für die Stichprobe | Fehler beheben | 5–8 |
 | **BIAS-3 Protokoll + Plan-Ebene v0** | `bias_plan`/`bias_event`, Timer, Hash-Kette, Wiedergabe-Gleichheit; API, `/symbols`-Feld, Ebene mit Zonen und Szenario-Linien, Legende mit Status „nicht geprüft" | Protokoll < 2 % fehlend/verspätet, Kette geprüft; Anzeige = Protokoll; alt/neu verträglich | Betriebsfehler beheben; fehlende Tage bleiben fehlend | 6–9 |
-| **BIAS-4 Auswertung (Entwicklung)** | **4a Zählungen ohne Wertung:** Ereignisse je Tag und Zonentyp, Füll- und Bestätigungsquote, ATR, Kosten in R, `σ_R` und Ausgangsanteile **nur an Placebo-Zonen**, ρ der Coins → Power-Tabelle §5.3 mit echten Zahlen. **4b:** H1–H3, Zweitgrößen, Empfindlichkeiten | 4a: ≥ ≈ 150 Ereignistage, sonst sind die Kriterien nicht anwendbar. 4b: Kriterien §4.5 je Baustein | je Baustein eine registrierte v2; danach bleibt sein Status „kein belegter Vorteil" | 2–3 |
-| **BIAS-5 Holdout** | eingefrorene Version, einmalig, für die Bausteine mit „Tendenz" | Verträglichkeitsprüfung §4.6 | Status zurück auf „kein belegter Vorteil"; kein weiteres Anpassen auf dieser Historie | 0,5–1 |
+| **BIAS-4 Auswertung (Entwicklung)** | **4a Zählungen ohne Wertung:** Ereignisse je Tag und Zonentyp, Füll- und Bestätigungsquote, ATR, Kosten in R, `σ_R` und Ausgangsanteile **nur an Placebo-Zonen**, ρ der Coins, Anteil neutraler Tage und mittlere Lauflänge der Kontextseite (→ Blocklänge `b`, §4.2), Konfluenzrate, Breite zusammengelegter Zonen und Anteil mit vergrößertem Notstop (§3.3) → Power-Tabelle §5.3 mit echten Zahlen. **4b:** H1–H3, Zweitgrößen, Empfindlichkeiten | 4a: ≥ ≈ 150 Ereignistage, sonst sind die Kriterien nicht anwendbar. 4b: Entwicklungskriterium §4.5 je Baustein; wer besteht, geht in BIAS-5 und bleibt bis dahin „nicht geprüft" | je Baustein eine registrierte v2; danach Status „kein belegter Vorteil" | 2–3 |
+| **BIAS-5 Holdout** | eingefrorene Version, einmalig, für die Bausteine, die das Entwicklungskriterium bestanden haben | Verträglichkeitsprüfung §4.6 → erst jetzt Status „Tendenz, nicht belegt" | Status „kein belegter Vorteil"; kein weiteres Anpassen auf dieser Historie | 0,5–1 |
 | **BIAS-6 Stufe 2 + Bericht** | Strukturziele (nächstes Level, naked Level, LZ1) je mit Placebo-Ziel; Umzug `firstTouch`/`zonesOf`; B2/B3 explorativ; Berichtsseite | eigene Registrierung; Strukturziel häufiger erreicht als Placebo-Ziel (p < 0,05); positiv bei doppelter Slippage; DSR ≥ 0,95 | Zielmarken bleiben als „nicht geprüft"/„kein belegter Vorteil" beschriftet | 6–9 |
 | **BIAS-7 Stichtage** | Auswertung des Protokolls nach 180 und 365 Ereignistagen | registriertes Kriterium | Status zurückstufen | je 0,5–1 |
 | *P7 (unabhängig)* | Historien-Reparatur laut KONZEPT §8 | wie dort | – | 6–10 |
 
 Summe ohne P7 und Stichtage ≈ 28–42 PT; bis zur ersten Anzeige im Chart (BIAS-0 bis BIAS-3) ≈ 19–29 PT.
+Das ist **Aufwand, nicht Kalenderzeit**: BIAS-1 läuft neben BIAS-2a/2b, BIAS-4 neben BIAS-3.
 
 ### 8.2 Abhängigkeiten
 
@@ -716,9 +760,9 @@ Die Ebene existiert ab BIAS-3 unabhängig von jedem Ergebnis. Der Status je Baus
 
 | Status | Darstellung |
 |---|---|
-| nicht geprüft | alles gleich gewichtet, Linien dünn; Legende „nicht geprüft" |
+| nicht geprüft | alles gleich gewichtet, Linien dünn; Legende „nicht geprüft". Gilt auch für Bausteine, die die Entwicklung bestanden haben, bis der Holdout gelaufen ist |
 | kein belegter Vorteil | unverändert sichtbar; Legende nennt Zahl und Intervall. Für den Kontext heißt das: Szenarien mit und gegen Kontext werden **gleich** dargestellt; für die Bestätigung: Marke bleibt, ohne Hervorhebung |
-| Tendenz, nicht belegt | Hervorhebung (Szenarien mit Kontext kräftiger; bestätigte Szenarien markiert); Legende nennt Zahl und Intervall |
+| Tendenz, nicht belegt (frühestens nach bestandenem BIAS-5) | Hervorhebung (Szenarien mit Kontext kräftiger; bestätigte Szenarien markiert); Legende nennt Zahl und Intervall |
 | im Protokoll bestätigt | wie „Tendenz", Legende entsprechend – frühestens nach einem Stichtag |
 
 **Nicht tun:** auf derselben Historie mit neuen Zonen, Bestätigungen oder Invalidierungen weitersuchen, bis
@@ -736,7 +780,7 @@ etwas „funktioniert". Neue Ideen gehen als neue Version in den Schattenbetrieb
   ehrliche Ausgangsvermutung ist „nicht besser als Placebo".
 - **Kosten** liegen in derselben Größenordnung wie ein realistischer Bruttovorteil (§4.7).
 - **Wahrscheinlichstes Ergebnis:** je Baustein „mit Zufall vereinbar". Nachweisbar sind nach §5.3 erst
-  ≈ 0,12–0,20 R (Level) bzw. ≈ 0,35–0,58 R Differenz (Kontext). Ein *nachgewiesener* großer Vorteil wäre
+  ≈ 0,15–0,24 R (Level) bzw. ≈ 0,41–0,75 R Differenz (Kontext), gerechnet auf 465 Entwicklungstage. Ein *nachgewiesener* großer Vorteil wäre
   eher überschätzt oder ein Leck.
 - **Was man trotzdem bekommt:** ab BIAS-3 einen täglichen Plan mit sauber definierten Zonen, Szenarien und
   Invalidierungen; eine Prüf-Infrastruktur (Zeitschnitt, Verfälschungstest, Placebo, Versuchszähler); ein
@@ -853,7 +897,10 @@ Tage, zwei Coins mit Faktor 1,05–1,25) wären 783 Fälle **3,4–4,1 Jahre**.
   geprüft.
 - **Fehlalarmrate des Holdout-Kriteriums** (25–50 %): Größenordnung aus dem Review, nicht simuliert.
 - **Etappe „Absorptions-Marker":** im Repo nicht beschrieben; Bezug in §3.6 allgemein gehalten.
-- **Aufbewahrung von `book_1m`:** offene Projektentscheidung, hier nur als Abhängigkeit genannt (E13).
+- **Aufbewahrung von `book_1m`:** offene Projektentscheidung (Platte reicht laut Messung vom 2026-12-01 bis
+  etwa April 2027); das Konzept hängt nach E13 nicht mehr daran, weil die Kennzahlen ins Protokoll gehen.
+- **Neutral-Anteil und Lauflänge der Kontextseite:** geschätzt (50–60 %), nicht gemessen; bestimmt die
+  Power von H2 und die Blocklänge.
 - **Literatur:** siehe Kennzeichnung in Anhang G; Volltexte von Shen et al. und Wen et al. in der Vorarbeit
   nur über Abstract/Repositoriumseintrag geprüft.
 - **Aufwandsschätzungen** in §8 sind grob.
