@@ -953,6 +953,11 @@ bleibt (niemand liest die Tabellen außer `funding-report`); Entfernen nur bewus
 
 ## Nach dem Rollout – wichtig
 
+- `deploy/recorder.sh report <name>` ist der **volle Prüfbericht** aus dem DB-Transfer (`sql/verify-db.sql`:
+  `count(*)` über alle Hypertables, Digest jedes Tages, md5 der kleinen Tabellen; eine lange READ-ONLY-Transaktion
+  ohne Zeitlimit, hält Sperren auf allen Chunks bis zum Ende). Gemessen ≈ 17 min am 2026-12-02; die Ausgabe
+  erscheint erst am Ende in der Berichtsdatei. Für reine Umfangsfragen nicht gedacht – dafür
+  `deploy/book.sh oi-report` bzw. `deploy/book.sh report`.
 - **Niemand wird alarmiert.** Der Monitor schreibt nur ins Journal (und markiert die Unit als
   „failed"). Der externe Totmann (healthchecks.io, E-Mail an den Nutzer, KONZEPT §2.5) ist
   vorbereitet, aber **aus**, bis der Nutzer eine Ping-URL gibt; dann auf dem Server:

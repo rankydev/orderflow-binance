@@ -528,11 +528,11 @@ in LAB-6; er schreibt dieselben Dateien.
 
 | Daten | ab | Status |
 |---|---|---|
-| Trades/Footprint/Bars in der DB (`fp_*`, `bar_*`, `kline_1m`, `big_order`) | **2026-06-10** | **[Doku]**, in der DB zu verifizieren; ≈ 175 Tage je Coin bis 2026-12-01 |
-| Open Interest (`oi_5m`) | 2025-01-01 | **[Doku]** |
+| Trades/Footprint/Bars in der DB (`fp_*`, `bar_*`, `kline_1m`, `big_order`) | **2026-06-10** | **[geprüft 2026-12-02, Produktions-DB]**: `data_day` 352 Zeilen = 176 Tage je Coin, 2026-06-10 … 2026-12-02 (davon 2026-12-02 provisorisch); Digest 350/352 (§10) |
+| Open Interest (`oi_5m`) | 2025-01-01 | **[geprüft 2026-12-02, Produktions-DB]**: bis heute, 403 606 Zeilen, keine Lücke der letzten 30 Tage, Archivlücken 44 (BTC) / 48 (ETH) Slots (§10) |
 | Kline-Rohdateien 1m (OHLC, Volumen, Taker-Kauf), 92 MB | 2025-01-01 … 2026-12-01, Mac | **[geprüft §10]**: 700 Tage je Coin, lückenlos, Prüfsummen ok |
 | aggTrades-Rohdateien, 29,6 GB | 2025-01-01 … 2026-12-01, Mac | **[geprüft §10]** Bestand und Prüfsummen; bis 2026-06-09 „Regime A": Tail-Fills fehlen an 351 Tagen je Coin (Doku: 352 von 692), Median 0,0000 %, **höchstens 0,316 % (BTC 2026-06-02) bzw. 0,305 % (ETH 2026-05-19)**, je 9 Tage über 0,1 %, alle Mai/Juni 2026 (**[gemessen §11]**, `tailLossPct`) |
-| Gemeldete Liquidationen, Orderbuch | 2026-11-30 | **[Doku]**; nur vorwärts |
+| Gemeldete Liquidationen, Orderbuch | 2026-11-30 12:32 UTC | **[geprüft 2026-12-02, Produktions-DB]**; nur vorwärts |
 | Funding | 2020-01 (Archiv), 2019-09 (REST) | ab LAB-1: `funding_rate` (Migration 0021), Import und Fortschreibung (§11) |
 
 ### 5.2 Forschungsbasis aus den Rohdateien (E7)
@@ -557,7 +557,8 @@ Tag Forschungsdateien unter `data/research/` (umgesetzt in LAB-1, Format und Erg
   `vp_*`-Level vor 2026-06-10 wegfallen oder markiert werden, entscheidet LAB-2a (TPO und Vortagesextreme
   bleiben in jedem Fall).
 - **Gleichheit mit der Produktion:** An 10 Tagen ab 2026-06-10 müssen VP-Level aus der Rohdatei und aus
-  `fp_1d_b100` identisch sein (gleiche Zeilenzuordnung), ebenso Pläne und Ereignisse.
+  `fp_1d_b100` identisch sein (gleiche Zeilenzuordnung), ebenso Pläne und Ereignisse. Die Tage sind in §10
+  festgelegt.
 - **Nachladen:** Die Rohdateien reichen bis 2026-12-01 (§10); neuere Tage kommen mit
   `importer download` **[Code]** – für das Labor nicht nötig (Vorwärts-Zeitraum, §3.5).
 - Aufwand ≈ 3–4 PT, Laufzeit einige Stunden **[Annahme]**. Ergebnis ist nur Forschung: nicht in der DB,
@@ -770,9 +771,38 @@ auch entfallen oder später kommen.
 - Klines vollständig heißt nicht fehlerfrei: die Inhaltsdefekte 2025-01-14, -01-29, -03-10 **[Doku]**
   zeigt erst der Minutenabgleich (`research-prepare`, LAB-1).
 
-**Produktions-DB (VPS):** **[offen]** – nicht abgefragt (kein Serverzugriff in LAB-0). Die lesenden Befehle
-stehen im LAB-1-Bericht; die DB ist für Entwicklung und gesperrten Zeitraum nicht nötig (E7: Rohdateien),
-erst für die Gleichheitsprüfung Rohdatei/DB in LAB-2a.
+**Produktions-DB (VPS)** **[geprüft 2026-12-02, Produktions-DB]** – lesende Berichte des Nutzers
+(`deploy/recorder.sh report`, `deploy/book.sh oi-report`, `deploy/book.sh report`):
+
+| Bestand | Befund |
+|---|---|
+| `data_day` | 352 Zeilen = **176 Tage je Coin, 2026-06-10 … 2026-12-02**; Zustände: 348 `final_ok`, 2 `final_bad`, 2 `provisional` (2026-12-02, laufender Tag). Welche Tage `final_bad` sind, nennt der Bericht nicht – erwartet ist 2026-10-27 (echtes Loch, §11) |
+| Digest | 350 von 352 stimmen; die 2 Abweichungen sind der offene Tag 2026-12-02 (`stored=NULL`, noch nicht finalisiert), keine Datenabweichung |
+| Tagestabellen | `bar_1d` 352, `kline_1m` 504 000 Zeilen (= 350 finale Tage × 1 440), `fp_1d_b100` 54 567, `fp_1m` 125 Mio. Zeilen; DB 4,6 GB |
+| Migrationen | 20 angewendet (0021 noch nicht) |
+| Open Interest | `oi_5m` 2025-01-01 … 2026-12-02 (jüngster Punkt am Berichtstag, REST), 403 606 Zeilen; `oi_gap30` = 0 je Coin; `rest_diff` = 0; Archivtage 698 je Coin, fehlende 5-min-Slots laut `oi_day` BTC 44, ETH 48 (wie im RUNBOOK erwartet) |
+| Orderbuch, Liquidationen | ab **2026-11-30 12:32 UTC** (`book_status.since`), synchron; `book_1m` 5,5 Mio. Zeilen, `liq_event` 6 405 |
+
+Damit bestätigt: Chart-Daten mit Trades ab 2026-06-10 (§3.5, Ereignissprung LAB-3), OI ab 2025-01-01,
+Buch/Liquidationen nur vorwärts. Die eigene Umfangsabfrage (`lab0-db-readonly.sql`, Scratchpad) **entfällt** –
+die Berichte genügen. **Hinweis:** `deploy/recorder.sh report` ist der **volle Prüfbericht** aus dem
+DB-Transfer (`count(*)` über alle Hypertables, Digest jedes Tages, eine lange READ-ONLY-Transaktion; gemessen
+≈ 17 min am 2026-12-02) – für reine Umfangsfragen ist er nicht gedacht (RUNBOOK).
+
+**Gleichheitstage Rohdatei ↔ DB für LAB-2a** (festgelegt 2026-12-02; je Tag beide Coins, alle `usable` in der
+Forschungsbasis mit 0 mismatch/missing und `tailLossPct` ≈ 0; Auswahl deckt die Quellwechsel ab):
+
+| Tag | Warum |
+|---|---|
+| 2026-06-10 | erster Tag der DB und von Regime B |
+| 2026-06-30, 2026-07-01 | Monatsgrenze (Übertrag über die Monatsdatei hinweg) |
+| 2026-08-15 | mitten in der Entwicklung |
+| 2026-08-31, 2026-09-01 | letzter Entwicklungstag / erster Tag des gesperrten Zeitraums (nur Datengleichheit, keine Auswertung) |
+| 2026-10-26 | Tag vor dem echten Loch 2026-10-27 |
+| 2026-10-31, 2026-11-01 | letzter Tag aus der Monatsdatei / erster aus Tagesdateien (Quellwechsel) |
+| 2026-11-21 | Tag mit vollständigem trades-Dump (Dump = Kline, §11) |
+
+Nicht gewählt: 2026-10-27 (ausgeschlossen), 2026-12-01/-02 (Rand bzw. provisorisch, Vorwärts-Zeitraum).
 
 **Funding-Historie** **[geprüft]**:
 
@@ -992,7 +1022,7 @@ in LAB-2a. Die Tageswertungen der Vorarbeiten (Anhang B) sind nicht mehr Teil de
 
 ## F. Nicht verifiziert
 
-- **Datenumfang** in der DB: nur aus der Doku (Rohdatenarchiv in LAB-0 geprüft, §10).
+- **Datenumfang** in der DB: geprüft 2026-12-02 (§10); welche 2 Tage `final_bad` sind, steht nicht im Bericht.
 - **Ereigniszahlen je Setup**, Einstiegs- und Auslöserquoten, `σ_R`, ATR in Prozent, Anteil mehrdeutiger
   Minuten, Korrelation der Coins: ungemessen (LAB-2a/2b). §2.5, §3.6 und §3.8 rechnen mit Annahmen.
 - **Puffer 0,25 × ATR, Mindestfallzahl 30/20 (gesperrt: 10), Budget von zehn Öffnungen, Schwellen der
