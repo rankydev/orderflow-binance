@@ -77,7 +77,7 @@ function setup(t: number, symbols = [BTC]) {
   const clock = new Clock(t);
   const rest = new FakeRest(clock);
   const sink = new MemSink();
-  const logs: { msg: string; f?: Record<string, unknown> }[] = [];
+  const logs: { msg: string; f: Record<string, unknown> | undefined }[] = [];
   const p = new FundingPoller({
     symbols,
     rest,
