@@ -21,6 +21,34 @@ const PW = randomBytes(18).toString('hex');
 let sql: Sql;
 let bookCfg: DbConfig;
 
+/**
+ * Test-Race „tuple concurrently updated" (Review guards): GRANT/REVOKE schreiben die Katalogzeile der Tabelle
+ * (pg_class.relacl, bei Hypertables auch der Chunks); trifft das auf ein gleichzeitiges Autovacuum/Autoanalyze oder
+ * einen Timescale-Hintergrundjob derselben Test-DB, bricht PostgreSQL ≤ 17 mit diesem Fehler ab. Abhilfe nur im
+ * Test: Hintergrundjobs der Test-DB pausieren, Autovacuum für die betroffenen Tabellen aus, und GRANT/REVOKE bei
+ * genau diesem Fehler wiederholen.
+ */
+async function quietCatalog(): Promise<void> {
+  await sql`SELECT alter_job(job_id, scheduled => false) FROM timescaledb_information.jobs WHERE job_id >= 1000`;
+  for (const t of ['book_gap', 'book_status', 'liq_event'])
+    await sql.unsafe(
+      `ALTER TABLE ${t} SET (autovacuum_enabled = false, toast.autovacuum_enabled = false)`,
+    );
+}
+
+/** GRANT/REVOKE mit Wiederholung bei „tuple concurrently updated" (höchstens 5 Versuche). */
+async function acl(q: () => Promise<unknown>): Promise<void> {
+  for (let i = 1; ; i++) {
+    try {
+      await q();
+      return;
+    } catch (e) {
+      if (i >= 5 || !/tuple concurrently updated/.test((e as Error).message)) throw e;
+      await new Promise((r) => setTimeout(r, 50 * i));
+    }
+  }
+}
+
 beforeAll(async () => {
   await dropAndCreateDatabase(cfg);
   sql = connect(cfg);
@@ -34,6 +62,7 @@ beforeAll(async () => {
   await sql.unsafe(`CREATE ROLE ${APIR} LOGIN PASSWORD '${PW}' IN ROLE of_api`);
   await sql.unsafe(`ALTER ROLE ${APIR} SET default_transaction_read_only = on`);
   bookCfg = { ...cfg, user: ROLE, password: PW };
+  await quietCatalog();
 });
 afterAll(async () => {
   await sql?.end();
@@ -216,16 +245,17 @@ describe('Schreiben, Idempotenz, Kompression', () => {
   });
 
   it('DB-Fehler: Einträge bleiben in der Warteschlange und werden nachgeschrieben; Lock nach Neuverbindung', async () => {
+    await quietCatalog();
     const logs: string[] = [];
     const w = writer({ log: (m) => logs.push(m) });
     await w.open();
     try {
-      await sql`REVOKE INSERT ON book_gap FROM of_book`;
+      await acl(() => sql`REVOKE INSERT ON book_gap FROM of_book`);
       w.gapOpen(1, 'liq', 1_700_000_200_000, 'retry-probe');
       await w.flush();
       expect(w.errors).toBe(1);
       expect(w.queued).toBe(1);
-      await sql`GRANT INSERT ON book_gap TO of_book`;
+      await acl(() => sql`GRANT INSERT ON book_gap TO of_book`);
       await w.flush();
       expect(w.queued).toBe(0);
       // Verbindung serverseitig getrennt: nächster Schreibvorgang verbindet neu und holt den Lock
@@ -237,12 +267,13 @@ describe('Schreiben, Idempotenz, Kompression', () => {
       const [g] = await sql`SELECT to_ts FROM book_gap WHERE reason = 'retry-probe'`;
       expect(g!.to_ts).toEqual(new Date(1_700_000_201_000));
     } finally {
-      await sql`GRANT INSERT ON book_gap TO of_book`;
+      await acl(() => sql`GRANT INSERT ON book_gap TO of_book`);
       await w.close();
     }
   });
 
   it('Wasserstand liq_written (0019): je erfolgreicher Transaktion, auch ohne Einträge; bei Fehler nie vor', async () => {
+    await quietCatalog();
     let now = 1_800_000_000_000;
     const w = writer({ now: () => now });
     await w.open();
@@ -260,7 +291,7 @@ describe('Schreiben, Idempotenz, Kompression', () => {
       expect(await wm()).toBe(now - 2_000);
       // verspäteter Commit (Schreibrechte entzogen): Liquidation bleibt in der Warteschlange,
       // Wasserstand bleibt stehen
-      await sql`REVOKE INSERT ON liq_event FROM of_book`;
+      await acl(() => sql`REVOKE INSERT ON liq_event FROM of_book`);
       now += 10_000;
       w.liq(BTC.symId, {
         symbol: 'BTCUSDT',
@@ -280,7 +311,7 @@ describe('Schreiben, Idempotenz, Kompression', () => {
       expect(w.queued).toBe(1);
       expect(await wm()).toBe(now - 10_000 - 2_000);
       // ohne Einträge, aber Fehler beim Fortschreiben (Rechte): auch dann nicht vor
-      await sql`GRANT INSERT ON liq_event TO of_book`;
+      await acl(() => sql`GRANT INSERT ON liq_event TO of_book`);
       now += 10_000;
       await w.flush();
       expect(w.queued).toBe(0);
@@ -293,11 +324,11 @@ describe('Schreiben, Idempotenz, Kompression', () => {
       expect(await wm()).toBe(now + 60_000 - 2_000);
       now += 60_000;
       // Leerlauf mit Fehler → Backoff; nach Erfolg im Leerlauf wieder 0
-      await sql`REVOKE UPDATE ON book_status FROM of_book`;
+      await acl(() => sql`REVOKE UPDATE ON book_status FROM of_book`);
       now += 6_000;
       await w.flush();
       expect((w as unknown as { backoff: number }).backoff).toBeGreaterThan(0);
-      await sql`GRANT UPDATE ON book_status TO of_book`;
+      await acl(() => sql`GRANT UPDATE ON book_status TO of_book`);
       now += 6_000;
       await w.flush();
       expect((w as unknown as { backoff: number }).backoff).toBe(0);
@@ -315,8 +346,8 @@ describe('Schreiben, Idempotenz, Kompression', () => {
       await w.flush();
       expect(await wm()).toBe(e - 2_000);
     } finally {
-      await sql`GRANT INSERT ON liq_event TO of_book`;
-      await sql`GRANT UPDATE ON book_status TO of_book`;
+      await acl(() => sql`GRANT INSERT ON liq_event TO of_book`);
+      await acl(() => sql`GRANT UPDATE ON book_status TO of_book`);
       await sql`DELETE FROM liq_event`;
       await w.close();
     }
