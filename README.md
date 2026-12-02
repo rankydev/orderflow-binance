@@ -13,6 +13,7 @@ Die verbindliche Spezifikation ist [`docs/KONZEPT.md`](docs/KONZEPT.md); dieses 
 | `apps/recorder`      | Daemon: WebSocket, Lücken, Spool (P2) – derzeit Platzhalter                                              |
 | `apps/api`           | lesende HTTP/WS-API (P1) – derzeit Platzhalter                                                           |
 | `apps/web`           | Svelte 5 + Vite + lightweight-charts: Kerzen + Footprint (P1), vorerst gegen Fixture-Kacheln             |
+| `apps/research`      | Setup-Labor (KONZEPT-DAILY-BIAS): Forschungsbasis aus den Rohdateien, nur Mac, nie DB                    |
 | `verifier/`          | Python + DuckDB, unabhängige Neuberechnung; eigenes venv (`verifier/.venv`), derzeit nur ZIP-Leser       |
 | `docker-compose.yml` | lokale PostgreSQL-17 + TimescaleDB-Community-Datenbank                                                   |
 | `data/`              | Rohdaten und Spool, **git-ignoriert, nie anfassen/einchecken** (Quelle der Wahrheit, siehe KONZEPT §3.1) |
@@ -191,6 +192,20 @@ fp_1m + alle Rollups aus KONZEPT §3.6, bar_1m/1h/1d, Kline-Abgleich §4.6 mit �
 `check_state`) und Tages-Digest (= `day_digest_all`). Tag d wird erst geschrieben, wenn d+1 abgeglichen ist.
 `--prefer auto|daily|monthly` wählt die aggTrades-Quelle; `--no-neighbours` liest keine Nachbartage (Randminuten
 bleiben `edge_pending`); `--sidecar`/`--sidecar-dir` schreibt das Manifest-Sidecar. Exit-Code 3 bei `final_bad`.
+
+## Setup-Labor: Forschungsbasis und Funding (LAB-1, KONZEPT-DAILY-BIAS)
+
+```bash
+# Forschungsdateien je Tag aus den Rohdateien (nur Mac, keine DB): Minuten-OHLC/Volumen (Klines und aggTrades),
+# Delta seit Hoch/Tief, Tagesprofil (100 Ticks), Minutenklassen, Manifest mit SHA-256 und Ausschlussgründen
+node apps/research/src/main.ts prepare --symbol BTCUSDT --from 2025-01-01 --to 2026-12-01 --quiet  # → data/research/v1/
+node apps/research/src/main.ts tailfill --symbol BTCUSDT --day 2025-01-03   # Tail-Fills: Profil aus trades-Dump vs. aggTrades
+# Funding: Monatsarchiv (Dry-Run Standard; --db schreibt funding_rate/funding_month, Migration 0021)
+npm run import -- funding --symbol BTCUSDT --from 2025-01 --to 2026-11
+# REST-Nachholen bzw. laufende Fortschreibung (Rolle of_oi; ohne --db nur lesen und berichten)
+node apps/book-recorder/src/main.ts funding-sync [--db]
+OF_FUNDING=1 node apps/book-recorder/src/main.ts funding-run
+```
 
 ## Deployment (VPS)
 

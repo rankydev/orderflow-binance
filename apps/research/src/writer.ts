@@ -31,7 +31,8 @@ export interface ManifestLine {
   regime: 'A' | 'B';
   counts: ResearchDay['quality']['counts'];
   klineMissing: number;
-  edgePending: boolean;
+  edge0Pending: boolean;
+  edge1439Pending: boolean;
   aggSha256: string;
   klineSha256: string;
   writtenAt: string;
@@ -142,7 +143,8 @@ export class ResearchWriter implements DayWriter {
       regime: d.regime,
       counts: d.quality.counts,
       klineMissing: d.quality.klineMissing,
-      edgePending: d.quality.edgePending,
+      edge0Pending: d.quality.edge0Pending,
+      edge1439Pending: d.quality.edge1439Pending,
       aggSha256: d.sources.agg.sha256,
       klineSha256: d.sources.kline.sha256,
       writtenAt: this.now().toISOString(),
@@ -155,6 +157,17 @@ export class ResearchWriter implements DayWriter {
     this.log(
       `RESEARCH ${d.symbol} ${d.day} ${d.usable ? 'ok' : 'ausgeschlossen'} regime=${d.regime} mismatch=${d.quality.counts.mismatch} missing=${d.quality.counts.missing}${d.excluded.length ? ` [${d.excluded.join('; ')}]` : ''}`,
     );
+  }
+
+  /**
+   * Nach einem Abbruch des Laufs: offene Tage verwerfen statt schreiben (sie wären unvollständig
+   * entschieden); bereits geschriebene Tage bleiben.
+   */
+  discard(): string[] {
+    const days = [...this.pending.keys()].sort((a, b) => a - b).map(formatDay);
+    this.pending.clear();
+    this.own.clear();
+    return days;
   }
 
   async close(): Promise<void> {

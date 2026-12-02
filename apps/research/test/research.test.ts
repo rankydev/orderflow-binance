@@ -52,7 +52,7 @@ describe('research prepare (synthetisch, Regime B)', () => {
   it('schreibt je Tag eine Datei mit Prüfsumme; Ränder entschieden; Inhalt passt zu den Quellen', async () => {
     const dir = archive({ monthly: true });
     const { manifest, read } = await prepare(dir, '2026-09-10', '2026-09-12');
-    expect(manifest.map((m) => [m.day, m.usable, m.edgePending])).toEqual([
+    expect(manifest.map((m) => [m.day, m.usable, m.edge0Pending || m.edge1439Pending])).toEqual([
       ['2026-09-10', true, false],
       ['2026-09-11', true, false],
       ['2026-09-12', true, false],
@@ -90,12 +90,29 @@ describe('research prepare (synthetisch, Regime B)', () => {
     ]);
   });
 
+  it('erster Tag ohne Vortag (Bereich ein Tag): Minute 0 offen, genau einmal geschrieben', async () => {
+    const dir = archive({ monthly: true });
+    const { manifest } = await prepare(dir, '2026-09-01', '2026-09-01');
+    expect(manifest.map((m) => [m.day, m.usable])).toEqual([['2026-09-01', true]]);
+  });
+
+  it('Abbruch: offene Tage werden verworfen, nicht geschrieben', async () => {
+    const out = tmpDir('research-');
+    const w = new ResearchWriter(out, BTC);
+    await w.open();
+    // ein offener Tag ohne entschiedenen Rand, dann Abbruch
+    (w as unknown as { pending: Map<number, unknown> }).pending.set(parseDay('2026-09-01'), {});
+    expect(w.discard()).toEqual(['2026-09-01']);
+    await w.close();
+    expect(w.written).toEqual([]);
+  });
+
   it('letzter Tag ohne Folgetag: Rand offen, trotzdem geschrieben', async () => {
     const dir = archive({ monthly: true });
     const { manifest } = await prepare(dir, '2026-09-29', '2026-09-30');
-    expect(manifest.map((m) => [m.day, m.edgePending])).toEqual([
-      ['2026-09-29', false],
-      ['2026-09-30', true],
+    expect(manifest.map((m) => [m.day, m.edge0Pending, m.edge1439Pending])).toEqual([
+      ['2026-09-29', false, false],
+      ['2026-09-30', false, true],
     ]);
   });
 });
@@ -110,7 +127,8 @@ function day(o: Partial<ResearchDay> & { cls?: number[] }): ResearchDay {
       klineMissing: 0,
       aggMinutes: 1440,
       extraBad: [],
-      edgePending: false,
+      edge0Pending: false,
+      edge1439Pending: false,
     },
     cls: new Array<number>(1440).fill(1),
     usable: false,
@@ -139,19 +157,22 @@ describe('Ausschlussregeln', () => {
       klineMissing: k,
       aggMinutes: 1440,
       extraBad,
-      edgePending: false,
+      edge0Pending: false,
+      edge1439Pending: false,
     });
     expect(day({ quality: q(1) }).usable).toBe(true);
     expect(day({ quality: q(2) }).excluded).toEqual(['2 Kline-Minuten fehlen']);
     expect(day({ quality: q(0, ['3 aggId-Löcher']) }).usable).toBe(false);
-    expect(day({ day: '2025-03-10' }).excluded[0]).toMatch(/Kline-Dump-Defekt/);
+    expect(day({ day: '2025-03-10' }).excluded[0]).toMatch(/Lücke in der Kline-Quelle/);
     expect(day({ day: '2025-03-10', symbol: 'ETHUSDT' }).usable).toBe(true);
+    expect(day({ day: '2025-01-14', symbol: 'ETHUSDT' }).usable).toBe(false);
   });
   it('Randminute offen zählt, schließt aber nicht aus', () => {
     const c = new Array<number>(1440).fill(1);
     c[1439] = 4;
     const d = day({ cls: c });
-    expect(d.quality.edgePending).toBe(true);
+    expect(d.quality.edge1439Pending).toBe(true);
+    expect(d.quality.edge0Pending).toBe(false);
     expect(d.usable).toBe(true);
   });
 });

@@ -41,9 +41,13 @@ export const VP_ROW_TICKS = 100;
 
 /** Bekannte Kline-Dump-Defekte (KONZEPT §4.5, [Doku]; REST-Klines als Ersatz sind P7). */
 export const KNOWN_KLINE_DEFECTS: Readonly<Record<string, string>> = {
+  // Kline-Dumps weichen von REST und trades-Dump ab, beide Symbole
   'BTCUSDT 2025-01-14': 'Kline-Dump-Defekt (KONZEPT §4.5)',
+  'ETHUSDT 2025-01-14': 'Kline-Dump-Defekt (KONZEPT §4.5)',
   'BTCUSDT 2025-01-29': 'Kline-Dump-Defekt (KONZEPT §4.5)',
-  'BTCUSDT 2025-03-10': 'Kline-Dump-Defekt (KONZEPT §4.5)',
+  'ETHUSDT 2025-01-29': 'Kline-Dump-Defekt (KONZEPT §4.5)',
+  // Lücke in der Kline-Quelle (Dump und REST), nur BTCUSDT
+  'BTCUSDT 2025-03-10': 'Lücke in der Kline-Quelle (KONZEPT §4.5)',
 };
 
 type Col = (number | null)[];
@@ -64,8 +68,13 @@ export interface ResearchDay {
     klineMissing: number;
     aggMinutes: number;
     extraBad: string[];
-    /** Minute 1439 noch offen (Folgetag nicht gelesen) */
-    edgePending: boolean;
+    /**
+     * Randminute offen: Minute 0 (Vortag nicht gelesen, z. B. erster Datentag) bzw. Minute 1439
+     * (Folgetag nicht gelesen, z. B. letzter Tag des Laufs). Schließt den Tag nicht aus (eine Minute
+     * ohne Abgleich, Daten vorhanden); LAB-2a kann danach filtern.
+     */
+    edge0Pending: boolean;
+    edge1439Pending: boolean;
   };
   usable: boolean;
   excluded: string[];
@@ -106,7 +115,8 @@ export function assess(d: ResearchDay): void {
     else counts.edge_pending++;
   }
   d.quality.counts = counts;
-  d.quality.edgePending = counts.edge_pending > 0;
+  d.quality.edge0Pending = d.cls[0] === MinuteClass.edge_pending;
+  d.quality.edge1439Pending = d.cls[1439] === MinuteClass.edge_pending;
   const ex: string[] = [];
   if (counts.missing > 0) ex.push(`${counts.missing} missing-Minute(n) im Abgleich`);
   if (d.quality.klineMissing > 1) ex.push(`${d.quality.klineMissing} Kline-Minuten fehlen`);
@@ -172,7 +182,8 @@ export function buildResearchDay(x: DayInput): ResearchDay {
       klineMissing,
       aggMinutes: x.bars.length,
       extraBad: [...x.extraBad],
-      edgePending: false,
+      edge0Pending: false,
+      edge1439Pending: false,
     },
     usable: false,
     excluded: [],

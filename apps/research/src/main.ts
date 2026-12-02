@@ -83,6 +83,11 @@ async function runPrepare(argv: string[]): Promise<number> {
       },
     });
     await imp.run();
+  } catch (e) {
+    const dropped = writer.discard();
+    if (dropped.length)
+      console.error(`Abbruch: offene Tage nicht geschrieben: ${dropped.join(', ')}`);
+    throw e;
   } finally {
     await writer.close();
   }
@@ -101,7 +106,9 @@ async function runPrepare(argv: string[]): Promise<number> {
       mismatchMinutesA: w
         .filter((x) => x.regime === 'A')
         .reduce((s, x) => s + x.counts.mismatch, 0),
-      edgePending: w.filter((x) => x.edgePending).map((x) => x.day),
+      edgePending: w
+        .filter((x) => x.edge0Pending || x.edge1439Pending)
+        .map((x) => `${x.day}:${x.edge0Pending ? '0' : ''}${x.edge1439Pending ? '1439' : ''}`),
       bytes: w.reduce((s, x) => s + x.bytes, 0),
       wallS: Math.round((performance.now() - t0) / 100) / 10,
       rssMb: Math.round(process.resourceUsage().maxRSS / 1024),
