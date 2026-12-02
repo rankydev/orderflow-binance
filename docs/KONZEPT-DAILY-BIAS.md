@@ -799,7 +799,8 @@ Forschungsbasis mit 0 mismatch/missing und `tailLossPct` ≈ 0; Auswahl deckt di
 | 2026-08-15 | mitten in der Entwicklung |
 | 2026-08-31, 2026-09-01 | letzter Entwicklungstag / erster Tag des gesperrten Zeitraums (nur Datengleichheit, keine Auswertung) |
 | 2026-10-26 | Tag vor dem echten Loch 2026-10-27 |
-| 2026-10-31, 2026-11-01 | letzter Tag aus der Monatsdatei / erster aus Tagesdateien (Quellwechsel) |
+| 2026-10-31, 2026-11-01 | Quellwechsel Monats- → Tagesdatei: bei ETH letzter Tag aus der Monatsdatei / erster aus Tagesdateien. Bei BTC liest `prepare` (auto) schon 2026-10-31 aus der Tagesdatei (BTC hat Tagesdateien für 10-01, -15, -27, -31); dort liegt der Wechsel zwischen 10-30 und 10-31 |
+| 2026-10-30 (nur BTC, ergänzt in LAB-2a) | letzter BTC-Tag aus der Monatsdatei vor dem Wechsel auf die Tagesdatei 10-31 |
 | 2026-11-21 | Tag mit vollständigem trades-Dump (Dump = Kline, §11) |
 
 Nicht gewählt: 2026-10-27 (ausgeschlossen), 2026-12-01/-02 (Rand bzw. provisorisch, Vorwärts-Zeitraum).
@@ -892,7 +893,9 @@ Lesart:
 - **Regime A: die Werte sind exakt.** An allen Regime-A-Dumptagen ohne Kline-Defekt ist Dump-Volumen =
   Kline-Volumen, und der Fehlbetrag der aggTrades gegenüber dem Dump ist gleich `tailLossPct` (z. B. BTC
   2026-06-04: 0,2472 % beides; nachgerechnet 2026-12-02, bestätigt die Nachrechnung über Trade-IDs im Review).
-  Die ID-Lücken dieser Dumps (bis zu ≈ 9 000 je Tag, je 1–3 IDs) tragen dort kein Volumen. An den
+  Die ID-Lücken dieser Dumps (BTC bis ≈ 9 000 je Tag mit je 1–3 IDs, ETH bis 15 662 – 2026-06-04 – mit Lücken
+  bis 10 IDs) tragen dort kein Volumen. Einzige Ausnahme von „Dump = Kline“: ETH 2025-08-29 (`dump≠kline`, Dump
+  0,00001 % über der Kline, 3 nicht aufsteigende IDs); der Tag ist wegen einer missing-Minute ohnehin ausgeschlossen. An den
   Kline-Defekttagen 2025-01-14/-29 und 2025-03-10 liegt die Kline **unter** dem Dump – das ist der bekannte
   Kline-Defekt; die Tage sind ausgeschlossen.
 - **Regime B: die Dumps 2026-11-20 und 2026-11-23 sind unvollständig** (16 885 bzw. 166 704 fehlende Trade-IDs,
