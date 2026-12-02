@@ -2,7 +2,8 @@
 // getrennt (eigene Verbindungen, eigene DB-Rolle of_book, eigener Lock, eigenes REST-Budget).
 //   node --env-file-if-exists=.env apps/book-recorder/src/main.ts run
 // Unterbefehl oi-run: eigener Prozess oi-recorder (Etappe B2a, src/oi/main.ts) – teilt nur Code, keinen
-// Laufzeitzustand; `run` bleibt unverändert.
+// Laufzeitzustand; `run` bleibt unverändert. Ebenso funding-run / funding-sync: eigener Prozess
+// funding-recorder (Setup-Labor LAB-1, src/funding/main.ts).
 // Konfiguration: src/config.ts. Health: GET http://<OF_BOOK_HTTP_HOST>:<OF_BOOK_HTTP_PORT>/health
 // (200 gesund / 503 mit Gründen). Logs: eine JSON-Zeile je Ereignis auf stdout (keine Secrets).
 // SIGTERM/SIGINT: Lücke ab Stopp vermerken, offene Blöcke und die Teilminute schreiben, Warteschlange
@@ -139,7 +140,19 @@ export async function main(argv: string[]): Promise<number> {
     }
     process.exit(code);
   }
-  console.error('Verwendung: main.ts run | oi-run');
+  if (cmd === 'funding-run' || cmd === 'funding-sync') {
+    const { fundingLog, runFunding, runFundingSync } = await import('./funding/main.ts');
+    let code = 1;
+    try {
+      code = cmd === 'funding-run' ? await runFunding() : await runFundingSync(argv.slice(1));
+    } catch (e) {
+      fundingLog('fatal', { error: e instanceof Error ? (e.stack ?? e.message) : String(e) });
+    }
+    process.exit(code);
+  }
+  console.error(
+    'Verwendung: main.ts run | oi-run | funding-run | funding-sync [--db] [--symbol S]',
+  );
   return 2;
 }
 
