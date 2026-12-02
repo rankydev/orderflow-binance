@@ -14,3 +14,4 @@ export * from './liqzone/model.ts';
 export * from './liqzone/engine.ts';
 export * from './liqzone/columns.ts';
 export * from './liqzone/codec.ts';
+export * from './tpo/model.ts';
