@@ -176,7 +176,8 @@ export function flatBars(px: number): Bar[] {
 
 // ---------------------------------------------------------------- Verfälschungstest (§6.3)
 
-export type Mode = 'delete' | 'poison';
+/** delete: löschen; poison: verfälschen; gaps: verfälschen und ≈ 5 % der Minuten als Lücke */
+export type Mode = 'delete' | 'poison' | 'gaps';
 
 /** Kopie der Daten, in der alles, was nach `cut` verfügbar wird, gelöscht bzw. verfälscht ist. */
 export function tamper(d: LabData, cut: number, mode: Mode, seed: number): LabData {
@@ -207,6 +208,11 @@ export function tamper(d: LabData, cut: number, mode: Mode, seed: number): LabDa
             x[k][m] = NaN;
           continue;
         }
+        if (mode === 'gaps' && r() < 0.05) {
+          for (const k of ['o', 'h', 'l', 'c', 'buy', 'sell', 'dFromHigh', 'dFromLow'] as const)
+            x[k][m] = NaN;
+          continue;
+        }
         const f = 0.5 + 1.5 * r();
         for (const k of ['o', 'h', 'l', 'c'] as const) x[k][m] = Math.round(x[k][m]! * f);
         [x.buy[m], x.sell[m]] = [x.sell[m]!, x.buy[m]!];
@@ -222,7 +228,7 @@ export function tamper(d: LabData, cut: number, mode: Mode, seed: number): LabDa
               buy: day.vp.sell.map((q) => q * 3),
               sell: day.vp.buy.map((q) => q + 1),
             };
-      return { ...x, vp, usable: mode === 'poison' ? r() < 0.5 : false, tailLossPct: 0.9 };
+      return { ...x, vp, usable: mode !== 'delete' ? r() < 0.5 : false, tailLossPct: 0.9 };
     });
     const funding =
       mode === 'delete'

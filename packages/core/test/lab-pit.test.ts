@@ -98,15 +98,30 @@ describe('Verfälschungstest', () => {
     expect(entered).toBeGreaterThan(5);
   }, 120_000);
 
-  it('ganzer Lauf: Ereignisse, die vor dem Schnitt endgültig sind, hängen nicht von späteren Daten ab', () => {
+  it('ganzer Lauf: Ereignisse und Tagesreihe samt Placebo, die vor dem Schnitt feststehen, hängen nicht von späteren Daten ab', () => {
     const h = setupHash(SETUP);
     const full = runSetup(BASE, SETUP, h, { unlocked: false });
-    const cut = (FIRST + 120) * DAYMS + 700 * MIN;
-    const poisoned = runSetup(tamper(BASE, cut, 'poison', 5), SETUP, h, { unlocked: false });
-    const before = (rs: typeof full) => J(rs.events.filter((e) => e.finalAt! <= cut));
-    expect(full.events.filter((e) => e.finalAt! <= cut).length).toBeGreaterThan(20);
-    expect(before(poisoned)).toBe(before(full));
-  }, 120_000);
+    let checked = 0;
+    for (const cut of [(FIRST + 120) * DAYMS + 700 * MIN, (FIRST + 100) * DAYMS]) {
+      // Tagesreihe: Tag d steht fest, wenn alle Ereignisse des Tages endgültig sind ((d+1)·24 h + 5 min)
+      const rows = (rs: typeof full) =>
+        J(rs.dayRows.filter((x) => Date.parse(`${x.date}T00:00:00Z`) + DAYMS + 5 * MIN <= cut));
+      const events = (rs: typeof full) => J(rs.events.filter((e) => e.finalAt! <= cut));
+      for (const mode of ['poison', 'delete', 'gaps'] as const) {
+        const t = runSetup(tamper(BASE, cut, mode, 5), SETUP, h, { unlocked: false });
+        expect(events(t)).toBe(events(full));
+        expect(rows(t)).toBe(rows(full));
+        checked++;
+      }
+    }
+    expect(checked).toBe(6);
+    expect(full.events.filter((e) => e.finalAt! <= (FIRST + 100) * DAYMS).length).toBeGreaterThan(
+      20,
+    );
+    expect(
+      full.dayRows.filter((x) => x.placeboN > 0 && x.date < '2025-04-10').length,
+    ).toBeGreaterThan(5);
+  }, 300_000);
 
   it('Leck-Köder: Tageshoch der laufenden Sitzung als Zone scheitert an der Sicht', () => {
     const day = FIRST + 100;
