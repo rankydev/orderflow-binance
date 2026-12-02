@@ -8,6 +8,8 @@
 //   download --symbol S --kind aggTrades|klines|metrics (--day D | --from D --to D)
 //   oi       --symbol S (--day D | --from D --to D) [--db] [--data-dir DIR] [--concurrency N] [--quiet]
 //            Open Interest aus futures/um/daily/metrics (Etappe B2a, oi.ts); Standard Probelauf
+//   funding  --symbol S (--month YYYY-MM | --from YYYY-MM --to YYYY-MM) [--db] [--data-dir DIR] [--quiet]
+//            Funding-Sätze aus futures/um/monthly/fundingRate (Setup-Labor LAB-1, funding.ts); Standard Probelauf
 // Standard ist --dry-run (schreibt nichts); --db schreibt in die Datenbank aus OF_DB_* (.env).
 import {
   DIGEST_VERSION,
@@ -33,6 +35,12 @@ import {
   type OiDbResult,
 } from './oi.ts';
 import type { FileRef } from './files.ts';
+import {
+  FundingDbWriter,
+  fundingMonthLine,
+  readFundingMonth,
+  type FundingDbResult,
+} from './funding.ts';
 import { Importer, type DaySummary, type Prefer } from './pipeline.ts';
 import { DryRunWriter } from './writer/dryrun.ts';
 import { PlanWriter } from './writer/plan.ts';
@@ -60,6 +68,8 @@ export const USAGE = `Verwendung:
   importer download --symbol BTCUSDT --kind aggTrades|klines|metrics (--day YYYY-MM-DD | --from … --to …)
   importer oi --symbol BTCUSDT (--day YYYY-MM-DD | --from YYYY-MM-DD --to YYYY-MM-DD) [--db]
               [--data-dir DIR] [--concurrency 1…8] [--quiet]   (ohne --db: Probelauf, schreibt nichts in die DB)
+  importer funding --symbol BTCUSDT (--month YYYY-MM | --from YYYY-MM --to YYYY-MM) [--db]
+                   [--data-dir DIR] [--quiet]   (Monatsarchiv fundingRate; ohne --db: Probelauf)
   importer repair-open-chunks [--dry-run] [--lock-timeout-ms 500] [--attempts 30] [--ignore-open-transactions]`;
 
 export class UsageError extends Error {}
@@ -462,6 +472,129 @@ async function runOi(argv: string[]): Promise<number> {
   return tot.rejected.length ? 3 : 0;
 }
 
+/** „YYYY-MM" → laufender Monatsindex (Jahr·12 + Monat − 1). */
+function monthIndex(m: string, what: string): number {
+  const x = /^(\d{4})-(\d{2})$/.exec(m);
+  if (!x || +x[2]! < 1 || +x[2]! > 12)
+    throw new UsageError(`${what}: YYYY-MM erwartet, nicht ${m}`);
+  return +x[1]! * 12 + +x[2]! - 1;
+}
+const monthOfIndex = (i: number) =>
+  `${Math.floor(i / 12)}-${String((i % 12) + 1).padStart(2, '0')}`;
+
+/**
+ * Funding-Sätze aus dem Monatsarchiv (Setup-Labor LAB-1). Probelauf (Standard): laden, prüfen,
+ * parsen, berichten – nichts in die DB. --db: je Monat eine Transaktion (funding.ts). Fehlende Monate
+ * (404) und verworfene Dateien werden protokolliert, nicht abgebrochen; Exit 3, wenn eine Datei
+ * verworfen wurde. Prüft zusätzlich die Übergänge zwischen den Monaten des Laufs.
+ */
+async function runFunding(argv: string[]): Promise<number> {
+  const { values: v } = parseArgs({
+    args: argv,
+    options: {
+      symbol: { type: 'string' },
+      month: { type: 'string' },
+      from: { type: 'string' },
+      to: { type: 'string' },
+      db: { type: 'boolean' },
+      'dry-run': { type: 'boolean' },
+      'data-dir': { type: 'string' },
+      quiet: { type: 'boolean' },
+    },
+    strict: true,
+  });
+  if (!v.symbol) throw new UsageError('--symbol fehlt');
+  const spec = getSymbol(v.symbol);
+  if (v.db && v['dry-run']) throw new UsageError('--dry-run und --db schließen sich aus');
+  if ((v.month === undefined) === (v.from === undefined && v.to === undefined))
+    throw new UsageError('genau eines von --month, --from/--to angeben');
+  if (v.month === undefined && (!v.from || !v.to))
+    throw new UsageError('--from und --to gehören zusammen');
+  const a = monthIndex(v.month ?? v.from!, '--month/--from');
+  const b = monthIndex(v.month ?? v.to!, '--month/--to');
+  if (b < a) throw new UsageError('--to liegt vor --from');
+  const now = new Date();
+  if (b >= now.getUTCFullYear() * 12 + now.getUTCMonth())
+    throw new UsageError(
+      '--to muss vor dem laufenden Monat (UTC) liegen: das Monatsarchiv erscheint am Folgemonat',
+    );
+  const dataDir = v['data-dir'] ?? process.env.OF_DATA_DIR ?? 'data';
+  const log = (s: string) => {
+    if (!v.quiet) console.log(s);
+  };
+  const writer = v.db ? new FundingDbWriter(parseConfig(process.env).db, IMPORTER_VERSION) : null;
+  const t0 = performance.now();
+  await writer?.open(spec);
+  const tot = {
+    months: 0,
+    ok: 0,
+    missingMonths: [] as string[],
+    rejected: [] as string[],
+    rows: 0,
+    dupIdentical: 0,
+    expNotation: 0,
+    missingSettlements: 0,
+    gaps: [] as string[],
+    intervals: [] as number[],
+    downloaded: 0,
+    inserted: 0,
+    updated: 0,
+    deleted: 0,
+    unchanged: 0,
+    restDiff: 0,
+    restSame: 0,
+  };
+  let prevLast: { month: string; ts: number } | null = null;
+  try {
+    for (let i = a; i <= b; i++) {
+      const r = await readFundingMonth(dataDir, spec, monthOfIndex(i), log);
+      let res: FundingDbResult | null = null;
+      if (writer) res = await writer.writeMonth(spec, r);
+      log(fundingMonthLine(spec, r, res));
+      tot.months++;
+      if (r.downloaded) tot.downloaded++;
+      if (r.status === 'missing') tot.missingMonths.push(r.month);
+      if (r.status === 'rejected') tot.rejected.push(`${r.month}: ${r.note}`);
+      if (r.parse) {
+        tot.ok++;
+        tot.rows += r.parse.rows.length;
+        tot.dupIdentical += r.parse.dupIdentical;
+        tot.expNotation += r.parse.expNotation;
+        tot.missingSettlements += r.missing;
+        for (const g of r.gaps) tot.gaps.push(`${r.month}: ${g}`);
+        for (const x of r.parse.rows)
+          if (x.intervalH !== null && !tot.intervals.includes(x.intervalH))
+            tot.intervals.push(x.intervalH);
+        const first = r.parse.rows[0];
+        const last = r.parse.rows[r.parse.rows.length - 1];
+        // Übergang zum Vormonat: die Monatsränder prüft monthGaps; hier nur, ob beide Dateien da sind
+        if (prevLast && first && prevLast.month !== monthOfIndex(i - 1))
+          tot.gaps.push(`${r.month}: Vormonat fehlt oder verworfen`);
+        if (last) prevLast = { month: r.month, ts: last.ts };
+      }
+      if (res) {
+        tot.inserted += res.inserted;
+        tot.updated += res.updated;
+        tot.deleted += res.deleted;
+        tot.unchanged += res.unchanged;
+        tot.restDiff += res.restDiff;
+        tot.restSame += res.restSame;
+        for (const x of res.restDiffSamples)
+          console.log(
+            `FUNDING ${spec.name} REST≠Archiv ${x.ts}: REST ${x.rest} Archiv ${x.archive}`,
+          );
+      }
+    }
+  } finally {
+    await writer?.close();
+  }
+  const wall = (performance.now() - t0) / 1000;
+  console.log(
+    `FUNDING-SUMMARY ${JSON.stringify({ mode: v.db ? 'db' : 'dry-run', symbol: spec.name, from: monthOfIndex(a), to: monthOfIndex(b), wallS: Math.round(wall * 10) / 10, ...tot })}`,
+  );
+  return tot.rejected.length ? 3 : 0;
+}
+
 /** Offene Chunks aus dem Columnstore zurückholen (Migration 0015, siehe maintenance.ts). */
 async function runRepairOpenChunks(argv: string[]): Promise<number> {
   const { values: v } = parseArgs({
@@ -503,6 +636,7 @@ export async function main(argv: string[]): Promise<number> {
     if (cmd === 'download') return await runDownload(rest);
     if (cmd === 'repair-open-chunks') return await runRepairOpenChunks(rest);
     if (cmd === 'oi') return await runOi(rest);
+    if (cmd === 'funding') return await runFunding(rest);
     console.error(USAGE);
     return 2;
   } catch (e) {

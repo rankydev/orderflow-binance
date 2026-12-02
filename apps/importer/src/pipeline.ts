@@ -264,8 +264,12 @@ function fileManifest(
   version: string,
   days: DayManifest[],
 ): FileManifest {
-  // metrics-Dateien (importer oi) haben kein raw_file-Manifest
-  if (src.ref.kind === 'metrics' || src.ref.kind === 'markPriceKlines')
+  // metrics-Dateien (importer oi) und Funding-Dateien (importer funding) haben kein raw_file-Manifest
+  if (
+    src.ref.kind === 'metrics' ||
+    src.ref.kind === 'markPriceKlines' ||
+    src.ref.kind === 'fundingRate'
+  )
     throw new Error(`fileManifest: ${src.ref.kind} wird nicht über raw_file geführt`);
   return {
     path: src.rel,

@@ -13,13 +13,17 @@ export type FileRef =
   // Etappe B2a: Open Interest und Long/Short-Verhältnisse je 5 min (importer oi)
   | { kind: 'metrics'; origin: 'daily'; symbol: string; period: string }
   // nur für den Zeitbezug der metrics-Dateien (Mark-Preis 1m), nicht gespeichert
-  | { kind: 'markPriceKlines'; origin: 'daily'; symbol: string; period: string };
+  | { kind: 'markPriceKlines'; origin: 'daily'; symbol: string; period: string }
+  // Setup-Labor LAB-1: Funding-Sätze je Monat (importer funding), period = YYYY-MM
+  | { kind: 'fundingRate'; origin: 'monthly'; symbol: string; period: string };
 
 /** Pfad relativ zu data/raw/binance-vision/ (Schlüssel in raw_file). */
 export function relPath(ref: FileRef): string {
   const { symbol: s, period: p } = ref;
   if (ref.kind === 'klines') return `futures/um/daily/klines/${s}/1m/${s}-1m-${p}.zip`;
   if (ref.kind === 'metrics') return `futures/um/daily/metrics/${s}/${s}-metrics-${p}.zip`;
+  if (ref.kind === 'fundingRate')
+    return `futures/um/monthly/fundingRate/${s}/${s}-fundingRate-${p}.zip`;
   if (ref.kind === 'markPriceKlines')
     return `futures/um/daily/markPriceKlines/${s}/1m/${s}-1m-${p}.zip`;
   return `futures/um/${ref.origin}/aggTrades/${s}/${s}-aggTrades-${p}.zip`;
