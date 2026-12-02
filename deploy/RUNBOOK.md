@@ -898,6 +898,55 @@ Rollback:
   nicht). `cli.ts down` verweigert die Produktionsdatenbank; Entfernen nur bewusst mit
   `0020_oi.down.sql` von Hand (Daten gehen verloren, Archiv ist neu importierbar, REST nur 30 Tage).
 
+## Release LAB-1 (Funding-Sätze, Setup-Labor) – vorbereitet, nicht ausgeführt
+
+Neu (KONZEPT-DAILY-BIAS §5.1, §7.3, §10):
+
+- **Migration 0021:** normale Tabellen `funding_rate` (Schlüssel Symbol + Abrechnungsstunde) und
+  `funding_month` (Manifest des Monatsarchivs); keine Hypertables, keine Änderung bestehender Tabellen,
+  nur GRANTs an die vorhandenen Rollen `of_oi` (SELECT/INSERT `funding_rate`, SELECT `funding_month`) und
+  `of_api` (SELECT), `lock_timeout` 5 s. **Keine neue Rolle, kein neues Secret.**
+- **Dienst `funding-recorder`** (Container `orderflow-funding-recorder`, eigenes Profil `funding`, gleiches
+  Image): REST `/fapi/v1/fundingRate` stündlich 120 s nach der vollen Stunde (je Symbol eine Anfrage),
+  fügt als `of_oi` nur ein (Passwort aus dem vorhandenen `oi.env`). Je Durchgang eine kurze Verbindung
+  (of_oi hat CONNECTION LIMIT 2; eine hält der oi-recorder). Kein Port (Health `127.0.0.1:7704` im
+  Container), `mem_limit` 192 MB, `cpus` 0.1. **Startet nie von selbst.** Im Code ist `OF_FUNDING`
+  standardmäßig 0 (untätig); `compose.prod.yml` setzt 1 für den Fall, dass er gestartet wird.
+- **Archivimport:** `importer funding` (Dienst `importer`, ops-Profil, als of_admin, Dateien unter
+  `/var/lib/orderflow-binance/data/raw/binance-vision/futures/um/monthly/fundingRate`, je Monat ≈ 1 kB).
+- Steuerung über `deploy/book.sh funding-start | funding-stop | funding-health | funding-report |
+funding-import FROM TO [SYM]` (Erweiterung von `bin/book-ctl.sh`; kein neues Skript).
+- Kein Web/API-Teil. **Für das Labor selbst ist nichts davon nötig:** es läuft auf dem Mac (E8); die
+  Funding-Historie für den Mac kommt aus dem Archiv bzw. `funding-sync` gegen eine lokale DB. Der Server
+  braucht den Dienst erst für den Tagesplan (LAB-4).
+
+Noch **nicht** angepasst (vor einem Dauerbetrieb nachziehen): `release.sh` stellt einen laufenden
+funding-recorder bei einem Release nicht um (er bliebe auf dem alten Image), `postcheck.sh` und der
+Monitor kennen ihn nicht.
+
+Reihenfolge (wie Release B2a; jeder Schritt einzeln freizugeben):
+
+1. Mac: `npm run check` und `npm run test:db:throwaway` grün; `ID=$(deploy/build-release.sh)`.
+2. `deploy/preflight.sh`.
+3. `deploy/install-server.sh` – überträgt `compose.prod.yml` (Dienst `funding-recorder` im Profil
+   `funding`) und `bin/book-ctl.sh` (mit `funding-*`). `oi.env` existiert seit B2a.
+4. Außerhalb des Finalisierungsfensters: `deploy/release.sh "$ID" --migrate 0021` (genau 0021; Abbruch nach
+   5 s Sperrwartezeit, dann wiederholen). Laufender Trade-/Book-/oi-recorder werden wie bei jedem Release
+   umgestellt (siehe B2a).
+5. `deploy/book.sh funding-import 2025-01 <Vormonat>` – je Symbol 23 Monate, Sekunden; Exit 3 = eine
+   Datei verworfen. Erwartet (gemessen auf dem Mac, 2026-12-02): je Symbol 2 097 Sätze, `missing=0`, nur
+   8 h, 22 (BTC) bzw. 28 (ETH) Sätze in Exponentenschreibweise.
+6. Optional, erst wenn der Tagesplan (LAB-4) es braucht: `deploy/book.sh funding-start` – holt die Sätze
+   seit dem Archivende per REST (≈ 1 Seite je Symbol) und läuft dann stündlich.
+
+Prüfen (nur lesend): `deploy/book.sh funding-report` → `funding_month|…|ok|months=23|…|missing=0|rest_diff=0`,
+keine `funding_month_bad|`- und `funding_gap|`-Zeilen, `funding_last|…` jünger als 9 h (nur mit
+laufendem Dienst); `deploy/book.sh funding-health` → `healthy: true`, `errors` 0, `gapSettlements` 0.
+
+Abschalten / Rollback: `deploy/book.sh funding-stop` (Haltemarke `funding.stopped`). Migration 0021
+bleibt (niemand liest die Tabellen außer `funding-report`); Entfernen nur bewusst mit
+`0021_funding.down.sql` von Hand (Archiv und REST sind vollständig neu importierbar).
+
 ## Nach dem Rollout – wichtig
 
 - **Niemand wird alarmiert.** Der Monitor schreibt nur ins Journal (und markiert die Unit als
@@ -940,6 +989,11 @@ Rollback:
 | O5      | `book-ctl.sh oi-import FROM TO`: `run --rm importer … importer oi --db` (Download nach `/var/lib/orderflow-binance/data/raw/binance-vision/futures/um/daily/{metrics,markPriceKlines}`, je Tag `INSERT`/`UPDATE`/`DELETE` in `oi_5m` des Tages, Upsert `oi_day`)                                                                                                                                                                                                                                                                                                                                                                        |
 | O6      | `book-ctl.sh oi-start`: `--profile oi up -d --no-deps oi-recorder` (Container `orderflow-oi-recorder`, kein Port), entfernt die Haltemarke; der Prozess fügt nur in `oi_5m` ein                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | –       | `book-ctl.sh oi-stop` (Rücknahme): `--profile oi stop oi-recorder`, schreibt die Haltemarke `/opt/orderflow-binance/oi.stopped`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| F3      | `install-server.sh` (wie 2): neue `compose.prod.yml` (Dienst `funding-recorder` im Profil `funding`), `bin/book-ctl.sh` mit `funding-*`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| F4      | `release.sh … --migrate 0021`: wie B4 (Migration 0021: `CREATE TABLE funding_rate, funding_month`, `GRANT` an of_oi/of_api)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| F5      | `book-ctl.sh funding-import FROM TO`: `run --rm importer … importer funding --db` (Download nach `/var/lib/orderflow-binance/data/raw/binance-vision/futures/um/monthly/fundingRate`, je Monat `INSERT`/`UPDATE`/`DELETE` in `funding_rate` des Monats, Upsert `funding_month`)                                                                                                                                                                                                                                                                                                                                                         |
+| F6      | `book-ctl.sh funding-start`: `--profile funding up -d --no-deps funding-recorder` (Container `orderflow-funding-recorder`, kein Port), entfernt die Haltemarke; der Prozess fügt nur in `funding_rate` ein                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| –       | `book-ctl.sh funding-stop` (Rücknahme): `--profile funding stop funding-recorder`, schreibt die Haltemarke `/opt/orderflow-binance/funding.stopped`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | –       | Jeder Restore (`restore-db.sh`, auch `transfer-db.sh --replace`): `post-restore.sql` setzt den Produktionsmarker neu; `--replace` verlangt gestoppte API, gestoppten Recorder, gestoppten Book-Recorder **und** gestoppten oi-recorder                                                                                                                                                                                                                                                                                                                                                                                                  |
 | 5       | `install` `/etc/nginx/conf.d/orderflow-binance.conf`, `/etc/nginx/snippets/orderflow-binance-headers.conf`, `/etc/nginx/snippets/orderflow-binance-proxy.conf`, `/etc/nginx/sites-available/orderflow.rankyhub.com` (erst Bootstrap, dann endgültig), `ln -sfn` nach `sites-enabled/zz-orderflow.rankyhub.com`; Probe-Datei im ACME-Webroot (wieder gelöscht)                                                                                                                                                                                                                                                                           |
 | 5       | `nginx -t && systemctl reload nginx` (zweimal)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |

@@ -483,6 +483,65 @@ services:
       start_period: 300s
     logging: *logging
 
+  # Funding-Fortschreibung (Setup-Labor LAB-1, KONZEPT-DAILY-BIAS §7.3): eigener Dienst im eigenen Profil
+  # „funding" – startet nie von selbst, nur über deploy/book.sh funding-start (bin/book-ctl.sh). Eigener
+  # Prozess wie oi-recorder; REST /fapi/v1/fundingRate stündlich (2 Anfragen/h), Rolle of_oi (aus oi.env,
+  # Rechte aus 0021: nur INSERT in funding_rate), je Durchgang eine kurze Verbindung (of_oi hat
+  # CONNECTION LIMIT 2, eine davon hält der oi-recorder). Kein Port, kein Datenverzeichnis.
+  funding-recorder:
+    image: orderflow-api:${OF_RELEASE:?OF_RELEASE in /opt/orderflow-binance/.env setzen}
+    container_name: orderflow-funding-recorder
+    profiles: [funding]
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - /etc/orderflow-binance/oi.env # OF_OI_DB_PASSWORD (Rolle of_oi)
+    environment:
+      OF_DB_HOST: db
+      OF_DB_PORT: '5432'
+      OF_DB_NAME: orderflow
+      OF_OI_DB_USER: of_oi
+      # Schalter: 1 = aktiv; 0 = untätig (kein REST, keine DB, Health 200). Im Code Standard 0.
+      OF_FUNDING: '1'
+      OF_FUNDING_SYMBOLS: BTCUSDT,ETHUSDT
+      # Durchgang 120 s nach jeder vollen Stunde, bis 3 Wiederholungen im Abstand 60 s, solange ein
+      # fälliger Satz fehlt; höchstens 10 Anfragen/min (Binance: 500 / 5 min je IP)
+      OF_FUNDING_OFFSET_S: '120'
+      OF_FUNDING_RETRIES: '3'
+      OF_FUNDING_RETRY_S: '60'
+      OF_FUNDING_REQ_PER_MIN: '10'
+      # ungesund, wenn der jüngste Satz älter als 9 h ist (Intervall 8 h)
+      OF_FUNDING_MAX_AGE_S: '32400'
+      OF_FUNDING_HTTP_HOST: 127.0.0.1
+      OF_FUNDING_HTTP_PORT: '7704'
+      OF_FUNDING_HEALTH_FILE: /tmp/funding-healthy
+      NODE_OPTIONS: --max-old-space-size=64
+    networks: [internal]
+    read_only: true
+    tmpfs:
+      - /tmp:size=4m
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    init: true
+    # wie oi-recorder (nicht auf dem Server gemessen; lokal siehe RUNBOOK „Release LAB-1")
+    mem_limit: 192m
+    memswap_limit: 192m
+    cpus: 0.1
+    pids_limit: 32
+    oom_score_adj: 900
+    stop_grace_period: 20s
+    command: ['node', 'apps/book-recorder/src/main.ts', 'funding-run']
+    healthcheck:
+      test: ['CMD-SHELL', 'test -n "$(find /tmp/funding-healthy -mmin -2 2>/dev/null)"']
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      # erstes Nachholen ab 2025-01-01 sind ≈ 3 Seiten je Symbol – Sekunden; Reserve für langsamen Start
+      start_period: 300s
+    logging: *logging
+
 networks:
   internal:
     name: orderflow-binance_net

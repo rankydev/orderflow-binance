@@ -34,8 +34,20 @@
 #                    [schreibt] Archivimport (importer oi --db) im ops-Profil (Dienst importer, of_admin,
 #                               /data); FROM/TO YYYY-MM-DD, TO höchstens gestern; Standard beide Symbole
 #
+# Funding (Setup-Labor LAB-1, eigener Dienst funding-recorder im Profil „funding", Migration 0021):
+#   funding-start [MIN] [schreibt] Dienst funding-recorder starten, Haltemarke funding.stopped entfernen,
+#                               bis „healthy" warten (Standard ≤ 5 min). Verlangt oi.env (Rolle of_oi)
+#                               und Migration 0021. Andere Dienste bleiben unberührt (--no-deps).
+#   funding-stop     [schreibt] anhalten (Container bleibt), Haltemarke /opt/orderflow-binance/funding.stopped
+#   funding-health   [liest]    Health-Auszug (jüngster Satz je Symbol, Lücken, REST-Anfragen)
+#   funding-report   [liest]    Zeilen je Quelle und Monat, Archiv-Monate je Status, Abstände ≠ Intervall,
+#                               letzte Sätze, Speicher des Containers
+#   funding-import FROM TO [SYM]
+#                    [schreibt] Archivimport (importer funding --db) im ops-Profil (Dienst importer,
+#                               of_admin, /data); FROM/TO YYYY-MM, TO höchstens Vormonat; Standard beide
+#
 # Pfade/Namen für lokale Tests überschreibbar: OF_ROOT, OF_COMPOSE, OF_DB_CONTAINER, OF_DB_NAME,
-# OF_BOOK_CONTAINER, OF_OI_CONTAINER.
+# OF_BOOK_CONTAINER, OF_OI_CONTAINER, OF_FUNDING_CONTAINER.
 set -euo pipefail
 R=${OF_ROOT:-/opt/orderflow-binance}
 C=${OF_COMPOSE:-docker compose -p orderflow-binance -f $R/compose.prod.yml --env-file $R/.env}
@@ -44,6 +56,7 @@ DBN=${OF_DB_NAME:-orderflow}
 BKC=${OF_BOOK_CONTAINER:-orderflow-book-recorder}
 APIC=${OF_API_CONTAINER:-orderflow-api}
 OIC=${OF_OI_CONTAINER:-orderflow-oi-recorder}
+FDC=${OF_FUNDING_CONTAINER:-orderflow-funding-recorder}
 say() { printf '[book-ctl %s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 psql_admin() { docker exec -i "$DBC" psql -X -At -v ON_ERROR_STOP=1 -U of_admin -d "$DBN" "$@"; }
 book_health() {
@@ -52,6 +65,9 @@ book_health() {
 migrated() { [ "$(psql_admin -c "SELECT count(*) FROM schema_migrations WHERE version = '${1:-0018}'" </dev/null)" = 1 ]; }
 oi_health() {
   docker exec "$OIC" node -e "fetch('http://127.0.0.1:7703/health').then(async r=>{const j=await r.json();console.log(JSON.stringify({status:r.status,...j}))},e=>{console.log(JSON.stringify({status:0,error:String(e)}));process.exit(1)})" </dev/null
+}
+funding_health() {
+  docker exec "$FDC" node -e "fetch('http://127.0.0.1:7704/health').then(async r=>{const j=await r.json();console.log(JSON.stringify({status:r.status,...j}))},e=>{console.log(JSON.stringify({status:0,error:String(e)}));process.exit(1)})" </dev/null
 }
 
 cmd=${1:-}
@@ -210,6 +226,64 @@ SQL
     rc=0
     for sym in ${3:-BTCUSDT ETHUSDT}; do
       $C run --rm -T importer node apps/importer/src/main.ts oi --symbol "$sym" --from "$from" --to "$to" --db --quiet </dev/null || rc=$?
+    done
+    exit $rc
+    ;;
+  funding-start)
+    [ -f /etc/orderflow-binance/oi.env ] || [ -n "${OF_ROOT:-}" ] || { say "oi.env fehlt – zuerst install-server.sh"; exit 1; }
+    migrated 0021 || { say "Migration 0021 fehlt – zuerst release.sh … --migrate 0021"; exit 1; }
+    wait_min=${1:-5}
+    grep -qE '^[0-9]+$' <<<"$wait_min" && [ "$wait_min" -ge 1 ] || { say "funding-start [MIN]: MIN ≥ 1"; exit 2; }
+    rm -f "$R/funding.stopped"
+    $C --profile funding up -d --no-deps funding-recorder </dev/null
+    st=missing
+    for _ in $(seq 1 $(( wait_min * 6 ))); do
+      st=$(docker inspect -f '{{.State.Health.Status}}' "$FDC" 2>/dev/null || echo missing)
+      [ "$st" = healthy ] && break
+      case "$(docker inspect -f '{{.State.Running}}/{{.State.Restarting}}' "$FDC" 2>/dev/null)" in
+        true/*|*/true) ;;
+        *) say "funding-recorder läuft nicht"; docker logs --tail 30 "$FDC" >&2; exit 1 ;;
+      esac
+      sleep 10
+    done
+    funding_health || true
+    [ "$st" = healthy ] || { say "funding-recorder nach $wait_min min nicht healthy (Status $st) – funding-health/Logs prüfen; er läuft weiter"; exit 1; }
+    say "funding-recorder healthy"
+    ;;
+  funding-stop)
+    $C --profile funding stop funding-recorder </dev/null
+    date -u +%FT%TZ > "$R/funding.stopped"
+    say "funding-recorder angehalten: $(docker inspect -f '{{.State.Status}}' "$FDC" 2>/dev/null || echo fehlt)"
+    ;;
+  funding-health) funding_health ;;
+  funding-report)
+    migrated 0021 || { say "Migration 0021 fehlt"; exit 1; }
+    psql_admin <<'SQL'
+SELECT 'funding_rows|' || s.name || '|' || to_char(date_trunc('month', f.ts), 'YYYY-MM') || '|src' || f.src || '|' || count(*)
+  FROM funding_rate f JOIN symbol s USING (sym_id) GROUP BY s.name, date_trunc('month', f.ts), f.src ORDER BY 1;
+SELECT 'funding_last|' || s.name || '|' || max(f.ts) || '|' || (array_agg(f.rate::text ORDER BY f.ts DESC))[1]
+       || '|' || (array_agg(f.interval_h ORDER BY f.ts DESC))[1] || 'h|src' || (array_agg(f.src ORDER BY f.ts DESC))[1]
+  FROM funding_rate f JOIN symbol s USING (sym_id) GROUP BY s.name ORDER BY 1;
+SELECT 'funding_month|' || s.name || '|' || m.status || '|months=' || count(*) || '|' || min(m.month) || '…' || max(m.month)
+       || '|rows=' || sum(m.rows) || '|missing=' || sum(m.missing) || '|rest_diff=' || sum(m.rest_diff)
+  FROM funding_month m JOIN symbol s USING (sym_id) GROUP BY s.name, m.status ORDER BY 1;
+SELECT 'funding_month_bad|' || s.name || '|' || m.month || '|' || m.status || '|' || left(coalesce(m.note, ''), 160)
+  FROM funding_month m JOIN symbol s USING (sym_id) WHERE m.status <> 'ok' OR m.missing > 0 ORDER BY m.month DESC LIMIT 20;
+-- Abstände zwischen aufeinanderfolgenden Sätzen, die nicht dem Intervall des späteren entsprechen (Lücken)
+SELECT 'funding_gap|' || s.name || '|' || prev || '|' || ts || '|' || (ts - prev)
+  FROM (SELECT sym_id, ts, interval_h, lag(ts) OVER (PARTITION BY sym_id ORDER BY ts) AS prev FROM funding_rate) x
+  JOIN symbol s USING (sym_id)
+ WHERE prev IS NOT NULL AND ts - prev <> make_interval(hours => interval_h) ORDER BY ts DESC LIMIT 20;
+SELECT 'funding_size|' || pg_size_pretty(pg_total_relation_size('funding_rate')) || '|' || pg_size_pretty(pg_total_relation_size('funding_month'));
+SQL
+    docker stats --no-stream --format 'mem|{{.Name}}|{{.MemUsage}}|cpu {{.CPUPerc}}' "$FDC" 2>/dev/null || echo "mem|$FDC|nicht laufend"
+    ;;
+  funding-import)
+    from=${1:?funding-import FROM TO [SYM]} to=${2:?funding-import FROM TO [SYM]}
+    migrated 0021 || { say "Migration 0021 fehlt"; exit 1; }
+    rc=0
+    for sym in ${3:-BTCUSDT ETHUSDT}; do
+      $C run --rm -T importer node apps/importer/src/main.ts funding --symbol "$sym" --from "$from" --to "$to" --db --quiet </dev/null || rc=$?
     done
     exit $rc
     ;;
