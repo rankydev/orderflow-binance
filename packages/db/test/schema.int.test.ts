@@ -48,6 +48,9 @@ const P1_TABLES = [
   // Open Interest, Etappe B2a (Migration 0020): normale Tabellen, keine Hypertables
   'oi_5m',
   'oi_day',
+  // Funding, Setup-Labor LAB-1 (Migration 0021): normale Tabellen, keine Hypertables
+  'funding_rate',
+  'funding_month',
 ];
 // KONZEPT §3.9: Chunk-Intervall und Columnstore-Frist je Hypertable
 // afterDays null = kein Columnstore (Jahres-Chunk-Tabellen, Migration 0006 / Review N5).
@@ -178,6 +181,7 @@ describe('Migrationen', () => {
     const all = loadMigrations(MIGRATIONS_DIR);
     const i17 = all.findIndex((m) => m.version === '0017');
     expect(await migrateDown(sql, all.length - i17)).toEqual([
+      '0021_funding',
       '0020_oi',
       '0019_book_liq_written',
       '0018_book',
@@ -262,7 +266,8 @@ describe('Migrationen', () => {
     } else {
       await sql`SELECT of_recompress_chunk(${ch!.c as string}::regclass)`;
     }
-    expect(await migrateDown(sql, 4)).toEqual([
+    expect(await migrateDown(sql, 5)).toEqual([
+      '0021_funding',
       '0020_oi',
       '0019_book_liq_written',
       '0018_book',
