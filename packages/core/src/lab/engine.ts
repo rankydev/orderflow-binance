@@ -27,7 +27,14 @@ import type { Setup } from './setup.ts';
 import { TARGETS } from './target.ts';
 import { TRIGGERS, type FramedCandles } from './trigger/index.ts';
 import type { PointInTimeView } from './view.ts';
-import { scenarioLevel, zoneEdges, type Plan, type TradeSide, type Zone } from './zones.ts';
+import {
+  scenarioLevel,
+  zoneEdges,
+  type LevelKind,
+  type Plan,
+  type TradeSide,
+  type Zone,
+} from './zones.ts';
 
 export type ScenarioState = 'early' | 'untouched' | 'no_entry' | 'entered' | 'gap' | 'pending';
 export type ExitKind = 'target' | 'invalidated' | 'time';
@@ -38,6 +45,8 @@ export interface ScenarioResult {
   side: TradeSide;
   /** L* (Originalrichtung) */
   level: number;
+  /** Art von L* (immer eine Art des Setups) */
+  levelKind: LevelKind;
   /** Invalidierung N (Originalrichtung) */
   inval: number;
   touchMin: number | null;
@@ -101,7 +110,8 @@ export function evaluateScenario(
   const { k, avail } = framed;
   const edges = zoneEdges(zone, side);
   const near = f(edges.near);
-  const lStar = f(scenarioLevel(zone, side).price);
+  const lStarLevel = scenarioLevel(zone, side, setup.zone.kinds);
+  const lStar = f(lStarLevel.price);
   const N = INVALIDATIONS[setup.invalidation.kind]!(
     { far: f(edges.far), atr: plan.atr },
     { bufferAtr: setup.invalidation.bufferAtr },
@@ -110,6 +120,7 @@ export function evaluateScenario(
     state: 'pending',
     side,
     level: f(lStar),
+    levelKind: lStarLevel.kind,
     inval: f(N),
     touchMin: null,
   };

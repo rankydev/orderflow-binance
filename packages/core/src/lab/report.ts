@@ -105,7 +105,7 @@ function periodBlock(p: PeriodResult, setup: Setup, few: boolean): string[] {
   );
   const pl = p.placebo;
   L.push(
-    `Placebo-Zonen: ${pl.events} Ereignisse, mittleres R nach Kosten ${fmt(pl.meanNet)}; Vorsprung echt − Placebo (Mittel der D_t) ${signed(pl.meanD)} ${iv(p.boot.d)} über ${pl.daysWithD} Tage; ausgelassen (Ereignis ohne Placebo-Ereignis) ${pl.daysSkipped} Tage; Symbol-Tage ohne Spenderpool (< 60) ${pl.noPool}; Placebo-Zonen über einer echten Zone ${pl.overlapZones}`,
+    `Placebo-Zonen: ${pl.events} Ereignisse, mittleres R nach Kosten ${fmt(pl.meanNet)}; Vorsprung echt − Placebo (D_t = Mittel der D_t,Coin je Tag) ${signed(pl.meanD)} ${iv(p.boot.d)} über ${pl.daysWithD} Tage; ausgelassen: ${pl.daysSkipped} Tage ohne D_t, ${pl.symDaysSkipped} Symbol-Tage mit Ereignis ohne Placebo-Ereignis desselben Coins; Symbol-Tage ohne Spenderpool (< 60) ${pl.noPool}; Placebo-Zonen über einer echten Zone ${pl.overlapZones}`,
   );
   L.push(
     `Trichter Placebo: passend ${p.placeboFunnel.matching} (im Band ${p.placeboFunnel.undefinedInBand}) · berührt ${p.placeboFunnel.touched} · Einstieg ${p.placeboFunnel.entered}`,
@@ -187,6 +187,15 @@ export function renderReport(
   L.push(
     `  Ereignisse je Zonenart (Zone enthält die Art): ${Object.entries(p.measure.eventsByKind)
       .map(([k, n]) => `${k} ${n}`)
+      .join(' · ')}`,
+  );
+  L.push(
+    `  Art von L* (Einstiegslevel): ${Object.entries(p.measure.lStarKind)
+      .filter(([, n]) => n > 0)
+      .map(([k, n]) => `${k} ${n}`)
+      .join(' · ')} · Konfluenz der Zone: ${Object.entries(p.measure.confluence)
+      .sort(([a], [b]) => +a - +b)
+      .map(([k, n]) => `${k}: ${n}`)
       .join(' · ')}`,
   );
   for (const [s, a] of Object.entries(p.measure.atrPct))

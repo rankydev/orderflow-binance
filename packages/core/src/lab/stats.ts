@@ -18,7 +18,10 @@ export interface DayRow {
   sumNet: number;
   /** Summe R nach Kosten mit Slippage ×2 bzw. ×4 */
   sumNetStress: [number, number];
-  /** D_t = mittleres R (nach Kosten) der echten − aller Placebo-Ereignisse des Tages; null ohne beides */
+  /**
+   * D_t = Mittel über die Coins des Tages von D_t,c = mittleres R (nach Kosten) der echten − der Placebo-Ereignisse
+   * des Coins; null, wenn an keinem Coin beides vorliegt
+   */
   d: number | null;
 }
 

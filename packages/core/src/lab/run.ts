@@ -105,8 +105,10 @@ export interface PeriodResult {
     events: number;
     meanNet: number | null;
     daysWithD: number;
-    /** Tage mit echtem Ereignis, aber ohne Placebo-Ereignis (ausgelassen) */
+    /** Tage mit echtem Ereignis, aber ohne D_t (kein Coin mit echtem und Placebo-Ereignis) – ausgelassen */
     daysSkipped: number;
+    /** Symbol-Tage mit echtem Ereignis, aber ohne Placebo-Ereignis desselben Coins (gehen nicht in D_t ein) */
+    symDaysSkipped: number;
     /** Symbol-Tage ohne Placebo, weil der Spenderpool < 60 war */
     noPool: number;
     meanD: number | null;
@@ -116,6 +118,10 @@ export interface PeriodResult {
   split: Record<string, { n: number; meanGross: number | null; meanNet: number | null }>;
   measure: {
     eventsByKind: Record<LevelKind, number>;
+    /** Art von L* je Ereignis (Review H2/E2) */
+    lStarKind: Record<LevelKind, number>;
+    /** Ereignisse je Konfluenz (Zahl der Level der Zone) */
+    confluence: Record<string, number>;
     atrPct: Record<
       string,
       { n: number; p10: number | null; median: number | null; p90: number | null }
@@ -159,6 +165,25 @@ export function zoneMatches(z: Zone, s: Setup): boolean {
   );
 }
 
+/**
+ * D_t eines Tages (§3.2, je Coin nach Review LAB-2a S4): je Coin mit echtem und Placebo-Ereignis
+ * D_t,c = mittleres R der echten − mittleres R der Placebo-Ereignisse dieses Coins; D_t = Mittel der D_t,c.
+ * `skipped` = Coins mit echtem Ereignis, aber ohne Placebo-Ereignis.
+ */
+export function dayD(
+  per: readonly { real: readonly number[]; placebo: { n: number; sumNet: number } | null }[],
+): { d: number | null; skipped: number } {
+  const dc: number[] = [];
+  let skipped = 0;
+  for (const c of per) {
+    if (!c.real.length) continue;
+    if (c.placebo && c.placebo.n)
+      dc.push(c.real.reduce((s, x) => s + x, 0) / c.real.length - c.placebo.sumNet / c.placebo.n);
+    else skipped++;
+  }
+  return { d: dc.length ? dc.reduce((s, x) => s + x, 0) / dc.length : null, skipped };
+}
+
 function halfYear(day: string): string {
   return `${day.slice(0, 4)}-H${+day.slice(5, 7) <= 6 ? 1 : 2}`;
 }
@@ -181,7 +206,8 @@ interface Acc {
   real: LabEvent[];
   funnel: Funnel;
   placeboFunnel: Funnel;
-  placebo: Map<number, { n: number; sumNet: number }>;
+  /** Placebo-Ereignisse je Symbol-Tag (Schlüssel `${tag}|${symbol}`) */
+  placebo: Map<string, { n: number; sumNet: number }>;
   noPool: number;
   overlapZones: number;
   sessions: PeriodResult['sessions'];
@@ -331,10 +357,10 @@ export function runSetup(
             throw new Error(`Placebo ${date} ${sym} offen – Daten zu kurz`);
           count(a.placeboFunnel, r);
           if (r.state === 'entered') {
-            const p = a.placebo.get(d) ?? { n: 0, sumNet: 0 };
+            const p = a.placebo.get(`${d}|${sym}`) ?? { n: 0, sumNet: 0 };
             p.n++;
             p.sumNet += r.rNet!;
-            a.placebo.set(d, p);
+            a.placebo.set(`${d}|${sym}`, p);
           }
         }
       }
@@ -353,14 +379,26 @@ export function runSetup(
     const rows: DayRow[] = [];
     let daysWithD = 0;
     let daysSkipped = 0;
+    let symDaysSkipped = 0;
     const ds: number[] = [];
     for (const d of pdays) {
       const ev = byDay.get(d) ?? [];
-      const pl = a.placebo.get(d);
       const sumNet = ev.reduce((s, e) => s + e.rNet!, 0);
-      let dd: number | null = null;
-      if (ev.length && pl && pl.n) {
-        dd = sumNet / ev.length - pl.sumNet / pl.n;
+      // D_t je Coin (Review S4), dayD
+      let pn = 0;
+      let ps = 0;
+      const per = setup.symbols.map((sym) => {
+        const pl = a.placebo.get(`${d}|${sym}`) ?? null;
+        if (pl) {
+          pn += pl.n;
+          ps += pl.sumNet;
+        }
+        return { real: ev.filter((e) => e.sym === sym).map((e) => e.rNet!), placebo: pl };
+      });
+      const x = dayD(per);
+      symDaysSkipped += x.skipped;
+      const dd = x.d;
+      if (dd !== null) {
         daysWithD++;
         ds.push(dd);
       } else if (ev.length) daysSkipped++;
@@ -380,8 +418,8 @@ export function runSetup(
         ...row,
         date: formatDay(d),
         period,
-        placeboN: pl?.n ?? 0,
-        placeboMeanNet: pl && pl.n ? pl.sumNet / pl.n : null,
+        placeboN: pn,
+        placeboMeanNet: pn ? ps / pn : null,
       });
     }
     const ev = a.real;
@@ -418,7 +456,9 @@ export function runSetup(
     const perSym = <T>(f: (sym: string) => T) =>
       Object.fromEntries(setup.symbols.map((s) => [s, f(s)]));
     const mc = mean(costsR);
-    const pn = [...a.placebo.entries()].filter(([d]) => periodOf(d) === period);
+    const pn = [...a.placebo.entries()].filter(
+      ([k]) => periodOf(Number(k.split('|')[0])) === period,
+    );
     const pN = pn.reduce((s, [, p]) => s + p.n, 0);
     const pSum = pn.reduce((s, [, p]) => s + p.sumNet, 0);
     return {
@@ -449,6 +489,7 @@ export function runSetup(
         meanNet: pN ? pSum / pN : null,
         daysWithD,
         daysSkipped,
+        symDaysSkipped,
         noPool: a.noPool,
         meanD: mean(ds),
         overlapZones: a.overlapZones,
@@ -457,6 +498,13 @@ export function runSetup(
       split,
       measure: {
         eventsByKind: byKind,
+        lStarKind: Object.fromEntries(
+          Object.keys(byKind).map((k) => [k, ev.filter((e) => e.levelKind === k).length]),
+        ) as Record<LevelKind, number>,
+        confluence: ev.reduce<Record<string, number>>((m, e) => {
+          m[String(e.confluence)] = (m[String(e.confluence)] ?? 0) + 1;
+          return m;
+        }, {}),
         atrPct: perSym((s) => {
           const xs = a.atrPct.get(s) ?? [];
           return {

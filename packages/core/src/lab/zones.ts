@@ -186,9 +186,20 @@ export function sideOf(zone: Zone, pRef: number): TradeSide | null {
   return null;
 }
 
-/** Szenario-Level L*: das Level der Zone, das P_ref am nächsten liegt (bei Gleichstand das erste nach Preis/Art). */
-export function scenarioLevel(zone: Zone, side: TradeSide): ZoneLevel {
-  return side === 'short' ? zone.levels[0]! : zone.levels[zone.levels.length - 1]!;
+/**
+ * Szenario-Level L* (§2.3 Regel 5, geändert 2026-12-03 nach Review LAB-2a E2): unter den Leveln der Zone, deren
+ * Art in `kinds` des Setups steht, das P_ref nächste (Short: das tiefste, Long: das höchste; bei gleichem Preis
+ * das erste nach Art). Fremde Level verbreitern die Zone und zählen zur Konfluenz, sind aber nie L*. Ohne
+ * `kinds` (oder ohne passendes Level) gilt das nächste Level der Zone.
+ */
+export function scenarioLevel(
+  zone: Zone,
+  side: TradeSide,
+  kinds?: readonly LevelKind[],
+): ZoneLevel {
+  const own = kinds ? zone.levels.filter((L) => kinds.includes(L.kind)) : [];
+  const ls = own.length ? own : zone.levels;
+  return side === 'short' ? ls[0]! : ls[ls.length - 1]!;
 }
 
 /** Nahe und ferne Bandkante von P_ref aus gesehen. */

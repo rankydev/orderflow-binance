@@ -4,6 +4,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   canonicalJson,
+  dayD,
   DEFAULT_COSTS,
   familyHash,
   LAB_CORE_REVISION,
@@ -78,6 +79,28 @@ describe('Irrfahrt', () => {
     expect(renderReport(SETUP, again, TRIALS, META, DEFAULT_COSTS)).toBe(a);
     expect(a).toContain('Versuch 1 von 1');
     expect(a).toContain('Etikett:');
+  });
+});
+
+describe('D_t je Coin (Review S4)', () => {
+  it('nur Coins mit echtem und Placebo-Ereignis; Mittel der D_t,c', () => {
+    expect(
+      dayD([
+        { real: [1, 0], placebo: { n: 4, sumNet: -2 } }, // 0,5 − (−0,5) = 1
+        { real: [-1], placebo: { n: 2, sumNet: 0 } }, // −1 − 0 = −1
+      ]),
+    ).toEqual({ d: 0, skipped: 0 });
+    // zweiter Coin ohne Placebo: geht nicht ein (früher: echte beider Coins gegen Placebo eines Coins)
+    expect(
+      dayD([
+        { real: [1], placebo: { n: 1, sumNet: 0 } },
+        { real: [-5], placebo: null },
+      ]),
+    ).toEqual({
+      d: 1,
+      skipped: 1,
+    });
+    expect(dayD([{ real: [], placebo: { n: 3, sumNet: 1 } }])).toEqual({ d: null, skipped: 0 });
   });
 });
 

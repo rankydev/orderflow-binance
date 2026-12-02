@@ -8,10 +8,14 @@ import { createHash } from 'node:crypto';
 import { LEVEL_KINDS, type LevelKind } from './zones.ts';
 
 /**
- * Stand der Rechenregeln des Labor-Kerns; steht in jedem Ergebnis. Bei jeder Änderung, die Ergebnisse
- * verschieben kann, erhöhen.
+ * Stand der Rechenregeln des Labor-Kerns; steht in jedem Ergebnis und ist Teil des Versuchs-Schlüssels (chain.ts).
+ * Regel (KONZEPT-DAILY-BIAS §3.3): erhöhen, sobald sich irgendein Ergebnis eines Setups ändern kann – Zahl,
+ * Ereignisliste, Tagesreihe, Placebo, Bootstrap, Etikett. Nicht nötig für Änderungen, die nachweislich kein
+ * Ergebnis ändern (Bericht-Text, Meldungen, Tests, Umbau mit bitgleichem Ergebnis).
+ *   lab-2a.1  erster Stand (Versuch 1)
+ *   lab-2a.2  L* nur aus den Level-Arten des Setups (E2); D_t je Coin (S4); Ereignis mit Art von L*
  */
-export const LAB_CORE_REVISION = 'lab-2a.1';
+export const LAB_CORE_REVISION = 'lab-2a.2';
 
 export const LAB_SYMBOLS = ['BTCUSDT', 'ETHUSDT'] as const;
 export const APPROACHES = ['from_below', 'from_above', 'both'] as const;

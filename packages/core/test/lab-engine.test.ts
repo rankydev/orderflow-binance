@@ -10,6 +10,7 @@ import {
   framedSession,
   memoryView,
   parseDay,
+  scenarioLevel,
   sideOf,
   TRIGGERS,
   validateSetup,
@@ -129,6 +130,26 @@ describe('Engine: Zustände', () => {
     expect(r.exit).toBe('invalidated');
     expect(r.ambiguous).toBe('entry_inval');
     expect(r.entryMin).toBe(100);
+  });
+});
+
+describe('L* nur aus den Level-Arten des Setups (Review E2)', () => {
+  it('fremdes Level näher an P_ref verbreitert die Zone, ist aber nicht L*', () => {
+    // vp_poc 1 045 000 (fremd, näher) und vp_val 1 050 000 → eine Zone [1 035 000, 1 060 000]
+    const p = plan([
+      { kind: 'vp_poc', price: 1_045_000, tail: false },
+      { kind: 'vp_val', price: L, tail: false },
+    ]);
+    const z = buildZones(p.levels, ATR)[0]!;
+    expect(z.levels).toHaveLength(2);
+    expect(scenarioLevel(z, 'short').kind).toBe('vp_poc'); // ohne kinds: nächstes Level
+    expect(scenarioLevel(z, 'short', SETUP.zone.kinds).kind).toBe('vp_val');
+    const r = run(day({ 100: { h: L + 10 }, 200: { l: T - 10 } }), { p });
+    expect(r.levelKind).toBe('vp_val');
+    expect(r.entry).toBe(L);
+    expect(r.inval).toBe(N); // ferne Hüllkante + Puffer
+    // Berührung an der nahen Hüllkante (1 035 000) ohne Füllung bei L* → no_entry
+    expect(run(day({ 100: { h: 1_045_010 } }), { p }).state).toBe('no_entry');
   });
 });
 
