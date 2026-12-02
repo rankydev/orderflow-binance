@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "Setup-Labor (KONZEPT-DAILY-BIAS): Forschungsbasis aus den Rohdateien auf dem Mac (research prepare, tailfill); läuft nie auf dem Server",
+  "description": "Setup-Labor (KONZEPT-DAILY-BIAS): Forschungsbasis aus den Rohdateien auf dem Mac (research prepare, tailfill, funding, equality) und das Labor auf der Kommandozeile (lab); läuft nie auf dem Server",
   "scripts": {
     "start": "node --env-file-if-exists=../../.env src/main.ts",
     "typecheck": "tsc -p tsconfig.json"
@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@orderflow/core": "0.0.0",
-    "@orderflow/importer": "0.0.0"
+    "@orderflow/importer": "0.0.0",
+    "@orderflow/db": "0.0.0"
   }
 }

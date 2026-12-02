@@ -1,0 +1,189 @@
+// Forschungsbasis → In-Memory-Daten des Labors (KONZEPT-DAILY-BIAS §5.2, §6.2) – die einzige Stelle, an der
+// das Labor Dateien liest. Die Sperre (§3.5) wirkt hier zuerst: ohne Öffnung werden Tage ab 2026-09-01 nicht
+// gelesen, Tage ab dem Vorwärts-Zeitraum 2026-12-01 nie (auch Funding nicht).
+//
+// Geprüft beim Lesen: Format und Version jeder Tagesdatei, SHA-256 des Inhalts gegen das Manifest (die letzte
+// Zeile je Tag gilt), Symbol und Tag; Funding: Manifest ohne Lücken (`gaps`, `seriesGaps` leer – sonst klarer
+// Abbruch, Review 13 N3), SHA-256 der Datei, nur 8-h-Intervalle, Abdeckung bis zum letzten geladenen Tag.
+import {
+  DAY_MS,
+  FORWARD_FROM,
+  formatDay,
+  getSymbol,
+  LAB_DATA_FROM,
+  loadUntil,
+  parseDay,
+  type FundingPoint,
+  type LabData,
+  type LabDay,
+  type LabSeries,
+} from '@orderflow/core';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { gunzipSync } from 'node:zlib';
+import { RESEARCH_FORMAT, RESEARCH_VERSION, type ResearchDay } from '../day.ts';
+import { FUNDING_FILE, FUNDING_MANIFEST, type FundingManifest } from '../funding.ts';
+import { dayFile, symbolDir, type ManifestLine } from '../writer.ts';
+
+export class StoreError extends Error {}
+
+export interface LoadResult {
+  data: LabData;
+  /** SHA-256 über (Symbol, Tag, Inhalts-SHA-256) aller geladenen Tage und die Funding-Dateien (16 Zeichen) */
+  fingerprint: string;
+  note: string;
+  loaded: Record<
+    string,
+    { days: number; usable: number; from: string; to: string; funding: number }
+  >;
+}
+
+export function readManifest(researchDir: string, symbol: string): Map<string, ManifestLine> {
+  const path = join(symbolDir(researchDir, symbol), 'manifest.jsonl');
+  if (!existsSync(path)) throw new StoreError(`Manifest fehlt: ${path} (zuerst research prepare)`);
+  const m = new Map<string, ManifestLine>();
+  for (const line of readFileSync(path, 'utf8').split('\n')) {
+    if (!line.trim()) continue;
+    const x = JSON.parse(line) as ManifestLine;
+    m.set(x.day, x); // die letzte Zeile je Tag gilt
+  }
+  return m;
+}
+
+/** Eine Tagesdatei lesen und prüfen (Inhalt gegen den SHA-256 des Manifests). */
+export function readDayChecked(researchDir: string, symbol: string, m: ManifestLine): ResearchDay {
+  const raw = gunzipSync(readFileSync(dayFile(researchDir, symbol, m.day)));
+  const sha = createHash('sha256').update(raw).digest('hex');
+  if (sha !== m.sha256)
+    throw new StoreError(`${symbol} ${m.day}: Inhalt passt nicht zum Manifest (SHA-256)`);
+  const d = JSON.parse(raw.toString('utf8')) as ResearchDay;
+  if (d.format !== RESEARCH_FORMAT || d.version !== RESEARCH_VERSION)
+    throw new StoreError(
+      `${symbol} ${m.day}: Format ${d.format} v${d.version} (erwartet v${RESEARCH_VERSION})`,
+    );
+  if (d.symbol !== symbol || d.day !== m.day)
+    throw new StoreError(`${symbol} ${m.day}: falscher Inhalt`);
+  return d;
+}
+
+const col = (xs: readonly (number | null)[]): Float64Array =>
+  Float64Array.from(xs, (x) => (x === null ? NaN : x));
+
+/** ResearchDay → LabDay: Kerzen aus der Kline (Kauf = Taker-Kauf, Verkauf = Volumen − Taker-Kauf), Delta seit Hoch/Tief aus den aggTrades. */
+export function toLabDay(d: ResearchDay): LabDay {
+  const v = d.kline.v;
+  const tb = d.kline.tb;
+  return {
+    usable: d.usable,
+    tailLossPct: d.quality.tailLossPct,
+    o: col(d.kline.o),
+    h: col(d.kline.h),
+    l: col(d.kline.l),
+    c: col(d.kline.c),
+    buy: col(tb),
+    sell: Float64Array.from(v, (x, i) => (x === null || tb[i] === null ? NaN : x - tb[i]!)),
+    dFromHigh: col(d.agg.dFromHigh),
+    dFromLow: col(d.agg.dFromLow),
+    vp: { rowPx: d.units.vpRowPx, px: d.vp.px, buy: d.vp.buy, sell: d.vp.sell },
+  };
+}
+
+/** Funding der Forschungsbasis lesen und prüfen; nur Sätze mit ts < endMs. */
+export function readFunding(
+  researchDir: string,
+  symbol: string,
+  endMs: number,
+): { rows: FundingPoint[]; sha256: string } {
+  const dir = symbolDir(researchDir, symbol);
+  const mp = join(dir, FUNDING_MANIFEST);
+  if (!existsSync(mp))
+    throw new StoreError(`Funding-Manifest fehlt: ${mp} (zuerst research funding)`);
+  const man = JSON.parse(readFileSync(mp, 'utf8')) as FundingManifest;
+  if (man.gaps.length || man.seriesGaps.length)
+    throw new StoreError(
+      `${symbol}: Funding hat Lücken (gaps ${man.gaps.length}, seriesGaps ${man.seriesGaps.length}) – Abbruch; Funding-Kosten wären falsch`,
+    );
+  if (man.intervals.length !== 1 || man.intervals[0] !== 8)
+    throw new StoreError(
+      `${symbol}: Funding-Intervalle ${man.intervals.join(',')} (erwartet nur 8 h)`,
+    );
+  const text = readFileSync(join(dir, FUNDING_FILE), 'utf8');
+  const sha = createHash('sha256').update(text).digest('hex');
+  if (sha !== man.sha256)
+    throw new StoreError(`${symbol}: ${FUNDING_FILE} passt nicht zum Manifest (SHA-256)`);
+  const rows: FundingPoint[] = [];
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    const x = JSON.parse(line) as { ts: number; rate: string; availableAt: number };
+    if (x.ts >= endMs) break;
+    rows.push({ ts: x.ts, rate: Number(x.rate), availableAt: x.availableAt });
+  }
+  const need = endMs - 8 * 3_600_000;
+  if (!rows.length || rows[rows.length - 1]!.ts < need)
+    throw new StoreError(
+      `${symbol}: Funding reicht nicht bis ${new Date(need).toISOString()} (Datei bis ${man.to})`,
+    );
+  return { rows, sha256: sha };
+}
+
+/**
+ * Lädt die Forschungsbasis für die Symbole bis zum Ende der Entwicklung (mit Öffnung: bis zum Ende des
+ * gesperrten Zeitraums). Tage ab dem Vorwärts-Zeitraum werden nie gelesen.
+ */
+export function loadLabData(o: {
+  researchDir: string;
+  symbols: readonly string[];
+  unlocked: boolean;
+}): LoadResult {
+  const until = loadUntil(o.unlocked);
+  if (until >= FORWARD_FROM)
+    throw new StoreError('interner Fehler: Vorwärts-Zeitraum darf nie geladen werden');
+  const first = parseDay(LAB_DATA_FROM);
+  const last = parseDay(until);
+  const fp = createHash('sha256');
+  const series = new Map<string, LabSeries>();
+  const loaded: LoadResult['loaded'] = {};
+  for (const sym of [...o.symbols].sort()) {
+    const spec = getSymbol(sym);
+    const man = readManifest(o.researchDir, sym);
+    const days: (LabDay | null)[] = [];
+    let n = 0;
+    let usable = 0;
+    for (let d = first; d <= last; d++) {
+      const m = man.get(formatDay(d));
+      if (!m) {
+        days.push(null);
+        continue;
+      }
+      const rd = readDayChecked(o.researchDir, sym, m);
+      if (rd.units.tickRefUnits !== spec.tickRefUnits)
+        throw new StoreError(`${sym}: Einheiten passen nicht`);
+      days.push(toLabDay(rd));
+      fp.update(`${sym} ${m.day} ${m.sha256}\n`);
+      n++;
+      if (rd.usable) usable++;
+    }
+    const f = readFunding(o.researchDir, sym, (last + 1) * DAY_MS);
+    fp.update(`${sym} funding ${f.sha256} ${f.rows.length}\n`);
+    const rowPx = days.find((x) => x)?.vp.rowPx ?? 100 * spec.tickRefUnits;
+    series.set(sym, {
+      sym,
+      units: { tick: spec.tickRefUnits, rowPx },
+      firstDay: first,
+      days: days.map((x) => x ?? null),
+      funding: f.rows,
+    });
+    loaded[sym] = { days: n, usable, from: LAB_DATA_FROM, to: until, funding: f.rows.length };
+  }
+  return {
+    data: { series },
+    fingerprint: fp.digest('hex').slice(0, 16),
+    note: `Forschungsbasis v${RESEARCH_VERSION} ${LAB_DATA_FROM} … ${until} (${Object.entries(
+      loaded,
+    )
+      .map(([s, x]) => `${s} ${x.usable}/${x.days} nutzbar`)
+      .join(', ')})`,
+    loaded,
+  };
+}

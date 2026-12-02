@@ -37,7 +37,8 @@
     "db:rollback": "node --env-file-if-exists=.env packages/db/src/cli.ts down",
     "db:status": "node --env-file-if-exists=.env packages/db/src/cli.ts status",
     "db:reset": "node --env-file-if-exists=.env packages/db/src/cli.ts reset --yes",
-    "import": "node --env-file-if-exists=.env apps/importer/src/main.ts"
+    "import": "node --env-file-if-exists=.env apps/importer/src/main.ts",
+    "lab": "node --env-file-if-exists=.env apps/research/src/lab.ts"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",

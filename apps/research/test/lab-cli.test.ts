@@ -1,0 +1,383 @@
+// Labor-Kommandozeile (KONZEPT-DAILY-BIAS §4.1, §3.3, §3.5) auf einer synthetischen Forschungsbasis in einem
+// Testverzeichnis: Zählen mit Hash-Kette und Kettenkopf (nie der Zähler im Repo), Trockenlauf ohne Ergebnis,
+// bitgleicher Bericht, Sperre (gesperrte/Vorwärts-Tage werden ohne Öffnung nicht einmal gelesen),
+// Öffnung mit Rückfrage und Budget, Kopf-Prüfung, Funding-Lücken (Review 13 N3), compare.
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
+import { formatDay, parseDay, rng } from '@orderflow/core';
+import { describe, expect, it } from 'vitest';
+import { tmpDir } from '../../importer/test/helpers.ts';
+import { RESEARCH_FORMAT, RESEARCH_VERSION, serialize, type ResearchDay } from '../src/day.ts';
+import { labMain, type LabIo } from '../src/lab.ts';
+import { guardTestPaths, REPO_HEAD } from '../src/lab/trials.ts';
+import { dayFile, symbolDir } from '../src/writer.ts';
+
+const SYM = 'BTCUSDT';
+
+/** Irrfahrt-Tag als Forschungsdatei (Format 2). */
+function researchDay(day: string, start: number, seed: number): { d: ResearchDay; close: number } {
+  const r = rng(seed);
+  const q = (x: number) => Math.round(x / 10) * 10;
+  const k = {
+    o: [] as number[],
+    h: [] as number[],
+    l: [] as number[],
+    c: [] as number[],
+    v: [] as number[],
+    tb: [] as number[],
+  };
+  const vp = new Map<number, [number, number]>();
+  let p = start;
+  for (let m = 0; m < 1440; m++) {
+    const o = q(p);
+    let hi = o;
+    let lo = o;
+    for (let s = 0; s < 4; s++) {
+      p *= 1 + 0.0003 * (r() + r() + r() - 1.5) * 2;
+      hi = Math.max(hi, q(p));
+      lo = Math.min(lo, q(p));
+    }
+    const v = 100 + Math.floor(r() * 100);
+    const tb = Math.floor(v * r());
+    k.o.push(o);
+    k.h.push(hi);
+    k.l.push(lo);
+    k.c.push(q(p));
+    k.v.push(v);
+    k.tb.push(tb);
+    for (let row = Math.floor(lo / 1000); row <= Math.floor(hi / 1000); row++) {
+      const x = vp.get(row) ?? [0, 0];
+      x[0] += tb;
+      x[1] += v - tb;
+      vp.set(row, x);
+    }
+  }
+  const rows = [...vp.keys()].sort((a, b) => a - b);
+  const d: ResearchDay = {
+    format: RESEARCH_FORMAT,
+    version: RESEARCH_VERSION,
+    symbol: SYM,
+    day,
+    regime: day >= '2026-06-10' ? 'B' : 'A',
+    units: { priceDecimals: 2, qtyDecimals: 3, tickRefUnits: 10, vpRowPx: 1000 },
+    sources: { agg: { path: 'x', sha256: 'x' }, kline: { path: 'x', sha256: 'x' } },
+    quality: {
+      counts: { exact: 1440, shift: 0, mismatch: 0, missing: 0, edge_pending: 0 },
+      klineMissing: 0,
+      aggMinutes: 1440,
+      tailLossPct: 0,
+      extraBad: [],
+      edge0Pending: false,
+      edge1439Pending: false,
+    },
+    usable: true,
+    excluded: [],
+    cls: new Array(1440).fill(1),
+    kline: k,
+    agg: {
+      o: k.o,
+      h: k.h,
+      l: k.l,
+      c: k.c,
+      buy: k.tb,
+      sell: k.v.map((v, i) => v - k.tb[i]!),
+      dFromHigh: k.v.map(() => 0),
+      dFromLow: k.v.map(() => 0),
+    },
+    vp: {
+      px: rows.map((x) => x * 1000),
+      buy: rows.map((x) => vp.get(x)![0]),
+      sell: rows.map((x) => vp.get(x)![1]),
+    },
+  };
+  return { d, close: q(p) };
+}
+
+interface Base {
+  research: string;
+  days: string[];
+}
+
+/** Forschungsbasis: 2025-01-01 … 2025-05-31 und 2026-08-01 … 2026-09-15 (dazu kaputte Vorwärts-Tage). */
+function makeBase(o: { fundingGap?: boolean; corruptLocked?: boolean } = {}): Base {
+  const research = tmpDir('lab-');
+  const dir = symbolDir(research, SYM);
+  mkdirSync(dir, { recursive: true });
+  const manifest: string[] = [];
+  const days: string[] = [];
+  let px = 10_000_000;
+  const ranges: [string, string][] = [
+    ['2025-01-01', '2025-05-31'],
+    ['2026-08-01', '2026-09-15'],
+  ];
+  for (const [a, b] of ranges)
+    for (let i = parseDay(a); i <= parseDay(b); i++) {
+      const day = formatDay(i);
+      const { d, close } = researchDay(day, px, i);
+      px = close;
+      const { text, sha256 } = serialize(d);
+      const path = dayFile(research, SYM, day);
+      mkdirSync(join(path, '..'), { recursive: true });
+      const gz = gzipSync(Buffer.from(text));
+      writeFileSync(path, o.corruptLocked && day >= '2026-09-01' ? Buffer.from('kaputt') : gz);
+      manifest.push(
+        JSON.stringify({
+          day,
+          file: `${day.slice(0, 4)}/${SYM}-${day}.json.gz`,
+          sha256,
+          usable: true,
+          excluded: [],
+        }),
+      );
+      days.push(day);
+    }
+  // Vorwärts-Zeitraum: kaputte Dateien – dürfen nie gelesen werden
+  for (const day of ['2026-12-01', '2026-12-02']) {
+    const path = dayFile(research, SYM, day);
+    mkdirSync(join(path, '..'), { recursive: true });
+    writeFileSync(path, 'kaputt');
+    manifest.push(
+      JSON.stringify({ day, file: 'x', sha256: '0'.repeat(64), usable: true, excluded: [] }),
+    );
+  }
+  writeFileSync(join(dir, 'manifest.jsonl'), manifest.join('\n') + '\n');
+  // Funding alle 8 h 2025-01-01 … 2026-12-31
+  const lines: string[] = [];
+  for (let t = Date.UTC(2025, 0, 1); t < Date.UTC(2027, 0, 1); t += 8 * 3_600_000)
+    lines.push(
+      JSON.stringify({
+        ts: t,
+        calcTime: t + 5,
+        rate: '0.0001',
+        intervalH: 8,
+        availableAt: t + 300_000,
+      }),
+    );
+  const text = lines.join('\n') + '\n';
+  writeFileSync(join(dir, 'funding.jsonl'), text);
+  writeFileSync(
+    join(dir, 'funding-manifest.json'),
+    JSON.stringify({
+      format: 'ofb-research-funding',
+      version: 2,
+      symbol: SYM,
+      from: '2025-01',
+      to: '2026-12',
+      rows: lines.length,
+      sha256: createHash('sha256').update(text).digest('hex'),
+      intervals: [8],
+      gaps: o.fundingGap ? ['2025-03: 1 fehlt'] : [],
+      seriesGaps: [],
+      months: [],
+    }),
+  );
+  return { research, days };
+}
+
+function setupFile(dir: string, over: object = {}): string {
+  const p = join(
+    dir,
+    `s-${Object.keys(over).join('-') || 'base'}-${Math.floor(Math.random() * 1e9)}.json`,
+  );
+  writeFileSync(
+    p,
+    JSON.stringify({
+      id: 'va-edge-touch',
+      version: 1,
+      symbols: [SYM],
+      context: [],
+      zone: { kinds: ['vp_vah', 'vp_val', 'tpo_vah', 'tpo_val'], minConfluence: 1 },
+      approach: 'both',
+      trigger: { kind: 'touch' },
+      invalidation: { kind: 'zone_edge', bufferAtr: 0.25 },
+      extraExit: null,
+      target: { kind: 'r', r: 1 },
+      watch: false,
+      chart: false,
+      ...over,
+    }),
+  );
+  return p;
+}
+
+function io(answer = '') {
+  const out: string[] = [];
+  const err: string[] = [];
+  const x: LabIo = {
+    out: (s) => out.push(s),
+    err: (s) => err.push(s),
+    ask: async () => answer,
+    now: () => new Date('2026-12-02T12:00:00Z'),
+  };
+  return { x, out, err };
+}
+
+function opts(b: Base, work: string) {
+  return [
+    '--research',
+    b.research,
+    '--results',
+    join(work, 'results'),
+    '--trials',
+    join(work, 'trials.jsonl'),
+    '--head',
+    join(work, 'TRIALS-HEAD'),
+  ];
+}
+
+const base = makeBase();
+
+describe('lab validate', () => {
+  it('OK mit Hashes; ungültig → Exit 3', async () => {
+    const w = tmpDir('labw-');
+    const a = io();
+    expect(await labMain(['validate', setupFile(w)], a.x)).toBe(0);
+    expect(a.out[0]).toMatch(/Setup-Hash [0-9a-f]{64}/);
+    const b = io();
+    expect(await labMain(['validate', setupFile(w, { target: { kind: 'r', r: 5 } })], b.x)).toBe(3);
+    expect(b.err.join()).toMatch(/target\.r/);
+  });
+});
+
+describe('lab run', () => {
+  it('zählt einen neuen Hash einmal, schreibt Kopf und Ergebnis; Wiederholung: Bericht bitgleich, nicht neu gezählt', async () => {
+    const w = tmpDir('labw-');
+    const f = setupFile(w);
+    const a = io();
+    expect(await labMain(['run', f, ...opts(base, w)], a.x)).toBe(0);
+    const report = a.out.join('\n');
+    expect(report).toMatch(/Versuch 1 von 1/);
+    const trials = readFileSync(join(w, 'trials.jsonl'), 'utf8').trim().split('\n');
+    expect(trials).toHaveLength(1);
+    const head = JSON.parse(readFileSync(join(w, 'TRIALS-HEAD'), 'utf8'));
+    expect(head).toMatchObject({ lines: 1, n: 1, unlocks: 0 });
+    const hash = JSON.parse(trials[0]!).setupHash as string;
+    for (const x of ['summary.json', 'events.jsonl', 'days.jsonl', 'report.txt'])
+      expect(existsSync(join(w, 'results', hash, x))).toBe(true);
+    const b = io();
+    expect(await labMain(['run', f, ...opts(base, w)], b.x)).toBe(0);
+    expect(b.out.join('\n')).toBe(report);
+    expect(readFileSync(join(w, 'trials.jsonl'), 'utf8').trim().split('\n')).toHaveLength(1);
+    expect(readFileSync(join(w, 'results', hash, 'report.txt'), 'utf8')).toBe(report);
+    // gleiche Logik unter anderem Namen = dasselbe Setup
+    const c = io();
+    expect(
+      await labMain(['run', setupFile(w, { id: 'anders', version: 3 }), ...opts(base, w)], c.x),
+    ).toBe(0);
+    expect(readFileSync(join(w, 'trials.jsonl'), 'utf8').trim().split('\n')).toHaveLength(1);
+    // andere Stufe = neuer Versuch
+    const d = io();
+    expect(
+      await labMain(
+        [
+          'run',
+          setupFile(w, { invalidation: { kind: 'zone_edge', bufferAtr: 0.15 } }),
+          ...opts(base, w),
+        ],
+        d.x,
+      ),
+    ).toBe(0);
+    expect(d.out.join('\n')).toMatch(/Versuch 2 von 2/);
+  }, 120_000);
+
+  it('Trockenlauf: zählt nicht, zeigt und schreibt kein Ergebnis', async () => {
+    const w = tmpDir('labw-');
+    const a = io();
+    expect(await labMain(['run', setupFile(w), '--dry-run', ...opts(base, w)], a.x)).toBe(0);
+    expect(a.out.join('\n')).toMatch(/TROCKENLAUF .* nicht gezählt/);
+    expect(a.out.join('\n')).not.toMatch(/Etikett|Mittleres R/);
+    expect(existsSync(join(w, 'trials.jsonl'))).toBe(false);
+    expect(existsSync(join(w, 'TRIALS-HEAD'))).toBe(false);
+    expect(existsSync(join(w, 'results'))).toBe(false);
+  }, 60_000);
+
+  it('verweigert einen Zähler, der kürzer ist als der Kopf', async () => {
+    const w = tmpDir('labw-');
+    const f = setupFile(w);
+    expect(await labMain(['run', f, ...opts(base, w)], io().x)).toBe(0);
+    rmSync(join(w, 'trials.jsonl'));
+    const b = io();
+    expect(await labMain(['run', f, ...opts(base, w)], b.x)).toBe(4);
+    expect(b.err.join()).toMatch(/kürzer|Zeilen/);
+  }, 60_000);
+
+  it('bricht bei Funding-Lücken im Manifest ab', async () => {
+    const g = makeBase({ fundingGap: true });
+    const w = tmpDir('labw-');
+    const a = io();
+    expect(await labMain(['run', setupFile(w), ...opts(g, w)], a.x)).toBe(4);
+    expect(a.err.join()).toMatch(/Funding hat Lücken/);
+    expect(existsSync(join(w, 'trials.jsonl'))).toBe(false);
+  }, 60_000);
+});
+
+describe('Sperre und Öffnung', () => {
+  it('ohne Öffnung werden gesperrte und Vorwärts-Tage nicht gelesen (kaputte Dateien stören nicht)', async () => {
+    const g = makeBase({ corruptLocked: true });
+    const w = tmpDir('labw-');
+    const a = io();
+    expect(await labMain(['run', setupFile(w), ...opts(g, w)], a.x)).toBe(0);
+    expect(a.out.join('\n')).toMatch(/Gesperrter Zeitraum 2026-09-01 … 2026-11-30: gesperrt/);
+    const hash = JSON.parse(readFileSync(join(w, 'trials.jsonl'), 'utf8')).setupHash as string;
+    const ev = readFileSync(join(w, 'results', hash, 'events.jsonl'), 'utf8');
+    expect(ev).not.toMatch(/"day":"2026-09/);
+  }, 60_000);
+
+  it('Öffnung: Rückfrage, dann gesperrter Zeitraum getrennt; je Familie eine; Vorwärts-Zeitraum nie', async () => {
+    const w = tmpDir('labw-');
+    const f = setupFile(w);
+    expect(await labMain(['run', f, ...opts(base, w)], io().x)).toBe(0);
+    const hash = JSON.parse(readFileSync(join(w, 'trials.jsonl'), 'utf8')).setupHash as string;
+    // Rückfrage nicht bestätigt → nichts geändert
+    const no = io('nein');
+    expect(await labMain(['unlock', hash, ...opts(base, w)], no.x)).toBe(1);
+    expect(readFileSync(join(w, 'trials.jsonl'), 'utf8').trim().split('\n')).toHaveLength(1);
+    const yes = io('öffnen');
+    expect(await labMain(['unlock', hash, ...opts(base, w)], yes.x)).toBe(0);
+    expect(yes.out.join()).toMatch(/Öffnung 1 von 10/);
+    expect(JSON.parse(readFileSync(join(w, 'TRIALS-HEAD'), 'utf8'))).toMatchObject({
+      lines: 2,
+      n: 1,
+      unlocks: 1,
+    });
+    const r = io();
+    expect(await labMain(['run', f, ...opts(base, w)], r.x)).toBe(0);
+    const rep = r.out.join('\n');
+    expect(rep).toMatch(/geöffnet \(Öffnung 1 von 10\)/);
+    expect(rep).toMatch(/== Gesperrter Zeitraum 2026-09-01 … 2026-11-30/);
+    // gleiche Familie (nur eine Stufe anders) kann nicht erneut öffnen
+    const f2 = setupFile(w, { target: { kind: 'r', r: 2 } });
+    expect(await labMain(['run', f2, ...opts(base, w)], io().x)).toBe(0);
+    const h2 = JSON.parse(readFileSync(join(w, 'trials.jsonl'), 'utf8').trim().split('\n')[2]!)
+      .setupHash as string;
+    const fam = io();
+    expect(await labMain(['unlock', h2, '--yes', ...opts(base, w)], fam.x)).toBe(3);
+    expect(fam.err.join()).toMatch(/Familie/);
+  }, 120_000);
+});
+
+describe('lab trials / compare / Schutz des Repo-Zählers', () => {
+  it('trials listet, compare vergleicht', async () => {
+    const w = tmpDir('labw-');
+    expect(await labMain(['run', setupFile(w), ...opts(base, w)], io().x)).toBe(0);
+    expect(
+      await labMain(['run', setupFile(w, { approach: 'from_below' }), ...opts(base, w)], io().x),
+    ).toBe(0);
+    const t = io();
+    expect(await labMain(['trials', ...opts(base, w)], t.x)).toBe(0);
+    expect(t.out[0]).toMatch(/N = 2 Setups/);
+    const hs = readFileSync(join(w, 'trials.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l).setupHash as string);
+    const c = io();
+    expect(await labMain(['compare', hs[0]!, hs[1]!, ...opts(base, w)], c.x)).toBe(0);
+    expect(c.out.join('\n')).toMatch(/Gemeinsame Ereignistage/);
+  }, 120_000);
+
+  it('Tests dürfen den Kettenkopf im Repo nicht benutzen', () => {
+    expect(() => guardTestPaths(REPO_HEAD)).toThrow(/Tests dürfen/);
+  });
+});

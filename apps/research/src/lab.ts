@@ -1,0 +1,478 @@
+// Setup-Labor auf der Kommandozeile (KONZEPT-DAILY-BIAS §4.1, LAB-2a) – nur auf dem Mac, liest die
+// Forschungsbasis, schreibt nie in eine Datenbank. Aufruf aus dem Repo-Wurzelverzeichnis:
+//   npm run lab -- <befehl> …      bzw.   node apps/research/src/lab.ts <befehl> …
+// Befehle:
+//   validate <setup.json>…            Schema, erlaubte Stufen, Setup-Hash, Familien-Hash
+//   run <setup.json|verzeichnis> [--dry-run]
+//                                     Auswertung auf dem ganzen Entwicklungszeitraum; schreibt Ergebnis
+//                                     (results/<hash>/summary.json, events.jsonl, days.jsonl, report.txt) und
+//                                     – für neue Setup-Hashes – eine Zeile in den Versuchszähler samt Kettenkopf.
+//                                     --dry-run: rechnet alles, zählt nicht, zeigt und schreibt kein Ergebnis
+//                                     (nur Laufzeit und geladene Tage) – für Technik- und Zeitmessungen.
+//   trials                            was wurde wann gerechnet (Versuchszähler, Öffnungen)
+//   unlock <setup_hash> [--yes]       gesperrten Zeitraum für dieses Setup öffnen (Rückfrage; Budget 10,
+//                                     je Familie eine Öffnung)
+//   compare <hash> <hash>             zwei gerechnete Setups nebeneinander, gemeinsame Ereignistage
+// Gemeinsame Optionen (Standard in Klammern; OF_DATA_DIR = data):
+//   --research DIR  Forschungsbasis (<OF_DATA_DIR>/research)   --results DIR (<research>/results)
+//   --trials FILE   Versuchszähler (<research>/trials.jsonl)  --head FILE   Kettenkopf (setups/TRIALS-HEAD)
+import {
+  appendLine,
+  ChainError,
+  chainState,
+  checkAgainstHead,
+  DEFAULT_COSTS,
+  familyHash,
+  headOf,
+  isUnlocked,
+  LAB_CORE_REVISION,
+  LockedPeriodError,
+  neighbours,
+  renderReport,
+  runSetup,
+  SetupError,
+  setupHash,
+  trialNo,
+  UNLOCK_BUDGET,
+  unlockProblems,
+  validateSetup,
+  verdictOf,
+  type LabRunResult,
+  type Setup,
+  type TrialBody,
+  type TrialInfo,
+  type TrialLine,
+} from '@orderflow/core';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline/promises';
+import { parseArgs } from 'node:util';
+import { loadLabData, StoreError } from './lab/store.ts';
+import {
+  appendTrials,
+  guardTestPaths,
+  headGitState,
+  readHead,
+  readTrials,
+  REPO_HEAD,
+  writeHead,
+} from './lab/trials.ts';
+
+export const LAB_USAGE = `Verwendung:
+  lab validate <setup.json>…
+  lab run <setup.json|verzeichnis> [--dry-run]
+  lab trials
+  lab unlock <setup_hash> [--yes]
+  lab compare <setup_hash> <setup_hash>
+Optionen: --research DIR  --results DIR  --trials FILE  --head FILE`;
+
+export class LabUsageError extends Error {}
+
+export interface LabIo {
+  out: (s: string) => void;
+  err: (s: string) => void;
+  /** Rückfrage (unlock); Standard: Terminal */
+  ask?: (q: string) => Promise<string>;
+  /** Zeitstempel für den Versuchszähler (nur Protokoll) */
+  now?: () => Date;
+}
+
+const OPTS = {
+  research: { type: 'string' },
+  results: { type: 'string' },
+  trials: { type: 'string' },
+  head: { type: 'string' },
+  'dry-run': { type: 'boolean' },
+  yes: { type: 'boolean' },
+} as const;
+
+function paths(v: { research?: string; results?: string; trials?: string; head?: string }) {
+  const research = v.research ?? join(process.env.OF_DATA_DIR ?? 'data', 'research');
+  const p = {
+    research,
+    results: v.results ?? join(research, 'results'),
+    trials: v.trials ?? join(research, 'trials.jsonl'),
+    head: v.head ?? REPO_HEAD,
+  };
+  guardTestPaths(p.head);
+  return p;
+}
+
+export function readSetupFile(path: string): Setup {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(path, 'utf8'));
+  } catch (e) {
+    throw new SetupError([`${path}: ${(e as Error).message}`]);
+  }
+  return validateSetup(raw);
+}
+
+function setupFiles(target: string): string[] {
+  if (!existsSync(target)) throw new LabUsageError(`nicht gefunden: ${target}`);
+  if (statSync(target).isDirectory())
+    return readdirSync(target)
+      .filter((f) => f.endsWith('.json'))
+      .sort()
+      .map((f) => join(target, f));
+  return [target];
+}
+
+/** Zähler lesen, gegen den Kopf prüfen, bei uncommittetem Kopf warnen. */
+function openChain(p: ReturnType<typeof paths>, io: LabIo): TrialLine[] {
+  const lines = readTrials(p.trials);
+  checkAgainstHead(lines, readHead(p.head));
+  const g = headGitState(p.head);
+  if (g === 'dirty' || g === 'untracked')
+    io.err(
+      `Warnung: ${p.head} hat uncommittete Änderungen – der Schutz gegen einen gelöschten Zähler greift erst, wenn der Kopf committet ist.`,
+    );
+  return lines;
+}
+
+const fmtMs = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
+
+function resultDir(results: string, hash: string): string {
+  if (!/^[0-9a-f]{64}$/.test(hash)) throw new LabUsageError(`kein Setup-Hash: ${hash}`);
+  return join(results, hash);
+}
+
+function writeAtomic(path: string, text: string): void {
+  writeFileSync(`${path}.part`, text);
+  renameSync(`${path}.part`, path);
+}
+
+/** Kurzergebnis (summary.json) – ohne Uhrzeit, deterministisch. */
+function summaryOf(s: Setup, r: LabRunResult, trial: TrialInfo, fingerprint: string, note: string) {
+  return {
+    format: 'ofb-lab-summary',
+    version: 1,
+    coreRevision: LAB_CORE_REVISION,
+    setup: s,
+    setupHash: r.setupHash,
+    familyHash: familyHash(s),
+    seed: r.seed,
+    costs: r.costs,
+    data: { fingerprint, note },
+    trial,
+    verdict: verdictOf(r, trial),
+    development: r.development,
+    locked: r.locked,
+  };
+}
+
+async function runOne(file: string, p: ReturnType<typeof paths>, dry: boolean, io: LabIo) {
+  const t0 = performance.now();
+  const setup = readSetupFile(file);
+  const hash = setupHash(setup);
+  const fam = familyHash(setup);
+  let lines = openChain(p, io);
+  const state0 = chainState(lines);
+  const unlocked = isUnlocked(state0, hash);
+  const nb = neighbours(setup);
+  const tl = performance.now();
+  const data = loadLabData({ researchDir: p.research, symbols: setup.symbols, unlocked });
+  const tLoad = performance.now() - tl;
+  const tr = performance.now();
+  const result = runSetup(data.data, setup, hash, { unlocked });
+  const extra: { role: 'no_filter' | 'no_trigger'; s: Setup; r: LabRunResult }[] = [];
+  for (const [role, s] of [
+    ['no_filter', nb.noFilter],
+    ['no_trigger', nb.noTrigger],
+  ] as const)
+    if (s) extra.push({ role, s, r: runSetup(data.data, s, setupHash(s), { unlocked }) });
+  const tRun = performance.now() - tr;
+  if (dry) {
+    io.out(
+      `TROCKENLAUF ${setup.id} ${hash.slice(0, 12)} – nicht gezählt, kein Ergebnis angezeigt oder geschrieben. ` +
+        `Geladen: ${Object.entries(data.loaded)
+          .map(([s, x]) => `${s} ${x.days} Tage (${x.usable} nutzbar), Funding ${x.funding}`)
+          .join(
+            '; ',
+          )}. Laufzeit: Laden ${fmtMs(tLoad)}, Rechnen ${fmtMs(tRun)}, gesamt ${fmtMs(performance.now() - t0)}.`,
+    );
+    return null;
+  }
+  // zählen: neue Hashes (Setup und Nachbarn) als Zeilen der Kette, dann den Kopf schreiben
+  const at = (io.now ?? (() => new Date()))().toISOString();
+  const fresh: TrialLine[] = [];
+  const add = (s: Setup, h: string, role: TrialBody['role'], of: string | null) => {
+    const all = [...lines, ...fresh];
+    if (chainState(all).trials.includes(h)) return;
+    fresh.push(
+      appendLine(all, {
+        kind: 'run',
+        setupHash: h,
+        familyHash: familyHash(s),
+        role,
+        of,
+        id: s.id,
+        version: s.version,
+        coreRevision: LAB_CORE_REVISION,
+        at,
+      }),
+    );
+  };
+  add(setup, hash, 'setup', null);
+  for (const x of extra) add(x.s, x.r.setupHash, x.role, hash);
+  appendTrials(p.trials, fresh);
+  lines = [...lines, ...fresh];
+  const st = chainState(lines);
+  writeHead(p.head, headOf(st));
+  const unlockIdx = st.unlocks.findIndex((u) => u.setupHash === hash);
+  const trial: TrialInfo = {
+    k: trialNo(st, hash),
+    n: st.trials.length,
+    unlocksUsed: st.unlocks.length,
+    unlockNo: unlockIdx < 0 ? null : unlockIdx + 1,
+  };
+  const meta = {
+    coreRevision: LAB_CORE_REVISION,
+    dataFingerprint: data.fingerprint,
+    dataNote: data.note,
+    setupHash: hash,
+    familyHash: fam,
+  };
+  const report = renderReport(setup, result, trial, meta, DEFAULT_COSTS);
+  const dir = resultDir(p.results, hash);
+  mkdirSync(dir, { recursive: true });
+  writeAtomic(
+    join(dir, 'summary.json'),
+    JSON.stringify(summaryOf(setup, result, trial, data.fingerprint, data.note), null, 2) + '\n',
+  );
+  writeAtomic(
+    join(dir, 'events.jsonl'),
+    result.events.map((e) => JSON.stringify(e) + '\n').join(''),
+  );
+  writeAtomic(
+    join(dir, 'days.jsonl'),
+    result.dayRows.map((d) => JSON.stringify(d) + '\n').join(''),
+  );
+  writeAtomic(join(dir, 'report.txt'), report);
+  io.out(report);
+  io.err(
+    `Ergebnis: ${dir} · Versuchszähler ${p.trials} (${fresh.length ? `neu: ${fresh.length} Zeile(n)` : 'Hash schon gezählt'}) · Kettenkopf ${p.head} · Laufzeit: Laden ${fmtMs(tLoad)}, Rechnen ${fmtMs(tRun)}, gesamt ${fmtMs(performance.now() - t0)}`,
+  );
+  return { setup, result, trial };
+}
+
+async function cmdRun(argv: string[], io: LabIo): Promise<number> {
+  const { values: v, positionals } = parseArgs({
+    args: argv,
+    options: OPTS,
+    allowPositionals: true,
+    strict: true,
+  });
+  if (positionals.length !== 1)
+    throw new LabUsageError('run braucht genau eine Setup-Datei oder ein Verzeichnis');
+  const p = paths(v);
+  const files = setupFiles(positionals[0]!);
+  const rows: string[] = [];
+  for (const f of files) {
+    const r = await runOne(f, p, !!v['dry-run'], io);
+    if (!r) continue;
+    const d = r.result.development;
+    const vd = verdictOf(r.result, r.trial);
+    rows.push(
+      `${r.setup.id.padEnd(32)} ${String(d.events).padStart(5)}/${String(d.eventDays).padEnd(4)} ${fmtR(d.meanGross)} | ${fmtR(d.meanNet)} [${fmtR(d.boot.net?.lo ?? null)}; ${fmtR(d.boot.net?.hi ?? null)}]  D ${fmtR(d.placebo.meanD)}  ${vd.label}`,
+    );
+  }
+  if (files.length > 1 && rows.length) {
+    io.out(
+      'Setup                            Ereig./Tage  R vor | nach [Bereich]  Vorsprung Placebo  Etikett',
+    );
+    for (const r of rows) io.out(r);
+  }
+  return 0;
+}
+
+const fmtR = (x: number | null) => (x === null ? '   –  ' : (x >= 0 ? '+' : '') + x.toFixed(3));
+
+async function cmdValidate(argv: string[], io: LabIo): Promise<number> {
+  if (!argv.length) throw new LabUsageError('validate braucht mindestens eine Setup-Datei');
+  let rc = 0;
+  for (const f of argv) {
+    try {
+      const s = readSetupFile(f);
+      io.out(
+        `OK ${f}: ${s.id} v${s.version} · Setup-Hash ${setupHash(s)} · Familie ${familyHash(s)}`,
+      );
+    } catch (e) {
+      if (!(e instanceof SetupError)) throw e;
+      io.err(`UNGÜLTIG ${f}:\n  - ${e.problems.join('\n  - ')}`);
+      rc = 3;
+    }
+  }
+  return rc;
+}
+
+async function cmdTrials(argv: string[], io: LabIo): Promise<number> {
+  const { values: v } = parseArgs({ args: argv, options: OPTS, strict: true });
+  const p = paths(v);
+  const lines = openChain(p, io);
+  const st = chainState(lines);
+  io.out(
+    `Versuchszähler ${p.trials}: ${st.lines} Zeilen, N = ${st.trials.length} Setups, Öffnungen ${st.unlocks.length} von ${UNLOCK_BUDGET}`,
+  );
+  for (const l of lines)
+    io.out(
+      `${String(l.seq).padStart(4)} ${l.at} ${l.kind.padEnd(6)} ${l.setupHash.slice(0, 12)} ${l.id} v${l.version}${l.role && l.role !== 'setup' ? ` (${l.role} zu ${l.of?.slice(0, 12)})` : ''} · Kern ${l.coreRevision}`,
+    );
+  return 0;
+}
+
+async function cmdUnlock(argv: string[], io: LabIo): Promise<number> {
+  const { values: v, positionals } = parseArgs({
+    args: argv,
+    options: OPTS,
+    allowPositionals: true,
+    strict: true,
+  });
+  const hash = positionals[0];
+  if (positionals.length !== 1 || !hash || !/^[0-9a-f]{64}$/.test(hash))
+    throw new LabUsageError('unlock braucht genau einen Setup-Hash (64 Hex-Zeichen)');
+  const p = paths(v);
+  const lines = openChain(p, io);
+  const st = chainState(lines);
+  const run = lines.find((l) => l.kind === 'run' && l.setupHash === hash);
+  const problems = unlockProblems(st, hash, run?.familyHash ?? '');
+  if (problems.length) {
+    io.err(`Öffnung nicht möglich:\n  - ${problems.join('\n  - ')}`);
+    return 3;
+  }
+  const u = st.unlocks.length + 1;
+  io.out(
+    `Öffnung ${u} von ${UNLOCK_BUDGET} für ${run!.id} v${run!.version} (${hash.slice(0, 12)}): der gesperrte Zeitraum wird für dieses Setup – und für seine Familie endgültig – verbraucht.`,
+  );
+  if (!v.yes) {
+    const ask =
+      io.ask ??
+      (async (q: string) => {
+        const rl = createInterface({ input: process.stdin, output: process.stderr });
+        try {
+          return await rl.question(q);
+        } finally {
+          rl.close();
+        }
+      });
+    const a = (await ask('Wirklich öffnen? Zur Bestätigung „öffnen" eingeben: ')).trim();
+    if (a !== 'öffnen') {
+      io.err('abgebrochen – nichts geändert');
+      return 1;
+    }
+  }
+  const line = appendLine(lines, {
+    kind: 'unlock',
+    setupHash: hash,
+    familyHash: run!.familyHash,
+    role: null,
+    of: null,
+    id: run!.id,
+    version: run!.version,
+    coreRevision: LAB_CORE_REVISION,
+    at: (io.now ?? (() => new Date()))().toISOString(),
+  });
+  appendTrials(p.trials, [line]);
+  writeHead(p.head, headOf(chainState([...lines, line])));
+  io.out(
+    `geöffnet (Öffnung ${u} von ${UNLOCK_BUDGET}); der nächste lab run dieses Setups wertet den gesperrten Zeitraum getrennt aus.`,
+  );
+  return 0;
+}
+
+async function cmdCompare(argv: string[], io: LabIo): Promise<number> {
+  const { values: v, positionals } = parseArgs({
+    args: argv,
+    options: OPTS,
+    allowPositionals: true,
+    strict: true,
+  });
+  if (positionals.length !== 2) throw new LabUsageError('compare braucht zwei Setup-Hashes');
+  const p = paths(v);
+  const load = (h: string) => {
+    const dir = resultDir(p.results, h);
+    if (!existsSync(join(dir, 'summary.json')))
+      throw new LabUsageError(`kein Ergebnis für ${h} (zuerst lab run)`);
+    const s = JSON.parse(readFileSync(join(dir, 'summary.json'), 'utf8')) as ReturnType<
+      typeof summaryOf
+    >;
+    const days = new Set(
+      readFileSync(join(dir, 'events.jsonl'), 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as { day: string; period: string })
+        .filter((e) => e.period === 'development')
+        .map((e) => e.day),
+    );
+    return { s, days };
+  };
+  const [a, b] = positionals.map(load) as [ReturnType<typeof load>, ReturnType<typeof load>];
+  const common = [...a.days].filter((d) => b.days.has(d)).length;
+  const row = (k: string, f: (x: ReturnType<typeof load>) => string) =>
+    io.out(`${k.padEnd(28)} ${f(a).padEnd(30)} ${f(b)}`);
+  row('Setup', (x) => `${x.s.setup.id} v${x.s.setup.version}`);
+  row('Setup-Hash', (x) => x.s.setupHash.slice(0, 16));
+  row('Kern / Daten', (x) => `${x.s.coreRevision} / ${x.s.data.fingerprint}`);
+  row('Ereignisse / Tage', (x) => `${x.s.development.events} / ${x.s.development.eventDays}`);
+  row('R vor Kosten', (x) => fmtR(x.s.development.meanGross));
+  row('R nach Kosten', (x) => fmtR(x.s.development.meanNet));
+  row('Vorsprung vor Placebo', (x) => fmtR(x.s.development.placebo.meanD));
+  row('Etikett', (x) => x.s.verdict.label);
+  row('Versuch', (x) => `${x.s.trial.k ?? '–'} von ${x.s.trial.n}`);
+  io.out(
+    `Gemeinsame Ereignistage (Entwicklung): ${common} (nur A ${a.days.size - common}, nur B ${b.days.size - common})`,
+  );
+  if (a.s.data.fingerprint !== b.s.data.fingerprint || a.s.coreRevision !== b.s.coreRevision)
+    io.err('Hinweis: die beiden Ergebnisse stammen aus verschiedenen Daten- oder Kernständen.');
+  return 0;
+}
+
+export async function labMain(
+  argv: string[],
+  io: LabIo = { out: console.log, err: console.error },
+): Promise<number> {
+  const [cmd, ...rest] = argv;
+  try {
+    if (cmd === 'validate') return await cmdValidate(rest, io);
+    if (cmd === 'run') return await cmdRun(rest, io);
+    if (cmd === 'trials') return await cmdTrials(rest, io);
+    if (cmd === 'unlock') return await cmdUnlock(rest, io);
+    if (cmd === 'compare') return await cmdCompare(rest, io);
+    io.err(LAB_USAGE);
+    return 2;
+  } catch (e) {
+    if (e instanceof LabUsageError || (e instanceof TypeError && 'code' in e)) {
+      io.err(`${e.message}\n\n${LAB_USAGE}`);
+      return 2;
+    }
+    if (e instanceof SetupError) {
+      io.err(e.message);
+      return 3;
+    }
+    if (e instanceof ChainError || e instanceof StoreError || e instanceof LockedPeriodError) {
+      io.err(`Abbruch: ${e.message}`);
+      return 4;
+    }
+    throw e;
+  }
+}
+
+if (import.meta.main) {
+  labMain(process.argv.slice(2)).then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (err: unknown) => {
+      console.error(err instanceof Error ? (err.stack ?? err.message) : err);
+      process.exitCode = 1;
+    },
+  );
+}

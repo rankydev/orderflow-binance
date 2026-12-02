@@ -13,7 +13,7 @@ Die verbindliche Spezifikation ist [`docs/KONZEPT.md`](docs/KONZEPT.md); dieses 
 | `apps/recorder`      | Daemon: WebSocket, Lücken, Spool (P2) – derzeit Platzhalter                                              |
 | `apps/api`           | lesende HTTP/WS-API (P1) – derzeit Platzhalter                                                           |
 | `apps/web`           | Svelte 5 + Vite + lightweight-charts: Kerzen + Footprint (P1), vorerst gegen Fixture-Kacheln             |
-| `apps/research`      | Setup-Labor (KONZEPT-DAILY-BIAS): Forschungsbasis aus den Rohdateien, nur Mac, nie DB                    |
+| `apps/research`      | Setup-Labor (KONZEPT-DAILY-BIAS): Forschungsbasis aus den Rohdateien und `lab`-CLI, nur Mac, nie DB      |
 | `verifier/`          | Python + DuckDB, unabhängige Neuberechnung; eigenes venv (`verifier/.venv`), derzeit nur ZIP-Leser       |
 | `docker-compose.yml` | lokale PostgreSQL-17 + TimescaleDB-Community-Datenbank                                                   |
 | `data/`              | Rohdaten und Spool, **git-ignoriert, nie anfassen/einchecken** (Quelle der Wahrheit, siehe KONZEPT §3.1) |
@@ -209,6 +209,38 @@ npm run import -- funding --symbol BTCUSDT --from 2025-01 --to 2026-11
 node apps/book-recorder/src/main.ts funding-sync [--db]
 OF_FUNDING=1 node apps/book-recorder/src/main.ts funding-run
 ```
+
+## Setup-Labor auf der Kommandozeile (LAB-2a, KONZEPT-DAILY-BIAS §4.1)
+
+Rechenkern in `packages/core/src/lab/` (rein, ohne I/O; Daten nur über die `PointInTimeView`), CLI in
+`apps/research/src/lab.ts`. Setups sind Dateien unter `setups/` (Beispiel `setups/va-edge-touch.json`); LAB-2a kennt
+die Bausteine Zone (`vp_`/`tpo_` `vah`/`val`/`poc`, `pdh`, `pdl`), Auslöser `touch`, Invalidierung `zone_edge`
+(Puffer 0,25 oder 0,15 × ATR) und Ziel `r` (1/1,5/2/3); andere Bausteine weist `lab validate` mit „erst ab LAB-2b" ab.
+
+```bash
+npm run lab -- validate setups/va-edge-touch.json          # Schema, Stufen, Setup-Hash, Familien-Hash
+npm run lab -- run setups/va-edge-touch.json --dry-run     # rechnet alles, zählt nicht, zeigt kein Ergebnis (Laufzeit)
+npm run lab -- run setups/va-edge-touch.json               # Auswertung der ganzen Entwicklung 2025-03-02 … 2026-08-31
+npm run lab -- run setups/                                 # alle Setups, Tabelle am Ende
+npm run lab -- trials                                      # Versuchszähler: was wurde wann gerechnet
+npm run lab -- compare <setup_hash> <setup_hash>           # zwei Ergebnisse nebeneinander
+npm run lab -- unlock <setup_hash>                         # gesperrten Zeitraum öffnen (Rückfrage, Budget 10, je Familie 1)
+```
+
+- **Ergebnis** je Lauf unter `data/research/results/<setup_hash>/`: `summary.json`, `events.jsonl`, `days.jsonl`,
+  `report.txt` (Textbericht, auch auf stdout). Gleicher Setup-Hash + gleiche Daten + gleicher Zählerstand → bitgleicher
+  Bericht (fester Startwert, keine Uhrzeit im Ergebnis).
+- **Jeder echte Lauf eines neuen Setup-Hashes zählt als Versuch:** eine Zeile in `data/research/trials.jsonl` (nur
+  anfügen, Hash-Kette, außerhalb des Repos) und der Kettenkopf in `setups/TRIALS-HEAD` – **diesen nach jedem Lauf
+  committen**. Ein Zähler, der kürzer ist als der Kopf im Repo, wird verweigert; `lab run` warnt bei uncommittetem Kopf.
+  Tests benutzen eigene Pfade (`--trials`, `--head`); den Kopf im Repo dürfen sie nicht anfassen.
+- **Sperre:** ohne `lab unlock` liest das Labor keine Tage ab 2026-09-01; Tage ab 2026-12-01 (Vorwärts-Zeitraum) nie.
+- Optionen: `--research DIR` (Standard `<OF_DATA_DIR>/research`), `--results DIR`, `--trials FILE`, `--head FILE`.
+- Gleichheit Forschungsbasis ↔ DB an den Gleichheitstagen (§10): `node apps/research/src/main.ts equality --db`
+  (Wegwerf-DB, komplett: `scripts/lab-equality-throwaway.sh <data-dir mit raw/>`) oder `… equality --export <datei>`
+  (Export der Produktions-DB, nur lesend).
+- Golden-Tests (opt-in, `npm run test:golden`): Umzug `computeTpo` alt = neu und Verfälschungstest auf echten Tagen
+  des Entwicklungszeitraums.
 
 ## Deployment (VPS)
 
