@@ -360,6 +360,9 @@ const RECORDER_READS_ONLY = [
   // Open Interest (0020): gehört dem oi-recorder (of_oi) bzw. dem Archivimport; of_recorder nur lesend
   'oi_5m',
   'oi_day',
+  // Funding (0021): gehört dem funding-recorder (of_oi) bzw. dem Archivimport; of_recorder nur lesend
+  'funding_rate',
+  'funding_month',
 ];
 const ROLE_DAY = '2026-09-14';
 const H3_DAY = '2026-09-15';

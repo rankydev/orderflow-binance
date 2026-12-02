@@ -116,6 +116,9 @@ const API_READABLE = [
   'oi_5m',
   'oi_day',
   'liq_event',
+  // Funding (0021, Setup-Labor LAB-1): Lesen für spätere Etappen (Tagesplan); die API nutzt sie noch nicht
+  'funding_rate',
+  'funding_month',
 ];
 
 function apiCfg(over: Partial<ApiConfig> = {}): ApiConfig {
