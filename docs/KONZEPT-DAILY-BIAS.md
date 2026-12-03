@@ -2,7 +2,8 @@
 
 Stand: 2026-12-03 · Fassung 5 · Status: **entschieden** (alle Punkte in §1 am 2026-12-02 vom Nutzer
 entschieden). LAB-0 erledigt (Befunde §10), LAB-1 umgesetzt (Stand §11), LAB-2a umgesetzt (Stand §12), LAB-2b umgesetzt
-(Stand §13), LAB-2b.2 umgesetzt (Branch `feat/lab-2b2`, Stand §14; läuft nur auf dem Mac). Ergänzt [`KONZEPT.md`](KONZEPT.md).
+(Stand §13), LAB-2b.2 umgesetzt (Branch `feat/lab-2b2`, Stand §14; läuft nur auf dem Mac), LAB-3 umgesetzt (Branch
+`feat/lab-3`, Stand §15; Berichtsseite, rein lesend). Ergänzt [`KONZEPT.md`](KONZEPT.md).
 
 Kennzeichnung: **[Code]** im Quelltext nachgesehen (`main`, `bcccb54`) · **[Doku]** nur aus
 `KONZEPT.md`/`deploy/RUNBOOK.md`, **in der Datenbank nicht nachgeprüft** · **[gerechnet]** nachgerechnet ·
@@ -53,7 +54,7 @@ Kosten" nebeneinander.
 | LAB-1 | Forschungsbasis auf dem Mac: Kerzen, Volumenprofile und Orderflow-Kennzahlen ab 2025-01-01, Funding – **umgesetzt 2026-12-02** (§11) | 4–6 |
 | **LAB-2a** | **das Labor auf der Kommandozeile, erster Wurf:** Setup-Datei schreiben, auswerten, Tabelle und Ereignisliste als Datei – mit Zonen, Limit am Level, Standard-Invalidierung, Ziel in R und allen Leitplanken – **umgesetzt 2026-12-02** (§12) | 7–9 |
 | LAB-2b | die übrigen Bausteine v1: Kontextfilter, Absorption, Delta-Umkehr, die anderen Invalidierungen und Ziele; alle sechs Beispiel-Setups – **umgesetzt 2026-12-03** (§13) | 4–6 |
-| **LAB-3** | **Berichtsseite:** Tabelle aller Setups, Verlauf und Verteilung je Setup, Ereignisliste mit Sprung in den Chart (Ereignisse ab 2026-06-10) | 4–6 |
+| **LAB-3** | **Berichtsseite:** Tabelle aller Setups, Verlauf und Verteilung je Setup, Ereignisliste mit Sprung in den Chart (Ereignisse ab 2026-06-10) – **umgesetzt 2026-12-03** (§15) | 4–6 |
 | LAB-3b | Minutenansicht für ältere Ereignisse, die der Chart nicht hat | 2–3 |
 | LAB-4 | Tagesplan-Ebene im Chart, Veröffentlichen ausgewählter Setups auf den Server, Vorwärts-Protokoll | 7–10 |
 | LAB-5 | weitere Orderflow-Bausteine: Big Trades an der Zone, zonengenaues Delta, Imbalances, naked Level, Strukturziele | 5–8 |
@@ -1059,8 +1060,10 @@ und Ziel liegen in `trigger/`, `invalidation.ts`, `target.ts`. Ein zusätzlicher
   (dort ist `data_day.state` um 00:00 noch provisorisch) nur Ausschlussgründe verwenden, die ohne Minute 1439 feststehen.
 - ~~**H5 (LAB-2b):** Nachbar-Setups mit dem `unlocked` des Haupt-Setups gerechnet und nicht berichtet~~ – erledigt in
   LAB-2b (§13): eigener Öffnungsstand, eigener Ergebnisordner, Spalten im Bericht.
-- **H6 (b / LAB-3b):** Gleichheit (a) zirkulär; TPO (Kline im Labor, `bar_1m` im Chart) durch keinen Weg gedeckt.
-- **H7 (LAB-3):** Placebo-Überlappung je Placebo-Ereignis markieren (heute nur als Summe).
+- **H6 (b / LAB-3b):** Gleichheit (a) zirkulär; TPO (Kline im Labor, `bar_1m` im Chart) durch keinen Weg gedeckt –
+  in LAB-3 nicht lösbar, s. §15.
+- **H7 (LAB-3):** Placebo-Überlappung je Placebo-Ereignis markieren (heute nur als Summe) – braucht neue Felder in den
+  Ergebnisdateien, s. §15 (offen).
 - **H-B (bewusst konservativ, Nachreview LAB-2a):** Der Daten-Fingerabdruck enthält den SHA-256 der ganzen
   `funding.jsonl`, also auch Sätze nach 2026-08-31. Wird die Funding-Datei verlängert, zählt derselbe Lauf als neuer
   Versuch, obwohl die Entwicklungsdaten gleich sind – zählt eher zu viel, nie zu wenig; so belassen.
@@ -1271,6 +1274,100 @@ Symlink und Kopie. Der z-Vergleichstest rechnet den OI-Zugriff unabhängig von `
 gleich (kein Tag wechselt dort); die Regel deckt der Randfall-Wert ab, der jetzt funding_extreme-Fälle enthält (alte
 Lesart → anderer Wert, geprüft). Leck-Nachweise gegen die neue Regel, danach entfernt: L2 (Funding 00:00 der laufenden
 Sitzung) → Invarianten-Test, z-Test, Einzeltest, Hashes rot; L7 (F3-Historie 5 min zu früh) → z-Test und beide Hashes rot.
+
+
+## 15. Stand LAB-3 (2026-12-03, Branch `feat/lab-3`, Berichtsseite)
+
+**Gebaut** (`npm test`, typecheck, lint, build, `npm run test:db:throwaway` grün; Bedienung im README, Vertrag in
+[`LAB-API.md`](LAB-API.md)):
+
+| Teil | Wo | Inhalt |
+|---|---|---|
+| Formen | `packages/core/src/lab-api.ts` (`@orderflow/core/lab-api`) | Typen von summary/events/days und der Antworten, Muster für Hash und Versuchsordner; keine Rechenlogik, kein Node-Code (Browser-tauglich) |
+| API | `apps/api/src/routes/lab.ts`, `apps/api/src/lab/store.ts` | `GET /api/v1/lab/results`, `/results/:hash`, `/results/:hash/:trial`; liest nur Dateien (nie DB/Katalog); Integritätsprüfung; Sperre; gzip, ETag |
+| Einstellungen | `apps/api/src/config.ts` | `OF_LAB_DIR` (Standard wie `lab`: `OF_RESEARCH_DIR`, sonst `<Hauptrepo>/data/research`; `off` = aus), `OF_LAB_HEAD` (Standard `setups/TRIALS-HEAD` des Checkouts) |
+| Seite | `apps/web/lab.html`, `src/lab/*.svelte`, `src/lib/lab/{model,api}.ts`, `vite.lab.config.ts` | Übersicht (`#/`) und Detailbericht je Versuch (`#/s/<hash>[/<ordner>]`); eigener Build → Chart-Bundle byte-gleich |
+| Tests | `apps/api/test/lab.test.ts` (+ `lab-fixture.ts`), `apps/web/test/lab-model.test.ts` | 36 + 13 Fälle: fehlendes/leeres Verzeichnis, `off`, stimmiger Stand, Kette verändert/gekürzt, Kopf abweichend/hinter der Kette/fehlend, Ordner manipuliert (Zahl in events, Kennzahl in summary, Etikett, Setup, Ordnername, fehlende Datei, fremde Einträge), 12 ungültige Parameter (Traversierung), gesperrter Zeitraum ohne/mit Öffnung, `_geoeffnet` ohne Öffnung, beschädigte Kette; gzip/304; Web: Formate, Navigation, Chart-Sprung, Filter/Sortierung, Kurve, Verteilung, Fehlertexte |
+
+**Nicht geändert:** Rechenkern `packages/core/src/lab/` (Diff leer), Kern-Revision `lab-2b.2`, eingefrorene Hashes,
+CLI. Kein gezählter Lauf, kein `unlock`. `trials.jsonl`, `setups/TRIALS-HEAD` und alle 68 Ergebnisdateien
+vorher = nachher (SHA-256, Bericht LAB-3). Chart-, Footprint-, TPO-Ansicht, Live, Recorder unverändert; keine Migration.
+
+**Festlegungen dieser Etappe** (wo das Konzept offen war). **Alle nicht ausdrücklich vom Nutzer bestätigt:**
+
+- **Eigene Seite `lab.html` statt `view=lab` in der Chart-App** (§4.2, §7.4 nannten `view=lab`): so bleibt das
+  Chart-Bundle byte-gleich (nachgewiesen), die Seite lädt nur ihren eigenen Code (≈ 103 kB, gzip ≈ 38 kB). Die
+  Chart-Seite hat **keinen Link** zur Laborseite (wäre eine Änderung am Chart-Bundle); die Laborseite verlinkt den Chart.
+- **Kein Feld `lab` in `/symbols`** (§7.4): die Seite fragt `/lab/results` selbst und versteht „alter Server" (404) und
+  `status: none`. Das Feld kommt mit der Plan-Ebene (LAB-4), wenn der Chart es braucht.
+- **Etikett beim aktuellen N:** wie `lab compare` (§4.1) rechnet die **API** – mit derselben Kernfunktion `verdictOf`,
+  nicht im Browser – Etikett und Schwelle beim heutigen N neu; daneben steht das gespeicherte Etikett mit seinem N.
+- **Welcher Versuch je Setup:** der jüngste laut Kette (wie `lab compare`); ältere Versuche bleiben über die
+  Versuchsliste und den Detailbericht erreichbar. Nachbarn „ohne Filter"/„ohne Auslöser": Hash aus `neighbours()` des
+  Kerns, Ergebnis unter derselben Kern-Revision (bevorzugt gleiche Daten).
+- **Integrität** (Codes in LAB-API.md): Hash-Kette (`verifyChain`), Kette gegen Kopf (`checkAgainstHead`), Ordnername ↔
+  `summary.json` ↔ Setup-Hash des gespeicherten Setups ↔ Ketteneintrag (auch `k`), gespeichertes Etikett ↔
+  Etikettenregeln bei `atN`, Anzahlen und Mittelwerte von events/days ↔ summary. Ein verletzter Ordner wird **gezeigt,
+  aber rot markiert** („Zahlen nicht verlässlich") – nicht versteckt, damit eine Abweichung sichtbar bleibt; die Seite
+  zeigt dann nie den gesperrten Zeitraum.
+- **Gesperrter Zeitraum:** nur bei fehlerfreier Kette, Öffnung laut Kette für genau diesen Hash und Ordner
+  `_geoeffnet`; sonst werden `locked`, `verdict.locked`, gesperrte Ereignisse/Tage und `report.txt` entfernt.
+- **Darstellung ohne zweite Statistik:** Die Seite zeigt nur Werte aus den Dateien. Abgeleitet werden allein die
+  laufende Summe der Tagesreihe (Kurve; ihr Endwert wird gegen `summary.sumNet` geprüft und eine Abweichung angezeigt),
+  das Auszählen der R-Werte in Klassen von 0,25 R (Verteilung), Anteile der Ausgänge und die Summe der Kostenteile je
+  Ereignis.
+- **Chart-Sprung:** Link `./?sym=…&tf=1m&at=<Einstieg>` (bestehender `at`-Parameter, zentriert die Zeit) für Ereignisse,
+  deren Zeit im Datenbereich des Charts laut `/symbols` liegt (in Produktion ab 2026-06-10). **Ohne** eingezeichnete
+  Zone/Einstieg/Invalidierung/Ziel – das wäre eine Änderung am Chart (§4.2 „zeichnet … ein" bleibt offen, s. u.).
+- **Placebo-Fächer** (§4.2): nicht darstellbar, die Dateien enthalten keine Placebo-Pfade; die Seite sagt das.
+- **Protokoll-Spalte:** „– (ab LAB-4)".
+
+**Gemessen** (Mac, echte Ergebnisse, API aus dem Worktree, 2026-12-03):
+
+| Endpunkt | Antwort roh / gzip | Zeit kalt (erster Aufruf, inkl. Laden des Kerns) / warm |
+|---|---|---|
+| `/lab/results` (Übersicht, 6 Setups, 17 Versuche, prüft alle 17 Ordner) | 25,8 kB / 4,5 kB | 52–58 ms / ≈ 4 ms |
+| `/lab/results/<va-edge-touch>` (445 Ereignisse, 548 Tage) | 510 kB / 100 kB | ≈ 12 ms / ≈ 4 ms (gzip ≈ 8 ms) |
+| `/lab/results/<pd-extreme-delta-reversal>` (438) | 496 kB / 102 kB | – / ≈ 3 ms |
+| `/lab/results/<confluence-funding-extreme>` (22) | 120 kB / 17 kB | ≈ 14 ms / ≈ 2 ms |
+
+Web-Build: Chart-Bundle vorher = nachher byte-gleich (`index-BvhvnI5V.js` 746 215 B, `index-D9f5qwfZ.css`,
+`worker-D01_iPVw.js`, `index.html` – SHA-256 gleich); neu `lab.html` 1,1 kB, `lab-*.js` 102,6 kB (gzip 37,7 kB),
+`lab-*.css` 5,8 kB.
+
+**Probelauf im Browser** (Wegwerf-DB mit BTC 2026-08-12/13 per Importer, API und Vite des Worktrees auf eigenen Ports;
+alles danach beendet): Übersicht – alle 72 Zahlen/Texte der sechs Zeilen gegen `summary.json` und `report.txt`
+abgeglichen, 0 Abweichungen; Detailberichte `va-edge-touch` und `confluence-funding-extreme` Zeile für Zeile gegen
+`report.txt` (Fallzahl, R vor/nach mit Bereich, Median, Summe, Ausgänge, Trefferquote, Slippage-Gegenprobe, Placebo mit
+Auslassungen, Trichter, Nachbarn, Aufteilung, Messungen, Sitzungen) – gleich. Chart-Sprung `va-edge-touch` 2026-08-12
+09:30 UTC: Chart öffnet BTCUSDT 1m zentriert auf 09:30 UTC am Preis des Einstiegs. Konsole der Laborseite fehlerfrei.
+
+**Offen** (mit Etappe):
+
+- **Nutzerbestätigung** der Festlegungen oben, besonders: eigene Seite ohne Link im Chart; Chart-Sprung ohne
+  eingezeichnete Linien; verletzte Ordner rot statt versteckt.
+- **Linien im Chart beim Sprung** (§4.2): braucht eine (kleine) Änderung an der Chart-Seite (z. B. Parameter
+  `ev=<hash>:<id>`, Ebene liest das Ereignis von `/lab/results`) – eigene Etappe oder mit LAB-4 (Plan-Ebene zeichnet
+  ohnehin Zonen und Linien).
+- **H7:** Placebo-Überlappung je Placebo-Ereignis – die Ergebnisdateien enthalten keine Placebo-Ereignisse. Vorschlag:
+  `placebo.jsonl` (oder je Tag Zahl und Überlappung) beim Schreiben; ändert den Ergebnisordner, also mit der nächsten
+  Kern-Revision.
+- **Placebo-Fächer:** dafür je Tag die Placebo-Summen in `days.jsonl` (heute nur `placeboMeanNet`, `placeboN`) oder
+  Quantile über Placebo-Pfade – ebenfalls neue Felder, nächste Kern-Revision.
+- **Prüfsummen der Ergebnisdateien in der Kette:** heute fällt eine Manipulation, die Anzahlen, Mittelwerte und Etikett
+  stimmig hält (einzelner Preis in `events.jsonl`, ein Bootstrap-Bereich), nicht auf. Vorschlag: SHA-256 von
+  `summary.json` (ohne Zählerstand), `events.jsonl`, `days.jsonl` in die Zählerzeile bzw. eine eigene `result`-Zeile –
+  Änderung am Zählerformat, eigene Entscheidung.
+- **H6:** TPO-Gleichheit Labor (Kline) ↔ Chart (`bar_1m`) – braucht DB-Daten; mit LAB-3b (Minutenansicht) prüfbar.
+- **Ergebnisse auf dem Server (Vorschlag, nicht umgesetzt):** die API ist schon so gebaut, dass sie dort ohne Umbau
+  läuft. Vorschlag: `lab publish-results` auf dem Mac packt **nur lesbare Kopien** (`trials.jsonl`, `TRIALS-HEAD`,
+  `results/<hash>/<ordner>/` der jüngsten Versuche, ohne Forschungsbasis) in ein Archiv mit SHA-256-Liste; der Nutzer
+  überträgt es per SSH (wie `lab publish`, §3.7) nach `/opt/orderflow-binance/lab/<datum>/`, ein Symlink `current`
+  zeigt darauf; der `api`-Dienst bekommt es read-only gemountet (`/opt/…/lab/current:/lab:ro`) und `OF_LAB_DIR=/lab`,
+  `OF_LAB_HEAD=/lab/TRIALS-HEAD`. Die API prüft dort dieselbe Kette. Größe heute ≈ 5 MB (gzip ≈ 1 MB). Offen: ob der
+  Server die volle Seite oder – wie §4.2 vorsieht – nur das Kurzergebnis zeigen soll (dann nur `summary.json` +
+  `trials.jsonl`), und ob die Seite dort einen Login braucht (Projektregel: kein Passwortschutz, höchstens eine echte
+  Login-Seite).
 
 ---
 

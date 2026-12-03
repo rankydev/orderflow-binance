@@ -120,7 +120,7 @@
     {#if d.role && d.role !== 'setup'}<span class="tag">{ROLE_TEXT[d.role]}</span>{/if}
   </h1>
   <p class="desc">{d.describe}</p>
-  <p class="sm muted">
+  <p class="sm muted hashline">
     Setup-Hash {s.setupHash} · Familie {shortHash(s.familyHash)} · Symbole {s.setup.symbols.join(
       ', ',
     )}

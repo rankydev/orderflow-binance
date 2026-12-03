@@ -951,6 +951,17 @@ Abschalten / Rollback: `deploy/book.sh funding-stop` (Haltemarke `funding.stoppe
 bleibt (niemand liest die Tabellen außer `funding-report`); Entfernen nur bewusst mit
 `0021_funding.down.sql` von Hand (Archiv und REST sind vollständig neu importierbar).
 
+## LAB-3 (Berichtsseite des Setup-Labors) – nichts zu tun auf dem Server
+
+Ein Release mit LAB-3 ändert für den Server nur: die API kennt `GET /api/v1/lab/results…` (liest nur Dateien), das
+Web-Bundle enthält zusätzlich `lab.html` + `assets/lab-*` (Chart-Bundle byte-gleich). Keine Migration, keine neue
+Variable nötig. Im Container gibt es kein Ergebnisverzeichnis → `/api/v1/lab/results` antwortet `200
+{"status":"none",…}`, die Seite `/lab.html` zeigt „Keine Laborergebnisse vorhanden". Ausdrücklich abschalten:
+`OF_LAB_DIR: 'off'` im `api`-Dienst (`compose.prod.yml`). Prüfen (nur lesend):
+`curl -s https://orderflow.rankyhub.com/api/v1/lab/results | head -c 200` → `"status":"none"`.
+Ergebnisse auf den Server zu bringen ist **nicht** Teil von LAB-3 (Vorschlag in KONZEPT-DAILY-BIAS §15, Entscheidung
+mit LAB-4).
+
 ## Nach dem Rollout – wichtig
 
 - `deploy/recorder.sh report <name>` ist der **volle Prüfbericht** aus dem DB-Transfer (`sql/verify-db.sql`:

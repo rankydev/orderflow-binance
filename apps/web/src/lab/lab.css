@@ -486,4 +486,14 @@ details summary {
   .top .chart {
     margin-left: 0;
   }
+  .cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.hashline {
+  overflow-wrap: anywhere;
+}
+table.kv td.n div {
+  white-space: normal;
+  text-align: left;
 }

@@ -303,6 +303,26 @@ npm run lab -- unlock <setup_hash>                         # gesperrten Zeitraum
 - Golden-Tests (opt-in, `npm run test:golden`): Umzug `computeTpo` alt = neu und Verfälschungstest auf echten Tagen
   des Entwicklungszeitraums (alle Bausteine; OI nur, wenn `oi.jsonl` vorliegt).
 
+## Setup-Labor: Berichtsseite (LAB-3, KONZEPT-DAILY-BIAS §4.2, §15)
+
+Die Ergebnisse von `npm run lab -- run …` im Browser lesen: `lab.html` (eigenes Bundle, Chart-Bundle unverändert),
+Endpunkte `GET /api/v1/lab/results[/<setup_hash>[/<versuchsordner>]]` ([`docs/LAB-API.md`](docs/LAB-API.md)). Rein
+lesend: die Seite zählt nichts, öffnet nichts und rechnet keine Kennzahl; die API liest die Ergebnisdateien
+(Standard wie die CLI: `<Hauptrepo>/data/research`, sonst `OF_LAB_DIR`; Kopf `OF_LAB_HEAD`, Standard
+`setups/TRIALS-HEAD`), prüft Hash-Kette, Kettenkopf und die Zuordnung Ordner ↔ Ketteneintrag und zeigt Abweichungen
+rot an. Der gesperrte Zeitraum erscheint nur, wenn er laut Kette geöffnet ist. Fehlen die Ergebnisse (Server),
+zeigt die Seite „Keine Laborergebnisse vorhanden".
+
+```sh
+source ~/.nvm/nvm.sh && nvm use
+npm start -w @orderflow/api                                           # API wie gewohnt (Port 8780), liest die Ergebnisse mit
+cd apps/web && API_PROXY=http://127.0.0.1:8780 npx vite --port 5174   # dann http://127.0.0.1:5174/lab.html
+```
+
+Mit dem gebauten Bundle (`npm run build -w @orderflow/web`) liegt die Seite unter `dist/lab.html`. Ein Ereignis ab
+2026-06-10 öffnet per Link den Chart zur Einstiegszeit (`?sym=…&tf=1m&at=…`), sofern der Chart dort Daten hat; ältere
+Ereignisse nur als Zahlen (LAB-3b).
+
 ## Deployment (VPS)
 
 Produktion unter `https://orderflow.rankyhub.com` (öffentlich, ohne Login): Dateien und Skripte in
