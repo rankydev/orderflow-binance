@@ -32,6 +32,7 @@ import {
   LAB_CORE_REVISION,
   labelOf,
   LockedPeriodError,
+  neighbourLine,
   neighbours,
   predecessorOf,
   renderReport,
@@ -42,11 +43,11 @@ import {
   trialNo,
   UNLOCK_BUDGET,
   unlockProblems,
+  usesOi,
   validateSetup,
   verdictOf,
   type LabRunResult,
   type Setup,
-  type TrialBody,
   type TrialInfo,
   type TrialLine,
 } from '@orderflow/core/lab';
@@ -312,32 +313,55 @@ function summaryOf(s: Setup, r: LabRunResult, trial: TrialInfo, fingerprint: str
   };
 }
 
+interface Part {
+  role: 'setup' | 'no_filter' | 'no_trigger';
+  s: Setup;
+  hash: string;
+  /** gesperrter Zeitraum für genau diesen Hash geöffnet (Review LAB-2a H5: Nachbarn nach eigenem Stand) */
+  unlocked: boolean;
+}
+
 async function runOne(file: string, p: ReturnType<typeof paths>, dry: boolean, io: LabIo) {
   const t0 = performance.now();
   const setup = readSetupFile(file);
   const hash = setupHash(setup);
-  const fam = familyHash(setup);
   let lines = openChain(p, io);
   const state0 = chainState(lines);
-  const unlocked = isUnlocked(state0, hash);
   const nb = neighbours(setup);
-  const tl = performance.now();
-  const data = loadLabData({ researchDir: p.research, symbols: setup.symbols, unlocked });
-  const tLoad = performance.now() - tl;
-  const tr = performance.now();
-  const result = runSetup(data.data, setup, hash, { unlocked });
-  const extra: { role: 'no_filter' | 'no_trigger'; s: Setup; r: LabRunResult }[] = [];
+  // Haupt-Setup und Nachbar-Setups (§3.1): jedes mit eigenem Hash, eigenem Öffnungsstand, eigenem Versuch und Ergebnis
+  const parts: Part[] = [{ role: 'setup', s: setup, hash, unlocked: isUnlocked(state0, hash) }];
   for (const [role, s] of [
     ['no_filter', nb.noFilter],
     ['no_trigger', nb.noTrigger],
   ] as const)
-    if (s) extra.push({ role, s, r: runSetup(data.data, s, setupHash(s), { unlocked }) });
+    if (s) {
+      const h = setupHash(s);
+      parts.push({ role, s, hash: h, unlocked: isUnlocked(state0, h) });
+    }
+  const tl = performance.now();
+  const data = loadLabData({
+    researchDir: p.research,
+    symbols: setup.symbols,
+    unlocked: parts.some((x) => x.unlocked),
+    oi: parts.some((x) => usesOi(x.s)),
+  });
+  const tLoad = performance.now() - tl;
+  const tr = performance.now();
+  const results = parts.map((x) => ({
+    ...x,
+    r: runSetup(data.data, x.s, x.hash, { unlocked: x.unlocked }),
+    fp: usesOi(x.s) ? data.fingerprintOi! : data.fingerprint,
+  }));
   const tRun = performance.now() - tr;
   if (dry) {
     io.out(
-      `TROCKENLAUF ${setup.id} ${hash.slice(0, 12)} – nicht gezählt, kein Ergebnis angezeigt oder geschrieben. ` +
+      `TROCKENLAUF ${setup.id} ${hash.slice(0, 12)} – nicht gezählt, kein Ergebnis angezeigt oder geschrieben ` +
+        `(${parts.length} Setup(s): ${parts.map((x) => `${x.role} ${x.hash.slice(0, 12)}`).join(', ')}). ` +
         `Geladen: ${Object.entries(data.loaded)
-          .map(([s, x]) => `${s} ${x.days} Tage (${x.usable} nutzbar), Funding ${x.funding}`)
+          .map(
+            ([s, x]) =>
+              `${s} ${x.days} Tage (${x.usable} nutzbar), Funding ${x.funding}${x.oi === null ? '' : `, OI ${x.oi}`}`,
+          )
           .join(
             '; ',
           )}. Laufzeit: Laden ${fmtMs(tLoad)}, Rechnen ${fmtMs(tRun)}, gesamt ${fmtMs(performance.now() - t0)}.`,
@@ -347,78 +371,107 @@ async function runOne(file: string, p: ReturnType<typeof paths>, dry: boolean, i
   // zählen: neue Versuche (Setup und Nachbarn; Schlüssel Hash + Kern-Revision + Daten) als Zeilen der Kette,
   // dann den Kopf schreiben
   const at = (io.now ?? (() => new Date()))().toISOString();
-  const fp = data.fingerprint;
-  const key = resolveTrialKey(state0, hash, LAB_CORE_REVISION, fp);
   const fresh: TrialLine[] = [];
-  const add = (s: Setup, h: string, role: TrialBody['role'], of: string | null) => {
+  for (const x of results) {
     const all = [...lines, ...fresh];
     const st1 = chainState(all);
-    if (st1.trials.includes(resolveTrialKey(st1, h, LAB_CORE_REVISION, fp))) return;
+    if (st1.trials.includes(resolveTrialKey(st1, x.hash, LAB_CORE_REVISION, x.fp))) continue;
     fresh.push(
       appendLine(all, {
         kind: 'run',
-        setupHash: h,
-        familyHash: familyHash(s),
-        role,
-        of,
-        id: s.id,
-        version: s.version,
+        setupHash: x.hash,
+        familyHash: familyHash(x.s),
+        role: x.role,
+        of: x.role === 'setup' ? null : hash,
+        id: x.s.id,
+        version: x.s.version,
         coreRevision: LAB_CORE_REVISION,
-        dataFingerprint: fp,
+        dataFingerprint: x.fp,
         at,
       }),
     );
-  };
-  add(setup, hash, 'setup', null);
-  for (const x of extra) add(x.s, x.r.setupHash, x.role, hash);
+  }
   // Wächter (Nachreview S-A, G1): derselbe Versuch darf ein vorhandenes Ergebnis nur gleich überschreiben –
   // Ereignisse, Tagesreihe und der vom Zähler unabhängige Inhalt von summary.json. Ein vorhandener, aber
-  // unvollständiger oder beschädigter Ordner wird nicht still neu geschrieben. Geprüft, bevor etwas geschrieben wird.
-  const dir = resultDir(p.results, hash, LAB_CORE_REVISION, fp, unlocked);
-  const eventsText = result.events.map((e) => JSON.stringify(e) + '\n').join('');
-  const daysText = result.dayRows.map((d) => JSON.stringify(d) + '\n').join('');
-  const summary = summaryOf(
-    setup,
-    result,
-    { k: null, n: 0, unlocksUsed: 0, unlockNo: null },
-    fp,
-    data.note,
-  );
-  checkExistingResult(dir, eventsText, daysText, summaryCore(summary), fp);
+  // unvollständiger oder beschädigter Ordner wird nicht still neu geschrieben. Geprüft für das Setup und seine
+  // Nachbarn, bevor etwas geschrieben wird.
+  const out = results.map((x) => {
+    const dir = resultDir(p.results, x.hash, LAB_CORE_REVISION, x.fp, x.unlocked);
+    const eventsText = x.r.events.map((e) => JSON.stringify(e) + '\n').join('');
+    const daysText = x.r.dayRows.map((d) => JSON.stringify(d) + '\n').join('');
+    const existed = existsSync(dir);
+    const summary = summaryOf(
+      x.s,
+      x.r,
+      { k: null, n: 0, unlocksUsed: 0, unlockNo: null },
+      x.fp,
+      data.note,
+    );
+    checkExistingResult(dir, eventsText, daysText, summaryCore(summary), x.fp);
+    return { ...x, dir, eventsText, daysText, existed };
+  });
   appendTrials(p.trials, fresh);
   lines = [...lines, ...fresh];
   const st = chainState(lines);
   writeHead(p.head, headOf(st));
-  const unlockIdx = st.unlocks.findIndex((u) => u.setupHash === hash);
-  const trial: TrialInfo = {
-    k: trialNo(st, key),
-    n: st.trials.length,
-    unlocksUsed: st.unlocks.length,
-    unlockNo: unlockIdx < 0 ? null : unlockIdx + 1,
-    predecessor: predecessorOf(st, key),
-    offRepo: p.offRepo,
+  const trialOf = (x: (typeof out)[number]): TrialInfo => {
+    const key = resolveTrialKey(st, x.hash, LAB_CORE_REVISION, x.fp);
+    const unlockIdx = st.unlocks.findIndex((u) => u.setupHash === x.hash);
+    return {
+      k: trialNo(st, key),
+      n: st.trials.length,
+      unlocksUsed: st.unlocks.length,
+      unlockNo: unlockIdx < 0 ? null : unlockIdx + 1,
+      predecessor: predecessorOf(st, key),
+      offRepo: p.offRepo,
+    };
   };
-  const meta = {
-    coreRevision: LAB_CORE_REVISION,
-    dataFingerprint: data.fingerprint,
-    dataNote: data.note,
-    setupHash: hash,
-    familyHash: fam,
+  const nbLine = (role: Part['role']) => {
+    const x = out.find((y) => y.role === role);
+    return x ? neighbourLine(x.r) : null;
   };
-  const report = renderReport(setup, result, trial, meta, DEFAULT_COSTS);
-  mkdirSync(dir, { recursive: true });
-  writeAtomic(
-    join(dir, 'summary.json'),
-    JSON.stringify(summaryOf(setup, result, trial, data.fingerprint, data.note), null, 2) + '\n',
-  );
-  writeAtomic(join(dir, 'events.jsonl'), eventsText);
-  writeAtomic(join(dir, 'days.jsonl'), daysText);
-  writeAtomic(join(dir, 'report.txt'), report);
-  io.out(report);
+  let mainReport = '';
+  let mainTrial: TrialInfo | null = null;
+  for (const x of out) {
+    // ein Nachbar-Ergebnis, das schon (gleich, siehe Wächter) vorliegt – etwa als eigenes Setup gerechnet –, bleibt
+    // unverändert stehen; das Haupt-Setup wird wie bisher neu geschrieben (Bericht mit aktuellem N)
+    if (x.role !== 'setup' && x.existed) continue;
+    const trial = trialOf(x);
+    const meta = {
+      coreRevision: LAB_CORE_REVISION,
+      dataFingerprint: x.fp,
+      dataNote: data.note,
+      setupHash: x.hash,
+      familyHash: familyHash(x.s),
+    };
+    const report = renderReport(
+      x.s,
+      x.r,
+      trial,
+      meta,
+      DEFAULT_COSTS,
+      x.role === 'setup'
+        ? { noFilter: nbLine('no_filter'), noTrigger: nbLine('no_trigger') }
+        : { noFilter: null, noTrigger: null, of: hash },
+    );
+    mkdirSync(x.dir, { recursive: true });
+    writeAtomic(
+      join(x.dir, 'summary.json'),
+      JSON.stringify(summaryOf(x.s, x.r, trial, x.fp, data.note), null, 2) + '\n',
+    );
+    writeAtomic(join(x.dir, 'events.jsonl'), x.eventsText);
+    writeAtomic(join(x.dir, 'days.jsonl'), x.daysText);
+    writeAtomic(join(x.dir, 'report.txt'), report);
+    if (x.role === 'setup') {
+      mainReport = report;
+      mainTrial = trial;
+    }
+  }
+  io.out(mainReport);
   io.err(
-    `Ergebnis: ${dir} · Versuchszähler ${p.trials} (${fresh.length ? `neu: ${fresh.length} Zeile(n)` : 'Versuch schon gezählt'}) · Kettenkopf ${p.head} · Laufzeit: Laden ${fmtMs(tLoad)}, Rechnen ${fmtMs(tRun)}, gesamt ${fmtMs(performance.now() - t0)}`,
+    `Ergebnis: ${out.map((x) => `${x.role} ${x.dir}${x.role !== 'setup' && x.existed ? ' (vorhanden, unverändert)' : ''}`).join(' · ')} · Versuchszähler ${p.trials} (${fresh.length ? `neu: ${fresh.length} Zeile(n)` : 'Versuch schon gezählt'}) · Kettenkopf ${p.head} · Laufzeit: Laden ${fmtMs(tLoad)}, Rechnen ${fmtMs(tRun)}, gesamt ${fmtMs(performance.now() - t0)}`,
   );
-  return { setup, result, trial };
+  return { setup, result: results[0]!.r, trial: mainTrial! };
 }
 
 async function cmdRun(argv: string[], io: LabIo): Promise<number> {

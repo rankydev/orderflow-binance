@@ -110,7 +110,9 @@ interface Base {
 }
 
 /** Forschungsbasis: 2025-01-01 … 2025-05-31 und 2026-08-01 … 2026-09-15 (dazu kaputte Vorwärts-Tage). */
-function makeBase(o: { fundingGap?: boolean; corruptLocked?: boolean; start?: number } = {}): Base {
+function makeBase(
+  o: { fundingGap?: boolean; corruptLocked?: boolean; start?: number; oi?: number } = {},
+): Base {
   const research = tmpDir('lab-');
   const dir = symbolDir(research, SYM);
   mkdirSync(dir, { recursive: true });
@@ -182,6 +184,28 @@ function makeBase(o: { fundingGap?: boolean; corruptLocked?: boolean; start?: nu
       months: [],
     }),
   );
+  if (o.oi !== undefined) {
+    // OI alle 5 min 2025-01-01 … 2026-12-31 (Irrfahrt mit Startwert o.oi)
+    const r = rng(o.oi);
+    let x = 1_000_000;
+    const oi: string[] = [];
+    for (let t = Date.UTC(2025, 0, 1); t < Date.UTC(2027, 0, 1); t += 300_000) {
+      x = Math.round(x * (1 + (r() - 0.5) * 0.004));
+      oi.push(JSON.stringify({ ts: t, oi: x, availableAt: t + 300_000 }));
+    }
+    const ot = oi.join('\n') + '\n';
+    writeFileSync(join(dir, 'oi.jsonl'), ot);
+    writeFileSync(
+      join(dir, 'oi-manifest.json'),
+      JSON.stringify({
+        format: 'ofb-research-oi',
+        version: 1,
+        symbol: SYM,
+        rows: oi.length,
+        sha256: createHash('sha256').update(ot).digest('hex'),
+      }),
+    );
+  }
   return { research, days };
 }
 
@@ -482,6 +506,100 @@ describe('Sperre und Öffnung', () => {
     expect(await labMain(['unlock', h2, '--yes', ...opts(base, w)], fam.x)).toBe(3);
     expect(fam.err.join()).toMatch(/Familie/);
   }, 120_000);
+});
+
+describe('lab run: Nachbar-Setups und Daten je Setup (LAB-2b)', () => {
+  const ABS = { kind: 'absorption', windowMin: 30, quantile: 0.8 };
+  const lines = (w: string) =>
+    readFileSync(join(w, 'trials.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map(
+        (l) => JSON.parse(l) as { setupHash: string; role: string; of: string | null; id: string },
+      );
+
+  it('Setup mit Filter und Kerzen-Auslöser: drei gezählte Versuche, drei Ergebnisordner, Spalten im Bericht', async () => {
+    const w = tmpDir('labw-');
+    const a = io();
+    const f = setupFile(w, { context: [{ kind: 'trend7', is: 'with' }], trigger: ABS });
+    expect(await labMain(['run', f, ...opts(base, w)], a.x)).toBe(0);
+    const ls = lines(w);
+    expect(ls.map((l) => l.role)).toEqual(['setup', 'no_filter', 'no_trigger']);
+    expect(ls[1]).toMatchObject({ of: ls[0]!.setupHash, id: 'va-edge-touch-ohne-filter' });
+    expect(ls[2]).toMatchObject({ of: ls[0]!.setupHash, id: 'va-edge-touch-touch' });
+    for (const l of ls) only(join(w, 'results', l.setupHash));
+    const rep = a.out.join('\n');
+    expect(rep).toMatch(/Ohne Kontextfilter: \d+ Ereignisse an \d+ Tagen/);
+    expect(rep).toMatch(/Ohne Auslöser \(touch\): \d+ Ereignisse an \d+ Tagen/);
+    expect(rep).toMatch(/Versuch 1 von 3/);
+    const nbRep = readFileSync(
+      join(only(join(w, 'results', ls[1]!.setupHash)), 'report.txt'),
+      'utf8',
+    );
+    expect(nbRep).toMatch(new RegExp(`Nachbar-Setup von ${ls[0]!.setupHash}`));
+    expect(nbRep).toMatch(/Versuch 2 von 3/);
+    // Wiederholung: nichts neu gezählt, Nachbar-Ordner unverändert
+    const before = readFileSync(
+      join(only(join(w, 'results', ls[1]!.setupHash)), 'report.txt'),
+      'utf8',
+    );
+    expect(await labMain(['run', f, ...opts(base, w)], io().x)).toBe(0);
+    expect(lines(w)).toHaveLength(3);
+    expect(
+      readFileSync(join(only(join(w, 'results', ls[1]!.setupHash)), 'report.txt'), 'utf8'),
+    ).toBe(before);
+  }, 180_000);
+
+  it('Nachbar = schon gerechnetes Setup: nicht erneut gezählt, sein Ergebnis bleibt unverändert', async () => {
+    const w = tmpDir('labw-');
+    expect(await labMain(['run', setupFile(w), ...opts(base, w)], io().x)).toBe(0);
+    const touch = lines(w)[0]!.setupHash;
+    const dir = only(join(w, 'results', touch));
+    const rep = readFileSync(join(dir, 'report.txt'), 'utf8');
+    const sum = readFileSync(join(dir, 'summary.json'), 'utf8');
+    const a = io();
+    expect(await labMain(['run', setupFile(w, { trigger: ABS }), ...opts(base, w)], a.x)).toBe(0);
+    expect(lines(w).map((l) => l.role)).toEqual(['setup', 'setup']);
+    expect(readFileSync(join(dir, 'report.txt'), 'utf8')).toBe(rep);
+    expect(readFileSync(join(dir, 'summary.json'), 'utf8')).toBe(sum);
+    expect(a.out.join('\n')).toMatch(/Ohne Auslöser \(touch\): \d+ Ereignisse/);
+    expect(a.err.join()).toMatch(/vorhanden, unverändert/);
+  }, 180_000);
+
+  it('H5: Nachbarn nach eigenem Öffnungsstand – geöffnetes Setup, Nachbar bleibt auf der Entwicklung', async () => {
+    const w = tmpDir('labw-');
+    const f = setupFile(w, { trigger: ABS });
+    expect(await labMain(['run', f, ...opts(base, w)], io().x)).toBe(0);
+    const [main, nb] = lines(w).map((l) => l.setupHash) as [string, string];
+    expect(await labMain(['unlock', main, '--yes', ...opts(base, w)], io().x)).toBe(0);
+    expect(await labMain(['run', f, ...opts(base, w)], io().x)).toBe(0);
+    const mains = readdirSync(join(w, 'results', main));
+    expect(mains.some((x) => x.endsWith('_geoeffnet'))).toBe(true);
+    const nbs = readdirSync(join(w, 'results', nb));
+    expect(nbs).toHaveLength(1);
+    expect(nbs[0]).not.toMatch(/_geoeffnet/);
+    const s = JSON.parse(readFileSync(join(w, 'results', nb, nbs[0]!, 'summary.json'), 'utf8'));
+    expect(s.locked).toBeNull();
+  }, 180_000);
+
+  it('Daten-Fingerabdruck je Setup: OI nur für Setups mit oi_price; ohne oi_price wird OI nicht gelesen', async () => {
+    const w = tmpDir('labw-');
+    const withOi = makeBase({ oi: 1 });
+    const otherOi = makeBase({ oi: 2 });
+    const f = setupFile(w, { context: [{ kind: 'oi_price', is: 'with' }] });
+    expect(await labMain(['run', f, ...opts(withOi, w)], io().x)).toBe(0);
+    const [oiSetup, plain] = lines(w).map((l) => l.setupHash) as [string, string];
+    const fpOf = (h: string) => readdirSync(join(w, 'results', h))[0]!.split('_')[1];
+    // ohne Filter (= va-edge-touch) hat den Fingerabdruck der Basis ohne OI
+    const w2 = tmpDir('labw-');
+    expect(await labMain(['run', setupFile(w2), ...opts(base, w2)], io().x)).toBe(0);
+    expect(fpOf(plain)).toBe(readdirSync(join(w2, 'results', plain))[0]!.split('_')[1]);
+    expect(fpOf(oiSetup)).not.toBe(fpOf(plain));
+    // andere OI-Daten: nur das OI-Setup ist ein neuer Versuch
+    expect(await labMain(['run', f, ...opts(otherOi, w)], io().x)).toBe(0);
+    expect(lines(w)).toHaveLength(3);
+    expect(lines(w)[2]!.setupHash).toBe(oiSetup);
+  }, 180_000);
 });
 
 describe('lab trials / compare / Schutz des Repo-Zählers', () => {
