@@ -3,7 +3,18 @@
 // Ohne Datenbank: die Endpunkte lesen nur Dateien (synthetisches Labor aus lab-fixture.ts).
 import type { LabDetailResponse, LabOverviewResponse, LabProblem } from '@orderflow/core/lab-api';
 import type { FastifyInstance } from 'fastify';
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { appendLine, chainState, headOf, type TrialLine } from '@orderflow/core/lab';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
@@ -12,7 +23,7 @@ import { buildApp } from '../src/app.ts';
 import { parseApiConfig } from '../src/config.ts';
 import type { Deps } from '../src/context.ts';
 import { clearLabCache, labPaths } from '../src/lab/store.ts';
-import { A, A_NF, A_NT, B, writeLab, type Fixture } from './lab-fixture.ts';
+import { A, A_NF, A_NT, B, FP, REV, SETUP_B, writeLab, type Fixture } from './lab-fixture.ts';
 
 const ENV = {
   OF_DB_HOST: 'localhost',
@@ -403,3 +414,244 @@ function readChainHash(fx: Fixture, line: number): string {
   const lines = readFileSync(join(fx.dir, 'trials.jsonl'), 'utf8').trim().split('\n');
   return JSON.parse(lines[line - 1]!).hash;
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// Korrekturen nach dem Review LAB-3 (H1, H2, M1–M5, N1, N3, N4): jeder Fall wäre ohne die Korrektur rot
+
+const OPENED = `${REV}_${FP}_geoeffnet`;
+const jsonl = (p: string) =>
+  readFileSync(p, 'utf8')
+    .trim()
+    .split('\n')
+    .map((l) => JSON.parse(l) as Record<string, unknown>);
+const writeJsonl = (p: string, xs: unknown[]) =>
+  writeFileSync(p, xs.map((x) => JSON.stringify(x) + '\n').join(''));
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Test: beliebige Felder verändern
+const editJson = (p: string, f: (x: Record<string, any>) => void) => {
+  const x = JSON.parse(readFileSync(p, 'utf8'));
+  f(x);
+  writeFileSync(p, JSON.stringify(x, null, 2));
+};
+/** Zeile an die Kette anhängen; Kopf nachziehen (sonst bleibt er zurück). */
+function appendChain(fx: Fixture, body: Omit<TrialLine, 'seq' | 'prev' | 'hash'>, head = true) {
+  const p = join(fx.dir, 'trials.jsonl');
+  const lines = jsonl(p) as unknown as TrialLine[];
+  const all = [...lines, appendLine(lines, body)];
+  writeJsonl(p, all);
+  if (head) writeFileSync(fx.head, JSON.stringify(headOf(chainState(all))));
+}
+const lockedShownNothing = (d: LabDetailResponse) => {
+  expect(d.lockedShown).toBe(false);
+  expect(d.summary.locked).toBeNull();
+  expect(d.events.every((e) => e.period === 'development')).toBe(true);
+  expect(d.days.every((x) => x.period === 'development')).toBe(true);
+};
+
+describe('H1: Zeitraum laut Datum, nicht nur laut Feld', () => {
+  it('Ereignis auf 2026-09-15 umdatiert (period development, Summen stimmig): entfernt + Fehler', async () => {
+    const fx = writeLab(tmp());
+    const p = join(fx.dirOf(B), 'events.jsonl');
+    writeJsonl(
+      p,
+      jsonl(p).map((e) => ({ ...e, day: '2026-09-15' })),
+    );
+    const d = await detail(appOn(fx), B);
+    expect(d.events).toEqual([]);
+    expect(codes(d.integrity.problems)).toContain('period_mismatch');
+    expect(d.integrity.ok).toBe(false);
+  });
+
+  it('Tag der Tagesreihe auf 2026-09-20 bzw. 2026-12-05: entfernt + Fehler', async () => {
+    for (const date of ['2026-09-20', '2026-12-05', '2025-01-10']) {
+      const fx = writeLab(tmp());
+      const p = join(fx.dirOf(B), 'days.jsonl');
+      const xs = jsonl(p);
+      xs[0] = { ...xs[0], date };
+      writeJsonl(p, xs);
+      const d = await detail(appOn(fx), B);
+      expect(d.days.map((x) => x.date)).not.toContain(date);
+      expect(codes(d.integrity.problems)).toContain('period_mismatch');
+      clearLabCache();
+    }
+  });
+
+  it('mit Öffnung: „locked"-Ereignis im Vorwärts-Zeitraum wird nie gezeigt', async () => {
+    const fx = writeLab(tmp(), { unlockB: true });
+    const p = join(fx.dirOf(B, true), 'events.jsonl');
+    writeJsonl(
+      p,
+      jsonl(p).map((e) => (e.period === 'locked' ? { ...e, day: '2026-12-05' } : e)),
+    );
+    const d = await detail(appOn(fx), B);
+    expect(d.events.map((e) => e.day)).not.toContain('2026-12-05');
+    lockedShownNothing(d);
+    expect(codes(d.integrity.problems)).toContain('period_mismatch');
+  });
+});
+
+describe('H2: Öffnung je Versuch', () => {
+  it('Waise _geoeffnet bei geöffnetem Setup: nie gesperrte Daten', async () => {
+    const fx = writeLab(tmp(), { unlockB: true });
+    const orphan = 'lab-2b.1_00000000000000aa_geoeffnet';
+    cpSync(fx.dirOf(B, true), join(fx.results, B, orphan), { recursive: true });
+    const d = await detail(appOn(fx), `${B}/${orphan}`);
+    lockedShownNothing(d);
+    expect(codes(d.integrity.problems)).toContain('not_in_chain');
+  });
+
+  it('älterer Versuch als _geoeffnet bei geöffnetem Setup: nicht gezeigt', async () => {
+    const fx = writeLab(tmp(), { unlockB: true });
+    // neuer Versuch desselben Setups unter anderer Revision nach der Öffnung → der Ordner von REV ist älter
+    appendChain(fx, {
+      kind: 'run',
+      setupHash: B,
+      familyHash: 'f'.repeat(64),
+      role: 'setup',
+      of: null,
+      id: SETUP_B.id,
+      version: 1,
+      coreRevision: 'lab-2b.3',
+      dataFingerprint: FP,
+      at: '2026-12-03T11:00:00.000Z',
+    });
+    const d = await detail(appOn(fx), `${B}/${OPENED}`);
+    lockedShownNothing(d);
+    expect(codes(d.integrity.problems)).toContain('unlock_mismatch');
+  });
+
+  it('Öffnungsnummer in summary.json passt nicht zur Kette: nicht gezeigt', async () => {
+    const fx = writeLab(tmp(), { unlockB: true });
+    editJson(join(fx.dirOf(B, true), 'summary.json'), (s) => (s.trial.unlockNo = 2));
+    const d = await detail(appOn(fx), B);
+    lockedShownNothing(d);
+    expect(codes(d.integrity.problems)).toContain('unlock_mismatch');
+  });
+});
+
+describe('M1: Stimmigkeit des gesperrten Teils', () => {
+  it('gesperrte Ereignisse bei summary.locked = null: entfernt + Fehler', async () => {
+    const fx = writeLab(tmp(), { unlockB: true });
+    editJson(join(fx.dirOf(B, true), 'summary.json'), (s) => {
+      s.locked = null;
+      s.verdict.locked = null;
+    });
+    const d = await detail(appOn(fx), B);
+    lockedShownNothing(d);
+    expect(d.integrity.ok).toBe(false);
+    expect(codes(d.integrity.problems)).toEqual(
+      expect.arrayContaining(['unlock_mismatch', 'locked_events', 'locked_days']),
+    );
+  });
+
+  it('gesperrte Ereignisse passen nicht zu summary.locked: nicht gezeigt', async () => {
+    const fx = writeLab(tmp(), { unlockB: true });
+    const p = join(fx.dirOf(B, true), 'events.jsonl');
+    writeJsonl(
+      p,
+      jsonl(p).map((e) => (e.period === 'locked' ? { ...e, rNet: 3 } : e)),
+    );
+    const d = await detail(appOn(fx), B);
+    lockedShownNothing(d);
+    expect(codes(d.integrity.problems)).toContain('files_disagree_locked');
+  });
+});
+
+describe('M2: Öffnung erst mit committetem Kopf', () => {
+  it('Kopf hinter der Kette oder fehlend: gesperrter Teil nicht gezeigt', async () => {
+    const fx = writeLab(tmp(), { unlockB: true });
+    const lines = jsonl(join(fx.dir, 'trials.jsonl')) as unknown as TrialLine[];
+    writeFileSync(fx.head, JSON.stringify(headOf(chainState(lines.slice(0, 4)))));
+    let d = await detail(appOn(fx), B);
+    lockedShownNothing(d);
+    expect(codes(d.chainIntegrity.problems)).toContain('head_behind');
+    expect(codes(d.integrity.problems)).toContain('head_not_current');
+    rmSync(fx.head);
+    clearLabCache();
+    d = await detail(appOn(fx), B);
+    lockedShownNothing(d);
+    expect((await overview(appOn(fx))).setups[1]!.locked).toBeNull();
+  });
+});
+
+describe('M3/M4: keine Symlinks, keine Pfade', () => {
+  it('report.txt als Symlink nach außen: nicht gelesen, Fehler', async () => {
+    const fx = writeLab(tmp());
+    const secret = join(tmp(), 'geheim.txt');
+    writeFileSync(secret, 'GEHEIMER INHALT');
+    rmSync(join(fx.dirOf(A), 'report.txt'));
+    symlinkSync(secret, join(fx.dirOf(A), 'report.txt'));
+    const r = await appOn(fx).inject({ method: 'GET', url: `/api/v1/lab/results/${A}` });
+    expect(r.body).not.toContain('GEHEIMER');
+    const d = r.json() as LabDetailResponse;
+    expect(d.report).toBeNull();
+    expect(codes(d.integrity.problems)).toContain('file_invalid');
+  });
+
+  it.skipIf(process.getuid?.() === 0)(
+    'unlesbare Dateien: Meldung mit Fehlercode, ohne Pfad; unlesbarer Setup-Ordner kein 500',
+    async () => {
+      const fx = writeLab(tmp());
+      chmodSync(join(fx.dirOf(A), 'events.jsonl'), 0o000);
+      chmodSync(fx.head, 0o000);
+      try {
+        const r = await appOn(fx).inject({ method: 'GET', url: `/api/v1/lab/results/${A}` });
+        expect(r.statusCode).toBe(200);
+        expect(r.body).not.toContain(fx.dir);
+        expect(r.body).toContain('EACCES');
+        const o = await appOn(fx).inject({ method: 'GET', url: '/api/v1/lab/results' });
+        expect(o.body).not.toContain(fx.dir);
+      } finally {
+        chmodSync(join(fx.dirOf(A), 'events.jsonl'), 0o644);
+        chmodSync(fx.head, 0o644);
+      }
+      clearLabCache();
+      chmodSync(join(fx.results, A), 0o000);
+      try {
+        const o = await appFor({ OF_LAB_DIR: fx.dir, OF_LAB_HEAD: fx.head }).inject({
+          method: 'GET',
+          url: '/api/v1/lab/results',
+        });
+        expect(o.statusCode).toBe(200);
+        expect(o.body).not.toContain(fx.dir);
+        expect(codes((o.json() as LabOverviewResponse).integrity.problems)).toContain(
+          'unknown_entry',
+        );
+      } finally {
+        chmodSync(join(fx.results, A), 0o755);
+      }
+    },
+  );
+});
+
+describe('M5, N1, N4', () => {
+  it('Antwort-Cache: Treffer ohne Änderung, neuer Stand nach Änderung einer Datei', async () => {
+    const fx = writeLab(tmp());
+    const app = appOn(fx);
+    const a = await app.inject({ method: 'GET', url: `/api/v1/lab/results/${A}` });
+    const b = await app.inject({ method: 'GET', url: `/api/v1/lab/results/${A}` });
+    expect(a.headers['x-cache']).toBe('miss');
+    expect(b.headers['x-cache']).toBe('hit');
+    expect(b.headers.etag).toBe(a.headers.etag);
+    const p = join(fx.dirOf(A), 'events.jsonl');
+    writeFileSync(p, readFileSync(p, 'utf8').replace('"rNet":0.95', '"rNet":1.95'));
+    const c = await app.inject({ method: 'GET', url: `/api/v1/lab/results/${A}` });
+    expect(c.headers['x-cache']).toBe('miss');
+    expect((c.json() as LabDetailResponse).integrity.ok).toBe(false);
+  });
+
+  it('nur bekannte Felder aus summary.json', async () => {
+    const fx = writeLab(tmp());
+    editJson(join(fx.dirOf(A), 'summary.json'), (s) => {
+      s.extraLocked = { events: 9 };
+      s.verdict.extra = 1;
+    });
+    const r = await appOn(fx).inject({ method: 'GET', url: `/api/v1/lab/results/${A}` });
+    expect(r.body).not.toContain('extraLocked');
+    expect((r.json() as LabDetailResponse).summary.verdict).not.toHaveProperty('extra');
+  });
+
+  it('OF_RESEARCH_DIR leer: Standard statt Arbeitsverzeichnis', () => {
+    const p = labPaths({ dir: null, head: null, off: false }, { OF_RESEARCH_DIR: '  ' });
+    expect(p!.dir).toMatch(/data\/research$/);
+  });
+});

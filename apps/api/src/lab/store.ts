@@ -22,6 +22,7 @@ import type {
   LabIntegrity,
   LabKeyFigures,
   LabNeighbour,
+  LabPeriodJson,
   LabOverviewResponse,
   LabPeriods,
   LabProblem,
@@ -33,6 +34,7 @@ import type {
 } from '@orderflow/core/lab-api';
 import { LAB_API_SCHEMA, LAB_HASH_RE, LAB_TRIAL_DIR_RE } from '@orderflow/core/lab-api';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -85,7 +87,7 @@ export function labPaths(cfg: ApiConfig['lab'], env = process.env): LabPaths | n
   if (cfg.off) return null;
   const dir = resolve(
     cfg.dir ??
-      env.OF_RESEARCH_DIR?.trim() ??
+      (env.OF_RESEARCH_DIR?.trim() || null) ??
       join(mainRepoRoot() ?? CHECKOUT_ROOT, 'data', 'research'),
   );
   return {
@@ -107,16 +109,32 @@ interface CacheEntry {
 const CACHE_MAX = 256;
 const fileCache = new Map<string, CacheEntry>();
 
-/** Datei lesen und parsen; null, wenn sie fehlt. Wirft bei Lesefehlern (außer ENOENT) und Parse-Fehlern. */
+/** Lesefehler mit Text ohne Pfad (Antworten nennen nie absolute Pfade, Review M4). */
+export class LabReadError extends Error {}
+
+/** Fehlertext ohne Pfad: Fehlercode des Systems, eigene Lesefehler oder „kein gültiges JSON". */
+export function safeMessage(e: unknown): string {
+  if (e instanceof LabReadError) return e.message;
+  const code = (e as NodeJS.ErrnoException | null)?.code;
+  if (typeof code === 'string' && /^E[A-Z]+$/.test(code)) return `Systemfehler ${code}`;
+  if (e instanceof SyntaxError) return 'kein gültiges JSON';
+  return 'nicht lesbar';
+}
+
+/**
+ * Datei lesen und parsen; null, wenn sie fehlt. Symbolische Verweise werden nie verfolgt (Review M3, lstat) und
+ * wie andere Nicht-Dateien als Fehler gemeldet. Wirft bei Lesefehlern (außer ENOENT) und Parse-Fehlern.
+ */
 function readParsed<T>(path: string, parse: (text: string) => T): T | null {
   let st;
   try {
-    st = statSync(path);
+    st = lstatSync(path);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw e;
   }
-  if (!st.isFile()) throw new Error('keine Datei');
+  if (st.isSymbolicLink()) throw new LabReadError('symbolischer Verweis – nicht gelesen');
+  if (!st.isFile()) throw new LabReadError('keine Datei');
   const hit = fileCache.get(path);
   if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.value as T;
   const value = parse(readFileSync(path, 'utf8'));
@@ -134,7 +152,7 @@ const parseJsonl = <T>(text: string): T[] =>
       try {
         return JSON.parse(l) as T;
       } catch {
-        throw new Error(`Zeile ${i + 1} ist kein JSON`);
+        throw new LabReadError(`Zeile ${i + 1} ist kein JSON`);
       }
     });
 
@@ -151,6 +169,46 @@ const isDir = (p: string): boolean => {
   }
 };
 
+/**
+ * Stand aller beteiligten Dateien (Review M5): lstat von Zähler, Kopf, Ergebnisverzeichnis, jedem Setup- und
+ * Versuchsordner und den vier Dateien je Versuchsordner (Größe, mtime, ctime, Inode, Rechte). Ändert sich irgendetwas
+ * – neue Auswertung, umbenannter Ordner, geänderte Rechte –, ändert sich der Stand. Kostet ≈ 100 lstat-Aufrufe, liest
+ * keinen Inhalt; dient als Schlüssel des Antwort-Caches der Route.
+ */
+export function labStamp(p: LabPaths | null): string {
+  if (!p) return 'off';
+  const h = createHash('sha256');
+  const add = (path: string) => {
+    try {
+      const st = lstatSync(path);
+      h.update(`${path}|${st.size}|${st.mtimeMs}|${st.ctimeMs}|${st.ino}|${st.mode}\n`);
+    } catch (e) {
+      h.update(`${path}|${(e as NodeJS.ErrnoException).code ?? 'x'}\n`);
+    }
+  };
+  const list = (dir: string): string[] => {
+    try {
+      return readdirSync(dir).sort();
+    } catch {
+      return [];
+    }
+  };
+  add(p.trials);
+  add(p.head);
+  add(p.results);
+  for (const x of list(p.results)) {
+    const hp = join(p.results, x);
+    add(hp);
+    for (const d of list(hp)) {
+      const dp = join(hp, d);
+      add(dp);
+      for (const f of ['summary.json', 'events.jsonl', 'days.jsonl', 'report.txt'])
+        add(join(dp, f));
+    }
+  }
+  return h.digest('base64url');
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // Kette und Kopf
 
@@ -159,6 +217,8 @@ interface ChainRead {
   st: ChainState;
   ok: boolean;
   present: boolean;
+  /** Kopf vorhanden, gültig und auf Stand der Kette (gleiche Zeilenzahl, gleicher letzter Hash) */
+  headCurrent: boolean;
   info: LabChainInfo;
   problems: LabProblem[];
 }
@@ -198,7 +258,7 @@ async function readChain(p: LabPaths): Promise<ChainRead> {
     problems.push(
       err(
         'chain_broken',
-        `Versuchszähler beschädigt oder verändert: ${(e as Error).message}. Zählerstand und Öffnungen sind nicht verlässlich.`,
+        `Versuchszähler beschädigt oder verändert: ${e instanceof L.ChainError ? e.message : safeMessage(e)}. Zählerstand und Öffnungen sind nicht verlässlich.`,
       ),
     );
   }
@@ -248,7 +308,7 @@ async function readChain(p: LabPaths): Promise<ChainRead> {
     }
   } catch (e) {
     ok = false;
-    problems.push(err('head_invalid', `Kettenkopf nicht lesbar: ${(e as Error).message}`));
+    problems.push(err('head_invalid', `Kettenkopf nicht lesbar: ${safeMessage(e)}`));
   }
   const st = L.chainState(ok ? lines : []);
   // bei beschädigter Kette trotzdem zählen, was lesbar ist (nur Anzeige), aber nie öffnen
@@ -258,6 +318,11 @@ async function readChain(p: LabPaths): Promise<ChainRead> {
     st: ok ? st : shown,
     ok,
     present,
+    headCurrent:
+      ok &&
+      head !== null &&
+      head.lines === lines.length &&
+      head.head === (lines.at(-1)?.hash ?? null),
     problems,
     info: {
       lines: lines.length,
@@ -311,18 +376,37 @@ function listFolders(p: LabPaths): { folders: Folder[]; problems: LabProblem[] }
   } catch {
     return { folders, problems };
   }
+  const lst = (x: string) => {
+    try {
+      return lstatSync(x);
+    } catch {
+      return null;
+    }
+  };
   for (const h of hashes.sort()) {
     if (h.startsWith('.')) continue;
     const hp = join(p.results, h);
-    if (!LAB_HASH_RE.test(h) || !lstatSync(hp).isDirectory()) {
+    if (!LAB_HASH_RE.test(h) || !lst(hp)?.isDirectory()) {
       problems.push(info('unknown_entry', `results/${h}: kein Setup-Hash-Ordner – übergangen.`));
       continue;
     }
-    for (const d of readdirSync(hp).sort()) {
+    let dirs: string[];
+    try {
+      dirs = readdirSync(hp);
+    } catch (e) {
+      problems.push(
+        warn(
+          'unknown_entry',
+          `results/${h.slice(0, 12)}…: nicht lesbar (${safeMessage(e)}) – übergangen.`,
+        ),
+      );
+      continue;
+    }
+    for (const d of dirs.sort()) {
       if (d.startsWith('.')) continue;
       const m = LAB_TRIAL_DIR_RE.exec(d);
       const dp = join(hp, d);
-      if (!m || !lstatSync(dp).isDirectory()) {
+      if (!m || !lst(dp)?.isDirectory()) {
         problems.push(
           info(
             'unknown_entry',
@@ -345,7 +429,7 @@ function readFolder(f: Folder): FolderData {
       if (v === null) problems.push(err('files_missing', `${name} fehlt im Ergebnisordner.`));
       return v;
     } catch (e) {
-      problems.push(err('file_invalid', `${name} nicht lesbar: ${(e as Error).message}`));
+      problems.push(err('file_invalid', `${name} nicht lesbar: ${safeMessage(e)}`));
       return null;
     }
   };
@@ -381,16 +465,65 @@ interface Checked {
   data: FolderData;
   key: string | null;
   k: number | null;
-  /** gesperrter Zeitraum darf gezeigt werden */
+  /**
+   * gesperrter Zeitraum darf gezeigt werden: Kette fehlerfrei und Kopf auf Stand der Kette, Ordner hat einen
+   * Ketteneintrag und ist der jüngste Versuch dieses Setups, Öffnung laut Kette für diesen Hash, Ordner `_geoeffnet`,
+   * summary.locked vorhanden und mit der Öffnungsnummer der Kette – und der Ordner ohne jeden Integritätsfehler
+   */
   lockedAllowed: boolean;
+  /** Ereignis bzw. Tag wird ausgeliefert (Zeitraum laut Feld UND laut Datum, Sperre s. o.) */
+  keepEvent: (e: LabEventJson) => boolean;
+  keepDay: (d: LabDayJson) => boolean;
   integrity: LabIntegrity;
   /** validiertes Setup (für Beschreibung und Nachbarn); null, wenn nicht prüfbar */
   setup: Setup | null;
 }
 
+/** Abgleich einer Zeitraum-Auswertung mit ihren Ereignissen und Tagen; Befunde als Text. */
+function agree(
+  per: LabPeriodJson,
+  ev: LabEventJson[],
+  dy: LabDayJson[],
+  from: string,
+  to: string,
+): string[] {
+  const nb: string[] = [];
+  if (per.from !== from || per.to !== to)
+    nb.push(`Zeitraum ${per.from} … ${per.to} ≠ ${from} … ${to}`);
+  if (ev.length !== per.events) nb.push(`Ereignisse ${ev.length} ≠ ${per.events}`);
+  const daysWith = new Set(ev.map((e) => e.day)).size;
+  if (daysWith !== per.eventDays) nb.push(`Ereignistage ${daysWith} ≠ ${per.eventDays}`);
+  if (dy.length !== per.days) nb.push(`Tage der Tagesreihe ${dy.length} ≠ ${per.days}`);
+  const nDays = dy.reduce((a, d) => a + d.n, 0);
+  if (nDays !== per.events) nb.push(`Summe n der Tagesreihe ${nDays} ≠ ${per.events}`);
+  for (const x of ['target', 'invalidated', 'acceptance', 'time'] as const) {
+    const c = ev.filter((e) => e.exit === x).length;
+    if (c !== (per.exits?.[x] ?? 0)) nb.push(`Ausgang ${x} ${c} ≠ ${per.exits?.[x]}`);
+  }
+  if (!close(meanOf(ev.map((e) => e.rGross ?? NaN)), per.meanGross))
+    nb.push('mittleres R vor Kosten');
+  if (!close(meanOf(ev.map((e) => e.rNet ?? NaN)), per.meanNet)) nb.push('mittleres R nach Kosten');
+  if (
+    !close(
+      ev.reduce((a, e) => a + (e.rNet ?? NaN), 0),
+      per.sumNet,
+    )
+  )
+    nb.push('Summe R nach Kosten');
+  const sumDays = dy.reduce((a, d) => a + d.sumNet, 0);
+  if (Math.abs(sumDays - per.sumNet) > 1e-6 * Math.max(1, Math.abs(per.sumNet)))
+    nb.push('Summe R der Tagesreihe');
+  return nb;
+}
+
+/** Jüngster Versuch eines Setups laut Kette (wie `lab compare`). */
+const latestKey = (st: ChainState, hash: string): string | null =>
+  [...st.trials].reverse().find((k) => k.startsWith(`${hash}|`)) ?? null;
+
 /**
  * Prüft einen Ordner gegen sich selbst und gegen die Kette: Namen ↔ summary.json ↔ Setup-Hash ↔ Ketteneintrag,
- * Öffnung ↔ Kette, Anzahlen/Mittelwerte der Dateien ↔ summary.json, gespeichertes Etikett ↔ Etikettenregeln.
+ * Öffnung ↔ Kette, Zeitraum jedes Ereignisses/Tages laut Feld und Datum, Anzahlen/Mittelwerte der Dateien ↔
+ * summary.json (Entwicklung und – wenn gezeigt – gesperrter Zeitraum), gespeichertes Etikett ↔ Etikettenregeln.
  */
 async function checkFolder(chain: ChainRead, f: Folder, data = readFolder(f)): Promise<Checked> {
   const L = await labCore();
@@ -398,8 +531,21 @@ async function checkFolder(chain: ChainRead, f: Folder, data = readFolder(f)): P
   const s = data.summary;
   const key = chain.present ? chainKeyOf(L, chain.st, f) : null;
   const k = key ? L.trialNo(chain.st, key) : null;
-  const unlockedInChain = chain.ok && L.isUnlocked(chain.st, f.hash);
-  const lockedAllowed = unlockedInChain && f.opened;
+  const unlockIdx = chain.ok ? chain.st.unlocks.findIndex((u) => u.setupHash === f.hash) : -1;
+  const unlockedInChain = unlockIdx >= 0;
+  // Öffnung je Versuch (KONZEPT §3.5, CLI `unlock`/`run`): die Öffnung gilt dem Setup-Hash; der nächste `lab run`
+  // schreibt den Ordner _geoeffnet des dann jüngsten Versuchs. Gezeigt wird der gesperrte Teil daher nur für den
+  // jüngsten Versuch laut Kette, nur mit Ketteneintrag und nur, wenn summary.json ihn samt Öffnungsnummer enthält.
+  // Strenger als die CLI (Festlegung LAB-3-Review M2): Kopf vorhanden und auf Stand der Kette.
+  const base =
+    chain.ok &&
+    chain.headCurrent &&
+    key !== null &&
+    key === latestKey(chain.st, f.hash) &&
+    unlockedInChain &&
+    f.opened &&
+    !!s?.locked &&
+    s.trial?.unlockNo === unlockIdx + 1;
   let setup: Checked['setup'] = null;
   if (chain.present && !key)
     problems.push(
@@ -413,6 +559,31 @@ async function checkFolder(chain: ChainRead, f: Folder, data = readFolder(f)): P
       err(
         'unlock_mismatch',
         'Ordner mit Zusatz _geoeffnet, aber laut Kette ist der gesperrte Zeitraum für dieses Setup nicht geöffnet – gesperrte Ergebnisse werden nicht gezeigt.',
+      ),
+    );
+  else if (f.opened && key !== null && key !== latestKey(chain.st, f.hash))
+    problems.push(
+      err(
+        'unlock_mismatch',
+        'Ordner mit Zusatz _geoeffnet zu einem älteren Versuch – die Öffnung gilt dem jüngsten Versuch dieses Setups; gesperrte Ergebnisse werden nicht gezeigt.',
+      ),
+    );
+  else if (f.opened && unlockedInChain && s && s.trial?.unlockNo !== unlockIdx + 1)
+    problems.push(
+      err(
+        'unlock_mismatch',
+        `summary.json nennt Öffnung ${s.trial?.unlockNo ?? '–'}, die Kette Öffnung ${unlockIdx + 1} – gesperrte Ergebnisse werden nicht gezeigt.`,
+      ),
+    );
+  if (f.opened && unlockedInChain && s && !s.locked)
+    problems.push(
+      err('unlock_mismatch', 'Ordner _geoeffnet ohne gesperrten Zeitraum in summary.json.'),
+    );
+  if (f.opened && unlockedInChain && chain.ok && !chain.headCurrent)
+    problems.push(
+      warn(
+        'head_not_current',
+        'Öffnung laut Kette, aber der committete Kettenkopf ist nicht auf Stand der Kette (fehlt oder liegt zurück) – der gesperrte Zeitraum wird erst nach dem Commit des Kopfs gezeigt.',
       ),
     );
   if (s) {
@@ -458,11 +629,11 @@ async function checkFolder(chain: ChainRead, f: Folder, data = readFolder(f)): P
           'Ergebnis eines Testpfads („nicht gezählt") im gemeinsamen Ergebnisordner.',
         ),
       );
-    if (s.locked && !lockedAllowed)
+    if (s.locked && !base)
       problems.push(
         err(
           'locked_without_unlock',
-          'summary.json enthält den gesperrten Zeitraum ohne Öffnung laut Kette – entfernt.',
+          'summary.json enthält den gesperrten Zeitraum ohne passende Öffnung laut Kette – entfernt.',
         ),
       );
     // gespeichertes Etikett folgt aus den gespeicherten Zahlen bei atN (wie der Wächter der Kommandozeile)
@@ -484,58 +655,55 @@ async function checkFolder(chain: ChainRead, f: Folder, data = readFolder(f)): P
         );
     }
   }
+  // Zeitraum laut Feld UND laut Datum (Kernkonstanten): Entwicklung DEV_FROM … DEV_TO; gesperrt LOCK_FROM … LOCK_TO
+  // nur mit Öffnung; alles andere (auch der Vorwärts-Zeitraum) wird entfernt und als Fehler gemeldet
+  const inDev = (d: string) => d >= L.DEV_FROM && d <= L.DEV_TO;
+  const inLock = (d: string) => d >= L.LOCK_FROM && d <= L.LOCK_TO;
+  const devOk = (period: string, d: string) => period === 'development' && inDev(d);
+  const lockOk = (period: string, d: string) => period === 'locked' && inLock(d);
   const ev = data.events;
   const dy = data.days;
+  const bad = (n: number, what: string) => {
+    if (n)
+      problems.push(
+        err(
+          'period_mismatch',
+          `${n} ${what}: Zeitraum laut Feld und Datum passen nicht zur Entwicklung bzw. zum gesperrten Zeitraum (oder Vorwärts-Zeitraum) – entfernt.`,
+        ),
+      );
+  };
   if (ev) {
-    const forbidden = ev.filter(
-      (e) => e.period !== 'development' && !(lockedAllowed && e.period === 'locked'),
-    ).length;
-    const beyond = ev.filter((e) => e.day >= L.FORWARD_FROM).length;
-    if (forbidden)
+    bad(
+      ev.filter((e) => !devOk(e.period, e.day) && !lockOk(e.period, e.day)).length,
+      'Ereignis(se)',
+    );
+    const locked = ev.filter((e) => lockOk(e.period, e.day)).length;
+    if (locked && !base)
       problems.push(
         err(
           'locked_events',
-          `${forbidden} Ereignis(se) außerhalb der Entwicklung ohne Öffnung laut Kette – entfernt.`,
+          `${locked} Ereignis(se) des gesperrten Zeitraums ohne passende Öffnung laut Kette – entfernt.`,
         ),
       );
-    if (beyond)
+  }
+  if (dy) {
+    bad(dy.filter((d) => !devOk(d.period, d.date) && !lockOk(d.period, d.date)).length, 'Tag(e)');
+    if (dy.some((d) => lockOk(d.period, d.date)) && !base)
       problems.push(
-        err('forward_events', `${beyond} Ereignis(se) im Vorwärts-Zeitraum – entfernt.`),
+        err(
+          'locked_days',
+          'Tagesreihe enthält gesperrte Tage ohne passende Öffnung laut Kette – entfernt.',
+        ),
       );
   }
-  if (dy && dy.some((d) => d.period !== 'development' && !(lockedAllowed && d.period === 'locked')))
-    problems.push(
-      err('locked_days', 'Tagesreihe enthält gesperrte Tage ohne Öffnung laut Kette – entfernt.'),
-    );
   if (s && ev && dy) {
-    const dev = s.development;
-    const de = ev.filter((e) => e.period === 'development');
-    const dd = dy.filter((d) => d.period === 'development');
-    const nb: string[] = [];
-    if (de.length !== dev.events) nb.push(`Ereignisse ${de.length} ≠ ${dev.events}`);
-    const daysWith = new Set(de.map((e) => e.day)).size;
-    if (daysWith !== dev.eventDays) nb.push(`Ereignistage ${daysWith} ≠ ${dev.eventDays}`);
-    if (dd.length !== dev.days) nb.push(`Tage der Tagesreihe ${dd.length} ≠ ${dev.days}`);
-    const nDays = dd.reduce((a, d) => a + d.n, 0);
-    if (nDays !== dev.events) nb.push(`Summe n der Tagesreihe ${nDays} ≠ ${dev.events}`);
-    for (const x of ['target', 'invalidated', 'acceptance', 'time'] as const) {
-      const c = de.filter((e) => e.exit === x).length;
-      if (c !== (dev.exits?.[x] ?? 0)) nb.push(`Ausgang ${x} ${c} ≠ ${dev.exits?.[x]}`);
-    }
-    if (!close(meanOf(de.map((e) => e.rGross ?? NaN)), dev.meanGross))
-      nb.push('mittleres R vor Kosten');
-    if (!close(meanOf(de.map((e) => e.rNet ?? NaN)), dev.meanNet))
-      nb.push('mittleres R nach Kosten');
-    if (
-      !close(
-        de.reduce((a, e) => a + (e.rNet ?? NaN), 0),
-        dev.sumNet,
-      )
-    )
-      nb.push('Summe R nach Kosten');
-    const sumDays = dd.reduce((a, d) => a + d.sumNet, 0);
-    if (Math.abs(sumDays - dev.sumNet) > 1e-6 * Math.max(1, Math.abs(dev.sumNet)))
-      nb.push('Summe R der Tagesreihe');
+    const nb = agree(
+      s.development,
+      ev.filter((e) => devOk(e.period, e.day)),
+      dy.filter((d) => devOk(d.period, d.date)),
+      L.DEV_FROM,
+      L.DEV_TO,
+    );
     if (nb.length)
       problems.push(
         err(
@@ -543,8 +711,37 @@ async function checkFolder(chain: ChainRead, f: Folder, data = readFolder(f)): P
           `events.jsonl/days.jsonl passen nicht zu summary.json (${nb.join('; ')}) – Ordner verändert oder beschädigt.`,
         ),
       );
+    if (base && s.locked) {
+      const nl = agree(
+        s.locked,
+        ev.filter((e) => lockOk(e.period, e.day)),
+        dy.filter((d) => lockOk(d.period, d.date)),
+        L.LOCK_FROM,
+        L.LOCK_TO,
+      );
+      if (nl.length)
+        problems.push(
+          err(
+            'files_disagree_locked',
+            `Gesperrter Zeitraum: events.jsonl/days.jsonl passen nicht zu summary.json (${nl.join('; ')}) – nicht gezeigt.`,
+          ),
+        );
+    }
   }
-  return { f, data, key, k, lockedAllowed, integrity: integrityOf(problems), setup };
+  const integrity = integrityOf(problems);
+  // ein Ordner mit Integritätsfehler liefert nie Sperr-Daten
+  const lockedAllowed = base && integrity.ok;
+  return {
+    f,
+    data,
+    key,
+    k,
+    lockedAllowed,
+    keepEvent: (e) => devOk(e.period, e.day) || (lockedAllowed && lockOk(e.period, e.day)),
+    keepDay: (d) => devOk(d.period, d.date) || (lockedAllowed && lockOk(d.period, d.date)),
+    integrity,
+    setup,
+  };
 }
 
 const figuresOf = (s: LabSummaryJson | null): LabKeyFigures | null =>
@@ -856,10 +1053,15 @@ export async function labDetail(
       `Ergebnis nicht lesbar: ${c.integrity.problems.map((x) => x.message).join(' ')}`,
     );
   }
-  const keep = (period: string) =>
-    period === 'development' || (c.lockedAllowed && period === 'locked');
-  const events = (c.data.events ?? []).filter((e) => keep(e.period) && e.day < L.FORWARD_FROM);
-  const days = (c.data.days ?? []).filter((d) => keep(d.period));
+  const events = (c.data.events ?? []).filter(c.keepEvent);
+  const days = (c.data.days ?? []).filter(c.keepDay);
+  // report.txt ist Freitext und nicht prüfbar (Review N2): nur mit gezeigtem gesperrtem Zeitraum, oder wenn der Ordner
+  // keinen gesperrten Teil haben kann – kein _geoeffnet, kein summary.locked, keine gesperrten/falsch datierten Zeilen
+  // (die CLI schreibt den gesperrten Teil nur nach einer Öffnung und dann in den Ordner _geoeffnet)
+  const lockedTrace = c.integrity.problems.some((x) =>
+    ['locked_events', 'locked_days', 'locked_without_unlock', 'period_mismatch'].includes(x.code),
+  );
+  const report = c.lockedAllowed || (!f.opened && !s.locked && !lockedTrace) ? c.data.report : null;
   const line = c.key ? chain.st.firstLine.get(c.key) : undefined;
   const unlockIdx = chain.ok ? chain.st.unlocks.findIndex((u) => u.setupHash === hash) : -1;
   const problems = [...c.integrity.problems];
@@ -894,16 +1096,35 @@ export async function labDetail(
     verdictNow: await verdictNow(chain, c),
     lockedShown: c.lockedAllowed && s.locked !== null,
     unlockNo: unlockIdx >= 0 ? unlockIdx + 1 : null,
+    // nur bekannte Felder (Review N1): ein künftiges Zusatzfeld mit gesperrten Werten gelangt so nicht ungeprüft hinaus
     summary: {
-      ...s,
-      locked: c.lockedAllowed ? s.locked : null,
+      format: s.format,
+      version: s.version,
+      coreRevision: s.coreRevision,
+      setup: s.setup,
+      setupHash: s.setupHash,
+      familyHash: s.familyHash,
+      seed: s.seed,
+      costs: s.costs,
+      data: s.data,
+      trial: s.trial,
       ...(s.verdict
-        ? { verdict: { ...s.verdict, locked: c.lockedAllowed ? s.verdict.locked : null } }
+        ? {
+            verdict: {
+              z: s.verdict.z,
+              threshold: s.verdict.threshold,
+              label: s.verdict.label,
+              locked: c.lockedAllowed ? s.verdict.locked : null,
+              ...(s.verdict.atN !== undefined ? { atN: s.verdict.atN } : {}),
+            },
+          }
         : {}),
+      development: s.development,
+      locked: c.lockedAllowed ? s.locked : null,
     },
     events,
     days,
-    report: c.lockedAllowed || !s.locked ? c.data.report : null,
+    report,
     noFilter: nb?.noFilter ? await neighbourOf(sc, 'no_filter', nb.noFilter, f) : null,
     noTrigger: nb?.noTrigger ? await neighbourOf(sc, 'no_trigger', nb.noTrigger, f) : null,
     history: historyOf(sc, hash),

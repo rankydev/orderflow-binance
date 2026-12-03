@@ -288,7 +288,13 @@ export function writeLab(
     const lockedEvs = opts.locked ?? [];
     const lockDays = opts.locked ? dayRows(lockedEvs, LOCK_DATES, 'locked') : [];
     const locked = opts.locked ? period('locked', lockedEvs, lockDays, 0.02, 0.1) : null;
-    const trial = { k, n: atN, unlocksUsed: o.unlockB ? 1 : 0, unlockNo: null, offRepo: false };
+    const trial = {
+      k,
+      n: atN,
+      unlocksUsed: o.unlockB ? 1 : 0,
+      unlockNo: opts.opened ? 1 : null,
+      offRepo: false,
+    };
     const verdict = verdictOf(
       { development, locked } as unknown as Parameters<typeof verdictOf>[0],
       trial,

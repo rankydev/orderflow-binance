@@ -10,25 +10,60 @@ import { LAB_HASH_RE, LAB_TRIAL_DIR_RE } from '@orderflow/core/lab-api';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Deps } from '../context.ts';
 import { badRequest, notFound } from '../errors.ts';
-import { acceptsGzip, etagOfBody, makeResponse, send } from '../http.ts';
-import { labDetail, LabNotFound, labOverview, labPaths, type LabPaths } from '../lab/store.ts';
+import type { CachedResponse } from '../cache.ts';
+import { etagOfBody, makeResponse, send } from '../http.ts';
+import {
+  labDetail,
+  LabNotFound,
+  labOverview,
+  labPaths,
+  labStamp,
+  type LabPaths,
+} from '../lab/store.ts';
 
 const JSON_TYPE = 'application/json; charset=utf-8';
 
-async function reply(req: FastifyRequest, rep: FastifyReply, value: unknown) {
-  const body = Buffer.from(JSON.stringify(value));
-  const r = await makeResponse(body, JSON_TYPE, etagOfBody(body), false, acceptsGzip(req));
-  return send(req, rep, r);
-}
+/**
+ * Antwort-Cache (Review M5): Schlüssel = Anfrage + Stand aller beteiligten Dateien (labStamp, nur lstat). Solange sich
+ * keine Datei ändert, wird nichts gelesen, geprüft, serialisiert oder komprimiert; ändert sich eine, passt der
+ * Schlüssel nicht mehr – keine Zeitgrenze nötig, kein veralteter Stand möglich. Antworten tragen ein ETag aus dem
+ * Inhalt (304 bei Revalidierung). Höchstens LAB_CACHE_MAX Einträge, älteste zuerst verdrängt.
+ */
+export const LAB_CACHE_MAX = 32;
 
 export function registerLabRoutes(app: FastifyInstance, deps: Deps): void {
   let paths: LabPaths | null | undefined;
   const p = () => (paths === undefined ? (paths = labPaths(deps.cfg.lab)) : paths);
+  const cache = new Map<string, CachedResponse>();
+
+  async function cached(
+    req: FastifyRequest,
+    rep: FastifyReply,
+    key: string,
+    make: () => Promise<unknown>,
+  ) {
+    const k = `${key}|${labStamp(p())}`;
+    let r = cache.get(k);
+    if (r) {
+      cache.delete(k);
+      cache.set(k, r);
+      req.ctx.cache = 'hit';
+    } else {
+      const body = Buffer.from(JSON.stringify(await make()));
+      // gzip immer mit erzeugen (wie finale Antworten), damit ein Treffer jede Anfrage bedienen kann
+      r = await makeResponse(body, JSON_TYPE, etagOfBody(body), true, true);
+      r = { ...r, final: false };
+      cache.set(k, r);
+      if (cache.size > LAB_CACHE_MAX) cache.delete(cache.keys().next().value!);
+      req.ctx.cache = 'miss';
+    }
+    return send(req, rep, r);
+  }
 
   app.get('/api/v1/lab/results', async (req, rep) => {
     if (Object.keys((req.query ?? {}) as object).length)
       throw badRequest('/lab/results hat keine Parameter');
-    return reply(req, rep, await labOverview(p()));
+    return cached(req, rep, 'overview', () => labOverview(p()));
   });
 
   const detail = async (
@@ -42,7 +77,9 @@ export function registerLabRoutes(app: FastifyInstance, deps: Deps): void {
     if (Object.keys((req.query ?? {}) as object).length)
       throw badRequest('/lab/results/:hash hat keine Parameter');
     try {
-      return await reply(req, rep, await labDetail(p(), hash, trial ?? null));
+      return await cached(req, rep, `detail|${hash}|${trial ?? ''}`, () =>
+        labDetail(p(), hash, trial ?? null),
+      );
     } catch (e) {
       if (e instanceof LabNotFound) throw notFound(e.message);
       throw e;
