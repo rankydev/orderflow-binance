@@ -33,7 +33,7 @@ die() {
 cd "$LAB"
 
 now() { date -u +%FT%TZ; }
-cur() { readlink current 2>/dev/null | sed -n 's#^packs/##p'; }
+cur() { { readlink current 2>/dev/null || true; } | sed -n 's#^packs/##p'; }
 # Prüfung über die laufende API (fetch im Container): status ok, keine Befunde, N und Hash (optional)
 api_check() {
   docker exec "$API" node -e 'const [n,last]=process.argv.slice(1);fetch("http://127.0.0.1:8780/api/v1/lab/results").then(r=>r.json()).then(j=>{const bad=j.integrity.problems.filter(p=>p.level!=="info");const t=j.trials.filter(t=>!t.integrity.ok).length;const ok=j.status==="ok"&&j.integrity.ok&&!bad.length&&t===0&&j.orphans.length===0&&(!n||(String(j.chain.n)===n&&j.chain.last===last));console.log(`lab|api|status|${j.status}|n|${j.chain?j.chain.n:"-"}|problems|${bad.map(p=>p.code).join(",")||"-"}|trials_bad|${t}|ok|${ok}`);process.exit(ok?0:1)},e=>{console.log("lab|api|error|"+e.message);process.exit(1)})' "$@" </dev/null
@@ -86,6 +86,11 @@ cleanup() {
   local keep d
   keep=$(grep -E ' active ' history 2>/dev/null | awk '{print $3}' | tac | awk '!s[$0]++' | head -3)
   for d in $(ls -1 packs); do
+    # liegengebliebene Upload-Ziele (prepare ohne activate) gehören zu keinem Paket
+    if [[ $d == *.part ]] && [[ ${d%.part} =~ $ID_RE ]]; then
+      rm -rf -- "packs/$d"
+      continue
+    fi
     [[ $d =~ $ID_RE ]] || continue
     if ! grep -qx "$d" <<<"$keep" && [ "$d" != "$(cur)" ]; then
       rm -rf -- "packs/$d"
@@ -137,6 +142,10 @@ case "$sub" in
     say "current → packs/$ID (vorher: ${PREV:-keins})"
     if ! api_check "$N" "$LAST"; then
       switch_to "$PREV"
+      # ein früher schon erfolgreich aktives Paket bleibt als Rückweg-Ziel liegen, ein neues wird gelöscht
+      if grep -qE " active $ID\$" history 2>/dev/null; then
+        die "Nachprüfung über die API fehlgeschlagen – zurück auf ${PREV:-keins} (Paket bleibt, war früher gut)"
+      fi
       rm -rf -- "packs/$ID"
       die "Nachprüfung über die API fehlgeschlagen – zurück auf ${PREV:-keins}, Paket gelöscht"
     fi
