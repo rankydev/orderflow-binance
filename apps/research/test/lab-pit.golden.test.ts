@@ -7,7 +7,17 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseDay } from '@orderflow/core';
-import { DEV_FROM, DEV_TO, memoryView, rng, validateSetup } from '@orderflow/core/lab';
+import {
+  computePlan,
+  contextValues,
+  deltaThreshold,
+  DEV_FROM,
+  DEV_TO,
+  memoryView,
+  rng,
+  validateSetup,
+  type ContextFilter,
+} from '@orderflow/core/lab';
 import { describe, expect, it } from 'vitest';
 import { defaultResearchDir } from '../src/paths.ts';
 import {
@@ -86,5 +96,47 @@ describe.skipIf(!have)('Verfälschungstest auf der Forschungsbasis (Entwicklung)
     }
     expect(plans).toBeGreaterThan(40);
     expect(decided).toBeGreaterThan(200);
+  }, 600_000);
+
+  it('weite Sicht = auf S_d verengte Sicht = weite Sicht auf ab S_d verfälschten Daten (Plan, Kontextfilter, Schwelle)', () => {
+    const { data } = loadLabData({
+      researchDir: RESEARCH,
+      symbols: ALL.symbols,
+      unlocked: false,
+      oi: haveOi,
+    });
+    const filters: ContextFilter[] = [
+      { kind: 'trend7', is: 'with' },
+      { kind: 'funding_sign', is: 'with', reading: 'sentiment' },
+      { kind: 'funding_extreme', is: 'with', reading: 'contra' },
+      { kind: 'open_location', is: 'with' },
+      ...(haveOi ? [{ kind: 'oi_price', is: 'with' } as ContextFilter] : []),
+    ];
+    const r = rng(20261204);
+    const a0 = parseDay(DEV_FROM);
+    const n = parseDay(DEV_TO) - a0 + 1;
+    const END = (parseDay(DEV_TO) + 1) * DAYMS;
+    let checked = 0;
+    for (let i = 0; i < 50; i++) {
+      const sym = r() < 0.5 ? 'BTCUSDT' : 'ETHUSDT';
+      const day = a0 + Math.floor(r() * (n - 1));
+      const S = day * DAYMS;
+      const all = [
+        memoryView(data, S),
+        memoryView(data, END),
+        memoryView(tamper(data, S, 'poison', 500 + i), END),
+      ].map((v) => {
+        const plan = computePlan(v, sym, day);
+        return J({
+          plan,
+          ctx: typeof plan === 'string' ? null : contextValues(v, plan, filters),
+          q: deltaThreshold(v, sym, day, 0.8),
+        });
+      });
+      expect(all[1]).toBe(all[0]);
+      expect(all[2]).toBe(all[0]);
+      if (all[0]!.includes('"ctx":[')) checked++;
+    }
+    expect(checked).toBeGreaterThan(40);
   }, 600_000);
 });

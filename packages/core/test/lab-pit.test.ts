@@ -10,7 +10,12 @@
 // Leck-Köder: ein verbotener Baustein (Tageshoch der laufenden Sitzung als Zone) scheitert an der Sicht.
 import { describe, expect, it } from 'vitest';
 import {
+  computePlan,
+  contextValues,
+  deltaThreshold,
+  meanSd,
   memoryView,
+  oiAt,
   rng,
   runSetup,
   setupHash,
@@ -19,6 +24,7 @@ import {
   CANDLE_KEYS,
   type LabData,
   type LabDay,
+  type ContextFilter,
   type PointInTimeView,
 } from './lab-all.ts';
 import { blockSetups, DAYMS, J, MIN, snapshot, synthData, tamper } from './lab-helpers.ts';
@@ -127,7 +133,17 @@ describe('Verfälschungstest', () => {
       const h = setupHash(st);
       const full = runSetup(BASE, st, h, { unlocked: false });
       if (st !== SETUP) expect(full.events.length).toBeGreaterThan(3);
-      for (const cut of [(FIRST + 120) * DAYMS + 700 * MIN, (FIRST + 100) * DAYMS]) {
+      // Schnitte: mitten in der Sitzung, genau auf S, kurz nach S (1, 5, 10 min: OI/Funding-Verfügbarkeit, früheste
+      // Berührung) und S + 4 h (Review LAB-2b M1)
+      const S0 = (FIRST + 110) * DAYMS;
+      for (const cut of [
+        (FIRST + 120) * DAYMS + 700 * MIN,
+        (FIRST + 100) * DAYMS,
+        S0 + MIN,
+        S0 + 5 * MIN,
+        S0 + 10 * MIN,
+        S0 + 240 * MIN,
+      ]) {
         // Tagesreihe: Tag d steht fest, wenn alle Ereignisse des Tages endgültig sind ((d+1)·24 h + 5 min)
         const rows = (rs: typeof full) =>
           J(rs.dayRows.filter((x) => Date.parse(`${x.date}T00:00:00Z`) + DAYMS + 5 * MIN <= cut));
@@ -140,7 +156,7 @@ describe('Verfälschungstest', () => {
         }
       }
     }
-    expect(checked).toBe(24);
+    expect(checked).toBe(72);
     const h = setupHash(SETUP);
     const full = runSetup(BASE, SETUP, h, { unlocked: false });
     expect(full.events.filter((e) => e.finalAt! <= (FIRST + 100) * DAYMS).length).toBeGreaterThan(
@@ -150,6 +166,90 @@ describe('Verfälschungstest', () => {
       full.dayRows.filter((x) => x.placeboN > 0 && x.date < '2025-04-10').length,
     ).toBeGreaterThan(5);
   }, 900_000);
+
+  // Review LAB-2b M1: Plan, Kontextfilter und |Delta|-Schwelle bekommen im Lauf die weite Sicht und verengen sich selbst
+  // auf S_d. Allgemeine Invariante: Ergebnis mit weiter Sicht = mit verengter Sicht = mit weiter Sicht auf Daten, die ab
+  // S_d verfälscht sind. Fängt Lecks innerhalb der Sicht (z. B. OI-Punkt ts = S_d, Funding 00:00 der laufenden Sitzung,
+  // Schwelle mit der laufenden Sitzung), die die Tests zum Stand S_d nicht sehen.
+  const FILTERS: ContextFilter[] = [
+    { kind: 'trend7', is: 'with' },
+    { kind: 'funding_sign', is: 'with', reading: 'sentiment' },
+    { kind: 'funding_extreme', is: 'with', reading: 'contra' },
+    { kind: 'oi_price', is: 'with' },
+    { kind: 'open_location', is: 'with' },
+  ];
+  it('weite Sicht = auf S_d verengte Sicht = weite Sicht auf ab S_d verfälschten Daten: Plan, Kontextfilter, |Delta|-Schwelle', () => {
+    const END = (FIRST + 152) * DAYMS;
+    let checked = 0;
+    for (const [i, p] of picks.entries()) {
+      const S = p.day * DAYMS;
+      const views = [
+        memoryView(BASE, S),
+        memoryView(BASE, END),
+        memoryView(tamper(BASE, S, 'poison', 300 + i), END),
+        memoryView(tamper(BASE, S, 'delete', 300 + i), END),
+      ];
+      const all = views.map((v) => {
+        const plan = computePlan(v, p.sym, p.day);
+        return J({
+          plan,
+          ctx: typeof plan === 'string' ? null : contextValues(v, plan, FILTERS),
+          q: [0.7, 0.8, 0.9].map((q) => deltaThreshold(v, p.sym, p.day, q)),
+        });
+      });
+      for (const x of all.slice(1)) expect(x).toBe(all[0]);
+      if (all[0]!.includes('"ctx":[')) checked++;
+    }
+    expect(checked).toBeGreaterThan(40);
+  }, 300_000);
+
+  it('Vergleichswerte der z-Filter sind die Werte, die zu ihrer Zeit berechenbar waren (funding_extreme, oi_price)', () => {
+    // funding_extreme: zF muss sich aus F3 heute und den funding_sign-Werten der 60 Vorsitzungen ergeben – jeder mit
+    // der Sicht seiner eigenen Sitzung. oi_price: z aus ΔOI heute und ΔOI zu Beginn der 60 Vorsitzungen, ΔOI jeweils
+    // aus dem zu diesem Zeitpunkt verfügbaren OI. Fängt Vergleichswerte, die vor ihrer Verfügbarkeit gelesen werden.
+    const END = (FIRST + 152) * DAYMS;
+    const v = memoryView(BASE, END);
+    let fz = 0;
+    let oz = 0;
+    for (const p of picks.slice(0, 25)) {
+      const plan = computePlan(v, p.sym, p.day);
+      if (typeof plan === 'string') continue;
+      const [fe, oi] = contextValues(v, plan, [FILTERS[2]!, FILTERS[3]!]);
+      const f3 = (d: number) =>
+        contextValues(memoryView(BASE, d * DAYMS), { ...plan, day: d }, [FILTERS[1]!])[0]!.value;
+      const hist: number[] = [];
+      for (let j = 1; j <= 60; j++) {
+        const x = f3(p.day - j);
+        if (x !== null) hist.push(x);
+      }
+      const ms = meanSd(hist)!;
+      const now = f3(p.day);
+      if (fe!.value !== null) {
+        expect(fe!.value).toBe((now! - ms.mean) / ms.sd);
+        fz++;
+      }
+      const dOi = (d: number) => {
+        const w = memoryView(BASE, d * DAYMS);
+        const t0 = d * DAYMS - 5 * MIN;
+        const ps = w.openInterest(p.sym, t0 - 2 * DAYMS, d * DAYMS);
+        const a = oiAt(ps, t0);
+        const b = oiAt(ps, t0 - DAYMS);
+        return a === null || b === null ? null : a / b - 1;
+      };
+      const oh: number[] = [];
+      for (let j = 1; j <= 60; j++) {
+        const x = dOi(p.day - j);
+        if (x !== null) oh.push(x);
+      }
+      const om = meanSd(oh)!;
+      if (oi!.value !== null) {
+        expect(oi!.value).toBe((dOi(p.day)! - om.mean) / om.sd);
+        oz++;
+      }
+    }
+    expect(fz).toBeGreaterThan(10);
+    expect(oz).toBeGreaterThan(10);
+  }, 300_000);
 
   it('Entscheidung vor der Ausführung: Markteinstieg und acceptance hängen nicht von ihrer Ausführungsminute ab', () => {
     // Ein Kerzen-Auslöser entscheidet mit dem Schluss der Minute e − 1 und füllt zur Eröffnung von e; acceptance
