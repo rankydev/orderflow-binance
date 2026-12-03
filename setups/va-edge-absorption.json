@@ -1,0 +1,27 @@
+{
+  "id": "va-edge-absorption",
+  "version": 1,
+  "symbols": ["BTCUSDT", "ETHUSDT"],
+  "context": [],
+  "zone": {
+    "kinds": ["vp_vah", "vp_val", "tpo_vah", "tpo_val"],
+    "minConfluence": 1
+  },
+  "approach": "both",
+  "trigger": {
+    "kind": "absorption",
+    "windowMin": 30,
+    "quantile": 0.8
+  },
+  "invalidation": {
+    "kind": "zone_edge",
+    "bufferAtr": 0.25
+  },
+  "extraExit": null,
+  "target": {
+    "kind": "r",
+    "r": 1
+  },
+  "watch": false,
+  "chart": false
+}

@@ -1,0 +1,33 @@
+{
+  "id": "val-short-absorption-funding",
+  "version": 1,
+  "symbols": ["BTCUSDT", "ETHUSDT"],
+  "context": [
+    {
+      "kind": "funding_sign",
+      "is": "with",
+      "reading": "sentiment"
+    }
+  ],
+  "zone": {
+    "kinds": ["vp_val", "tpo_val"],
+    "minConfluence": 1
+  },
+  "approach": "from_below",
+  "trigger": {
+    "kind": "absorption",
+    "windowMin": 30,
+    "quantile": 0.8
+  },
+  "invalidation": {
+    "kind": "zone_edge",
+    "bufferAtr": 0.25
+  },
+  "extraExit": null,
+  "target": {
+    "kind": "r",
+    "r": 1
+  },
+  "watch": false,
+  "chart": false
+}
