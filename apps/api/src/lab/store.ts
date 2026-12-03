@@ -1093,7 +1093,7 @@ function periodFields(x: LabPeriodJson): LabPeriodJson {
       meanNet: pl.meanNet,
       daysWithD: pl.daysWithD,
       daysSkipped: pl.daysSkipped,
-      symDaysSkipped: pl.symDaysSkipped,
+      ...(pl.symDaysSkipped !== undefined ? { symDaysSkipped: pl.symDaysSkipped } : {}),
       noPool: pl.noPool,
       meanD: pl.meanD,
       overlapZones: pl.overlapZones,

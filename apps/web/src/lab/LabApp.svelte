@@ -88,11 +88,24 @@
     <p class="muted">Lade Laborergebnisse …</p>
   {/if}
 
-  {#if !error && route.view === 'overview' && overview}
-    <Overview o={overview} />
-  {:else if !error && route.view === 'detail' && detail}
-    <Detail d={detail} {ranges} />
-  {/if}
+  <!-- Fehlergrenze (LAB-3b): ein Darstellungsfehler (z. B. eine unerwartete Form älterer Ergebnisse) zeigt eine
+       lesbare Meldung, statt die Seite lahmzulegen; mit jeder neuen Adresse beginnt die Grenze neu (key) -->
+  {#key JSON.stringify(route)}
+    <svelte:boundary onerror={(e) => console.error('Laborseite: Darstellungsfehler', e)}>
+      {#if !error && route.view === 'overview' && overview}
+        <Overview o={overview} />
+      {:else if !error && route.view === 'detail' && detail}
+        <Detail d={detail} {ranges} />
+      {/if}
+      {#snippet failed(e)}
+        <div class="banner err" role="alert">
+          Dieser Bericht lässt sich nicht darstellen ({e instanceof Error ? e.message : String(e)}).
+          Die Zahlen sind davon nicht betroffen – bitte melden, mit der Adresse dieser Seite.
+        </div>
+        <p><a href="#/">Zur Übersicht</a></p>
+      {/snippet}
+    </svelte:boundary>
+  {/key}
 
   <footer class="hints">
     <p>

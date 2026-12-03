@@ -52,6 +52,8 @@
     inval_target: 'Invalidierung und Ziel in derselben Minute',
     target_in_entry_minute: 'Ziel schon in der Einstiegsminute (nicht gezählt)',
   };
+  /** Hinweis für Kennzahlen, die ältere Kern-Revisionen (lab-2a.x) noch nicht schrieben */
+  const NOT_YET = '– (unter diesem Kern noch nicht erfasst)';
   const splitOrder = (k: string) =>
     k.endsWith('USDT') ? `0${k}` : k === 'long' || k === 'short' ? `1${k}` : `2${k}`;
 </script>
@@ -252,7 +254,7 @@
     <h3>Ausgänge</h3>
     <table class="kv">
       <tbody>
-        {#each Object.entries(dev.exits) as [k, n] (k)}
+        {#each Object.entries(dev.exits).filter(([, n]) => n !== undefined) as [k, n] (k)}
           {#if k !== 'acceptance' || s.setup.extraExit}
             <tr>
               <th>{EXIT_TEXT[k] ?? k}</th><td class="n">{int(n)}</td><td class="n sm">
@@ -400,19 +402,23 @@
       <tr>
         <th>Art des Einstiegslevels (L*)</th>
         <td>
-          {Object.entries(dev.measure.lStarKind)
-            .filter(([, n]) => n > 0)
-            .map(([k, n]) => `${levelText(k)} ${n}`)
-            .join(' · ')}
+          {dev.measure.lStarKind
+            ? Object.entries(dev.measure.lStarKind)
+                .filter(([, n]) => n > 0)
+                .map(([k, n]) => `${levelText(k)} ${n}`)
+                .join(' · ')
+            : NOT_YET}
         </td>
       </tr>
       <tr>
         <th>Konfluenz der Zone (Zahl der Level)</th>
         <td>
-          {Object.entries(dev.measure.confluence)
-            .sort(([a], [b]) => +a - +b)
-            .map(([k, n]) => `${k}: ${n}`)
-            .join(' · ')}
+          {dev.measure.confluence
+            ? Object.entries(dev.measure.confluence)
+                .sort(([a], [b]) => +a - +b)
+                .map(([k, n]) => `${k}: ${n}`)
+                .join(' · ')
+            : NOT_YET}
         </td>
       </tr>
       {#each Object.entries(dev.measure.atrPct) as [sym, a] (sym)}
@@ -441,12 +447,14 @@
       <tr>
         <th>Rückfallregeln</th>
         <td>
-          Invalidierung ohne Level jenseits {dev.measure.fallbacks.inval.no_level}, zu weit {dev
-            .measure.fallbacks.inval.too_far}, Mindestabstand {dev.measure.fallbacks.inval
-            .min_distance} · Ziel next_level auf 1 R {dev.measure.fallbacks.target}
+          {#if dev.measure.fallbacks}
+            Invalidierung ohne Level jenseits {dev.measure.fallbacks.inval.no_level}, zu weit {dev
+              .measure.fallbacks.inval.too_far}, Mindestabstand {dev.measure.fallbacks.inval
+              .min_distance} · Ziel next_level auf 1 R {dev.measure.fallbacks.target}
+          {:else}{NOT_YET}{/if}
         </td>
       </tr>
-      {#each Object.entries(dev.measure.context) as [sym, cs] (sym)}
+      {#each Object.entries(dev.measure.context ?? {}) as [sym, cs] (sym)}
         {#each cs as c, i (i)}
           <tr>
             <th>Kontextfilter {c.kind} {sym}</th>

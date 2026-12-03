@@ -164,7 +164,7 @@
           <td class="n">{e.confluence}</td>
           {#if setup.context.length}
             <td class="sm">
-              {#each e.context as c, i (i)}<div>
+              {#each e.context ?? [] as c, i (i)}<div>
                   {ctxName(i)}: {c.side} ({contextValueText(setup.context[i]?.kind ?? '', c.value)})
                 </div>{/each}
             </td>

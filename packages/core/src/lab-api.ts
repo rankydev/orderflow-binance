@@ -34,17 +34,20 @@ export interface LabSetupJson {
   chart: boolean;
 }
 
+// Felder mit „?" fehlen in Ergebnissen älterer Kern-Revisionen (lab-2a.x: ohne Kontextfilter, Kerzen-Auslöser,
+// Rückfallregeln und Zusatz-Ausstieg; lab-2a.1 zusätzlich ohne L*-Art und Konfluenz). Die Seite muss sie fehlen lassen
+// können (Test mit den Formen aller vorhandenen Revisionen: apps/web/test/lab-legacy.test.ts).
 export interface LabFunnelJson {
   matching: number;
   undefinedInBand: number;
-  filtered: number;
+  filtered?: number;
   early: number;
   untouched: number;
   touched: number;
   noEntry: number;
   noEntryBroken: number;
-  noEntryNoTrigger: number;
-  noEntryNoThreshold: number;
+  noEntryNoTrigger?: number;
+  noEntryNoThreshold?: number;
   entered: number;
   gap: number;
 }
@@ -67,7 +70,7 @@ export interface LabPeriodJson {
   meanNetStress: [number | null, number | null];
   medianNet: number | null;
   sumNet: number;
-  exits: Record<'target' | 'invalidated' | 'acceptance' | 'time', number>;
+  exits: Record<'target' | 'invalidated' | 'time', number> & { acceptance?: number };
   hitRate: number | null;
   meanCostR: number | null;
   breakEvenHitRate: number | null;
@@ -77,7 +80,7 @@ export interface LabPeriodJson {
     meanNet: number | null;
     daysWithD: number;
     daysSkipped: number;
-    symDaysSkipped: number;
+    symDaysSkipped?: number;
     noPool: number;
     meanD: number | null;
     overlapZones: number;
@@ -96,8 +99,8 @@ export interface LabPeriodJson {
   split: Record<string, { n: number; meanGross: number | null; meanNet: number | null }>;
   measure: {
     eventsByKind: Record<string, number>;
-    lStarKind: Record<string, number>;
-    confluence: Record<string, number>;
+    lStarKind?: Record<string, number>;
+    confluence?: Record<string, number>;
     atrPct: Record<
       string,
       { n: number; p10: number | null; median: number | null; p90: number | null }
@@ -106,9 +109,9 @@ export interface LabPeriodJson {
     rPct: Record<string, { median: number | null }>;
     tailMarkedEvents: number;
     zonesPerSession: number | null;
-    triggerRate: number | null;
-    fallbacks: { inval: Record<'no_level' | 'too_far' | 'min_distance', number>; target: number };
-    context: Record<
+    triggerRate?: number | null;
+    fallbacks?: { inval: Record<'no_level' | 'too_far' | 'min_distance', number>; target: number };
+    context?: Record<
       string,
       { kind: string; sides: Record<string, number>; meanRun: number | null }[]
     >;
@@ -155,7 +158,7 @@ export interface LabEventJson {
   state: string;
   side: 'long' | 'short';
   level: number;
-  levelKind: string;
+  levelKind?: string;
   inval: number;
   touchMin: number | null;
   invalFallback?: string;
@@ -182,7 +185,7 @@ export interface LabEventJson {
   confluence: number;
   pRef: number;
   atr: number;
-  context: { side: string; value: number | null }[];
+  context?: { side: string; value: number | null }[];
 }
 
 /** Eine Zeile von days.jsonl (Tagesreihe des Bootstraps). */
