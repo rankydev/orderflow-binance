@@ -829,6 +829,9 @@ Forschungsbasis mit 0 mismatch/missing und `tailLossPct` ≈ 0; Auswahl deckt di
 
 Nicht gewählt: 2026-10-27 (ausgeschlossen), 2026-12-01/-02 (Rand bzw. provisorisch, Vorwärts-Zeitraum).
 
+**Ergebnis:** an allen 21 Symbol-Tagen gleich – Wegwerf-DB (LAB-2a) und **[geprüft 2026-12-03, Produktions-DB]**
+(Export als `of_api`); Herkunft der Produktionstage und Grenze der Aussage in §12.
+
 **Funding-Historie** **[geprüft]**:
 
 - **Archiv:** `https://data.binance.vision/data/futures/um/monthly/fundingRate/<S>/<S>-fundingRate-YYYY-MM.zip`
@@ -1009,8 +1012,19 @@ REST-Klines für 2025-01-14/-29 (P7); `release.sh`/`postcheck`/Monitor kennen de
 
 **Gleichheit Rohdatei ↔ DB:** (a) Wegwerf-DB, Tage mit dem unveränderten Importer geladen: alle 21 Symbol-Tage
 gleich (Zeilen von `fp_1d_b100`, VP-Level, `bar_1d`) – weitgehend zirkulär (dieselbe Importer-Pipeline, Review H6).
-(b) Export der Produktions-DB: **offen** (nur lesende Abfrage als Rolle `of_api`, in einer Wegwerf-DB geprüft; liegt
-dem Nutzer zur Freigabe vor). Aussagekräftig nur, wenn die Produktionstage nicht selbst per Vision-Backfill entstanden.
+(b) Export der Produktions-DB: **[geprüft 2026-12-03, Produktions-DB]** – lesende Abfrage als Rolle `of_api`
+(2026-12-03 05:25 UTC, `default_transaction_read_only = on`); `research equality --export` meldet an **allen 21
+Symbol-Tagen GLEICH** (Zeilen von `fp_1d_b100`, VP-Level, `bar_1d`; Exit 0, am 2026-12-03 in LAB-2b nachvollzogen).
+**Einschränkung (Review H6):** unabhängig ist das nur, soweit die Produktionstage aus dem Live-Recorder stammen. Nach
+Doku sind sie es nicht: Die Produktions-DB entstand per Backfill auf dem Mac (BTC und ETH 2026-06-10 … 2026-11-23,
+`importer --backfill`, Transfer laut `deploy/RUNBOOK.md`), alle 21 Gleichheitstage (≤ 2026-11-21) liegen darin. Spätere
+Tage schreibt zwar der Live-Recorder, aber die tägliche Finalisierung auf dem VPS ersetzt jeden Tag aus der Tagesdatei
+von Binance Vision (KONZEPT §2.3 „lädt die Tagesdatei und die Klines selbst, ersetzt, gleicht ab"). Damit stammt jeder
+finale Produktionstag – auch nach 2026-11-23 – aus denselben Vision-Dateien über dieselbe Importer-Pipeline. (b)
+bestätigt also Schreibweg, Transfer, spätere Neuimporte und dass in der Produktion nichts abgedriftet ist, prüft die
+Ableitung aber **nicht unabhängig**. Ob einzelne der 21 Tage auf dem Server später neu finalisiert wurden, ist ohne
+Serverzugriff nicht bestimmbar (die Quelle wäre ebenfalls die Tagesdatei). Eine unabhängige Prüfung ginge nur gegen
+provisorische Live-Daten vor der Finalisierung bzw. die Live-/Import-Vergleiche der Finalisierung (LAB-4).
 
 **Verfälschungstest:** synthetisch in `npm test` (50 Sitzungen zum Sitzungsbeginn, 50 zufällige Minuten, Leck-Köder;
 ganzer Lauf mit Ereignissen **und** Tagesreihe samt Placebo, 2 Schnitte × verfälscht/gelöscht/Lücken) und auf echten
@@ -1023,7 +1037,7 @@ und Ziel liegen in `trigger/`, `invalidation.ts`, `target.ts`. Ein zusätzlicher
 
 **Offen** (mit Etappe):
 
-- Export (b) aus der Produktions-DB – Freigabe des Nutzers; dabei die Herkunft der Produktionstage festhalten (H6).
+- ~~Export (b) aus der Produktions-DB~~ – erledigt 2026-12-03 (oben, mit Einschränkung H6).
 - **H1 (LAB-4):** Die Randminute 1439 von d−1 wird in der Forschungsbasis mit Minute 0 von d entschieden und fließt
   über `usable` in den Plan von d – formal Information aus [S_d, S_d + 1 min). Heute ohne Wirkung; für das Protokoll
   (dort ist `data_day.state` um 00:00 noch provisorisch) nur Ausschlussgründe verwenden, die ohne Minute 1439 feststehen.
@@ -1148,7 +1162,8 @@ in LAB-2a. Die Tageswertungen der Vorarbeiten (Anhang B) sind nicht mehr Teil de
 - **Plattenstand (`book_1m` bis etwa April 2027):** Projektnotiz, nicht im Repo.
 - **Wirkung der Tail-Fills:** Tail-Verlust je Tag für alle Tage gemessen, Wirkung auf VAH/VAL an 17 Dump-Tagen (§11); Laufzeit `research prepare` ≈ 10–12 min je Coin.
 - **Binance-Angaben:** in LAB-0 geprüft (§10); die Gebührentabelle selbst nur über die FAQ.
-- **Gleichheit Rohdatei-Sicht gegen DB-Sicht:** wird erst in LAB-2a an 10 Tagen geprüft.
+- **Gleichheit Rohdatei-Sicht gegen DB-Sicht:** geprüft an 21 Symbol-Tagen, Wegwerf-DB (a) und Produktions-DB (b,
+  2026-12-03) – beide gleich, aber nicht unabhängig (dieselbe Importer-Pipeline aus denselben Vision-Dateien, §12, H6).
 - **Lokale Umgebung:** Ob der lokale Entwicklungs-Chart die Tage ab 2026-06-10 mit Trades enthält (für
   den Chart-Sprung auf dem Mac), ist nicht geprüft; sonst führt der Sprung auf den Produktions-Chart.
 - **Aufbewahrung von `book_1m`:** offene Projektentscheidung; das Konzept hängt nach E9 nicht daran.
