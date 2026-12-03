@@ -5,6 +5,7 @@ import { corsAllowed } from './config.ts';
 import { newCtx, type Deps } from './context.ts';
 import { HttpError } from './errors.ts';
 import { registerBigTradesRoutes } from './routes/bigtrades.ts';
+import { registerLabRoutes } from './routes/lab.ts';
 import { registerLiquidationRoutes } from './routes/liquidations.ts';
 import { registerLiqZoneRoutes } from './routes/liqzones.ts';
 import { registerLiveRoutes } from './routes/live.ts';
@@ -142,6 +143,7 @@ export function buildApp(deps: Deps, opt: AppOptions = {}): FastifyInstance {
   registerLiqZoneRoutes(app, deps);
   registerStatusRoutes(app, deps);
   registerLiveRoutes(app, deps);
+  registerLabRoutes(app, deps);
   // Live-Clients (SSE, gekapert) vor dem Schließen beenden – app.close wartete sonst auf sie
   app.addHook('preClose', async () => deps.live?.closeClients());
   return app;

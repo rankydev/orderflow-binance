@@ -93,6 +93,14 @@ export interface ApiConfig {
    * mit 503 statt mit 304/Cache-Treffern auf einem womöglich veralteten Versionsstand.
    */
   staleAfterMs: number;
+  /**
+   * Setup-Labor, Berichtsseite (KONZEPT-DAILY-BIAS §4.2, LAB-3; docs/LAB-API.md): nur lesend.
+   * `dir` = Forschungsverzeichnis mit `results/` und `trials.jsonl` (OF_LAB_DIR; null = Standard wie `lab`:
+   * OF_RESEARCH_DIR, sonst <Hauptrepo>/data/research); `head` = Kettenkopf (OF_LAB_HEAD; null = setups/TRIALS-HEAD
+   * dieses Checkouts). `off` (OF_LAB_DIR=off): Endpunkte melden „aus". Fehlt das Verzeichnis, melden sie „keine
+   * Laborergebnisse vorhanden" – kein Fehler, kein Einfluss auf die übrigen Endpunkte.
+   */
+  lab: { dir: string | null; head: string | null; off: boolean };
 }
 
 const intIn = (
@@ -186,6 +194,7 @@ export function parseApiConfig(env: Env): ApiConfig {
     adminPort: intIn(problems, env, 'OF_API_ADMIN_PORT', 8781, 0, 65535),
     diagHeaders: /^(1|true|on)$/i.test(env.OF_API_DIAG_HEADERS?.trim() ?? ''),
     staleAfterMs: intIn(problems, env, 'OF_API_STALE_AFTER_MS', 30_000, 1_000, 3_600_000),
+    lab: labConfig(problems, env),
   };
   // Live-Clients halten je eine Verbindung dauerhaft: 64 bleiben für Kacheln/Bars/Profile frei
   if (cfg.liveMaxClients > cfg.maxConnections - 64)
@@ -196,6 +205,20 @@ export function parseApiConfig(env: Env): ApiConfig {
     problems.push('OF_API_ADMIN_PORT muss sich von OF_API_PORT unterscheiden');
   if (problems.length > 0) throw new ConfigError(problems);
   return cfg;
+}
+
+/** OF_LAB_DIR / OF_LAB_HEAD: absolute Pfade (oder `off`); leer = Standard. */
+function labConfig(problems: string[], env: Env): ApiConfig['lab'] {
+  const dir = env.OF_LAB_DIR?.trim() || null;
+  const head = env.OF_LAB_HEAD?.trim() || null;
+  const off = dir === 'off';
+  for (const [k, v] of [
+    ['OF_LAB_DIR', off ? null : dir],
+    ['OF_LAB_HEAD', head],
+  ] as const)
+    if (v !== null && !v.startsWith('/'))
+      problems.push(`${k} muss ein absoluter Pfad sein: "${v}"`);
+  return { dir: off ? null : dir, head, off };
 }
 
 function eventsUrl(
