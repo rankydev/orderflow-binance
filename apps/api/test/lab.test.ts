@@ -12,6 +12,8 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  utimesSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { appendLine, chainState, headOf, type TrialLine } from '@orderflow/core/lab';
@@ -653,5 +655,97 @@ describe('M5, N1, N4', () => {
   it('OF_RESEARCH_DIR leer: Standard statt Arbeitsverzeichnis', () => {
     const p = labPaths({ dir: null, head: null, off: false }, { OF_RESEARCH_DIR: '  ' });
     expect(p!.dir).toMatch(/data\/research$/);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------
+// Nachreview LAB-3 (M-neu, N-neu-1/2, N1-Rest)
+
+describe('M-neu: Datei-Cache am vollen Stempel', () => {
+  it('gleiche Größe, mtime zurückgesetzt: Änderung der Kette wird erkannt', async () => {
+    const fx = writeLab(tmp());
+    const p = join(fx.dir, 'trials.jsonl');
+    utimesSync(p, 1_700_000_000, 1_700_000_000); // ganze Sekunden: exakt wiederherstellbar
+    const app = appOn(fx);
+    expect((await overview(app)).integrity.ok).toBe(true);
+    const st = statSync(p);
+    const text = readFileSync(p, 'utf8');
+    const changed = text.replace('"id":"probe-b"', '"id":"probe-x"');
+    expect(changed.length).toBe(text.length);
+    writeFileSync(p, changed);
+    utimesSync(p, 1_700_000_000, 1_700_000_000);
+    expect(statSync(p).size).toBe(st.size);
+    expect(statSync(p).mtimeMs).toBe(st.mtimeMs);
+    const o = await overview(app);
+    expect(codes(o.integrity.problems)).toContain('chain_broken');
+  });
+
+  it('Verzeichniswechsel per Symlink current (Kopie mit erhaltener mtime): neuer Inhalt', async () => {
+    const root = tmp();
+    const a = writeLab(join(root, 'a'));
+    utimesSync(join(root, 'a', 'trials.jsonl'), 1_700_000_000, 1_700_000_000);
+    cpSync(join(root, 'a'), join(root, 'b'), { recursive: true, preserveTimestamps: true });
+    // in B eine gleich große Änderung an der Kette, mtime wie in A
+    const pb = join(root, 'b', 'trials.jsonl');
+    writeFileSync(pb, readFileSync(pb, 'utf8').replace('"id":"probe-b"', '"id":"probe-x"'));
+    utimesSync(pb, 1_700_000_000, 1_700_000_000);
+    expect(statSync(pb).mtimeMs).toBe(statSync(join(root, 'a', 'trials.jsonl')).mtimeMs);
+    expect(statSync(pb).size).toBe(statSync(join(root, 'a', 'trials.jsonl')).size);
+    symlinkSync(join(root, 'a'), join(root, 'current'));
+    const app = appFor({
+      OF_LAB_DIR: join(root, 'current'),
+      OF_LAB_HEAD: join(root, 'current', 'TRIALS-HEAD'),
+    });
+    expect((await overview(app)).integrity.ok).toBe(true);
+    rmSync(join(root, 'current'));
+    symlinkSync(join(root, 'b'), join(root, 'current'));
+    expect(codes((await overview(app)).integrity.problems)).toContain('chain_broken');
+    void a;
+  });
+});
+
+describe('N-neu: Minuten und Datumsformat', () => {
+  it('Minute außerhalb 0 … 1439: Fehler, Ereignis entfernt', async () => {
+    const fx = writeLab(tmp());
+    const p = join(fx.dirOf(B), 'events.jsonl');
+    writeJsonl(
+      p,
+      jsonl(p).map((e) => ({ ...e, entryMin: 28_800 })),
+    );
+    const d = await detail(appOn(fx), B);
+    expect(d.events).toEqual([]);
+    expect(codes(d.integrity.problems)).toContain('minute_invalid');
+  });
+
+  it.each(['2026-8-24', '2026-08-3', '2026-06-24T00:00:00Z', '2026-02-30'])(
+    'Datum %s nicht JJJJ-MM-TT bzw. kein Kalendertag: Fehler, entfernt',
+    async (day) => {
+      const fx = writeLab(tmp());
+      const p = join(fx.dirOf(B), 'events.jsonl');
+      writeJsonl(
+        p,
+        jsonl(p).map((e) => ({ ...e, day })),
+      );
+      const d = await detail(appOn(fx), B);
+      expect(d.events).toEqual([]);
+      expect(codes(d.integrity.problems)).toContain('period_mismatch');
+    },
+  );
+});
+
+describe('N1-Rest: Allowlist innerhalb der Zeiträume', () => {
+  it('Zusatzfelder in development, placebo und boot fallen weg', async () => {
+    const fx = writeLab(tmp());
+    editJson(join(fx.dirOf(A), 'summary.json'), (s) => {
+      s.development.extraLocked = { events: 9 };
+      s.development.placebo.extra = 1;
+      s.development.boot.extra = 2;
+    });
+    const r = await appOn(fx).inject({ method: 'GET', url: `/api/v1/lab/results/${A}` });
+    expect(r.body).not.toContain('extraLocked');
+    const d = r.json() as LabDetailResponse;
+    expect(d.summary.development.placebo).not.toHaveProperty('extra');
+    expect(d.summary.development.boot).not.toHaveProperty('extra');
+    expect(d.summary.development.events).toBe(3);
   });
 });

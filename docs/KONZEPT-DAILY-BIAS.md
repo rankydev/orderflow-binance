@@ -1365,6 +1365,12 @@ N2 Regel für report.txt, N3 unlesbarer Ordner kein 500, N4 leeres `OF_RESEARCH_
 Formulierung. Je Punkt H1, H2, M1, M3, M4 Tests, die ohne die Korrektur rot sind (14 neue API-Fälle, alle 14 ohne
 Korrektur rot geprüft).
 
+**Nachreview LAB-3:** Datei-Cache und Antwort-Cache nutzen denselben Stempel (Gerät, Inode, Größe, mtime, ctime, Rechte)
+– vorher verglich der Datei-Cache nur Größe und mtime, eine gleich große Änderung mit zurückgesetzter mtime blieb dort
+unbemerkt; Minuten der Ereignisse 0 … 1439 und Datum streng `JJJJ-MM-TT` geprüft (sonst Fehler, entfernt); Allowlist
+auch innerhalb der Zeitraum-Auswertungen. Tests je Punkt, ohne die Korrektur rot (7 von 8 Fällen; ein Datumsfall war
+schon vorher abgefangen).
+
 **Bekannte Grenzen:** N7 – die Öffnungsregeln (Budget 10, eine je Familie) prüft die API nicht nach; eine gültig
 verkettete elfte Öffnung würde angezeigt (die CLI verweigert sie). N9 – die API liest `setups/TRIALS-HEAD` des Checkouts,
 aus dem sie läuft: nach dem Merge muss der Hauptcheckout auf `main` gezogen werden, sonst meldet die Seite `head_behind`

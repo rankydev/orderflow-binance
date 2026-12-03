@@ -24,10 +24,13 @@ import {
 const JSON_TYPE = 'application/json; charset=utf-8';
 
 /**
- * Antwort-Cache (Review M5): Schlüssel = Anfrage + Stand aller beteiligten Dateien (labStamp, nur lstat). Solange sich
- * keine Datei ändert, wird nichts gelesen, geprüft, serialisiert oder komprimiert; ändert sich eine, passt der
- * Schlüssel nicht mehr – keine Zeitgrenze nötig, kein veralteter Stand möglich. Antworten tragen ein ETag aus dem
- * Inhalt (304 bei Revalidierung). Höchstens LAB_CACHE_MAX Einträge, älteste zuerst verdrängt.
+ * Antwort-Cache (Review M5): Schlüssel = Anfrage + Stand aller beteiligten Dateien (labStamp: je Datei und Ordner Gerät,
+ * Inode, Größe, mtime, ctime, Rechte – derselbe Stempel wie der Datei-Cache). Solange er gleich bleibt, wird nichts
+ * gelesen, geprüft, serialisiert oder komprimiert; ändert sich einer dieser Werte (jedes gewöhnliche Schreiben,
+ * Ersetzen, Umbenennen, Kopieren, Verzeichniswechsel), wird neu gelesen und geprüft – ohne Zeitgrenze. Nicht erkannt
+ * würde nur eine Inhaltsänderung, die keinen dieser Werte ändert (ctime zurückgesetzt, also Eingriff in Systemzeit oder
+ * Dateisystem). Antworten tragen ein ETag aus dem Inhalt (304 bei Revalidierung). Höchstens LAB_CACHE_MAX Einträge,
+ * älteste zuerst verdrängt.
  */
 export const LAB_CACHE_MAX = 32;
 

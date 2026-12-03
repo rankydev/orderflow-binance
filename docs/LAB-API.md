@@ -71,7 +71,8 @@ die CLI verweigert sie, die Kette ist Selbstschutz, kein Manipulationsschutz.
 wenn der Ordner keinen gesperrten Teil enthalten kann: kein `_geoeffnet`, kein `summary.locked`, keine gesperrten oder
 falsch datierten Zeilen (die CLI schreibt den gesperrten Teil nur nach einer Öffnung, und dann in `_geoeffnet`).
 
-**summary.json** wird nur mit bekannten Feldern ausgeliefert (Allowlist); unbekannte Zusatzfelder fallen weg.
+**summary.json** wird nur mit bekannten Feldern ausgeliefert (Allowlist, auch innerhalb von `development`/`locked`
+samt `placebo` und `boot`); unbekannte Zusatzfelder fallen weg.
 
 ## Integritätsprüfung (Codes)
 
@@ -93,7 +94,8 @@ falsch datierten Zeilen (die CLI schreibt den gesperrten Teil nur nach einer Öf
 | | `off_repo` (Fehler) | Ergebnis eines Testpfads („nicht gezählt") |
 | | `verdict_mismatch` (Fehler) | gespeichertes Etikett folgt nicht aus den gespeicherten Zahlen bei `atN` |
 | | `files_disagree` (Fehler) | Anzahl Ereignisse/Ereignistage/Tage/Ausgänge, Mittel R vor/nach Kosten oder Summe R aus `events.jsonl`/`days.jsonl` ≠ `summary.json` (Toleranz 1e-9 relativ, Summe der Tagesreihe 1e-6) |
-| | `period_mismatch` (Fehler) | Ereignis/Tag: Feld `period` und Datum passen nicht zusammen oder liegen außerhalb von Entwicklung und gesperrtem Zeitraum (z. B. ab 2026-12-01) – entfernt |
+| | `minute_invalid` (Fehler) | Ereignis mit Berührungs-, Einstiegs- oder Ausgangsminute außerhalb 0 … 1439 – entfernt |
+| | `period_mismatch` (Fehler) | Ereignis/Tag: Datum nicht streng `JJJJ-MM-TT` bzw. kein Kalendertag, oder Feld `period` und Datum passen nicht zusammen oder liegen außerhalb von Entwicklung und gesperrtem Zeitraum (z. B. ab 2026-12-01) – entfernt |
 | | `unlock_mismatch`, `locked_without_unlock`, `locked_events`, `locked_days` (Fehler) | gesperrter Teil ohne passende Öffnung laut Kette (Bedingungen oben) – entfernt |
 | | `files_disagree_locked` (Fehler) | gesperrter Teil: Ereignisse/Tage ≠ `summary.locked` – nicht gezeigt |
 | | `head_not_current` (Warnung) | Öffnung laut Kette, aber Kopf fehlt oder liegt zurück – gesperrter Teil erst nach dem Commit des Kopfs |
@@ -104,12 +106,17 @@ Grenze: Die Kette enthält keine Prüfsummen der Ergebnisdateien. Eine Änderung
 stimmig hält (etwa ein einzelner Preis in `events.jsonl` oder ein Bootstrap-Bereich in `summary.json`), fällt nicht auf
 (Vorschlag in §15 des Konzepts).
 
-Fehlertexte nennen nie Pfade, nur den Fehlercode des Systems (z. B. `Systemfehler EACCES`).
+Symbolische Verweise auf Dateien werden nie verfolgt; Hardlinks sind für das Dateisystem gewöhnliche Dateien und werden
+gelesen (sie setzen Schreibrecht im Ergebnisverzeichnis und dasselbe Dateisystem voraus – wer das hat, kann den Inhalt
+ohnehin direkt hineinschreiben). Fehlertexte nennen nie Pfade, nur den Fehlercode des Systems (z. B. `Systemfehler EACCES`).
 
 ## Antwort, Cache, Größe, Zeit
 
 JSON mit `ETag` und `Cache-Control: no-cache` (Revalidierung → 304), gzip nach `Accept-Encoding`. Antwort-Cache je
-Anfrage, Schlüssel = Stand aller beteiligten Dateien (`lstat` von Zähler, Kopf, Ergebnisverzeichnis, Ordnern und
-Dateien: Größe, mtime, ctime, Inode, Rechte). Solange sich nichts ändert, wird nichts gelesen, geprüft, serialisiert oder
-komprimiert; jede Änderung ergibt einen neuen Schlüssel – keine Zeitgrenze nötig, kein veralteter Stand. Höchstens 32
+Anfrage, Schlüssel = Stand aller beteiligten Dateien und Ordner (`lstat`: Gerät, Inode, Größe, mtime, ctime, Rechte);
+derselbe Stempel gilt für den Cache der gelesenen Dateien. Solange er gleich bleibt, wird nichts gelesen, geprüft,
+serialisiert oder komprimiert. Erkannt wird jede Änderung, die einen dieser Werte ändert – jedes gewöhnliche Schreiben,
+Ersetzen, Umbenennen, Kopieren und ein Verzeichniswechsel (etwa ein Symlink `current` auf eine andere Kopie); eine
+Zeitgrenze ist nicht nötig. Nicht erkannt würde nur eine Inhaltsänderung, die keinen dieser Werte ändert (ctime setzt
+das System bei jeder Änderung; zurücksetzen ginge nur über Systemzeit oder Dateisystem-Werkzeuge). Höchstens 32
 Einträge. Messwerte in KONZEPT-DAILY-BIAS §15.

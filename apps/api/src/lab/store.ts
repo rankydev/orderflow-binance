@@ -35,7 +35,7 @@ import type {
 import { LAB_API_SCHEMA, LAB_HASH_RE, LAB_TRIAL_DIR_RE } from '@orderflow/core/lab-api';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, statSync, type Stats } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getSymbol } from '@orderflow/core';
@@ -99,13 +99,22 @@ export function labPaths(cfg: ApiConfig['lab'], env = process.env): LabPaths | n
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Dateien lesen (mit kleinem Cache: unverändert, solange Größe und mtime gleich sind)
+// Dateien lesen (mit kleinem Cache: unverändert, solange der Stempel fileStamp gleich ist)
 
 interface CacheEntry {
-  mtimeMs: number;
-  size: number;
+  stamp: string;
   value: unknown;
 }
+
+/**
+ * Stempel einer Datei (Nachreview LAB-3, M-neu): Gerät, Inode, Größe, mtime, ctime, Rechte – derselbe Stempel für den
+ * Datei-Cache (readParsed) und den Antwort-Cache (labStamp), damit beide nie auseinanderlaufen. Erkannt wird damit
+ * jedes gewöhnliche Schreiben, Ersetzen (neue Inode), Umbenennen, Kopieren und ein Verzeichniswechsel (z. B. Symlink
+ * `current` auf eine andere Kopie: andere Inode/Gerät). ctime setzt der Kern bei jeder Änderung und lässt sich ohne
+ * Eingriff in Systemzeit oder Dateisystem nicht zurücksetzen.
+ */
+export const fileStamp = (st: Stats): string =>
+  `${st.dev}|${st.ino}|${st.size}|${st.mtimeMs}|${st.ctimeMs}|${st.mode}`;
 const CACHE_MAX = 256;
 const fileCache = new Map<string, CacheEntry>();
 
@@ -136,10 +145,11 @@ function readParsed<T>(path: string, parse: (text: string) => T): T | null {
   if (st.isSymbolicLink()) throw new LabReadError('symbolischer Verweis – nicht gelesen');
   if (!st.isFile()) throw new LabReadError('keine Datei');
   const hit = fileCache.get(path);
-  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.value as T;
+  const stamp = fileStamp(st);
+  if (hit && hit.stamp === stamp) return hit.value as T;
   const value = parse(readFileSync(path, 'utf8'));
   fileCache.delete(path);
-  fileCache.set(path, { mtimeMs: st.mtimeMs, size: st.size, value });
+  fileCache.set(path, { stamp, value });
   if (fileCache.size > CACHE_MAX) fileCache.delete(fileCache.keys().next().value!);
   return value;
 }
@@ -181,7 +191,7 @@ export function labStamp(p: LabPaths | null): string {
   const add = (path: string) => {
     try {
       const st = lstatSync(path);
-      h.update(`${path}|${st.size}|${st.mtimeMs}|${st.ctimeMs}|${st.ino}|${st.mode}\n`);
+      h.update(`${path}|${fileStamp(st)}\n`);
     } catch (e) {
       h.update(`${path}|${(e as NodeJS.ErrnoException).code ?? 'x'}\n`);
     }
@@ -516,6 +526,22 @@ function agree(
   return nb;
 }
 
+/** Tag streng als JJJJ-MM-TT und gültiges Kalenderdatum (Nachreview N-neu-2). */
+export function isDay(d: unknown): d is string {
+  if (typeof d !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(d)) return false;
+  const t = Date.parse(`${d}T00:00:00Z`);
+  return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === d;
+}
+
+const minuteOk = (m: unknown, optional: boolean): boolean =>
+  m === undefined || m === null
+    ? optional
+    : Number.isInteger(m) && (m as number) >= 0 && (m as number) <= 1439;
+
+/** Minuten der Sitzung (Berührung, Einstieg, Ausgang) in 0 … 1439 (Nachreview N-neu-1); Ereignisse haben Einstieg und Ausgang. */
+const minutesOk = (e: LabEventJson): boolean =>
+  minuteOk(e.touchMin, true) && minuteOk(e.entryMin, false) && minuteOk(e.exitMin, false);
+
 /** Jüngster Versuch eines Setups laut Kette (wie `lab compare`). */
 const latestKey = (st: ChainState, hash: string): string | null =>
   [...st.trials].reverse().find((k) => k.startsWith(`${hash}|`)) ?? null;
@@ -657,8 +683,8 @@ async function checkFolder(chain: ChainRead, f: Folder, data = readFolder(f)): P
   }
   // Zeitraum laut Feld UND laut Datum (Kernkonstanten): Entwicklung DEV_FROM … DEV_TO; gesperrt LOCK_FROM … LOCK_TO
   // nur mit Öffnung; alles andere (auch der Vorwärts-Zeitraum) wird entfernt und als Fehler gemeldet
-  const inDev = (d: string) => d >= L.DEV_FROM && d <= L.DEV_TO;
-  const inLock = (d: string) => d >= L.LOCK_FROM && d <= L.LOCK_TO;
+  const inDev = (d: string) => isDay(d) && d >= L.DEV_FROM && d <= L.DEV_TO;
+  const inLock = (d: string) => isDay(d) && d >= L.LOCK_FROM && d <= L.LOCK_TO;
   const devOk = (period: string, d: string) => period === 'development' && inDev(d);
   const lockOk = (period: string, d: string) => period === 'locked' && inLock(d);
   const ev = data.events;
@@ -683,6 +709,16 @@ async function checkFolder(chain: ChainRead, f: Folder, data = readFolder(f)): P
         err(
           'locked_events',
           `${locked} Ereignis(se) des gesperrten Zeitraums ohne passende Öffnung laut Kette – entfernt.`,
+        ),
+      );
+  }
+  if (ev) {
+    const n = ev.filter((e) => !minutesOk(e)).length;
+    if (n)
+      problems.push(
+        err(
+          'minute_invalid',
+          `${n} Ereignis(se) mit Minute außerhalb 0 … 1439 (Berührung, Einstieg oder Ausgang) – entfernt.`,
         ),
       );
   }
@@ -737,7 +773,8 @@ async function checkFolder(chain: ChainRead, f: Folder, data = readFolder(f)): P
     key,
     k,
     lockedAllowed,
-    keepEvent: (e) => devOk(e.period, e.day) || (lockedAllowed && lockOk(e.period, e.day)),
+    keepEvent: (e) =>
+      minutesOk(e) && (devOk(e.period, e.day) || (lockedAllowed && lockOk(e.period, e.day))),
     keepDay: (d) => devOk(d.period, d.date) || (lockedAllowed && lockOk(d.period, d.date)),
     integrity,
     setup,
@@ -1027,6 +1064,56 @@ export async function labOverview(p: LabPaths | null): Promise<LabOverviewRespon
   };
 }
 
+/** Nur bekannte Felder einer Zeitraum-Auswertung (Nachreview N1-Rest); Unterobjekte mit festen Feldern ebenso. */
+function periodFields(x: LabPeriodJson): LabPeriodJson {
+  const b = x.boot;
+  const pl = x.placebo;
+  return {
+    period: x.period,
+    from: x.from,
+    to: x.to,
+    days: x.days,
+    sessions: x.sessions,
+    funnel: x.funnel,
+    placeboFunnel: x.placeboFunnel,
+    events: x.events,
+    eventDays: x.eventDays,
+    meanGross: x.meanGross,
+    meanNet: x.meanNet,
+    meanNetStress: x.meanNetStress,
+    medianNet: x.medianNet,
+    sumNet: x.sumNet,
+    exits: x.exits,
+    hitRate: x.hitRate,
+    meanCostR: x.meanCostR,
+    breakEvenHitRate: x.breakEvenHitRate,
+    ambiguous: x.ambiguous,
+    placebo: {
+      events: pl.events,
+      meanNet: pl.meanNet,
+      daysWithD: pl.daysWithD,
+      daysSkipped: pl.daysSkipped,
+      symDaysSkipped: pl.symDaysSkipped,
+      noPool: pl.noPool,
+      meanD: pl.meanD,
+      overlapZones: pl.overlapZones,
+    },
+    boot: {
+      blockLen: b.blockLen,
+      draws: b.draws,
+      gross: b.gross,
+      net: b.net,
+      netStress: b.netStress,
+      d: b.d,
+      seD: b.seD,
+      emptyDraws: b.emptyDraws,
+      emptyDrawsD: b.emptyDrawsD,
+    },
+    split: x.split,
+    measure: x.measure,
+  };
+}
+
 export class LabNotFound extends Error {}
 
 /** GET /api/v1/lab/results/:hash[/:trial] – Parameter sind vorher gegen die Muster geprüft. */
@@ -1119,8 +1206,8 @@ export async function labDetail(
             },
           }
         : {}),
-      development: s.development,
-      locked: c.lockedAllowed ? s.locked : null,
+      development: periodFields(s.development),
+      locked: c.lockedAllowed && s.locked ? periodFields(s.locked) : null,
     },
     events,
     days,
