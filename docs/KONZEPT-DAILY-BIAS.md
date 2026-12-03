@@ -364,6 +364,12 @@ Pflicht (S-B). Nach einer Öffnung liegt das Ergebnis im Ordner mit Zusatz `_geo
   (wird mitcommittet). Ein Lauf, dessen lokaler Zähler kürzer ist als der Kopf im Repo, wird verweigert –
   ein gelöschter oder zweiter Zähler fällt so auf. Der Schutz greift nur, wenn der Kopf committet ist;
   `lab run` warnt deshalb, wenn `TRIALS-HEAD` uncommittete Änderungen hat.
+- **Ungezählte Läufe (Review LAB-2b M2):** Mit Testpfaden (`--trials`/`--head` außerhalb des Standards) rechnet `lab run`
+  auf der echten Forschungsbasis nur Versuche, die in der echten Kette schon stehen (gleicher Setup-Hash, Kern-Revision,
+  Fingerabdruck) – also Wiederholungen, etwa für Determinismus-Proben; sonst Abbruch mit Exit 6. `--dry-run` zeigt kein
+  Ergebnis und bleibt frei, ebenso eigene (synthetische) Forschungsbasen. Ein direkter Programmaufruf von `runSetup`
+  (oder eine Kopie der Forschungsbasis unter anderem Pfad) lässt sich technisch nicht verhindern: Ergebnisse auf echten
+  Daten am Zähler vorbei anzusehen ist eine **Disziplinregel**, kein technischer Schutz.
 - **Was das ist und was nicht:** ein **Selbstschutz für einen Einzelnutzer**, der sich nicht versehentlich
   selbst täuschen will. Es ist kein Manipulationsschutz: wer die Datei und den Kopf absichtlich
   zurücksetzt, kann das. Und Ideen, die aus dem Blick auf den Chart stammen, zählt niemand.
@@ -1075,7 +1081,9 @@ im README):
 dem Revisions-Wächter (Guards2 H1); Zeitlimit und Aufräumen im Recorder-Test `live.int.test.ts` (nur Testcode);
 H5 geklärt (unten).
 
-**Festlegungen dieser Etappe** (wo das Konzept offen war; alle vor dem ersten gezählten Lauf committet):
+**Festlegungen dieser Etappe** (wo das Konzept offen war; alle vor dem ersten gezählten Lauf committet). **Alle
+folgenden Punkte sind Festlegungen des Umsetzers, nicht ausdrücklich vom Nutzer bestätigt**; die fachlich wichtigsten
+stehen zusätzlich unter „Offen":
 
 - **Daten:** Die Forschungsbasis v2 enthält je Minute schon alles für die Orderflow-Auslöser – Kline-Taker-Kauf und
   Volumen (Delta der 5-min-Kerze für `absorption`, §5.2) sowie aus den aggTrades Hoch/Tief, Kauf/Verkauf und
@@ -1162,22 +1170,50 @@ Mark-Preis-Klines je Tag, SHA-256 gegen `.CHECKSUM`): 2 800 Dateien, ≈ 75 MB (
 Schätzung vorher ≈ 59 MB; Laufzeit ≈ 33 min je Coin (sequentiell). BTC 201 268 Punkte, 44 fehlende 5-min-Slots; ETH
 201 264, 48 – genau die Zahlen der Produktions-DB (`oi_day`, §10); keine fehlenden oder verworfenen Tage.
 
-**Verfälschungstest und Lecks:** Die Tests zum Sitzungsbeginn, zu zufälligen Minuten und der Ganzlauf decken jetzt alle
-Bausteine ab (drei zusätzliche Setups mit allen neuen Bausteinen, synthetisch und golden auf echten Tagen inkl. OI).
-Neu: ein Test „Entscheidung vor der Ausführung" – alle Daten ab der Einstiegsminute eines Markteinstiegs (außer ihrer
-Eröffnung) bzw. ab der Ausstiegsminute von acceptance werden verfälscht; Einstieg samt N, R, Ziel bzw. Ausstieg müssen
-gleich bleiben. Zwei absichtlich eingebaute Lecks, beide danach wieder entfernt: (1) **Auslöser** liest den Schluss der
-Minute *nach* der Kerze – die zeitlichen Tests blieben grün (die Engine wartet für die Füllung ohnehin den Schluss der
-Einstiegsminute ab), erst der neue Test wurde rot; (2) **Kontextfilter** `trend7` mit nicht verengter Sicht und dem
-Schluss der laufenden Sitzung – drei Tests rot (Sitzungsbeginn, Minute, Ganzlauf).
+**Verfälschungstest und Lecks** (nach Review LAB-2b M1 präzisiert): Die Tests zum Sitzungsbeginn, zu zufälligen
+Minuten und der Ganzlauf laufen für alle Bausteine (drei zusätzliche Setups mit allen neuen Bausteinen, synthetisch und
+golden auf echten Tagen inkl. OI). Das heißt aber nicht, dass jedes denkbare Leck sie rot macht: Lecks **innerhalb der
+Sicht** – ein Baustein, der sich die weite Sicht des Laufs selbst nur teilweise verengt – sehen die Tests zum Stand S_d
+nicht. Nachgewiesen ist:
+
+- „Entscheidung vor der Ausführung": alle Daten ab der Einstiegsminute eines Markteinstiegs (außer ihrer Eröffnung)
+  bzw. ab der Ausstiegsminute von acceptance werden verfälscht; Einstieg samt N, R, Ziel bzw. Ausstieg müssen gleich
+  bleiben. Fängt Auslöser-Lecks (Kerzenschluss der Folgeminute; im Review auch L3–L6).
+- Seit den Korrekturen: Invariante „weite Sicht = auf S_d verengte Sicht = weite Sicht auf ab S_d verfälschten Daten"
+  für Plan, alle fünf Kontextfilter und die |Delta|-Schwelle (synthetisch, 50 Sitzungen; golden, 50 echte Sitzungen);
+  „Vergleichswerte der z-Filter sind die zu ihrer Zeit berechenbaren Werte" (funding_extreme gegen funding_sign der 60
+  Vorsitzungen, oi_price gegen ΔOI je Vorsitzung); Ganzlauf zusätzlich mit Schnitten bei S + 1, 5, 10 min und S + 4 h.
+- Eingebaute und wieder entfernte Lecks: Auslöser liest den Schluss der Minute nach der Kerze → nur „Entscheidung vor
+  der Ausführung" rot; `trend7` mit unverengter Sicht und Schluss der laufenden Sitzung → drei zeitliche Tests rot; aus
+  dem Review L1 (OI-Punkt ts = S_d mit weiter Sicht), L2 (Funding 00:00 der laufenden Sitzung in F3) → Invarianten-Test
+  synthetisch und golden rot (dazu der z-Test); L7 (F3-Historie 5 min vor Verfügbarkeit) → z-Test rot. Davor fingen
+  L1/L2/L7 nur Einzeltests in `lab-blocks` und der Revisions-Hash.
+- Randfälle mit Gleichstand (acceptance-Schluss genau auf der Kante, P_ref genau auf VAH/VAL, Hoch der Einstiegsminute
+  über dem Kerzenhoch bei trigger_extreme, Ziel genau 0,5 R) haben einen eigenen, je Kern-Revision eingefrorenen Wert
+  (Review N2); der Hash des Ganzlaufs blieb dabei unverändert.
+- Nicht abgedeckt bleibt jeder Baustein, der künftig eine eigene Datenquelle mit anderer Verfügbarkeitsregel einführt –
+  dafür braucht er einen eigenen Invarianten-Fall.
 
 **Abweichungen vom Konzept:** N = 14 statt der geplanten 8 (oben). Sicht ergänzt um aggTrades-Spalten und
 `openInterest` (synchron, wie in §12). Kontextfilter in `context/` wie in §7.1.
 
 **Offen** (mit Etappe):
 
-- Nutzerbestätigung: Lesart von `funding_extreme` (Seite nach dem Vorzeichen von zF), z-Fenster (60 Vorsitzungen) und
-  24-h-Bezug von `oi_price`, Zonen-Arten von `confluence-funding-extreme` – alles LAB-2b-Festlegungen ohne Vorgabe.
+- **Nutzerbestätigung** (alles LAB-2b-Festlegungen ohne Vorgabe, nicht ausdrücklich bestätigt):
+  - **Zählung der Nachbar-Setups:** nach §3.1/§3.3 mitgezählt → N = 14 statt der im Auftrag erwarteten 8.
+  - **Lesart von `funding_extreme` (Review M3):** heute Seite nach dem Vorzeichen von zF. Problem: zF misst F3 relativ zu
+    seinem 60-Tage-Mittel; da Funding meist positiv ist, ist zF ≤ −1,5 oft noch positives Funding (Longs zahlen), wird aber
+    als „Shorts überfüllt" gelesen (`contra` → long). Alternative: Seite nach dem Vorzeichen von F3 selbst, |zF| ≥ 1,5 nur
+    als Auslöser. `confluence-funding-extreme` (Versuche 12–14) ist unter der heutigen Lesart gezählt; eine Änderung wäre
+    eine neue Kern-Revision und neue gezählte Versuche.
+  - **z-Fenster:** 60 Vorsitzungen ohne heute (funding_extreme, oi_price), ≥ 50 Werte; 24-h-Bezug von `oi_price`.
+  - **Zonen-Arten von `confluence-funding-extreme`:** VAH/VAL (VP, TPO) mit Konfluenz ≥ 2.
+  - **Blocklänge aus der gemeinsamen Filterseite (Review N3):** alle (Symbol, Filter)-Seiten zusammen ergeben kürzere
+    Läufe als jede Einzelseite, also tendenziell eine kleinere Blocklänge (engere Bereiche) als „mittlere Lauflänge der
+    Filterseite"; heute ohne Wirkung (alle < 10 → 10). Alternative: Maximum der Lauflängen je Symbol.
+  - **OI-Zugriff nur per Konvention (Review N6):** in einem Lauf mit OI (Haupt-Setup mit `oi_price`) sieht auch ein
+    Nachbar ohne `oi_price` die geladenen OI-Daten; gelesen werden sie heute nur in `oi-price.ts`. Der Fingerabdruck
+    ohne OI für solche Nachbarn setzt das voraus. Alternative: Nachbarn ohne `oi_price` eine Sicht ohne OI geben.
 - E2/E4 (L* nur aus Setup-Arten; Versuch = Hash, Kern-Revision, Daten) weiter „nach Empfehlung", nicht ausdrücklich
   bestätigt.
 - H1 (Randminute 1439, LAB-4), H6 (Gleichheit nicht unabhängig, TPO ungedeckt), H7 (Placebo-Überlappung je Ereignis,
