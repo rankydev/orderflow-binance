@@ -8,11 +8,15 @@ import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
   canonicalJson,
+  chanceZ,
   LAB_CORE_REVISION,
+  labelOf,
+  lockedLabelOf,
   parseDay,
   runSetup,
   setupHash,
   validateSetup,
+  verdictOf,
   type LabData,
   type LabDay,
   type LabRunResult,
@@ -21,9 +25,10 @@ import { synthData } from './lab-helpers.ts';
 
 /** Ergebnis-Hashes je Kern-Revision. Neue Revision ⇒ neuer Eintrag (alte Einträge bleiben stehen). */
 const FROZEN: Record<string, { dev: string; unlocked: string }> = {
+  // lab-2a.2: seit LAB-2b mit Etikett bei N = 1/10 und Etikettenregeln an ihren Grenzen im Hash (H1); Kern unverändert, nur der Hash umfasst mehr
   'lab-2a.2': {
-    dev: '458194cedff55e26e29fa58568f0aabb5c3cb5725e8e0d7cc7048ec080b0f979',
-    unlocked: '271bb2739c1ec6687e2e71676c148062d2c290b7a48498ac275dd3288631b992',
+    dev: 'bb009985738d42081af60d62c02f65582da39b1d5ffbebe0ff9afa0f1a900083',
+    unlocked: '297612456a5491cb936e61ca031fb47e825e0efcdef5e4e240dc864c0f9f1e13',
   },
 };
 
@@ -83,9 +88,38 @@ function data(): LabData {
   return { series };
 }
 
+/** Etikettenregeln an ihren Grenzen (Mindestfallzahlen, Schwelle, Vorzeichen) – unabhängig von den Testdaten. */
+const LABEL_PROBES = (() => {
+  const out: unknown[] = [];
+  for (const events of [9, 10, 29, 30, 49, 50, 99, 100])
+    for (const eventDays of [19, 20, 50])
+      for (const meanNet of [-0.01, 0, 0.01, null])
+        for (const meanD of [-0.01, 0, 0.05, 0.2, null])
+          out.push([
+            labelOf({ events, eventDays, meanNet, meanD, threshold: 0.1 }),
+            lockedLabelOf({ events, meanNet, meanD }),
+          ]);
+  return { labels: out, z: [1, 2, 5, 10, 50, 100, 1000].map(chanceZ) };
+})();
+
+/**
+ * Hash des ganzen Laufs samt Etikett bei N = 1 und N = 10 (Review Guards2 H1: die Etikettenregeln – Zufallsschwelle,
+ * Mindestfallzahlen, Etikett des gesperrten Zeitraums – liegen außerhalb von runSetup und sind so mit abgedeckt).
+ */
 const hashOf = (r: LabRunResult) =>
   createHash('sha256')
-    .update(canonicalJson(JSON.parse(JSON.stringify(r))))
+    .update(
+      canonicalJson(
+        JSON.parse(
+          JSON.stringify({
+            run: r,
+            verdict1: verdictOf(r, { k: null, n: 1, unlocksUsed: 0, unlockNo: null }),
+            verdict10: verdictOf(r, { k: null, n: 10, unlocksUsed: 0, unlockNo: null }),
+            rules: LABEL_PROBES,
+          }),
+        ),
+      ),
+    )
     .digest('hex');
 
 describe('Kern-Revision', () => {

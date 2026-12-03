@@ -257,6 +257,28 @@ function checkExistingResult(
       `${join(dir, 'summary.json')} ist beschädigt (${(e as Error).message}) – nichts geschrieben. ${repair}`,
     );
   }
+  // Etikettenregeln (Review Guards2 H1): das gespeicherte Etikett muss sich mit den heutigen Regeln aus den
+  // gespeicherten Zahlen beim gespeicherten N (atN) ergeben – sonst haben sich Etikettenregeln ohne neue Kern-Revision
+  // geändert. Ältere Kurzergebnisse ohne atN werden hier nicht geprüft (Inhalt oben schon gleich).
+  const stored = JSON.parse(readFileSync(join(dir, 'summary.json'), 'utf8')) as {
+    development: LabRunResult['development'];
+    locked: LabRunResult['locked'];
+    verdict?: { atN?: number; z: number; threshold: number | null; label: string; locked: unknown };
+  };
+  const sv = stored.verdict;
+  if (sv && typeof sv.atN === 'number') {
+    const { atN, ...was } = sv;
+    const now = verdictOf(
+      { development: stored.development, locked: stored.locked } as LabRunResult,
+      { k: null, n: atN, unlocksUsed: 0, unlockNo: null },
+    );
+    if (canonicalJson(JSON.parse(JSON.stringify(now))) !== canonicalJson(was))
+      throw new ResultChangedError(
+        `${join(dir, 'summary.json')}: das gespeicherte Etikett (Stand N = ${atN}) folgt nicht mehr aus den heutigen ` +
+          `Etikettenregeln – nichts geschrieben. Soll sich das Etikett ändern: LAB_CORE_REVISION erhöhen; sonst die ` +
+          'Änderung der Regeln (stats.ts/report.ts) zurücknehmen.',
+      );
+  }
   for (const [name, a, b] of [
     ['events.jsonl', readFileSync(join(dir, 'events.jsonl'), 'utf8'), eventsText],
     ['days.jsonl', readFileSync(join(dir, 'days.jsonl'), 'utf8'), daysText],

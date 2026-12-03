@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { formatDay, parseDay } from '@orderflow/core';
-import { rng } from '@orderflow/core/lab';
+import { rng, verdictOf, type LabRunResult } from '@orderflow/core/lab';
 import { describe, expect, it } from 'vitest';
 import { tmpDir } from '../../importer/test/helpers.ts';
 import { RESEARCH_FORMAT, RESEARCH_VERSION, serialize, type ResearchDay } from '../src/day.ts';
@@ -366,9 +366,19 @@ describe('lab run', () => {
     // nur zählerabhängige Angaben anders (N, Etikett-Stand): erlaubt
     const k = JSON.parse(good);
     k.trial.n = 99;
-    k.verdict.atN = 99;
+    k.verdict = {
+      ...verdictOf(k as LabRunResult, { k: null, n: 99, unlocksUsed: 0, unlockNo: null }),
+      atN: 99,
+    };
     writeFileSync(sum, JSON.stringify(k));
     expect(await labMain(['run', f, ...opts(base, w)], io().x)).toBe(0);
+    // gespeichertes Etikett passt nicht zu den heutigen Etikettenregeln beim gespeicherten N (Guards2 H1)
+    const e = JSON.parse(good);
+    e.verdict.label = e.verdict.label === 'unauffällig' ? 'zu wenige Fälle' : 'unauffällig';
+    writeFileSync(sum, JSON.stringify(e));
+    const d = io();
+    expect(await labMain(['run', f, ...opts(base, w)], d.x)).toBe(5);
+    expect(d.err.join()).toMatch(/Etikettenregeln/);
     // beschädigt
     writeFileSync(sum, '{kaputt');
     const b = io();
