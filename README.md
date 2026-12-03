@@ -319,6 +319,10 @@ npm start -w @orderflow/api                                           # API wie 
 cd apps/web && API_PROXY=http://127.0.0.1:8780 npx vite --port 5174   # dann http://127.0.0.1:5174/lab.html
 ```
 
+Die API liest `setups/TRIALS-HEAD` **des Checkouts, aus dem sie läuft**: nach dem Merge den Hauptcheckout auf `main`
+ziehen (`git pull`), sonst meldet die Seite „Kopf liegt zurück" und zeigt keinen gesperrten Zeitraum. Geprüft wird die
+Stimmigkeit von Kette, Ordnern und Summen, nicht die Echtheit der Dateien (keine Prüfsummen in der Kette).
+
 Mit dem gebauten Bundle (`npm run build -w @orderflow/web`) liegt die Seite unter `dist/lab.html`. Ein Ereignis ab
 2026-06-10 öffnet per Link den Chart zur Einstiegszeit (`?sym=…&tf=1m&at=…`), sofern der Chart dort Daten hat; ältere
 Ereignisse nur als Zahlen (LAB-3b).

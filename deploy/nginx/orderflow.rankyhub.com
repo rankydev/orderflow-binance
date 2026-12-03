@@ -101,6 +101,13 @@ server {
         include /etc/nginx/snippets/orderflow-binance-headers.conf;
     }
 
+    # Berichtsseite des Setup-Labors (LAB-3): wie index.html immer revalidieren, sonst zeigt ein Browser nach einem
+    # Release ein altes lab.html mit nicht mehr vorhandenen assets/lab-*.js
+    location = /lab.html {
+        add_header Cache-Control "no-cache" always;
+        include /etc/nginx/snippets/orderflow-binance-headers.conf;
+    }
+
     location / {
         try_files $uri /index.html;
     }

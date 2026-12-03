@@ -4,7 +4,7 @@
 // days.jsonl über die API. Hier stehen nur Formatierung, Navigation, Filtern/Sortieren der Ereignisliste und zwei
 // reine Darstellungshilfen ohne Statistik – die laufende Summe der Tagesreihe für die Kurve (ihr Endwert muss
 // summary.sumNet sein, die Seite zeigt eine Abweichung an) und das Auszählen der R-Werte für die Verteilung.
-import type { LabEventJson, LabInterval, LabDayJson } from '@orderflow/core/lab-api';
+import type { LabDayJson, LabEventJson, LabInterval } from '@orderflow/core/lab-api';
 import { LAB_HASH_RE, LAB_TRIAL_DIR_RE } from '@orderflow/core/lab-api';
 
 // --------------------------------------------------------------------------------------------- Formatierung
@@ -57,6 +57,20 @@ export function price(units: number | null | undefined, priceDecimals: number | 
 export function minuteOfDay(m: number | null | undefined): string {
   if (m === null || m === undefined || !Number.isInteger(m) || m < 0 || m >= 1440) return '–';
   return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+}
+
+/**
+ * Kennzahl eines Kontextfilters mit Einheit (Review N5): Funding-Satz F3 in Prozent je Abrechnung (Werte um 0,001 %),
+ * sonst die dimensionslosen Kennzahlen des Filters (K4, z-Werte, Lage in VA-Breiten).
+ */
+export function contextValueText(kind: string, value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '–';
+  if (kind === 'funding_sign') return `F3 ${signed(value * 100, 4)} %`;
+  if (kind === 'funding_extreme') return `zF ${signed(value, 2)}`;
+  if (kind === 'trend7') return `K4 ${signed(value, 2)}`;
+  if (kind === 'oi_price') return `z ${signed(value, 2)}`;
+  if (kind === 'open_location') return `Lage ${signed(value, 2)} VA-Breiten`;
+  return signed(value, 4);
 }
 
 export const shortHash = (h: string, n = 12): string => h.slice(0, n);

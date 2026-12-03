@@ -959,6 +959,11 @@ Variable nötig. Im Container gibt es kein Ergebnisverzeichnis → `/api/v1/lab/
 {"status":"none",…}`, die Seite `/lab.html` zeigt „Keine Laborergebnisse vorhanden". Ausdrücklich abschalten:
 `OF_LAB_DIR: 'off'` im `api`-Dienst (`compose.prod.yml`). Prüfen (nur lesend):
 `curl -s https://orderflow.rankyhub.com/api/v1/lab/results | head -c 200` → `"status":"none"`.
+Die nginx-Vorlage `deploy/nginx/orderflow.rankyhub.com` hat dafür einen neuen Block `location = /lab.html`
+(`Cache-Control: no-cache`, wie `index.html`); er wirkt erst, wenn die Vorlage beim nächsten nginx-Schritt (Schritt 5)
+installiert wird – bis dahin darf ein Browser `lab.html` heuristisch cachen (nach einem Release ggf. neu laden).
+Lokal (Mac): nach dem Merge den Hauptcheckout auf `main` ziehen, sonst liest die API einen veralteten
+`setups/TRIALS-HEAD` (Seite meldet „Kopf liegt zurück").
 Ergebnisse auf den Server zu bringen ist **nicht** Teil von LAB-3 (Vorschlag in KONZEPT-DAILY-BIAS §15, Entscheidung
 mit LAB-4).
 

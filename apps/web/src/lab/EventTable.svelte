@@ -4,6 +4,7 @@
   import type { LabEventJson, LabSetupJson } from '@orderflow/core/lab-api';
   import {
     chartHref,
+    contextValueText,
     EXIT_TEXT,
     filterEvents,
     levelText,
@@ -164,7 +165,7 @@
           {#if setup.context.length}
             <td class="sm">
               {#each e.context as c, i (i)}<div>
-                  {ctxName(i)}: {c.side} ({num(c.value, 2)})
+                  {ctxName(i)}: {c.side} ({contextValueText(setup.context[i]?.kind ?? '', c.value)})
                 </div>{/each}
             </td>
           {/if}

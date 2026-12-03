@@ -7,6 +7,7 @@ import { errorText, fetchChartRanges, fetchJson, LabFetchError } from '../src/li
 import {
   apiPath,
   chartHref,
+  contextValueText,
   cumulative,
   eventTimeSec,
   extent,
@@ -92,6 +93,18 @@ describe('Formate', () => {
     expect(labelClass('auffällig – Kandidat')).toBe('lbl-notable');
     expect(labelClass('gesperrter Zeitraum: Zusammenbruch')).toBe('lbl-broken');
     expect(labelClass(null)).toBe('lbl-none');
+  });
+});
+
+describe('Kontextwerte mit Einheit (N5)', () => {
+  it('Funding-Satz in %, sonst Kennzahl mit Namen', () => {
+    expect(contextValueText('funding_sign', -9.3e-6)).toBe('F3 −0,0009 %');
+    expect(contextValueText('funding_sign', 0.0001)).toBe('F3 +0,0100 %');
+    expect(contextValueText('funding_extreme', -2.808670749014603)).toBe('zF −2,81');
+    expect(contextValueText('trend7', 0.8)).toBe('K4 +0,80');
+    expect(contextValueText('oi_price', 1.234)).toBe('z +1,23');
+    expect(contextValueText('open_location', -0.5)).toBe('Lage −0,50 VA-Breiten');
+    expect(contextValueText('trend7', null)).toBe('–');
   });
 });
 

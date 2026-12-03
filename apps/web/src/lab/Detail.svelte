@@ -516,8 +516,11 @@
       <tr>
         <th>Prüfung der Dateien</th>
         <td>
-          {#if d.integrity.ok}Ordnername, summary.json, Setup-Hash, Versuchszähler, Ereignisse und
-            Tagesreihe passen zusammen.{:else}<span class="errc">
+          {#if d.integrity.ok}Stimmig: Ordnername, summary.json, Setup-Hash und Versuchszähler
+            passen zusammen, Anzahlen, Mittelwerte und Summen von Ereignissen und Tagesreihe stimmen
+            mit summary.json überein, jedes Ereignis liegt in seinem Zeitraum. Geprüft ist die
+            Stimmigkeit, nicht die Echtheit: die Kette enthält keine Prüfsummen der Dateien – eine
+            in sich stimmige Änderung fiele nicht auf.{:else}<span class="errc">
               Abweichungen – siehe oben.
             </span>{/if}
           {#if s.trial.predecessor}Vorgänger: Versuch {s.trial.predecessor.k} (Kern {s.trial

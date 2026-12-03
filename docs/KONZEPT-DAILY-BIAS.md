@@ -1287,7 +1287,7 @@ Sitzung) → Invarianten-Test, z-Test, Einzeltest, Hashes rot; L7 (F3-Historie 5
 | API | `apps/api/src/routes/lab.ts`, `apps/api/src/lab/store.ts` | `GET /api/v1/lab/results`, `/results/:hash`, `/results/:hash/:trial`; liest nur Dateien (nie DB/Katalog); Integritätsprüfung; Sperre; gzip, ETag |
 | Einstellungen | `apps/api/src/config.ts` | `OF_LAB_DIR` (Standard wie `lab`: `OF_RESEARCH_DIR`, sonst `<Hauptrepo>/data/research`; `off` = aus), `OF_LAB_HEAD` (Standard `setups/TRIALS-HEAD` des Checkouts) |
 | Seite | `apps/web/lab.html`, `src/lab/*.svelte`, `src/lib/lab/{model,api}.ts`, `vite.lab.config.ts` | Übersicht (`#/`) und Detailbericht je Versuch (`#/s/<hash>[/<ordner>]`); eigener Build → Chart-Bundle byte-gleich |
-| Tests | `apps/api/test/lab.test.ts` (+ `lab-fixture.ts`), `apps/web/test/lab-model.test.ts` | 36 + 13 Fälle: fehlendes/leeres Verzeichnis, `off`, stimmiger Stand, Kette verändert/gekürzt, Kopf abweichend/hinter der Kette/fehlend, Ordner manipuliert (Zahl in events, Kennzahl in summary, Etikett, Setup, Ordnername, fehlende Datei, fremde Einträge), 12 ungültige Parameter (Traversierung), gesperrter Zeitraum ohne/mit Öffnung, `_geoeffnet` ohne Öffnung, beschädigte Kette; gzip/304; Web: Formate, Navigation, Chart-Sprung, Filter/Sortierung, Kurve, Verteilung, Fehlertexte |
+| Tests | `apps/api/test/lab.test.ts` (+ `lab-fixture.ts`), `apps/web/test/lab-model.test.ts` | 50 + 14 Fälle (nach den Korrekturen): fehlendes/leeres Verzeichnis, `off`, stimmiger Stand, Kette verändert/gekürzt, Kopf abweichend/hinter der Kette/fehlend, Ordner manipuliert (Zahl in events, Kennzahl in summary, Etikett, Setup, Ordnername, fehlende Datei, fremde Einträge), 12 ungültige Parameter (Traversierung), gesperrter Zeitraum ohne/mit Öffnung, `_geoeffnet` ohne Öffnung, beschädigte Kette; gzip/304; Web: Formate, Navigation, Chart-Sprung, Filter/Sortierung, Kurve, Verteilung, Fehlertexte |
 
 **Nicht geändert:** Rechenkern `packages/core/src/lab/` (Diff leer), Kern-Revision `lab-2b.2`, eingefrorene Hashes,
 CLI. Kein gezählter Lauf, kein `unlock`. `trials.jsonl`, `setups/TRIALS-HEAD` und alle 68 Ergebnisdateien
@@ -1300,18 +1300,29 @@ vorher = nachher (SHA-256, Bericht LAB-3). Chart-, Footprint-, TPO-Ansicht, Live
   Chart-Seite hat **keinen Link** zur Laborseite (wäre eine Änderung am Chart-Bundle); die Laborseite verlinkt den Chart.
 - **Kein Feld `lab` in `/symbols`** (§7.4): die Seite fragt `/lab/results` selbst und versteht „alter Server" (404) und
   `status: none`. Das Feld kommt mit der Plan-Ebene (LAB-4), wenn der Chart es braucht.
-- **Etikett beim aktuellen N:** wie `lab compare` (§4.1) rechnet die **API** – mit derselben Kernfunktion `verdictOf`,
-  nicht im Browser – Etikett und Schwelle beim heutigen N neu; daneben steht das gespeicherte Etikett mit seinem N.
+- **Etikett beim aktuellen N:** wie `lab compare` (§4.1) rechnet die **API** – nicht der Browser – Etikett und Schwelle
+  beim heutigen N neu: `verdictOf` des Kerns, das intern dieselben Funktionen `chanceZ` und `labelOf` mit denselben
+  Argumenten aufruft wie `lab compare`; daneben steht das gespeicherte Etikett mit seinem N.
 - **Welcher Versuch je Setup:** der jüngste laut Kette (wie `lab compare`); ältere Versuche bleiben über die
   Versuchsliste und den Detailbericht erreichbar. Nachbarn „ohne Filter"/„ohne Auslöser": Hash aus `neighbours()` des
   Kerns, Ergebnis unter derselben Kern-Revision (bevorzugt gleiche Daten).
-- **Integrität** (Codes in LAB-API.md): Hash-Kette (`verifyChain`), Kette gegen Kopf (`checkAgainstHead`), Ordnername ↔
+- **Integrität** (Codes in LAB-API.md; geprüft ist die **Stimmigkeit**, nicht die Echtheit – die Seite sagt das): Hash-Kette (`verifyChain`), Kette gegen Kopf (`checkAgainstHead`), Ordnername ↔
   `summary.json` ↔ Setup-Hash des gespeicherten Setups ↔ Ketteneintrag (auch `k`), gespeichertes Etikett ↔
   Etikettenregeln bei `atN`, Anzahlen und Mittelwerte von events/days ↔ summary. Ein verletzter Ordner wird **gezeigt,
-  aber rot markiert** („Zahlen nicht verlässlich") – nicht versteckt, damit eine Abweichung sichtbar bleibt; die Seite
-  zeigt dann nie den gesperrten Zeitraum.
-- **Gesperrter Zeitraum:** nur bei fehlerfreier Kette, Öffnung laut Kette für genau diesen Hash und Ordner
-  `_geoeffnet`; sonst werden `locked`, `verdict.locked`, gesperrte Ereignisse/Tage und `report.txt` entfernt.
+  aber rot markiert** („Zahlen nicht verlässlich") – nicht versteckt, damit eine Abweichung sichtbar bleibt; er liefert
+  nie Daten des gesperrten Zeitraums.
+- **Gesperrter Zeitraum** (nach Review LAB-3, H1/H2/M1/M2): jedes Ereignis und jeder Tag wird nach Feld **und** Datum
+  zugeordnet (Grenzen aus `periods.ts`); was nicht passt – auch alles ab 2026-12-01 –, wird entfernt und als Fehler
+  gemeldet. Der gesperrte Teil erscheint nur, wenn die Kette fehlerfrei ist, der committete Kopf vorhanden und auf Stand
+  der Kette ist, der Ordner einen Ketteneintrag hat und der jüngste Versuch des Setups ist, die Öffnung laut Kette diesem
+  Setup gilt und `summary.trial.unlockNo` sie nennt, der Ordner `_geoeffnet` heißt, `summary.locked` vorhanden ist und der
+  Ordner keinen Integritätsfehler hat (auch der gesperrte Teil wird gegen `summary.locked` abgeglichen). Sonst werden
+  `locked`, `verdict.locked`, gesperrte Ereignisse/Tage und `report.txt` entfernt. **Festlegung des Koordinators (Review
+  M2), nicht ausdrücklich vom Nutzer bestätigt:** die Seite ist hier strenger als die CLI – eine Öffnung zählt für die
+  Seite erst, wenn sie im committeten Kopf steht (bei `head_behind`/`head_missing` kein gesperrter Teil).
+- **report.txt** nur, wenn der gesperrte Teil gezeigt wird oder der Ordner keinen haben kann (kein `_geoeffnet`, kein
+  `summary.locked`, keine gesperrten/falsch datierten Zeilen); **summary.json** nur mit bekannten Feldern; Dateien, die
+  symbolische Verweise sind, werden nie gelesen; Fehlertexte nennen keine Pfade.
 - **Darstellung ohne zweite Statistik:** Die Seite zeigt nur Werte aus den Dateien. Abgeleitet werden allein die
   laufende Summe der Tagesreihe (Kurve; ihr Endwert wird gegen `summary.sumNet` geprüft und eine Abweichung angezeigt),
   das Auszählen der R-Werte in Klassen von 0,25 R (Verteilung), Anteile der Ausgänge und die Summe der Kostenteile je
@@ -1331,6 +1342,10 @@ vorher = nachher (SHA-256, Bericht LAB-3). Chart-, Footprint-, TPO-Ansicht, Live
 | `/lab/results/<pd-extreme-delta-reversal>` (438) | 496 kB / 102 kB | – / ≈ 3 ms |
 | `/lab/results/<confluence-funding-extreme>` (22) | 120 kB / 17 kB | ≈ 14 ms / ≈ 2 ms |
 
+Nach dem Antwort-Cache (Review M5; `app.inject`, ohne Netz, Median aus 50 Wiederholungen nach dem ersten Aufruf):
+Übersicht 1,97 → 0,41 ms, Detail `va-edge-touch` roh 2,38 → 0,51 ms, mit gzip 7,35 → 1,07 ms (der Treffer kostet nur
+den `lstat`-Stand von ≈ 100 Dateien). Erster Aufruf unverändert (≈ 35 ms Übersicht inkl. Laden des Kerns).
+
 Web-Build: Chart-Bundle vorher = nachher byte-gleich (`index-BvhvnI5V.js` 746 215 B, `index-D9f5qwfZ.css`,
 `worker-D01_iPVw.js`, `index.html` – SHA-256 gleich); neu `lab.html` 1,1 kB, `lab-*.js` 102,6 kB (gzip 37,7 kB),
 `lab-*.css` 5,8 kB.
@@ -1342,10 +1357,23 @@ abgeglichen, 0 Abweichungen; Detailberichte `va-edge-touch` und `confluence-fund
 Auslassungen, Trichter, Nachbarn, Aufteilung, Messungen, Sitzungen) – gleich. Chart-Sprung `va-edge-touch` 2026-08-12
 09:30 UTC: Chart öffnet BTCUSDT 1m zentriert auf 09:30 UTC am Preis des Einstiegs. Konsole der Laborseite fehlerfrei.
 
+**Korrekturen nach dem Review LAB-3** (`51-lab3-review.md`, nicht im Repo): H1 Zeitraum nach Datum, H2 Öffnung je
+Versuch, M1 Abgleich des gesperrten Teils, M2 Öffnung erst mit committetem Kopf, M3 keine Symlinks auf Dateiebene, M4
+keine Pfade in Fehlertexten, M5 Antwort-Cache, M6 Seite sagt „stimmig, nicht echt", N1 Allowlist für summary.json,
+N2 Regel für report.txt, N3 unlesbarer Ordner kein 500, N4 leeres `OF_RESEARCH_DIR`, N5 Kontextwerte mit Einheit
+(Funding F3 in %), N6 `lab.html` in der nginx-Vorlage wie `index.html` immer revalidieren (nur Vorlage im Repo), N8
+Formulierung. Je Punkt H1, H2, M1, M3, M4 Tests, die ohne die Korrektur rot sind (14 neue API-Fälle, alle 14 ohne
+Korrektur rot geprüft).
+
+**Bekannte Grenzen:** N7 – die Öffnungsregeln (Budget 10, eine je Familie) prüft die API nicht nach; eine gültig
+verkettete elfte Öffnung würde angezeigt (die CLI verweigert sie). N9 – die API liest `setups/TRIALS-HEAD` des Checkouts,
+aus dem sie läuft: nach dem Merge muss der Hauptcheckout auf `main` gezogen werden, sonst meldet die Seite `head_behind`
+(und zeigt keinen gesperrten Teil).
+
 **Offen** (mit Etappe):
 
 - **Nutzerbestätigung** der Festlegungen oben, besonders: eigene Seite ohne Link im Chart; Chart-Sprung ohne
-  eingezeichnete Linien; verletzte Ordner rot statt versteckt.
+  eingezeichnete Linien; verletzte Ordner rot statt versteckt; Öffnung erst mit committetem Kopf (M2).
 - **Linien im Chart beim Sprung** (§4.2): braucht eine (kleine) Änderung an der Chart-Seite (z. B. Parameter
   `ev=<hash>:<id>`, Ebene liest das Ereignis von `/lab/results`) – eigene Etappe oder mit LAB-4 (Plan-Ebene zeichnet
   ohnehin Zonen und Linien).
