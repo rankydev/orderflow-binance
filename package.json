@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "Orderflow-Charting f\u00fcr Binance USDT-M Futures (Footprint, Volume Profile, TPO, Big Trades)",
+  "description": "Orderflow-Charting für Binance USDT-M Futures (Footprint, Volume Profile, TPO, Big Trades)",
   "engines": {
     "node": ">=24.22.0 <25"
   },
@@ -38,7 +38,8 @@
     "db:status": "node --env-file-if-exists=.env packages/db/src/cli.ts status",
     "db:reset": "node --env-file-if-exists=.env packages/db/src/cli.ts reset --yes",
     "import": "node --env-file-if-exists=.env apps/importer/src/main.ts",
-    "lab": "node --env-file-if-exists=.env apps/research/src/lab.ts"
+    "lab": "node --env-file-if-exists=.env apps/research/src/lab.ts",
+    "lab:pack": "node apps/api/src/cli/lab-pack.ts"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
