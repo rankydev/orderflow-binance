@@ -1,8 +1,8 @@
 # orderflow-binance – Konzept „Daily Bias": Setup-Labor und Tagesplan
 
-Stand: 2026-12-02 · Fassung 5 · Status: **entschieden** (alle Punkte in §1 am 2026-12-02 vom Nutzer
-entschieden); umgesetzt wird zunächst bis einschließlich LAB-2a. LAB-0 erledigt (Befunde §10), LAB-1 umgesetzt
-(Stand §11), LAB-2a umgesetzt (Branch `feat/lab-2a`, Stand §12; läuft nur auf dem Mac). Ergänzt [`KONZEPT.md`](KONZEPT.md).
+Stand: 2026-12-03 · Fassung 5 · Status: **entschieden** (alle Punkte in §1 am 2026-12-02 vom Nutzer
+entschieden). LAB-0 erledigt (Befunde §10), LAB-1 umgesetzt (Stand §11), LAB-2a umgesetzt (Stand §12), LAB-2b umgesetzt
+(Branch `feat/lab-2b`, Stand §13; läuft nur auf dem Mac). Ergänzt [`KONZEPT.md`](KONZEPT.md).
 
 Kennzeichnung: **[Code]** im Quelltext nachgesehen (`main`, `bcccb54`) · **[Doku]** nur aus
 `KONZEPT.md`/`deploy/RUNBOOK.md`, **in der Datenbank nicht nachgeprüft** · **[gerechnet]** nachgerechnet ·
@@ -52,7 +52,7 @@ Kosten" nebeneinander.
 | LAB-0 | Entscheidungen getroffen, Datenbestand geprüft – **erledigt 2026-12-02** (§10) | 0,5–1 |
 | LAB-1 | Forschungsbasis auf dem Mac: Kerzen, Volumenprofile und Orderflow-Kennzahlen ab 2025-01-01, Funding – **umgesetzt 2026-12-02** (§11) | 4–6 |
 | **LAB-2a** | **das Labor auf der Kommandozeile, erster Wurf:** Setup-Datei schreiben, auswerten, Tabelle und Ereignisliste als Datei – mit Zonen, Limit am Level, Standard-Invalidierung, Ziel in R und allen Leitplanken – **umgesetzt 2026-12-02** (§12) | 7–9 |
-| LAB-2b | die übrigen Bausteine v1: Kontextfilter, Absorption, Delta-Umkehr, die anderen Invalidierungen und Ziele; alle sechs Beispiel-Setups | 4–6 |
+| LAB-2b | die übrigen Bausteine v1: Kontextfilter, Absorption, Delta-Umkehr, die anderen Invalidierungen und Ziele; alle sechs Beispiel-Setups – **umgesetzt 2026-12-03** (§13) | 4–6 |
 | **LAB-3** | **Berichtsseite:** Tabelle aller Setups, Verlauf und Verteilung je Setup, Ereignisliste mit Sprung in den Chart (Ereignisse ab 2026-06-10) | 4–6 |
 | LAB-3b | Minutenansicht für ältere Ereignisse, die der Chart nicht hat | 2–3 |
 | LAB-4 | Tagesplan-Ebene im Chart, Veröffentlichen ausgewählter Setups auf den Server, Vorwärts-Protokoll | 7–10 |
@@ -1041,8 +1041,8 @@ und Ziel liegen in `trigger/`, `invalidation.ts`, `target.ts`. Ein zusätzlicher
 - **H1 (LAB-4):** Die Randminute 1439 von d−1 wird in der Forschungsbasis mit Minute 0 von d entschieden und fließt
   über `usable` in den Plan von d – formal Information aus [S_d, S_d + 1 min). Heute ohne Wirkung; für das Protokoll
   (dort ist `data_day.state` um 00:00 noch provisorisch) nur Ausschlussgründe verwenden, die ohne Minute 1439 feststehen.
-- **H5 (LAB-2b):** Nachbar-Setups mit dem `unlocked` des Haupt-Setups gerechnet und nicht berichtet – vor den ersten
-  Filtern/Auslösern klären.
+- ~~**H5 (LAB-2b):** Nachbar-Setups mit dem `unlocked` des Haupt-Setups gerechnet und nicht berichtet~~ – erledigt in
+  LAB-2b (§13): eigener Öffnungsstand, eigener Ergebnisordner, Spalten im Bericht.
 - **H6 (b / LAB-3b):** Gleichheit (a) zirkulär; TPO (Kline im Labor, `bar_1m` im Chart) durch keinen Weg gedeckt.
 - **H7 (LAB-3):** Placebo-Überlappung je Placebo-Ereignis markieren (heute nur als Summe).
 - **H-B (bewusst konservativ, Nachreview LAB-2a):** Der Daten-Fingerabdruck enthält den SHA-256 der ganzen
@@ -1050,6 +1050,140 @@ und Ziel liegen in `trigger/`, `invalidation.ts`, `target.ts`. Ein zusätzlicher
   Versuch, obwohl die Entwicklungsdaten gleich sind – zählt eher zu viel, nie zu wenig; so belassen.
 - Auflösung mehrdeutiger Minuten über Einzeltrades (Gegenprobe, §2.5); `release.sh`/Monitor und funding-recorder
   (aus §11); Pläne/Ereignisse über die DB-Sicht (LAB-4).
+
+---
+
+## 13. Stand LAB-2b (2026-12-03, Branch `feat/lab-2b`, nur Mac)
+
+**Gebaut** (`npm test`, typecheck, lint, build, `test:golden`, `test:db:throwaway` grün; Bedienung und je Baustein ein Satz
+im README):
+
+| Teil | Wo | Inhalt |
+|---|---|---|
+| Kontextfilter | `packages/core/src/lab/context/` | `trend7` (K4, Totzone ±0,5), `funding_sign` und `funding_extreme` (Lesart `sentiment`/`contra`), `oi_price`, `open_location`; Register `CONTEXTS`, Forderung `with`/`against`/`none` (`contextAllows`), höchstens zwei, UND |
+| Auslöser | `trigger/candle.ts`, `absorption.ts`, `delta-reversal.ts` | 5-min-Kerzen im Raster ab S_d, Fenster 15/30/60 min, |Delta|-Schwelle = Quantil 0,7/0,8/0,9 der 5-min-Beträge der Sitzungen d−30 … d−1 (`deltaThreshold`, asOf = S_d); Einstieg am Markt zur Eröffnung der nächsten Minute |
+| Invalidierung, Ziel, Zusatz | `invalidation.ts`, `target.ts`, `engine.ts` | `next_level` (Rückfall `no_level`/`too_far`), `trigger_extreme` (Mindestabstand), Ziele `next_level` (Rückfall 1 R) und `none`, Zusatz `acceptance` (15/30 min, n = 1/2) |
+| Setup-Datei | `setup.ts` | alle Stufen; ungültige Kombinationen aus §2.1 (trigger_extreme mit touch, > 2 Filter, Filter doppelt – auch mit anderer Lesart –, Werte außerhalb der Stufen, acceptance mit trigger_extreme, leere kinds); Lesart nur und immer bei Funding |
+| Lauf | `run.ts`, `report.ts` | Trichter `filtered` (Kontext nicht erfüllt) und Gründe ohne Einstieg; Blocklänge aus der Filterseite; Kontextwerte je Ereignis; Messungen: Auslöserquote, Rückfallregeln, Tage je Filterseite, mittlere Lauflänge |
+| Sicht und Daten | `view.ts`, `apps/research/src/lab/store.ts` | aggTrades-Spalten je Minute (Hoch/Tief, Kauf/Verkauf, schon in v2 enthalten), `openInterest` (Verfügbarkeit ts + 5 min) |
+| OI-Datei | `apps/research/src/oi.ts`, `research oi` | `v2/<S>/oi.jsonl` + `oi-manifest.json` aus dem öffentlichen Archiv `metrics` (Regeln wie `importer oi`); v2-Tagesdateien und ihre Hashes unverändert |
+| Nachbar-Setups (H5) | `apps/research/src/lab.ts` | eigener Öffnungsstand, eigener Versuch, eigener Ergebnisordner; Spalten „ohne Filter"/„ohne Auslöser" im Bericht |
+| Wächter | `lab-revision.test.ts`, `lab.ts` | Revision `lab-2b.1`; eingefrorener Hash umfasst drei Setups mit allen neuen Bausteinen und die Etikettenregeln (Guards2 H1); das CLI prüft das gespeicherte Etikett bei seinem `atN` |
+| Beispiel-Setups | `setups/*.json` | die fünf weiteren, Parameter vor dem ersten Lauf committet |
+
+**Vorab erledigt:** Gleichheit (b) mit der Produktions-DB geprüft (§10/§12, mit Einschränkung H6); Etikettenregeln unter
+dem Revisions-Wächter (Guards2 H1); Zeitlimit und Aufräumen im Recorder-Test `live.int.test.ts` (nur Testcode);
+H5 geklärt (unten).
+
+**Festlegungen dieser Etappe** (wo das Konzept offen war; alle vor dem ersten gezählten Lauf committet):
+
+- **Daten:** Die Forschungsbasis v2 enthält je Minute schon alles für die Orderflow-Auslöser – Kline-Taker-Kauf und
+  Volumen (Delta der 5-min-Kerze für `absorption`, §5.2) sowie aus den aggTrades Hoch/Tief, Kauf/Verkauf und
+  `d_from_high`/`d_from_low` (für `delta_reversal`). Der Lader übernimmt die aggTrades-Spalten jetzt in die Sicht; die
+  Tagesdateien und ihre Hashes bleiben unverändert. Neu ist nur die OI-Datei (`research oi`).
+- **Daten-Fingerabdruck je Setup:** Tagesdateien und Funding wie bisher (bitgleich, `46af4d7fd256c7a6`); Open Interest
+  (SHA-256 der Punkte bis 2026-08-31) nur für Setups mit `oi_price`. Mit der Zählregel vereinbar: Daten, die ein Setup
+  nicht liest, können sein Ergebnis nicht ändern – ein Lauf nach einer reinen OI-Änderung ist für ein Setup ohne OI eine
+  reine Wiederholung. Kostet in dieser Etappe nichts (keines der sechs Beispiel-Setups nutzt OI).
+- **absorption / delta_reversal:** 5-min-Kerzen im Raster ab S_d; geprüft wird jede Kerze, deren Schluss in
+  (Berührungsminute, Berührungsminute + Fenster] liegt – immer Fenster/5 Kerzen, die erste enthält die Berührung.
+  (1)/(2) aus der Kline, (3) bei absorption Kline-Delta > 0; bei delta_reversal Delta seit dem Kerzenhoch < 0, aus den
+  aggTrades genau wie `composeBars(…).dFromHigh` (Test: gleich); (4) in beiden Fällen |Kline-Delta der Kerze| ≥ Quantil
+  (das Konzept ersetzt bei delta_reversal nur (3)). Quantil linear interpoliert über alle vollständigen 5-min-Kerzen
+  der Sitzungen d−30 … d−1 (mindestens 4 320, sonst kein Einstieg, `no_threshold`). Einstieg zur Eröffnung der
+  nächsten Minute; liegt diese schon auf/über der Bruchstelle → `broken`. Ein Bruch der Zone innerhalb der
+  Auslöserkerze liegt vor dem Einstieg (`broken`).
+- **Markteinstieg zur Eröffnung:** Die Einstiegsminute wird wie jede spätere geprüft (Invalidierung vor Ziel); sie ist
+  nicht mehrdeutig, weil die Eröffnung vor allem anderen in der Minute liegt. Die Regel „Ziel in der Einstiegsminute zählt
+  nicht" gilt nur für Limit-Einstiege (touch).
+- **Bruchstelle vor dem Einstieg** (§2.4): zone_edge mit dem Puffer des Setups, sonst 0,25 × ATR; sie steht vor dem
+  Einstieg als `inval` im Ergebnis, nach dem Einstieg die echte Invalidierung N.
+- **next_level (Invalidierung):** alle Level des Plans jenseits der fernen Hüllkante (alle Arten); bei Placebo-Zonen die
+  Level des Placebo-Plans. **Ziel next_level:** alle Level in Zielrichtung (auch fremde Arten in der Zone), gleiche
+  Preise zählen einmal; „übernächstes" heißt genau eine Stufe weiter.
+- **acceptance:** Kerzen im Raster ab S_d, die nach der Einstiegsminute beginnen; Schluss jenseits der fernen Hüllkante
+  (Gleichstand zählt nicht); Ausstieg am Markt (1 Bp Slippage) zur Eröffnung der nächsten Minute; fiele die auf 23:58,
+  gilt der Zeit-Ausstieg zum selben Preis.
+- **Kontextfilter:** Seite `unknown` (Eingaben fehlen) erfüllt keine Forderung, auch nicht `none`, und zählt als
+  `filtered`. `funding_extreme`: z gegen die F3-Werte zu Beginn der 60 Vorsitzungen (ohne heute, Stichproben-
+  Standardabweichung, mindestens 50 Werte); **Seite nach dem Vorzeichen von zF** (zF ≥ +1,5 = Funding ungewöhnlich hoch
+  = Longs überfüllt; `sentiment` → long, `contra` → short). `oi_price`: ΔOI = OI(S_d − 5 min)/OI(S_d − 5 min − 24 h) − 1
+  (jüngster zu S_d verfügbarer Punkt, Lücken bis 15 min überbrückt), z gegen ΔOI der 60 Vorsitzungen; 24-h-Rendite =
+  P_ref(d)/P_ref(d−1) − 1. `open_location`: Vergleich mit VAH/VAL als Level-Preise (Zeilenmitte).
+- **Blocklänge** (§3.1): Filterseite je Tag = alle (Symbol, Filter)-Seiten zusammen; Tage ohne Plan zählen als eigener
+  Zustand.
+- **Nachbar-Setups (H5):** jedes mit eigenem Hash, eigenem Öffnungsstand (nicht mehr dem des Haupt-Setups), eigenem
+  gezählten Versuch und eigenem Ergebnisordner; ihre Ergebnisse stehen im Bericht des Haupt-Setups. Liegt ein
+  Nachbar-Ergebnis schon vor, bleibt es unverändert (der Wächter prüft es). Der touch-Nachbar eines Setups mit
+  `trigger_extreme` bekommt zone_edge 0,25. id der Nachbarn: `<id>-ohne-filter` bzw. `<id>-touch`.
+- **confluence-funding-extreme:** Zonen-Arten VAH/VAL (VP, TPO) mit Konfluenz ≥ 2 (das Konzept nennt nur „Konfluenz ≥ 2").
+- Alle Auslöser mit Fenster 30 min und Quantil 0,8 (wie im Beispiel-JSON §2.1); Invalidierung (a) 0,25, Ziel 1 R.
+
+**Zählung – Abweichung vom Etappenplan, nach der Zählregel §3.3:** Geplant war „jedes Beispiel-Setup ein Versuch,
+Endstand N = 8". Nach §3.1/§3.3 zählen die Nachbar-Setups „ohne Filter" und „ohne Auslöser" aber mit eigenem Hash mit.
+Die Zählregel gilt; Endstand daher **N = 14** (vorher 2): Versuch 3 `va-edge-touch` (Kern `lab-2b.1`, gleiche Daten
+`46af4d7fd256c7a6`), 4–6 `val-short-absorption-trend` + Nachbarn, 7–8 `val-short-absorption-funding` (+ touch-Nachbar;
+sein „ohne Filter" ist derselbe Hash wie bei 5), 9 `va-edge-absorption` (sein touch-Nachbar ist `va-edge-touch`,
+Versuch 3), 10–11 `pd-extreme-delta-reversal` + touch-Nachbar, 12–14 `confluence-funding-extreme` + Nachbarn. Kosten:
+Zufallsschwelle 2,69 statt 2,50 Standardfehler (bei N = 2 waren es 1,96). Jedes Beispiel-Setup ist genau einmal gezählt
+gerechnet worden; keine Parameter nach Ansicht der Ergebnisse geändert, kein `unlock`, 0 Öffnungen.
+
+**Gemessen** (Entwicklung 2025-03-02 … 2026-08-31, beide Coins; Berichte unter `results/<hash>/lab-2b.1_46af4d7fd256c7a6/`):
+
+| Setup (Versuch) | Ereignisse / Tage | R nach Kosten [90 %] | Vorsprung vor Placebo [90 %] | Auslöserquote | Etikett (N = 14) |
+|---|---|---|---|---|---|
+| `va-edge-touch` (3) | 445 / 277 | −0,017 [−0,095; 0,063] | −0,025 [−0,092; 0,040] | 77 % (Füllung) | unauffällig |
+| `val-short-absorption-trend` (4) | 16 / 10 | −0,148 [−0,452; 0,129] | −0,125 [−0,267; −0,017] | 70 % | zu wenige Fälle |
+| `val-short-absorption-funding` (7) | 5 / 4 | −0,651 [−1,066; 0,294] | −0,153 [−0,398; −0,003] | 71 % | zu wenige Fälle |
+| `va-edge-absorption` (9) | 426 / 281 | −0,021 [−0,108; 0,066] | +0,003 [−0,064; 0,069] | 74 % | unauffällig |
+| `pd-extreme-delta-reversal` (10) | 438 / 294 | −0,072 [−0,136; −0,006] | −0,050 [−0,105; 0,003] | 74 % | unauffällig |
+| `confluence-funding-extreme` (12) | 23 / 20 | −0,064 [−0,358; 0,182] | +0,067 [−0,151; 0,274] | 58 % | zu wenige Fälle |
+
+- `va-edge-touch` rechnet unter `lab-2b.1` bitgleich wie unter `lab-2a.2` (445 Ereignisse, Tagesreihe gleich; nur neue
+  Felder). Determinismus: alle sechs Läufe mit Kopien von Zähler und Ergebnissen wiederholt – Ereignisse und Tagesreihen
+  bitgleich, Zähler unverändert.
+- **Lauflängen der Filterseiten** (Tage mit Plan, mittlere Lauflänge): `trend7` BTC long 104 / none 309 / short 105,
+  3,9 Tage; ETH 108/321/104, 4,4 Tage. `funding_sign` (sentiment) BTC long 424 / short 94, 6,8 Tage; ETH 423/110, 5,4
+  Tage (F3 nie genau 0). `funding_extreme` BTC long 47 / none 424 / short 47, 5,5 Tage; ETH 35/460/38, 5,7 Tage. Die
+  Blocklänge bleibt damit bei 10 Tagen (Mindestwert). `oi_price`/`open_location` (nur technisch geprüft, nicht gezählt):
+  keine Tage ohne OI-Wert.
+- **Auslöserquoten** (Einstiege je berührter Zone): absorption 57–74 %, delta_reversal 74 % – ohne Einstieg fast nur
+  „im Fenster nicht erfüllt" (146 bzw. 140), „Zone vorher gebrochen" 6 bzw. 12, nie ohne |Delta|-Schwelle. Mehrdeutige
+  Minuten bei Markteinstiegen: 0.
+- **VAL von unten ist selten:** von 676 passenden VAL-Zonen lag P_ref in 577 im Band, nur 99 darunter; ohne Filter 65
+  Berührungen und 43 Ereignisse in 548 Tagen (beide Coins), mit `trend7` 16, mit `funding_sign` 5. Schon ohne Filter
+  reicht die Fallzahl nur knapp; mit Filter liegt sie unter der Mindestfallzahl.
+- Laufzeit (Mac): je Setup samt Nachbarn Laden 1,4–1,6 s, Rechnen 0,5–2,6 s; alle sechs nacheinander ≈ 21 s.
+- Rückfallregeln (next_level, trigger_extreme, Ziel next_level) und acceptance nutzt keines der sechs Beispiel-Setups;
+  sie sind mit handgebauten Fällen, im Verfälschungstest und im Revisions-Wächter abgedeckt.
+
+**Daten:** `research oi` für beide Coins 2025-01-01 … 2026-11-30 aus dem öffentlichen Archiv (`metrics` und
+Mark-Preis-Klines je Tag, SHA-256 gegen `.CHECKSUM`): 2 800 Dateien, ≈ 75 MB (metrics 22 MB, Mark-Klines 53 MB),
+Schätzung vorher ≈ 59 MB; Laufzeit ≈ 33 min je Coin (sequentiell). BTC 201 268 Punkte, 44 fehlende 5-min-Slots; ETH
+201 264, 48 – genau die Zahlen der Produktions-DB (`oi_day`, §10); keine fehlenden oder verworfenen Tage.
+
+**Verfälschungstest und Lecks:** Die Tests zum Sitzungsbeginn, zu zufälligen Minuten und der Ganzlauf decken jetzt alle
+Bausteine ab (drei zusätzliche Setups mit allen neuen Bausteinen, synthetisch und golden auf echten Tagen inkl. OI).
+Neu: ein Test „Entscheidung vor der Ausführung" – alle Daten ab der Einstiegsminute eines Markteinstiegs (außer ihrer
+Eröffnung) bzw. ab der Ausstiegsminute von acceptance werden verfälscht; Einstieg samt N, R, Ziel bzw. Ausstieg müssen
+gleich bleiben. Zwei absichtlich eingebaute Lecks, beide danach wieder entfernt: (1) **Auslöser** liest den Schluss der
+Minute *nach* der Kerze – die zeitlichen Tests blieben grün (die Engine wartet für die Füllung ohnehin den Schluss der
+Einstiegsminute ab), erst der neue Test wurde rot; (2) **Kontextfilter** `trend7` mit nicht verengter Sicht und dem
+Schluss der laufenden Sitzung – drei Tests rot (Sitzungsbeginn, Minute, Ganzlauf).
+
+**Abweichungen vom Konzept:** N = 14 statt der geplanten 8 (oben). Sicht ergänzt um aggTrades-Spalten und
+`openInterest` (synchron, wie in §12). Kontextfilter in `context/` wie in §7.1.
+
+**Offen** (mit Etappe):
+
+- Nutzerbestätigung: Lesart von `funding_extreme` (Seite nach dem Vorzeichen von zF), z-Fenster (60 Vorsitzungen) und
+  24-h-Bezug von `oi_price`, Zonen-Arten von `confluence-funding-extreme` – alles LAB-2b-Festlegungen ohne Vorgabe.
+- E2/E4 (L* nur aus Setup-Arten; Versuch = Hash, Kern-Revision, Daten) weiter „nach Empfehlung", nicht ausdrücklich
+  bestätigt.
+- H1 (Randminute 1439, LAB-4), H6 (Gleichheit nicht unabhängig, TPO ungedeckt), H7 (Placebo-Überlappung je Ereignis,
+  LAB-3), H-B (Funding-Fingerabdruck über die ganze Datei) unverändert.
+- Ein Web-Test (`apps/web/test/liqzone.test.ts`) fiel einmal unter Last (parallele Downloads) aus, einzeln grün –
+  unverändert, nicht Teil dieser Etappe.
 
 ---
 
