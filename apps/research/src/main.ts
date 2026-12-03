@@ -8,6 +8,10 @@
 //   funding  --symbol S --from YYYY-MM --to YYYY-MM [--out DIR] [--data-dir DIR]
 //            Funding-Sätze aus dem Monatsarchiv als Datei der Forschungsbasis (funding.ts); lädt fehlende
 //            Monatsdateien vom Binance-Archiv nach <data-dir>/raw/binance-vision (≈ 1 kB je Monat)
+//   oi       --symbol S --from YYYY-MM-DD --to YYYY-MM-DD [--out DIR] [--data-dir DIR]
+//            Open Interest (5 min) aus dem Tagesarchiv `metrics` als Datei der Forschungsbasis (oi.ts, LAB-2b,
+//            Kontextfilter oi_price); lädt fehlende metrics- und Mark-Preis-Kline-Dateien vom Binance-Archiv nach
+//            <data-dir>/raw/binance-vision (≈ 42 kB je Symbol-Tag), SHA-256 gegen .CHECKSUM
 //   tailfill --symbol S --day D [--out DIR] [--data-dir DIR]
 //            Wirkung fehlender Tail-Fills: Tagesprofil aus dem trades-Dump gegen die Forschungsdatei
 //            (die vorher mit prepare erzeugt sein muss)
@@ -24,6 +28,7 @@ import { parseArgs } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import type { ResearchDay } from './day.ts';
 import { prepareFunding } from './funding.ts';
+import { prepareOi } from './oi.ts';
 import {
   compareDay,
   dbKey,
@@ -40,6 +45,7 @@ export const USAGE = `Verwendung:
   research prepare --symbol BTCUSDT (--day YYYY-MM-DD | --from YYYY-MM-DD --to YYYY-MM-DD)
                    [--out DIR] [--data-dir DIR] [--prefer auto|daily|monthly] [--quiet]
   research funding --symbol BTCUSDT --from YYYY-MM --to YYYY-MM [--out DIR] [--data-dir DIR]
+  research oi --symbol BTCUSDT --from YYYY-MM-DD --to YYYY-MM-DD [--out DIR] [--data-dir DIR]
   research tailfill --symbol BTCUSDT --day YYYY-MM-DD [--out DIR] [--data-dir DIR]
   research equality (--db | --export DATEI) [--symbol BTCUSDT] [--days YYYY-MM-DD,…] [--out DIR]`;
 
@@ -216,6 +222,38 @@ async function runFundingCmd(argv: string[]): Promise<number> {
   return m.gaps.length || m.seriesGaps.length ? 3 : 0;
 }
 
+async function runOiCmd(argv: string[]): Promise<number> {
+  const { values: v } = parseArgs({
+    args: argv,
+    options: {
+      symbol: { type: 'string' },
+      from: { type: 'string' },
+      to: { type: 'string' },
+      out: { type: 'string' },
+      'data-dir': { type: 'string' },
+      quiet: { type: 'boolean' },
+    },
+    strict: true,
+  });
+  if (!v.symbol || !v.from || !v.to) throw new UsageError('--symbol, --from und --to angeben');
+  getSymbol(v.symbol);
+  const { dataDir, out } = dirs(v);
+  const t0 = performance.now();
+  const r = await prepareOi({
+    symbol: v.symbol,
+    from: v.from,
+    to: v.to,
+    dataDir,
+    out,
+    log: v.quiet ? () => {} : (s) => console.log(s),
+  });
+  const m = r.manifest;
+  console.log(
+    `RESEARCH-OI ${JSON.stringify({ symbol: m.symbol, from: m.from, to: m.to, rows: m.rows, missingSlots: m.missingSlots, missingDays: m.missingDays, rejectedDays: m.rejectedDays, sha256: m.sha256, downloadedDays: r.downloaded, seconds: Math.round((performance.now() - t0) / 1000) })}`,
+  );
+  return m.rejectedDays.length ? 3 : 0;
+}
+
 async function runEquality(argv: string[]): Promise<number> {
   const { values: v } = parseArgs({
     args: argv,
@@ -268,6 +306,7 @@ export async function main(argv: string[]): Promise<number> {
     if (cmd === 'prepare') return await runPrepare(rest);
     if (cmd === 'tailfill') return await runTailfill(rest);
     if (cmd === 'funding') return await runFundingCmd(rest);
+    if (cmd === 'oi') return await runOiCmd(rest);
     console.error(USAGE);
     return 2;
   } catch (e) {

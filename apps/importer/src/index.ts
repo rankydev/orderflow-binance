@@ -30,3 +30,12 @@ export type { DayWriter, StoredDay } from './writer/types.ts';
 export { readSingleEntry, streamSingleEntry, textBlocks } from './zip.ts';
 export { fundingRef, monthGaps, readFundingMonth, type FundingMonthRead } from './funding.ts';
 export { verifyFile } from './files.ts';
+export {
+  assembleDay,
+  markRef,
+  metricsRef,
+  readMetricsDay,
+  type OiDayRead,
+  type OiDayRows,
+} from './oi.ts';
+export { HttpStatusError } from './download.ts';
