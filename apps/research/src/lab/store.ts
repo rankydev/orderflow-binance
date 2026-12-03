@@ -11,6 +11,7 @@ import {
   FORWARD_FROM,
   LAB_DATA_FROM,
   loadUntil,
+  LOCK_TO,
   type FundingPoint,
   type LabData,
   type LabDay,
@@ -61,6 +62,23 @@ export function readManifest(researchDir: string, symbol: string): Map<string, M
     m.set(x.day, x); // die letzte Zeile je Tag gilt
   }
   return m;
+}
+
+/**
+ * Inhalts-SHA-256 der Tagesdateien eines Symbols laut Manifest, die das Labor überhaupt laden kann (bis zum Ende des
+ * gesperrten Zeitraums); leer ohne Manifest.
+ */
+export function manifestShas(researchDir: string, symbol: string): Set<string> {
+  try {
+    return new Set(
+      [...readManifest(researchDir, symbol).values()]
+        .filter((m) => m.day <= LOCK_TO)
+        .map((m) => m.sha256),
+    );
+  } catch (e) {
+    if (e instanceof StoreError) return new Set();
+    throw e;
+  }
 }
 
 /** Eine Tagesdatei lesen und prüfen (Inhalt gegen den SHA-256 des Manifests). */

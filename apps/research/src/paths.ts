@@ -38,3 +38,13 @@ export function defaultDataDir(): string {
 export function defaultResearchDir(): string {
   return resolve(process.env.OF_RESEARCH_DIR ?? join(mainRepoRoot() ?? '.', 'data', 'research'));
 }
+
+/**
+ * Die echte Forschungsbasis für die Exit-6-Prüfung (Nachreview LAB-2b.2 N-D): immer `<Hauptrepo>/data/research`, nicht
+ * über OF_RESEARCH_DIR (umlenkbar). Nur in Tests (VITEST) darf OF_LAB_REAL_RESEARCH_DIR eine Testbasis als „echt" setzen.
+ */
+export function realResearchDir(): string {
+  if (process.env.VITEST && process.env.OF_LAB_REAL_RESEARCH_DIR)
+    return resolve(process.env.OF_LAB_REAL_RESEARCH_DIR);
+  return resolve(join(mainRepoRoot() ?? '.', 'data', 'research'));
+}

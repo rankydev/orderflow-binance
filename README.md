@@ -290,7 +290,7 @@ npm run lab -- unlock <setup_hash>                         # gesperrten Zeitraum
   committen**. Neue Kern-Revision oder andere Daten → neuer, gezählter Versuch mit Hinweis auf den Vorgänger.
   Ein Zähler, der kürzer ist als der Kopf im Repo, wird verweigert; `lab run` warnt bei uncommittetem Kopf.
   Tests benutzen eigene Pfade (`--trials`, `--head`); solche Läufe werden als „nicht gezählt – Testpfad" markiert,
-  den Kopf im Repo dürfen sie nicht anfassen. Mit solchen Pfaden ist ein eigenes `--results` Pflicht; auf echten Daten (erkannt am Inhalt: realpath oder Daten-Fingerabdruck aus der echten Kette, also auch über Symlink oder Kopie) rechnen sie nur Versuche, die in der echten Kette schon stehen (Wiederholungen), sonst Exit 6.
+  den Kopf im Repo dürfen sie nicht anfassen. Mit solchen Pfaden ist ein eigenes `--results` Pflicht; auf echten Daten (erkannt am Inhalt: realpath, gemeinsame Tagesdateien oder Daten-Fingerabdruck aus der echten Kette – also auch über Symlink, Kopie oder Symbol-Teilmenge; die echte Basis kommt aus dem Hauptrepo, nicht aus `OF_RESEARCH_DIR`) rechnen sie nur Versuche, die in der echten Kette schon stehen (Wiederholungen), sonst Exit 6.
 - **Wächter:** würde ein vorhandenes Ergebnis desselben Versuchs mit anderen Ereignissen, Tagesreihen oder anderem
   Kurzergebnis überschrieben, oder ist der Ergebnisordner unvollständig/beschädigt, bricht `lab run` mit Exit 5 ab
   (Kern-Revision vergessen? Zum bewussten Neuschreiben den Ordner umbenennen oder entfernen); `packages/core/test/lab-revision.test.ts` friert den

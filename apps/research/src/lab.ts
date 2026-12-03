@@ -67,8 +67,8 @@ import {
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { parseArgs } from 'node:util';
-import { loadLabData, StoreError } from './lab/store.ts';
-import { defaultResearchDir, mainRepoRoot } from './paths.ts';
+import { loadLabData, manifestShas, StoreError } from './lab/store.ts';
+import { defaultResearchDir, mainRepoRoot, realResearchDir } from './paths.ts';
 import {
   appendTrials,
   guardTestPaths,
@@ -398,12 +398,33 @@ async function runOne(file: string, p: ReturnType<typeof paths>, dry: boolean, i
   // Ergebnis und ist immer erlaubt. Ein direkter Programmaufruf von runSetup lässt sich so nicht verhindern
   // (Disziplinregel, KONZEPT-DAILY-BIAS §3.3).
   if (!dry && p.offRepo) {
-    // echte Daten erkennen nicht am Pfad (Symlink, Kopie), sondern am Inhalt (Nachreview LAB-2b N-A): dieselbe Basis
-    // (realpath) oder ein Daten-Fingerabdruck, der in der echten Kette vorkommt
-    const realLines = readTrials(join(defaultResearchDir(), 'trials.jsonl'));
+    // echte Daten am Inhalt erkennen, nicht am Pfad (Nachreview LAB-2b N-A, LAB-2b.2 N-D): die echte Basis ist immer
+    // <Hauptrepo>/data/research (nicht OF_RESEARCH_DIR); echt ist eine Basis, wenn sie nach realpath dieselbe ist, wenn
+    // eine ihrer Tagesdateien (Inhalts-SHA-256 laut Manifest, je Symbol) auch in der echten Basis liegt – fängt
+    // Symlink, Kopie und Symbol-Teilmengen – oder wenn ein Daten-Fingerabdruck des Laufs in der echten Kette steht
+    const realDir = realResearchDir();
+    const realLines = readTrials(join(realDir, 'trials.jsonl'));
+    if (
+      realDir === resolve(join(mainRepoRoot() ?? '.', 'data', 'research')) &&
+      existsSync(REPO_HEAD)
+    )
+      try {
+        checkAgainstHead(realLines, readHead(REPO_HEAD));
+      } catch (e) {
+        throw new UncountedRunError(
+          `echte Versuchskette ${join(realDir, 'trials.jsonl')} passt nicht zum Kopf im Repo – Testpfade abgelehnt (${(e as Error).message})`,
+        );
+      }
     const realFps = new Set(realLines.map((l) => l.dataFingerprint).filter((x) => !!x));
+    const sharesDays = setup.symbols.some((sym) => {
+      const real = manifestShas(realDir, sym);
+      if (!real.size) return false;
+      for (const x of manifestShas(p.research, sym)) if (real.has(x)) return true;
+      return false;
+    });
     const isReal =
-      sameDir(p.research, defaultResearchDir()) ||
+      sameDir(p.research, realDir) ||
+      sharesDays ||
       realFps.has(data.fingerprint) ||
       parts.some((x) => realFps.has(fpOf(x.s)));
     if (isReal) checkCountedOnly(chainState(realLines), parts, fpOf, p.research);

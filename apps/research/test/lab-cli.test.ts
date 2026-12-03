@@ -22,6 +22,7 @@ import { tmpDir } from '../../importer/test/helpers.ts';
 import { RESEARCH_FORMAT, RESEARCH_VERSION, serialize, type ResearchDay } from '../src/day.ts';
 import { labMain, type LabIo } from '../src/lab.ts';
 import { guardTestPaths, REPO_HEAD } from '../src/lab/trials.ts';
+import { defaultResearchDir, mainRepoRoot, realResearchDir } from '../src/paths.ts';
 import { dayFile, symbolDir } from '../src/writer.ts';
 
 const SYM = 'BTCUSDT';
@@ -35,7 +36,12 @@ function only(dir: string): string {
 }
 
 /** Irrfahrt-Tag als Forschungsdatei (Format 2). */
-function researchDay(day: string, start: number, seed: number): { d: ResearchDay; close: number } {
+function researchDay(
+  day: string,
+  start: number,
+  seed: number,
+  sym = SYM,
+): { d: ResearchDay; close: number } {
   const r = rng(seed);
   const q = (x: number) => Math.round(x / 10) * 10;
   const k = {
@@ -76,7 +82,7 @@ function researchDay(day: string, start: number, seed: number): { d: ResearchDay
   const d: ResearchDay = {
     format: RESEARCH_FORMAT,
     version: RESEARCH_VERSION,
-    symbol: SYM,
+    symbol: sym,
     day,
     regime: day >= '2026-06-10' ? 'B' : 'A',
     units: { priceDecimals: 2, qtyDecimals: 3, tickRefUnits: 10, vpRowPx: 1000 },
@@ -120,9 +126,18 @@ interface Base {
 
 /** Forschungsbasis: 2025-01-01 … 2025-05-31 und 2026-08-01 … 2026-09-15 (dazu kaputte Vorwärts-Tage). */
 function makeBase(
-  o: { fundingGap?: boolean; corruptLocked?: boolean; start?: number; oi?: number } = {},
+  o: {
+    fundingGap?: boolean;
+    corruptLocked?: boolean;
+    start?: number;
+    oi?: number;
+    /** Symbol und Ziel-Basis (für Basen mit mehreren Symbolen) */
+    sym?: string;
+    research?: string;
+  } = {},
 ): Base {
-  const research = tmpDir('lab-');
+  const SYM = o.sym ?? 'BTCUSDT';
+  const research = o.research ?? tmpDir('lab-');
   const dir = symbolDir(research, SYM);
   mkdirSync(dir, { recursive: true });
   const manifest: string[] = [];
@@ -135,7 +150,7 @@ function makeBase(
   for (const [a, b] of ranges)
     for (let i = parseDay(a); i <= parseDay(b); i++) {
       const day = formatDay(i);
-      const { d, close } = researchDay(day, px, i);
+      const { d, close } = researchDay(day, px, i, SYM);
       px = close;
       const { text, sha256 } = serialize(d);
       const path = dayFile(research, SYM, day);
@@ -351,8 +366,8 @@ describe('lab run', () => {
     // „echte" Kette: ein gezählter Versuch (hier im Testverzeichnis gerechnet, die Basis ist noch nicht Standard)
     expect(await labMain(['run', f, ...opts(real, w)], io().x)).toBe(0);
     writeFileSync(join(real.research, 'trials.jsonl'), readFileSync(join(w, 'trials.jsonl')));
-    const old = process.env.OF_RESEARCH_DIR;
-    process.env.OF_RESEARCH_DIR = real.research; // diese Basis ist jetzt der Standard
+    const old = process.env.OF_LAB_REAL_RESEARCH_DIR;
+    process.env.OF_LAB_REAL_RESEARCH_DIR = real.research; // diese Basis gilt jetzt als die echte (nur in Tests)
     try {
       // Wiederholung des gezählten Versuchs mit Kopien: erlaubt
       const w2 = tmpDir('labw-');
@@ -400,10 +415,62 @@ describe('lab run', () => {
         ),
       ).toBe(0);
     } finally {
-      if (old === undefined) delete process.env.OF_RESEARCH_DIR;
-      else process.env.OF_RESEARCH_DIR = old;
+      if (old === undefined) delete process.env.OF_LAB_REAL_RESEARCH_DIR;
+      else process.env.OF_LAB_REAL_RESEARCH_DIR = old;
     }
   }, 180_000);
+
+  it('N-D: Symbol-Teilmenge einer Kopie und umgelenktes OF_RESEARCH_DIR mit Symlink → Exit 6', async () => {
+    // echte Basis mit zwei Symbolen; gezählt wurde ein Setup über beide
+    const real = makeBase();
+    makeBase({ sym: 'ETHUSDT', research: real.research, start: 200_000 });
+    const w = tmpDir('labw-');
+    const both = setupFile(w, { symbols: ['BTCUSDT', 'ETHUSDT'] });
+    expect(await labMain(['run', both, ...opts(real, w)], io().x)).toBe(0);
+    writeFileSync(join(real.research, 'trials.jsonl'), readFileSync(join(w, 'trials.jsonl')));
+    const oldReal = process.env.OF_LAB_REAL_RESEARCH_DIR;
+    const oldStd = process.env.OF_RESEARCH_DIR;
+    process.env.OF_LAB_REAL_RESEARCH_DIR = real.research;
+    try {
+      // (1) unveränderte Kopie, neues Setup nur mit BTCUSDT: Fingerabdruck nie gezählt, Tagesdateien aber echt
+      const copy = join(tmpDir('labcopy-'), 'basis');
+      cpSync(real.research, copy, { recursive: true });
+      const w1 = tmpDir('labw-');
+      const a = io();
+      const btc = setupFile(w1, { symbols: ['BTCUSDT'], approach: 'from_above' });
+      expect(await labMain(['run', btc, ...opts({ ...real, research: copy }, w1)], a.x)).toBe(6);
+      expect(existsSync(join(w1, 'results'))).toBe(false);
+      // (2) OF_RESEARCH_DIR auf ein leeres Verzeichnis umgelenkt + --research auf einen Symlink der echten Basis
+      process.env.OF_RESEARCH_DIR = tmpDir('labempty-');
+      const link = join(tmpDir('lablink-'), 'basis');
+      symlinkSync(real.research, link);
+      const w2 = tmpDir('labw-');
+      const b = io();
+      expect(await labMain(['run', btc, ...opts({ ...real, research: link }, w2)], b.x)).toBe(6);
+      expect(b.err.join()).toMatch(/kein gezählter Versuch/);
+      expect(existsSync(join(w2, 'results'))).toBe(false);
+    } finally {
+      if (oldReal === undefined) delete process.env.OF_LAB_REAL_RESEARCH_DIR;
+      else process.env.OF_LAB_REAL_RESEARCH_DIR = oldReal;
+      if (oldStd === undefined) delete process.env.OF_RESEARCH_DIR;
+      else process.env.OF_RESEARCH_DIR = oldStd;
+    }
+  }, 180_000);
+
+  it('N-D: die echte Basis kommt aus dem Hauptrepo, nicht aus OF_RESEARCH_DIR', () => {
+    const oldReal = process.env.OF_LAB_REAL_RESEARCH_DIR;
+    const oldStd = process.env.OF_RESEARCH_DIR;
+    delete process.env.OF_LAB_REAL_RESEARCH_DIR;
+    process.env.OF_RESEARCH_DIR = tmpDir('labother-');
+    try {
+      expect(realResearchDir()).toBe(join(mainRepoRoot()!, 'data', 'research'));
+      expect(realResearchDir()).not.toBe(defaultResearchDir());
+    } finally {
+      if (oldReal !== undefined) process.env.OF_LAB_REAL_RESEARCH_DIR = oldReal;
+      if (oldStd === undefined) delete process.env.OF_RESEARCH_DIR;
+      else process.env.OF_RESEARCH_DIR = oldStd;
+    }
+  });
 
   it('Testpfade ohne eigenes --results: Abbruch, bevor etwas geschrieben wird (Nachreview S-B)', async () => {
     const w = tmpDir('labw-');
