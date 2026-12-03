@@ -44,6 +44,12 @@ const FROZEN: Record<string, { dev: string; unlocked: string }> = {
     dev: '0ab909de53e1b884d11b3cbe78cc4bd77c976354576be6ae9087e4c4344bd854',
     unlocked: 'cd1f52a06a8b7c58e81557f5f857c4bc4203185ce2f1c61d6d2ae2fe86096ce9',
   },
+  // lab-2b.2: funding_extreme absolute Lesart; auf diesen synthetischen Daten ohne Wirkung (gleicher Wert) – die Regel
+  // deckt der Randfall-Wert unten ab
+  'lab-2b.2': {
+    dev: '0ab909de53e1b884d11b3cbe78cc4bd77c976354576be6ae9087e4c4344bd854',
+    unlocked: 'cd1f52a06a8b7c58e81557f5f857c4bc4203185ce2f1c61d6d2ae2fe86096ce9',
+  },
 };
 
 const SETUP = validateSetup({
@@ -198,6 +204,8 @@ describe('Kern-Revision', () => {
 // Kerzenhoch, Ziel next_level mit Level genau 0,5 R entfernt.
 const FROZEN_EDGES: Record<string, string> = {
   'lab-2b.1': '6995bb564f2f1094016986e5ba1e7ebee78808347a16bf9a1be8d4157b404180',
+  // lab-2b.2: zusätzlich funding_extreme-Randfälle (absolute Lesart); der lab-2b.1-Wert stammt aus dem Rezept ohne sie
+  'lab-2b.2': '3cc3d1fa8ff98a3d5620c2720279cf1a2223fac5d8d8d671e68d8e23bc89a4cd',
 };
 
 describe('Kern-Revision: Randfälle', () => {
@@ -295,6 +303,32 @@ describe('Kern-Revision: Randfälle', () => {
         ];
         const v = memoryView(mkData(series('BTCUSDT', D - 2, days, [])), S + 86_400_000);
         return contextValues(v, { ...plan, pRef }, [{ kind: 'open_location', is: 'with' }]);
+      }),
+      // seit lab-2b.2: funding_extreme in der absoluten Lesart – F3 hoch positiv, positiv aber ungewöhnlich niedrig,
+      // negativ und ungewöhnlich niedrig, negativ aber weniger als üblich, genau 0 (je sentiment und contra)
+      fundingExtreme: [
+        [0.0001, 0.0005],
+        [0.0001, 0.00002],
+        [-0.0001, -0.0005],
+        [-0.0001, -0.00002],
+        [0.0001, 0],
+      ].map(([hist, now]) => {
+        const rates = [
+          ...Array.from({ length: 62 * 3 }, (_, i) => hist! + ((i % 7) - 3) * 0.000004),
+          now!,
+          now!,
+          now!,
+        ];
+        const f = rates.map((rate, i) => {
+          const ts = S - (rates.length - i) * 8 * 3_600_000;
+          return { ts, rate, availableAt: ts + 5 * 60_000 };
+        });
+        const days = [labDay(flat(1_000_000)), labDay(flat(1_000_000))];
+        const v = memoryView(mkData(series('BTCUSDT', D - 1, days, f)), S + 86_400_000);
+        return contextValues(v, plan, [
+          { kind: 'funding_extreme', is: 'with', reading: 'sentiment' },
+          { kind: 'funding_sign', is: 'with', reading: 'contra' },
+        ]);
       }),
     };
     const got = createHash('sha256')

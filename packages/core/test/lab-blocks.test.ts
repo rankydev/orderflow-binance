@@ -625,7 +625,7 @@ describe('Kontextfilter funding_sign und funding_extreme', () => {
       }).side,
     ).toBe('none');
   });
-  it('funding_extreme: |zF| ≥ 1,5 gegen die 60 Vorsitzungen, Seite nach Vorzeichen von zF und Lesart', () => {
+  it('funding_extreme (absolute Lesart, lab-2b.2): Seite nach Vorzeichen von F3, extrem nur in dieser Richtung', () => {
     const r = rng(3);
     const base = Array.from({ length: 63 * 3 }, () => 0.0001 + (r() - 0.5) * 0.00002);
     const hi = [...base.slice(0, -3), 0.0005, 0.0005, 0.0005];
@@ -642,6 +642,27 @@ describe('Kontextfilter funding_sign und funding_extreme', () => {
     );
     const mid = [...base.slice(0, -3), 0.0001, 0.0001, 0.0001];
     expect(ctx(d(mid), { kind: 'funding_extreme', is: 'with', reading: 'contra' }).side).toBe(
+      'none',
+    );
+    // F3 noch positiv, aber zF ≤ −1,5 (ungewöhnlich niedrig): keine Seite (lab-2b.1 las das als „Shorts überfüllt")
+    const lowPos = [...base.slice(0, -3), 0.00002, 0.00002, 0.00002];
+    const lp = ctx(d(lowPos), { kind: 'funding_extreme', is: 'with', reading: 'contra' });
+    expect(lp.value!).toBeLessThan(-1.5);
+    expect(lp.side).toBe('none');
+    // F3 negativ, aber nicht extrem niedrig gegen eine negative Historie: keine Seite
+    const negBase = base.map((x) => -x);
+    const negMild = [...negBase.slice(0, -3), -0.0001, -0.0001, -0.0001];
+    expect(ctx(d(negMild), { kind: 'funding_extreme', is: 'with', reading: 'contra' }).side).toBe(
+      'none',
+    );
+    // F3 negativ und zF ≥ +1,5 (weniger negativ als üblich): keine Seite
+    const negHigh = [...negBase.slice(0, -3), -0.00002, -0.00002, -0.00002];
+    const nh = ctx(d(negHigh), { kind: 'funding_extreme', is: 'with', reading: 'sentiment' });
+    expect(nh.value!).toBeGreaterThan(1.5);
+    expect(nh.side).toBe('none');
+    // F3 genau 0: keine Seite
+    const zero = [...base.slice(0, -3), 0, 0, 0];
+    expect(ctx(d(zero), { kind: 'funding_extreme', is: 'with', reading: 'contra' }).side).toBe(
       'none',
     );
     // zu kurze Historie

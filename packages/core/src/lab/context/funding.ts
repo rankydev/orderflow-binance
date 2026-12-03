@@ -2,11 +2,14 @@
 // abgerechneten Sätze, verfügbar zum Zeitpunkt (Abrechnung + 5 min ≤ t, §6.1).
 //   funding_sign     Seite nach Vorzeichen von F3 und Lesart (sentiment: negativ → short, positiv → long; contra:
 //                    umgekehrt; F3 = 0 → none)
-//   funding_extreme  z-Wert von F3 gegen die F3-Werte zu Beginn der 60 Vorsitzungen (S_{d−60} … S_{d−1}; Mittel und
-//                    Stichproben-Standardabweichung, ohne den heutigen Wert); nur bei |zF| ≥ 1,5 eine Seite – nach dem
-//                    Vorzeichen von zF und der Lesart (zF ≥ +1,5 = Funding ungewöhnlich hoch = „Longs überfüllt";
-//                    sentiment → long, contra → short), sonst none. LAB-2b-Festlegung (Konzept nennt die Richtung nicht).
-//                    Weniger als 50 der 60 Vergleichswerte: unknown.
+//   funding_extreme  absolute Lesart (Nutzerentscheidung 2026-12-03, Kern lab-2b.2): z-Wert zF von F3 gegen die F3-Werte
+//                    zu Beginn der 60 Vorsitzungen (S_{d−60} … S_{d−1}; Mittel und Stichproben-Standardabweichung, ohne
+//                    den heutigen Wert). Die Seite folgt dem Vorzeichen von F3 selbst, „extrem" heißt ungewöhnlich stark
+//                    in diese Richtung: F3 > 0 und zF ≥ +1,5 → „Longs überfüllt"; F3 < 0 und zF ≤ −1,5 → „Shorts
+//                    überfüllt"; sonst (auch F3 = 0) none. Darauf die Lesart wie bei funding_sign (sentiment: Longs
+//                    überfüllt → long; contra → short). Weniger als 50 der 60 Vergleichswerte: unknown.
+//                    (lab-2b.1: Seite nach dem Vorzeichen von zF – zF ≤ −1,5 bei noch positivem F3 galt als „Shorts
+//                    überfüllt".)
 import { DAY_MS } from '../../constants.ts';
 import { sessionStart } from '../session.ts';
 import type { FundingPoint, PointInTimeView } from '../view.ts';
@@ -48,7 +51,12 @@ export const fundingExtreme: ContextFn = (view, plan, f) => {
   if (hist.length < FUNDING_Z_MIN || !ms || !(ms.sd > 0)) return UNKNOWN;
   const z = (x - ms.mean) / ms.sd;
   return {
-    side: Math.abs(z) >= FUNDING_EXTREME_Z ? readingSide(z, f.reading) : 'none',
+    side:
+      x > 0 && z >= FUNDING_EXTREME_Z
+        ? readingSide(1, f.reading)
+        : x < 0 && z <= -FUNDING_EXTREME_Z
+          ? readingSide(-1, f.reading)
+          : 'none',
     value: z,
   };
 };

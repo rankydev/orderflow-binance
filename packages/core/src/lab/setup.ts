@@ -20,8 +20,10 @@ import { LEVEL_KINDS, type LevelKind } from './zones.ts';
  *   lab-2b.1  Bausteine LAB-2b (Kontextfilter, absorption, delta_reversal, next_level, trigger_extreme, Ziele
  *             next_level/none, acceptance), Trichter `filtered`, Blocklänge aus der Filterseite, Messungen; touch-Setups
  *             rechnen bitgleich wie lab-2a.2 (nur neue Felder im Ergebnis)
+ *   lab-2b.2  funding_extreme absolute Lesart (Nutzerentscheidung 2026-12-03): Seite nach Vorzeichen von F3, extrem nur
+ *             in dieser Richtung; alle anderen Bausteine unverändert
  */
-export const LAB_CORE_REVISION = 'lab-2b.1';
+export const LAB_CORE_REVISION = 'lab-2b.2';
 
 export const LAB_SYMBOLS = ['BTCUSDT', 'ETHUSDT'] as const;
 export const APPROACHES = ['from_below', 'from_above', 'both'] as const;
