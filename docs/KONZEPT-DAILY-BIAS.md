@@ -3,7 +3,8 @@
 Stand: 2026-12-03 · Fassung 5 · Status: **entschieden** (alle Punkte in §1 am 2026-12-02 vom Nutzer
 entschieden). LAB-0 erledigt (Befunde §10), LAB-1 umgesetzt (Stand §11), LAB-2a umgesetzt (Stand §12), LAB-2b umgesetzt
 (Stand §13), LAB-2b.2 umgesetzt (Branch `feat/lab-2b2`, Stand §14; läuft nur auf dem Mac), LAB-3 umgesetzt (Branch
-`feat/lab-3`, Stand §15; Berichtsseite, rein lesend). Ergänzt [`KONZEPT.md`](KONZEPT.md).
+`feat/lab-3`, Stand §15; Berichtsseite, rein lesend), LAB-3b vorbereitet (Branch `feat/lab-3b`, Stand §16; Menüeintrag,
+Ergebnis-Paket, Server-Einbindung – nicht ausgerollt). Ergänzt [`KONZEPT.md`](KONZEPT.md).
 
 Kennzeichnung: **[Code]** im Quelltext nachgesehen (`main`, `bcccb54`) · **[Doku]** nur aus
 `KONZEPT.md`/`deploy/RUNBOOK.md`, **in der Datenbank nicht nachgeprüft** · **[gerechnet]** nachgerechnet ·
@@ -1376,13 +1377,18 @@ verkettete elfte Öffnung würde angezeigt (die CLI verweigert sie). N9 – die 
 aus dem sie läuft: nach dem Merge muss der Hauptcheckout auf `main` gezogen werden, sonst meldet die Seite `head_behind`
 (und zeigt keinen gesperrten Teil).
 
+**Nutzerentscheidungen vom 2026-12-03** (bestätigt): (a) Laborergebnisse dürfen vorerst auf den Server, **ohne
+Passwortschutz** (volle Seite, nicht nur das Kurzergebnis); (b) Menüeintrag „Labor" im Chart gewünscht (umgesetzt in
+LAB-3b, §16); (c) Ordner mit Integritätsfehler **rot anzeigen statt ausblenden** – bestätigt; (d) gesperrte Daten erst bei
+aktuellem Kettenkopf (M2) – bestätigt. Noch nicht beauftragt, als **eigene spätere Etappe vorgemerkt:** Zone und Linien
+(Einstieg, Invalidierung, Ziel, Ausgang) beim Sprung in den Chart.
+
 **Offen** (mit Etappe):
 
-- **Nutzerbestätigung** der Festlegungen oben, besonders: eigene Seite ohne Link im Chart; Chart-Sprung ohne
-  eingezeichnete Linien; verletzte Ordner rot statt versteckt; Öffnung erst mit committetem Kopf (M2).
-- **Linien im Chart beim Sprung** (§4.2): braucht eine (kleine) Änderung an der Chart-Seite (z. B. Parameter
-  `ev=<hash>:<id>`, Ebene liest das Ereignis von `/lab/results`) – eigene Etappe oder mit LAB-4 (Plan-Ebene zeichnet
-  ohnehin Zonen und Linien).
+- Nutzerbestätigung der übrigen Festlegungen oben (eigene Seite statt `view=lab`, kein `/symbols`-Feld, jüngster Versuch
+  je Setup, Darstellungshilfen).
+- **Linien im Chart beim Sprung** (§4.2) – eigene Etappe (vorgemerkt, s. o.), z. B. Parameter `ev=<hash>:<id>`, Ebene
+  liest das Ereignis von `/lab/results`; oder mit LAB-4 (Plan-Ebene zeichnet ohnehin Zonen und Linien).
 - **H7:** Placebo-Überlappung je Placebo-Ereignis – die Ergebnisdateien enthalten keine Placebo-Ereignisse. Vorschlag:
   `placebo.jsonl` (oder je Tag Zahl und Überlappung) beim Schreiben; ändert den Ergebnisordner, also mit der nächsten
   Kern-Revision.
@@ -1392,16 +1398,43 @@ aus dem sie läuft: nach dem Merge muss der Hauptcheckout auf `main` gezogen wer
   stimmig hält (einzelner Preis in `events.jsonl`, ein Bootstrap-Bereich), nicht auf. Vorschlag: SHA-256 von
   `summary.json` (ohne Zählerstand), `events.jsonl`, `days.jsonl` in die Zählerzeile bzw. eine eigene `result`-Zeile –
   Änderung am Zählerformat, eigene Entscheidung.
-- **H6:** TPO-Gleichheit Labor (Kline) ↔ Chart (`bar_1m`) – braucht DB-Daten; mit LAB-3b (Minutenansicht) prüfbar.
-- **Ergebnisse auf dem Server (Vorschlag, nicht umgesetzt):** die API ist schon so gebaut, dass sie dort ohne Umbau
-  läuft. Vorschlag: `lab publish-results` auf dem Mac packt **nur lesbare Kopien** (`trials.jsonl`, `TRIALS-HEAD`,
-  `results/<hash>/<ordner>/` der jüngsten Versuche, ohne Forschungsbasis) in ein Archiv mit SHA-256-Liste; der Nutzer
-  überträgt es per SSH (wie `lab publish`, §3.7) nach `/opt/orderflow-binance/lab/<datum>/`, ein Symlink `current`
-  zeigt darauf; der `api`-Dienst bekommt es read-only gemountet (`/opt/…/lab/current:/lab:ro`) und `OF_LAB_DIR=/lab`,
-  `OF_LAB_HEAD=/lab/TRIALS-HEAD`. Die API prüft dort dieselbe Kette. Größe heute ≈ 5 MB (gzip ≈ 1 MB). Offen: ob der
-  Server die volle Seite oder – wie §4.2 vorsieht – nur das Kurzergebnis zeigen soll (dann nur `summary.json` +
-  `trials.jsonl`), und ob die Seite dort einen Login braucht (Projektregel: kein Passwortschutz, höchstens eine echte
-  Login-Seite).
+- **H6:** TPO-Gleichheit Labor (Kline) ↔ Chart (`bar_1m`) – braucht DB-Daten; mit der Minutenansicht prüfbar.
+
+## 16. Stand LAB-3b (2026-12-03, Branch `feat/lab-3b`: Menüeintrag, Ergebnis-Paket, Server-Einbindung – nicht ausgerollt)
+
+**Gebaut** (`npm test`, typecheck, lint, build, `npm run test:db:throwaway` grün):
+
+| Teil | Wo | Inhalt |
+|---|---|---|
+| Menüeintrag | `apps/web/src/lib/panel/PanelToolbar.svelte` | „Labor – Setup-Ergebnisse" im Menü „⋯" (statischer Link auf `./lab.html`); Rückweg: „zum Chart" auf der Laborseite |
+| Ergebnis-Paket | `apps/api/src/lab/pack.ts`, `apps/api/src/cli/lab-pack.ts`, `npm run lab:pack` | `lab-pack-<id>/` mit `trials.jsonl`, `TRIALS-HEAD`, je Versuch laut Kette der Ergebnisordner, `MANIFEST.json`, `SHA256SUMS`; verweigert bei Fehlern/Warnungen der API-Prüfung, Waisen, nicht aktuellem Kopf, gesperrten Daten ohne Öffnung, absoluten Pfaden, Ausgabe im Forschungsverzeichnis; prüft das fertige Paket erneut mit der API-Prüfung |
+| Server | `deploy/compose.prod.yml`, `deploy/install-server.sh`, `deploy/lab.sh` | read-only-Mount `/var/lib/orderflow-binance/lab:/lab:ro`, `OF_LAB_DIR=/lab/current`; `lab.sh push/status/rollback/off` mit relativem Symlink `current` (Docker-Mount: ein absolutes Ziel zeigte im Container ins Leere), Prüfsummen auf dem Server, Prüfung über die laufende API, automatischer Rückweg |
+| Ältere Ergebnisformen | `packages/core/src/lab-api.ts`, `apps/web/src/lab/*` | Felder, die `lab-2a.x` noch nicht schrieb, sind optional; die Seite zeigt „unter diesem Kern noch nicht erfasst"; Fehlergrenze mit lesbarer Meldung |
+
+**Festlegungen dieser Etappe** (nicht ausdrücklich vom Nutzer bestätigt):
+
+- **Menüeintrag immer sichtbar**, statischer Link ohne Abfrage: kein zusätzlicher Request im Ladepfad des Charts; Web
+  und API kommen im selben Release, und die Laborseite meldet selbst „keine Ergebnisse" bzw. „älterer API-Stand".
+  Kosten: Chart-Bundle +191 B (gzip +91 B), CSS +264 B.
+- **Alle Ergebnisordner laut Kette ins Paket** (nicht nur die jüngsten Versuche): die Seite zeigt alle Versuche und die
+  Vorgänger je Setup; ohne sie meldete sie „Ordner fehlt". ≈ 5 MB (gzip ≈ 1 MB).
+- **Paket-Werkzeug in `apps/api`** (nicht im `lab`-CLI von `apps/research`): es benutzt dieselbe Prüfung wie die Seite,
+  und `apps/research` blieb unangetastet.
+- **Strenge beim Packen:** auch Warnungen (z. B. Kopf nicht committet) verweigern das Paket.
+
+**Probelauf ohne Server:** Paket aus den echten Ergebnissen (17 Ordner, 70 Dateien, 5,0 MB, `lockedContent: none`,
+SHA256SUMS mit `sha256sum -c` geprüft); in ein Wegwerf-Verzeichnis nach dem Layout des Servers „ausgerollt" (die Schritte
+von `lab.sh push` von Hand – `deploy/*.sh` wird nach Projektregel nicht ausgeführt); API aus einem lokal gebauten Image
+(`deploy/api.Dockerfile`, Export des Commits) mit den Einstellungen des Produktions-`api`-Dienstes (read_only, cap_drop,
+UID 10001, Mount `:ro`, eigener Projektname/Port, ohne DB): startet ohne Paket mit `status: none`, mit Paket `ok`, N = 17,
+keine Befunde; Schreibversuch im Mount scheitert („Read-only file system"); Umschalten auf ein zweites Paket, zurück und
+`off` ohne Neustart. Übersicht im Browser zeichengleich mit dem geprüften Stand (72/72); alle 23 verlinkbaren Adressen
+(17 Ordner + Kurzadressen) geöffnet, Ereigniszahlen = Dateien, keine Fehlermeldung. Danach alles entfernt.
+
+Zusatzbefund (behoben): Die beiden alten `va-edge-touch`-Versuche (`lab-2a.1`, `lab-2a.2`) ließen die Detailseite leer
+(`measure.context` fehlt) und legten die Seite lahm. Jetzt optional typisiert, „noch nicht erfasst", Test mit den echten
+Feldmengen aller vier Revisionen; eine Fehlergrenze hält die Seite bedienbar (geprüft mit einer absichtlich kaputten
+Antwort).
 
 ---
 

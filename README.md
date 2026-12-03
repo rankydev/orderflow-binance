@@ -323,7 +323,13 @@ Die API liest `setups/TRIALS-HEAD` **des Checkouts, aus dem sie läuft**: nach d
 ziehen (`git pull`), sonst meldet die Seite „Kopf liegt zurück" und zeigt keinen gesperrten Zeitraum. Geprüft wird die
 Stimmigkeit von Kette, Ordnern und Summen, nicht die Echtheit der Dateien (keine Prüfsummen in der Kette).
 
-Mit dem gebauten Bundle (`npm run build -w @orderflow/web`) liegt die Seite unter `dist/lab.html`. Ein Ereignis ab
+Mit dem gebauten Bundle (`npm run build -w @orderflow/web`) liegt die Seite unter `dist/lab.html`.
+Im Chart führt der Menüeintrag „⋯ → Labor – Setup-Ergebnisse" dorthin, zurück „zum Chart".
+
+Ergebnisse für den Server packen (LAB-3b, nur lesend gegenüber den Forschungsdaten): `npm run lab:pack` →
+`~/.cache/orderflow-binance/lab-packs/lab-pack-<id>/` (Kette, Kopf, Ergebnisordner laut Kette, `MANIFEST.json`,
+`SHA256SUMS`; verweigert bei jeder Unstimmigkeit). Übertragen und umschalten: `deploy/lab.sh push <paket>`
+(RUNBOOK). Ein Ereignis ab
 2026-06-10 öffnet per Link den Chart zur Einstiegszeit (`?sym=…&tf=1m&at=…`), sofern der Chart dort Daten hat; ältere
 Ereignisse nur als Zahlen (LAB-3b).
 

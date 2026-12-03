@@ -951,21 +951,51 @@ Abschalten / Rollback: `deploy/book.sh funding-stop` (Haltemarke `funding.stoppe
 bleibt (niemand liest die Tabellen außer `funding-report`); Entfernen nur bewusst mit
 `0021_funding.down.sql` von Hand (Archiv und REST sind vollständig neu importierbar).
 
-## LAB-3 (Berichtsseite des Setup-Labors) – nichts zu tun auf dem Server
+## Release LAB-1 … LAB-3b (Funding 0021, Laborseite, Laborergebnisse) – vorbereitet, nicht ausgeführt
 
-Ein Release mit LAB-3 ändert für den Server nur: die API kennt `GET /api/v1/lab/results…` (liest nur Dateien), das
-Web-Bundle enthält zusätzlich `lab.html` + `assets/lab-*` (Chart-Bundle byte-gleich). Keine Migration, keine neue
-Variable nötig. Im Container gibt es kein Ergebnisverzeichnis → `/api/v1/lab/results` antwortet `200
-{"status":"none",…}`, die Seite `/lab.html` zeigt „Keine Laborergebnisse vorhanden". Ausdrücklich abschalten:
-`OF_LAB_DIR: 'off'` im `api`-Dienst (`compose.prod.yml`). Prüfen (nur lesend):
-`curl -s https://orderflow.rankyhub.com/api/v1/lab/results | head -c 200` → `"status":"none"`.
-Die nginx-Vorlage `deploy/nginx/orderflow.rankyhub.com` hat dafür einen neuen Block `location = /lab.html`
-(`Cache-Control: no-cache`, wie `index.html`); er wirkt erst, wenn die Vorlage beim nächsten nginx-Schritt (Schritt 5)
-installiert wird – bis dahin darf ein Browser `lab.html` heuristisch cachen (nach einem Release ggf. neu laden).
-Lokal (Mac): nach dem Merge den Hauptcheckout auf `main` ziehen, sonst liest die API einen veralteten
-`setups/TRIALS-HEAD` (Seite meldet „Kopf liegt zurück").
-Ergebnisse auf den Server zu bringen ist **nicht** Teil von LAB-3 (Vorschlag in KONZEPT-DAILY-BIAS §15, Entscheidung
-mit LAB-4).
+Gilt für einen Rollout von `main` (mit LAB-3b) auf einen Server mit Release `bcccb54` (B2c). Vollständige
+Befehlsfolge mit Vorab-Checks, Abbruchkriterien und Rückweg: Rollout-Plan (Scratch `61-rollout-plan.md`); hier die
+Kurzfassung.
+
+**Was das Release mitbringt** (alle Commits seit `bcccb54`, nach Wirkung auf dem Server):
+
+- **Migration 0021** (`funding_rate`, `funding_month`, nur GRANTs an `of_oi`/`of_api`, additiv, `lock_timeout` 5 s) –
+  `release.sh … --migrate 0021`. Abschnitt „Release LAB-1" oben.
+- **`compose.prod.yml`:** Dienst `funding-recorder` (Profil `funding`, startet nie von selbst) und am `api`-Dienst
+  der read-only-Mount `/var/lib/orderflow-binance/lab:/lab:ro` mit `OF_LAB_DIR=/lab/current`,
+  `OF_LAB_HEAD=/lab/current/TRIALS-HEAD`. Fehlt `current`, antwortet `/api/v1/lab/results` mit `status: none`; die
+  API startet unverändert (lokal nachgestellt). → zuerst `deploy/install-server.sh` (legt auch `…/lab/packs` an).
+- **API:** neue, nur lesende Endpunkte `/api/v1/lab/results…` (Dateien, keine DB). Rechenkern lädt erst beim
+  ersten Aufruf.
+- **Web:** `lab.html` + `assets/lab-*` (eigenes Bundle); im Chart der Menüeintrag „Labor – Setup-Ergebnisse"
+  (Menü „⋯"; Chart-Bundle +191 B, gzip +91 B; CSS +264 B). TPO-Rechnung nach `@orderflow/core` umgezogen
+  (verhaltensgleich, LAB-2a).
+- **nginx-Vorlage:** `location = /lab.html` mit `Cache-Control: no-cache` – wirkt erst mit `deploy/nginx-setup.sh`
+  (installiert nur die eigenen Dateien, `nginx -t` vor dem Reload, Rücknahme bei Fehler; Zertifikat vorhanden →
+  kein certbot).
+- **Recorder/Importer:** Quellcode des Trade-Recorders unverändert; Importer und Book-Recorder nur additiv
+  (Funding). Trotzdem erstellt `release.sh` wegen des neuen Images **jeden laufenden Recorder neu** (Abschnitt B2a
+  „Ehrlich zu den laufenden Recordern"): Trade-Recorder Spool + REST (keine Datenlücke, ≤ 10 min bis healthy),
+  Book-Recorder ≈ 10–20 s (Lücke in `book_gap`, Orderbuch/Liquidationen dieser Sekunden nicht nachholbar),
+  oi-recorder Sekunden (verpasste Punkte per REST).
+- **Laborergebnisse:** `npm run lab:pack` (Mac) → `deploy/lab.sh push <paket>` (Übertragung, `sha256sum -c`, keine
+  Symlinks/Sonderdateien, Rechte 755/644, atomares Umschalten des relativen Symlinks `current`, Prüfung über die
+  laufende API, bei Fehler zurück). Kein Container-Neustart. Rückweg `deploy/lab.sh rollback` bzw. `off`.
+
+Reihenfolge (jeder Schritt einzeln freizugeben; Details und Prüfungen im Rollout-Plan):
+
+1. Mac: Hauptcheckout auf `main` ziehen; `npm run check`, `npm run test:db:throwaway`; `ID=$(deploy/build-release.sh)`;
+   `PACK=$(npm run -s lab:pack)`.
+2. `BASE=$(deploy/preflight.sh | tail -1)`.
+3. `deploy/install-server.sh`.
+4. Außerhalb des Finalisierungsfensters: `deploy/release.sh "$ID" --migrate 0021`.
+5. `deploy/postcheck.sh "$BASE"`.
+6. `deploy/nginx-setup.sh`; danach `deploy/postcheck.sh "$BASE"`.
+7. `deploy/lab.sh push "$PACK"`; `deploy/lab.sh status`.
+
+Rückweg: Laborseite `deploy/lab.sh off`; Release `deploy/release.sh --rollback` (0021 bleibt, das alte Image
+ignoriert Tabellen und `OF_LAB_*`); nginx-Block ist harmlos (bleibt). Lokal (Mac): nach dem Merge den Hauptcheckout
+auf `main` ziehen, sonst liest eine lokal gestartete API einen veralteten `setups/TRIALS-HEAD` („Kopf liegt zurück").
 
 ## Nach dem Rollout – wichtig
 
@@ -1020,6 +1050,9 @@ mit LAB-4).
 | F6      | `book-ctl.sh funding-start`: `--profile funding up -d --no-deps funding-recorder` (Container `orderflow-funding-recorder`, kein Port), entfernt die Haltemarke; der Prozess fügt nur in `funding_rate` ein                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | –       | `book-ctl.sh funding-stop` (Rücknahme): `--profile funding stop funding-recorder`, schreibt die Haltemarke `/opt/orderflow-binance/funding.stopped`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | –       | Jeder Restore (`restore-db.sh`, auch `transfer-db.sh --replace`): `post-restore.sql` setzt den Produktionsmarker neu; `--replace` verlangt gestoppte API, gestoppten Recorder, gestoppten Book-Recorder **und** gestoppten oi-recorder                                                                                                                                                                                                                                                                                                                                                                                                  |
+| L1      | `install-server.sh` (wie 2): zusätzlich `install -d -m 755` `/var/lib/orderflow-binance/lab{,/packs}`; neue `compose.prod.yml` (api: Mount `…/lab:/lab:ro`, `OF_LAB_DIR`, `OF_LAB_HEAD`)                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| L2      | `lab.sh push <paket>`: `mkdir` + `rsync --no-links` `/var/lib/orderflow-binance/lab/packs/<id>.part/`, `sha256sum -c`, `chown -R root:root`, `chmod` 755/644, `mv -T` → `packs/<id>`, `ln -sfn packs/<id> current.new` + `mv -Tf current.new current`; Prüfung `docker exec orderflow-api node -e <fetch /api/v1/lab/results>`; bei Fehler Symlink zurück; Aufräumen (letzte 3 Pakete)                                                                                                                                                                                                                                                  |
+| L3      | `lab.sh rollback`: `ln -sfn packs/<voriges> current.new` + `mv -Tf`; `lab.sh off`: `rm -f current`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | 5       | `install` `/etc/nginx/conf.d/orderflow-binance.conf`, `/etc/nginx/snippets/orderflow-binance-headers.conf`, `/etc/nginx/snippets/orderflow-binance-proxy.conf`, `/etc/nginx/sites-available/orderflow.rankyhub.com` (erst Bootstrap, dann endgültig), `ln -sfn` nach `sites-enabled/zz-orderflow.rankyhub.com`; Probe-Datei im ACME-Webroot (wieder gelöscht)                                                                                                                                                                                                                                                                           |
 | 5       | `nginx -t && systemctl reload nginx` (zweimal)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | 5       | `certbot certonly --account <id aus renewal/*.conf> --webroot -w /var/www/orderflow-acme -d orderflow.rankyhub.com --cert-name orderflow.rankyhub.com --non-interactive --keep-until-expiring --deploy-hook 'nginx -t && systemctl reload nginx'` (legt `/etc/letsencrypt/{live,archive,renewal}/orderflow.rankyhub.com*` an)                                                                                                                                                                                                                                                                                                           |

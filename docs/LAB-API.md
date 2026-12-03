@@ -18,6 +18,10 @@ Argumenten aufruft wie `lab compare`).
 | `OF_LAB_DIR` | `OF_RESEARCH_DIR`, sonst `<Hauptrepo>/data/research` (wie `npm run lab`; ohne git: dieser Checkout) | Forschungsverzeichnis mit `results/` und `trials.jsonl`. `off` = Endpunkte melden `status: "off"`. Absoluter Pfad. |
 | `OF_LAB_HEAD` | `setups/TRIALS-HEAD` dieses Checkouts | committeter Kettenkopf. Absoluter Pfad. |
 
+Auf dem Server (LAB-3b): `OF_LAB_DIR=/lab/current`, `OF_LAB_HEAD=/lab/current/TRIALS-HEAD`, Mount
+`/var/lib/orderflow-binance/lab:/lab:ro`; Pakete aus `npm run lab:pack`, übertragen mit `deploy/lab.sh push`
+(RUNBOOK „Release LAB-1 … LAB-3b", Layout in `deploy/README.md`).
+
 Fehlt das Verzeichnis (Server, Container), antwortet `/results` mit `200 {"status":"none", …}` – kein Fehler, kein
 Einfluss auf die übrigen Endpunkte.
 

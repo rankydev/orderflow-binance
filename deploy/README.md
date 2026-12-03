@@ -47,6 +47,9 @@ Erste Ausbaustufe: nur DB (übertragene Historie BTCUSDT 2026-06-10…2026-11-23
 /var/lib/orderflow-binance/        root, 0700
   transfer/<dump>/                 Übergabe der Dumps (nur während des Transfers)
   (später data/raw, data/live für Importer/Recorder)
+  lab/                             0755 – Laborergebnisse (LAB-3b, deploy/lab.sh), read-only nach /lab im api-Container
+    packs/<id>/                    je Paket (npm run lab:pack): trials.jsonl, TRIALS-HEAD, results/, MANIFEST.json, SHA256SUMS
+    current -> packs/<id>          RELATIVER Symlink (im Container gültig); fehlt er = „Keine Laborergebnisse"
 /var/www/orderflow-acme/           ACME-Webroot (wie genius/takt)
 ```
 
