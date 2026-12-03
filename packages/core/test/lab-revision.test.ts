@@ -19,11 +19,18 @@ import {
   setupHash,
   validateSetup,
   verdictOf,
+  buildZones,
+  contextValues,
+  evaluateScenario,
+  framedSession,
+  memoryView,
+  type Plan,
+  type ZoneLevel,
   type LabData,
   type LabDay,
   type LabRunResult,
 } from './lab-all.ts';
-import { blockSetups, synthData } from './lab-helpers.ts';
+import { blockSetups, data as mkData, labDay, series, synthData } from './lab-helpers.ts';
 
 /** Ergebnis-Hashes je Kern-Revision. Neue Revision ⇒ neuer Eintrag (alte Einträge bleiben stehen). */
 const FROZEN: Record<string, { dev: string; unlocked: string }> = {
@@ -183,4 +190,119 @@ describe('Kern-Revision', () => {
         'Änderung ist ein Fehler – zurücknehmen.',
     ).toEqual(want);
   }, 300_000);
+});
+
+// Review LAB-2b N2: Gleichstände und Randfälle, die die synthetischen Daten oben nicht treffen – als eigener, je
+// Kern-Revision eingefrorener Wert (der Hash oben bleibt unverändert): acceptance mit Schluss genau auf der fernen
+// Kante, open_location mit P_ref genau auf VAH/VAL, trigger_extreme mit einem Hoch der Einstiegsminute über dem
+// Kerzenhoch, Ziel next_level mit Level genau 0,5 R entfernt.
+const FROZEN_EDGES: Record<string, string> = {
+  'lab-2b.1': '6995bb564f2f1094016986e5ba1e7ebee78808347a16bf9a1be8d4157b404180',
+};
+
+describe('Kern-Revision: Randfälle', () => {
+  it('Ergebnisse der Randfälle passen zum eingefrorenen Wert der aktuellen LAB_CORE_REVISION', () => {
+    const D = parseDay('2025-06-02');
+    const S = D * 86_400_000;
+    const flat = (px: number) =>
+      Array.from({ length: 1440 }, () => ({ o: px, h: px, l: px, c: px }));
+    const day = (over: Record<number, Partial<{ o: number; h: number; l: number; c: number }>>) => {
+      const b = flat(1_030_000);
+      for (const [m, x] of Object.entries(over)) b[+m] = { ...b[+m]!, ...x };
+      return b;
+    };
+    const flow = (over: Record<number, { buy: number; sell: number }>) => (i: number) =>
+      over[i] ?? { buy: 10, sell: 10 };
+    const base = {
+      id: 'rand',
+      version: 1,
+      symbols: ['BTCUSDT'],
+      context: [],
+      zone: { kinds: ['vp_val', 'vp_vah'], minConfluence: 1 },
+      approach: 'both',
+      trigger: { kind: 'touch' },
+      invalidation: { kind: 'zone_edge', bufferAtr: 0.25 },
+      extraExit: null,
+      target: { kind: 'r', r: 1 },
+      watch: false,
+      chart: false,
+    };
+    const levels: ZoneLevel[] = [
+      { kind: 'vp_val', price: 1_050_000, tail: false },
+      { kind: 'vp_poc', price: 1_002_500, tail: false },
+    ];
+    const plan: Plan = { sym: 'BTCUSDT', day: D, pRef: 1_000_000, atr: 100_000, levels };
+    const ev = (bars: ReturnType<typeof day>, setup: object, fl = {}) => {
+      const d = mkData(series('BTCUSDT', D, [labDay(bars, { flow: flow(fl) })], []));
+      const v = memoryView(d, S + 2 * 86_400_000);
+      const z = buildZones(levels, plan.atr).find((x) =>
+        x.levels.some((y) => y.kind === 'vp_val'),
+      )!;
+      const s = validateSetup({ ...base, ...setup });
+      return evaluateScenario(
+        v,
+        plan,
+        z,
+        'short',
+        s,
+        framedSession(v, 'BTCUSDT', D, 'short'),
+        undefined,
+        {
+          absDeltaMin: 100,
+        },
+      );
+    };
+    const abs = { kind: 'absorption', windowMin: 30, quantile: 0.8 };
+    const out = {
+      // Schluss genau auf der fernen Kante (1 060 000), danach eine Kerze jenseits
+      acceptanceTie: ev(
+        day({
+          100: { h: 1_050_010 },
+          119: { c: 1_060_000, h: 1_060_000 },
+          134: { c: 1_061_000, h: 1_061_000 },
+        }),
+        {
+          extraExit: { kind: 'acceptance', candleMin: 15, n: 1 },
+        },
+      ),
+      // Hoch der Einstiegsminute (105) über dem Kerzenhoch
+      triggerExtremeNextMinute: ev(
+        day({ 100: { h: 1_040_000 }, 105: { h: 1_052_000 } }),
+        {
+          trigger: abs,
+          invalidation: { kind: 'trigger_extreme' },
+        },
+        { 102: { buy: 200, sell: 50 } },
+      ),
+      // Ziel next_level: vp_poc 1 002 500 genau 0,5 R (27 500) unter dem Markteinstieg 1 030 000 (R = 55 000)
+      targetHalfR: ev(
+        day({ 100: { h: 1_040_000 } }),
+        { trigger: abs, target: { kind: 'next_level' } },
+        { 102: { buy: 200, sell: 50 } },
+      ),
+      // open_location: P_ref genau auf VAH, genau auf VAL, knapp darüber/darunter
+      openLocation: [1_000_500, 1_000_499, 1_000_501].map((pRef) => {
+        const vp = {
+          rowPx: 1000,
+          px: [999_000, 1_000_000, 1_001_000],
+          buy: [5, 50, 5],
+          sell: [5, 50, 5],
+        };
+        const days = [
+          labDay(flat(1_000_000)),
+          { ...labDay(flat(1_000_000)), vp },
+          labDay(flat(1_000_000)),
+        ];
+        const v = memoryView(mkData(series('BTCUSDT', D - 2, days, [])), S + 86_400_000);
+        return contextValues(v, { ...plan, pRef }, [{ kind: 'open_location', is: 'with' }]);
+      }),
+    };
+    const got = createHash('sha256')
+      .update(canonicalJson(JSON.parse(JSON.stringify(out))))
+      .digest('hex');
+    expect(
+      got,
+      `Randfälle für LAB_CORE_REVISION ${LAB_CORE_REVISION}: '${got}' in FROZEN_EDGES eintragen (nur zusammen mit einer Revisionserhöhung)`,
+    ).toBe(FROZEN_EDGES[LAB_CORE_REVISION]);
+  });
 });
