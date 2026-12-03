@@ -32,6 +32,22 @@ die() {
 [ -d "$LAB/packs" ] || die "$LAB/packs fehlt – erst deploy/install-server.sh"
 cd "$LAB"
 
+# Sperre gegen gleichzeitige ändernde Läufe (status bleibt frei): flock (util-linux, auf Ubuntu Standard), sonst eine
+# mkdir-Sperre, die beim Beenden wieder entfernt wird
+lock() {
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"$LAB/.lock"
+    flock -n 9 || die "lab-ctl.sh läuft schon (Sperre $LAB/.lock) – später erneut versuchen"
+  else
+    mkdir "$LAB/.lock.d" 2>/dev/null || die "lab-ctl.sh läuft schon (Sperre $LAB/.lock.d) – später erneut versuchen"
+    trap 'rmdir "$LAB/.lock.d" 2>/dev/null || true' EXIT
+  fi
+}
+api_running() { [ "$(docker inspect -f '{{.State.Running}}' "$API" 2>/dev/null)" = true ]; }
+need_api() {
+  api_running || die "API-Container $API läuft nicht – nichts geprüft, nichts umgeschaltet, nichts gelöscht ($1)"
+}
+
 now() { date -u +%FT%TZ; }
 cur() { { readlink current 2>/dev/null || true; } | sed -n 's#^packs/##p'; }
 # Prüfung über die laufende API (fetch im Container): status ok, keine Befunde, N und Hash (optional)
@@ -102,6 +118,9 @@ cleanup() {
 sub=${1:-}
 shift || true
 case "$sub" in
+  prepare | activate | rollback | off) lock ;;
+esac
+case "$sub" in
   prepare)
     ID=${1:-}
     [[ $ID =~ $ID_RE ]] || die "ungültige Paket-ID"
@@ -124,6 +143,7 @@ case "$sub" in
       rm -rf -- "$P"
       die "Paket abgewiesen (Dateien) – gelöscht"
     }
+    need_api "das Upload-Ziel $P bleibt; denselben push wiederholen, wenn die API läuft"
     chown -R root:root "$P"
     find "$P" -type d -exec chmod 755 {} +
     find "$P" -type f -exec chmod 644 {} +
@@ -157,8 +177,9 @@ case "$sub" in
     CUR=$(cur)
     # zuletzt erfolgreich aktives Paket vor dem jetzigen (nach off: das vor off aktive), das noch vorhanden ist
     TARGET=$(grep -E ' active ' history 2>/dev/null | awk '{print $3}' | tac | awk -v c="$CUR" '$0 != c' |
-      while read -r x; do [ -d "packs/$x" ] && { echo "$x"; break; }; done || true)
+      while read -r x; do [[ $x =~ $ID_RE ]] && [ -d "packs/$x" ] && { echo "$x"; break; }; done || true)
     [ -n "$TARGET" ] || die "kein früher erfolgreich aktives Paket vorhanden"
+    need_api "current bleibt ${CUR:-leer}"
     dir_check "$TARGET" || die "Ziel $TARGET besteht die Prüfung nicht – nichts umgeschaltet"
     switch_to "$TARGET"
     say "current → packs/$TARGET (vorher: ${CUR:-keins})"

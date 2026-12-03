@@ -986,7 +986,14 @@ Kurzfassung.
   `…/lab/history` (nur erfolgreich aktive Pakete); `rollback` wählt nur daraus (nach `off` das vor `off` aktive) und
   stellt bei fehlgeschlagener Prüfung zurück. **Abgebrochener push** (Verbindung weg): denselben Befehl wiederholen –
   eine inaktiv liegengebliebene Übertragung derselben ID wird ersetzt und fortgesetzt; ist sie schon aktiv, endet push
-  ohne Änderung; `deploy/lab.sh status` zeigt den Stand. Kein Container-Neustart.
+  ohne Änderung; `deploy/lab.sh status` zeigt den Stand. Kein Container-Neustart. Mehrfaches `rollback` pendelt zwischen den beiden zuletzt
+  aktiven Paketen (jedes `rollback` wird selbst zum jüngsten Verlaufseintrag); weiter zurück geht es nicht. Ein zweiter
+  gleichzeitiger ändernder Lauf bricht mit „läuft schon" ab (`flock`, sonst `mkdir`-Sperre). Läuft der API-Container
+  nicht, ändern `push`/`rollback` nichts und löschen nichts (nach einem Release-Rollback auf ein Image ohne
+  `lab-check.ts` bleibt nur `off`).
+
+Ausgaben aller Befehle, die den Server berühren, laufen durch `deploy/bin/mask.sh <protokoll> <befehl…>`: IPv4/IPv6 →
+`<ip>`, Ziel-Host → `<host>`, Kopie ins Protokoll, Exit-Code des Befehls bleibt erhalten.
 
 Reihenfolge (jeder Schritt einzeln freizugeben; vollständige Befehle mit Zustandsdatei
 `~/.cache/orderflow-binance/state/rollout-lab3b.env`, erwarteten Ausgaben und Abbruchkriterien im Rollout-Plan). Wie
