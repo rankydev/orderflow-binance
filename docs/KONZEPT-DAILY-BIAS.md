@@ -365,15 +365,21 @@ Pflicht (S-B). Nach einer Öffnung liegt das Ergebnis im Ordner mit Zusatz `_geo
   (wird mitcommittet). Ein Lauf, dessen lokaler Zähler kürzer ist als der Kopf im Repo, wird verweigert –
   ein gelöschter oder zweiter Zähler fällt so auf. Der Schutz greift nur, wenn der Kopf committet ist;
   `lab run` warnt deshalb, wenn `TRIALS-HEAD` uncommittete Änderungen hat.
-- **Ungezählte Läufe (Review LAB-2b M2, Nachreview N-A):** Mit Testpfaden (`--trials`/`--head` außerhalb des
-  Standards) rechnet `lab run` auf **echten Daten** nur Versuche, die in der echten Kette schon stehen (gleicher
-  Setup-Hash, Kern-Revision, Fingerabdruck) – also Wiederholungen, etwa für Determinismus-Proben; sonst Abbruch mit
-  Exit 6. „Echte Daten" wird am Inhalt erkannt, nicht am Pfad: dieselbe Basis nach Auflösen von Symlinks (realpath) oder
-  ein Daten-Fingerabdruck, der in der echten Kette vorkommt – Symlink und Kopie der Forschungsbasis gelten damit als
-  echt. `--dry-run` zeigt kein Ergebnis und bleibt frei, ebenso Basen mit anderem Inhalt (synthetische Testdaten). Ein
-  direkter Programmaufruf von `runSetup` lässt sich technisch nicht verhindern, ebenso wenig eine veränderte Kopie, deren
-  Fingerabdruck noch nie gezählt wurde: Ergebnisse auf echten Daten am Zähler vorbei anzusehen ist eine
-  **Disziplinregel**, kein technischer Schutz.
+- **Ungezählte Läufe (Review LAB-2b M2, Nachreviews N-A und LAB-2b.2 N-D):** Mit Testpfaden (`--trials`/`--head`
+  außerhalb des Standards) rechnet `lab run` auf **echten Daten** nur Versuche, die in der echten Kette schon stehen
+  (gleicher Setup-Hash, Kern-Revision, Fingerabdruck) – also Wiederholungen, etwa für Determinismus-Proben; sonst Abbruch
+  mit Exit 6, bevor gerechnet wird. `--dry-run` zeigt kein Ergebnis und bleibt frei.
+  - **Was als echt erkannt wird:** Die echte Basis ist immer `<Hauptrepo>/data/research` (über das gemeinsame
+    git-Verzeichnis, nicht über `OF_RESEARCH_DIR`); ihre Kette muss zum committeten `setups/TRIALS-HEAD` passen, sonst
+    werden Testpfade ganz abgelehnt. Eine Basis gilt als echt, wenn sie nach Auflösen von Symlinks dieselbe ist, wenn
+    **eine ihrer Tagesdateien** (Inhalts-SHA-256 laut Manifest, je Symbol, bis 2026-11-30) auch in der echten Basis liegt,
+    oder wenn ein Daten-Fingerabdruck des Laufs in der echten Kette steht. Damit gelten Symlink, Kopie, Teilkopie, eine
+    Symbol-Teilmenge und ein umgelenktes `OF_RESEARCH_DIR` als echt.
+  - **Was Disziplinregel bleibt:** ein direkter Programmaufruf von `runSetup`; eine Kopie, deren Tagesdateien alle
+    inhaltlich verändert sind (dann ist es nicht mehr dieselbe Datenbasis); eine eigene, neu erzeugte Forschungsbasis aus
+    denselben Rohdateien in anderem Format; das Setzen der Test-Umgebungsvariablen `VITEST`/`OF_LAB_REAL_RESEARCH_DIR`
+    (nur für die Tests des Projekts gedacht). Ergebnisse auf echten Daten am Zähler vorbei anzusehen ist damit weiterhin
+    eine **Disziplinregel**, kein vollständiger technischer Schutz.
 - **Was das ist und was nicht:** ein **Selbstschutz für einen Einzelnutzer**, der sich nicht versehentlich
   selbst täuschen will. Es ist kein Manipulationsschutz: wer die Datei und den Kopf absichtlich
   zurücksetzt, kann das. Und Ideen, die aus dem Blick auf den Chart stammen, zählt niemand.
@@ -1245,7 +1251,9 @@ wäre eine Änderung der Zählregel). Gezählt neu gerechnet wurde nur `confluen
 Versuche 15 (Setup), 16 (ohne Filter – rechnet bitgleich wie Versuch 13, die Regel betrifft ihn nicht), 17 (ohne Auslöser,
 mit `funding_extreme`). **N = 17**, Zufallsschwelle 2,75 Standardfehler, 0 Öffnungen. Die anderen fünf Setups wurden nicht
 neu gerechnet; sie benutzen `funding_extreme` nicht (Setup-Dateien; Diff im Kern nur `funding.ts` in diesem Filter), ihre
-Ergebnisse unter `lab-2b.1` gelten fort.
+Ergebnisse unter `lab-2b.1` gelten fort. **Die Kern-Revision gilt aber global** (Nachreview LAB-2b.2 N-E): jede künftige
+Wiederholung eines dieser fünf Setups – auch nur zur Kontrolle – ist unter `lab-2b.2` ein neuer, gezählter Versuch (samt
+Nachbarn); mit Testpfaden endet sie mit Exit 6, weil unter `lab-2b.2` für sie kein gezählter Versuch existiert.
 
 | `confluence-funding-extreme` | lab-2b.1 (Versuch 12) | lab-2b.2 (Versuch 15) |
 |---|---|---|
