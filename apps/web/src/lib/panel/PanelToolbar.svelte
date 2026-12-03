@@ -618,6 +618,15 @@
               ? 'Kopieren nicht möglich'
               : 'Link kopieren'}
         </button>
+        <!-- Setup-Labor (LAB-3b): eigene Seite, statischer Link – kein Abruf im Ladepfad des Charts -->
+        <a
+          class="menu-link"
+          href="./lab.html"
+          data-testid="lab-link"
+          title="Setup-Labor: Ergebnisse der ausgewerteten Setups (eigene Seite, nur lesend)"
+        >
+          Labor – Setup-Ergebnisse
+        </a>
         <span class="sec">Tastenkürzel (Fokus im Chart)</span>
         <dl class="keys" data-testid="keys">
           {#each KEYS as [k, d] (k)}<dt>{k}</dt>
@@ -1678,6 +1687,22 @@
     width: 44px;
     height: 9px;
     border: 1px solid #2b3340;
+  }
+  .menu-link {
+    display: block;
+    box-sizing: border-box;
+    height: 26px;
+    line-height: 24px;
+    padding: 0 8px;
+    border: 1px solid #2a313c;
+    border-radius: 3px;
+    background: #171c24;
+    color: inherit;
+    text-decoration: none;
+    white-space: nowrap;
+  }
+  .menu-link:hover {
+    border-color: #4a5566;
   }
   .hint-small {
     max-width: 360px;
