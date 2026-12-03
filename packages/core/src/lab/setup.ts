@@ -17,8 +17,11 @@ import { LEVEL_KINDS, type LevelKind } from './zones.ts';
  * Ergebnis ändern (Bericht-Text, Meldungen, Tests, Umbau mit bitgleichem Ergebnis).
  *   lab-2a.1  erster Stand (Versuch 1)
  *   lab-2a.2  L* nur aus den Level-Arten des Setups (E2); D_t je Coin (S4); Ereignis mit Art von L*
+ *   lab-2b.1  Bausteine LAB-2b (Kontextfilter, absorption, delta_reversal, next_level, trigger_extreme, Ziele
+ *             next_level/none, acceptance), Trichter `filtered`, Blocklänge aus der Filterseite, Messungen; touch-Setups
+ *             rechnen bitgleich wie lab-2a.2 (nur neue Felder im Ergebnis)
  */
-export const LAB_CORE_REVISION = 'lab-2a.2';
+export const LAB_CORE_REVISION = 'lab-2b.1';
 
 export const LAB_SYMBOLS = ['BTCUSDT', 'ETHUSDT'] as const;
 export const APPROACHES = ['from_below', 'from_above', 'both'] as const;

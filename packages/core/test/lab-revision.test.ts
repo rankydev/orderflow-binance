@@ -1,5 +1,7 @@
 // Wächter der Kern-Revision (Nachreview LAB-2a S-A, Review Guards G2): ein synthetisches Setup mit allen
-// Level-Arten auf synthetischen Daten hat je LAB_CORE_REVISION eingefrorene Ergebnis-Hashes – einmal nur
+// Level-Arten (touch) und – seit LAB-2b – drei Setups mit allen weiteren Bausteinen (Kontextfilter, absorption,
+// delta_reversal, next_level, trigger_extreme, Ziele next_level/none, acceptance) auf synthetischen Daten haben je
+// LAB_CORE_REVISION eingefrorene Ergebnis-Hashes – einmal nur
 // Entwicklung, einmal mit geöffnetem gesperrten Zeitraum. Die Daten enthalten absichtlich die Sonderfälle der Regeln:
 // Vortage mit Tail-Verlust 0,2 % und 0,07 % (Schwelle 0,1 %), nicht nutzbare Sitzungen (kein Plan am Folgetag,
 // ATR-Ausfall), fehlende Minuten (Szenario „Lücke") und Tage im gesperrten Zeitraum. Ändert sich das Ergebnis, ohne
@@ -21,7 +23,7 @@ import {
   type LabDay,
   type LabRunResult,
 } from './lab-all.ts';
-import { synthData } from './lab-helpers.ts';
+import { blockSetups, synthData } from './lab-helpers.ts';
 
 /** Ergebnis-Hashes je Kern-Revision. Neue Revision ⇒ neuer Eintrag (alte Einträge bleiben stehen). */
 const FROZEN: Record<string, { dev: string; unlocked: string }> = {
@@ -29,6 +31,11 @@ const FROZEN: Record<string, { dev: string; unlocked: string }> = {
   'lab-2a.2': {
     dev: 'bb009985738d42081af60d62c02f65582da39b1d5ffbebe0ff9afa0f1a900083',
     unlocked: '297612456a5491cb936e61ca031fb47e825e0efcdef5e4e240dc864c0f9f1e13',
+  },
+  // lab-2b.1: touch mit allen Level-Arten + drei Setups mit allen LAB-2b-Bausteinen (blockSetups)
+  'lab-2b.1': {
+    dev: '0ab909de53e1b884d11b3cbe78cc4bd77c976354576be6ae9087e4c4344bd854',
+    unlocked: 'cd1f52a06a8b7c58e81557f5f857c4bc4203185ce2f1c61d6d2ae2fe86096ce9',
   },
 };
 
@@ -106,13 +113,14 @@ const LABEL_PROBES = (() => {
  * Hash des ganzen Laufs samt Etikett bei N = 1 und N = 10 (Review Guards2 H1: die Etikettenregeln – Zufallsschwelle,
  * Mindestfallzahlen, Etikett des gesperrten Zeitraums – liegen außerhalb von runSetup und sind so mit abgedeckt).
  */
-const hashOf = (r: LabRunResult) =>
+const hashOf = (r: LabRunResult, blocks: LabRunResult[] = []) =>
   createHash('sha256')
     .update(
       canonicalJson(
         JSON.parse(
           JSON.stringify({
             run: r,
+            ...(blocks.length ? { blocks } : {}),
             verdict1: verdictOf(r, { k: null, n: 1, unlocksUsed: 0, unlockNo: null }),
             verdict10: verdictOf(r, { k: null, n: 10, unlocksUsed: 0, unlockNo: null }),
             rules: LABEL_PROBES,
@@ -127,6 +135,21 @@ describe('Kern-Revision', () => {
     const d = data();
     const dev = runSetup(d, SETUP, setupHash(SETUP), { unlocked: false });
     const unl = runSetup(d, SETUP, setupHash(SETUP), { unlocked: true });
+    // LAB-2b: alle weiteren Bausteine; sie kommen tatsächlich vor
+    const blocks = blockSetups(SETUP).map((s) => ({
+      dev: runSetup(d, s, setupHash(s), { unlocked: false }),
+      unl: runSetup(d, s, setupHash(s), { unlocked: true }),
+    }));
+    for (const b of blocks) {
+      expect(b.dev.development.events).toBeGreaterThan(5);
+      expect(b.dev.development.funnel.filtered).toBeGreaterThan(0);
+      expect(b.unl.locked!.events).toBeGreaterThan(0);
+    }
+    const all = blocks.flatMap((b) => b.dev.events);
+    expect(all.some((e) => e.exit === 'acceptance')).toBe(true);
+    expect(all.some((e) => e.invalFallback !== 'none')).toBe(true);
+    expect(all.some((e) => e.targetFallback)).toBe(true);
+    expect(all.some((e) => e.entryExec === 'market')).toBe(true);
     // die Sonderfälle kommen tatsächlich vor
     const p = dev.development;
     expect(p.funnel.gap).toBeGreaterThan(0);
@@ -136,7 +159,16 @@ describe('Kern-Revision', () => {
     expect(p.placebo.noPool).toBeGreaterThan(0);
     expect(unl.locked!.events).toBeGreaterThan(10);
     expect(unl.locked!.funnel.gap).toBeGreaterThan(0);
-    const got = { dev: hashOf(dev), unlocked: hashOf(unl) };
+    const got = {
+      dev: hashOf(
+        dev,
+        blocks.map((b) => b.dev),
+      ),
+      unlocked: hashOf(
+        unl,
+        blocks.map((b) => b.unl),
+      ),
+    };
     const want = FROZEN[LAB_CORE_REVISION];
     expect(
       want,
@@ -150,5 +182,5 @@ describe('Kern-Revision', () => {
         `(Liste dort nachtragen) und hier '<neue Revision>': ${JSON.stringify(got)} eintragen. Wenn nicht: die ` +
         'Änderung ist ein Fehler – zurücknehmen.',
     ).toEqual(want);
-  }, 120_000);
+  }, 300_000);
 });
