@@ -202,6 +202,7 @@ bleiben `edge_pending`); `--sidecar`/`--sidecar-dir` schreibt das Manifest-Sidec
 # ein späterer Teillauf am Datenende überschreibt so einen Tag (z. B. mit offener Randminute 1439)
 node apps/research/src/main.ts prepare --symbol BTCUSDT --from 2025-01-01 --to 2026-12-01 --quiet  # → data/research/v2/
 node apps/research/src/main.ts funding --symbol BTCUSDT --from 2025-01 --to 2026-11   # funding.jsonl aus dem Monatsarchiv
+node apps/research/src/main.ts oi --symbol BTCUSDT --from 2025-01-01 --to 2026-11-30  # oi.jsonl (5 min) aus dem Archiv metrics (LAB-2b)
 node apps/research/src/main.ts tailfill --symbol BTCUSDT --day 2025-01-03   # Profil trades-Dump vs. aggTrades, Dump-ID-Lücken, Kline
 # Funding: Monatsarchiv (Dry-Run Standard; --db schreibt funding_rate/funding_month, Migration 0021)
 npm run import -- funding --symbol BTCUSDT --from 2025-01 --to 2026-11
@@ -210,12 +211,58 @@ node apps/book-recorder/src/main.ts funding-sync [--db]
 OF_FUNDING=1 node apps/book-recorder/src/main.ts funding-run
 ```
 
-## Setup-Labor auf der Kommandozeile (LAB-2a, KONZEPT-DAILY-BIAS §4.1)
+## Setup-Labor auf der Kommandozeile (LAB-2a/2b, KONZEPT-DAILY-BIAS §4.1)
 
 Rechenkern in `packages/core/src/lab/` (rein, ohne I/O; Daten nur über die `PointInTimeView`), CLI in
-`apps/research/src/lab.ts`. Setups sind Dateien unter `setups/` (Beispiel `setups/va-edge-touch.json`); LAB-2a kennt
-die Bausteine Zone (`vp_`/`tpo_` `vah`/`val`/`poc`, `pdh`, `pdl`), Auslöser `touch`, Invalidierung `zone_edge`
-(Puffer 0,25 oder 0,15 × ATR) und Ziel `r` (1/1,5/2/3); andere Bausteine weist `lab validate` mit „erst ab LAB-2b" ab.
+`apps/research/src/lab.ts`. Setups sind Dateien unter `setups/` – sechs Beispiele: `va-edge-touch`,
+`val-short-absorption-trend`, `val-short-absorption-funding`, `va-edge-absorption`, `pd-extreme-delta-reversal`,
+`confluence-funding-extreme`. Bausteine späterer Etappen (z. B. `zone_delta`, naked Level) weist `lab validate` mit
+„erst ab LAB-5" ab.
+
+**Bausteine (je ein Satz; Short-Fall, Long gespiegelt; Stufen in Klammern):**
+
+| Teil                                                      | Baustein                                                                                          | Was er tut                                                                                                                                                                                                      |
+| --------------------------------------------------------- | ------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Zone                                                      | `vp_vah`, `vp_val`, `vp_poc`, `tpo_vah`, `tpo_val`, `tpo_poc`, `pdh`, `pdl` (`minConfluence` 1/2) | Level der Vorsitzung als Band ±0,10 × ATR; überlappende Bänder werden eine Zone, die Konfluenz zählt alle Level der Zone.                                                                                       |
+| Annäherung                                                | `from_below`, `from_above`, `both`                                                                | P_ref unter der Zone → Short-Szenario, darüber → Long, im Band → kein Szenario.                                                                                                                                 |
+| Kontext (höchstens 2, UND; `is`: `with`/`against`/`none`) | `trend7`                                                                                          | 7-Tage-Rendite in ATR-Einheiten (K4) mit Totzone ±0,5: long, short oder keine Seite.                                                                                                                            |
+|                                                           | `funding_sign` (`reading`: `sentiment`/`contra`)                                                  | Mittel der letzten drei abgerechneten Funding-Sätze; sentiment: negativ = short, contra umgekehrt.                                                                                                              |
+|                                                           | `funding_extreme` (`reading`)                                                                     | nur wenn dieses Mittel ≥ 1,5 Standardabweichungen von seinen 60 Vortageswerten abweicht; Seite nach Richtung und Lesart.                                                                                        |
+|                                                           | `oi_price`                                                                                        | steigt das Open Interest über 24 h ungewöhnlich (z ≥ 0,5), zählt die Richtung der 24-h-Rendite, sonst keine Seite.                                                                                              |
+|                                                           | `open_location`                                                                                   | P_ref über der Value Area (Volumenprofil) des Vortags = long, darunter = short, darin = keine Seite.                                                                                                            |
+| Auslöser                                                  | `touch`                                                                                           | kein Auslöser: Limit am Level L*, gefüllt, wenn 1 Tick darüber gehandelt wird.                                                                                                                                  |
+|                                                           | `absorption` (`windowMin` 15/30/60, `quantile` 0,7/0,8/0,9)                                       | eine 5-min-Kerze im Fenster nach der Berührung erreicht die Zone, schließt unter L*, hat positives Delta, dessen Betrag über dem Quantil der letzten 30 Sitzungen liegt; Einstieg am Markt zur nächsten Minute. |
+|                                                           | `delta_reversal` (wie absorption)                                                                 | wie absorption, aber statt positivem Delta: Delta seit dem Kerzenhoch negativ (aus `d_from_high` je Minute, aggTrades).                                                                                         |
+| Invalidierung                                             | `zone_edge` (`bufferAtr` 0,15/0,25)                                                               | ferne Zonenkante + Puffer × ATR.                                                                                                                                                                                |
+|                                                           | `next_level`                                                                                      | nächstes Level des Plans jenseits der Zone + 0,15 × ATR; ohne Level oder weiter als 1 ATR vom Einstieg: zone_edge 0,25.                                                                                         |
+|                                                           | `trigger_extreme`                                                                                 | Hoch der Auslöserkerze + 0,05 × ATR, mindestens 0,25 × ATR vom Einstieg; nur mit Kerzen-Auslöser.                                                                                                               |
+| Ziel                                                      | `r` (`r` 1/1,5/2/3)                                                                               | Einstieg ∓ k × R.                                                                                                                                                                                               |
+|                                                           | `next_level`                                                                                      | nächstes Level in Zielrichtung, mindestens 0,5 R entfernt (sonst das übernächste, sonst 1 R).                                                                                                                   |
+|                                                           | `none`                                                                                            | kein Ziel, nur Zeit-Ausstieg 23:58 (und Invalidierung).                                                                                                                                                         |
+| Zusatz                                                    | `acceptance` (`candleMin` 15/30, `n` 1/2)                                                         | Ausstieg am Markt, wenn n Kerzen hintereinander jenseits der fernen Zonenkante schließen; nicht mit trigger_extreme.                                                                                            |
+
+Beispiel (das Nutzerbeispiel aus dem Konzept, `setups/val-short-absorption-trend.json`):
+
+```json
+{
+  "id": "val-short-absorption-trend",
+  "version": 1,
+  "symbols": ["BTCUSDT", "ETHUSDT"],
+  "context": [{ "kind": "trend7", "is": "with" }],
+  "zone": { "kinds": ["vp_val", "tpo_val"], "minConfluence": 1 },
+  "approach": "from_below",
+  "trigger": { "kind": "absorption", "windowMin": 30, "quantile": 0.8 },
+  "invalidation": { "kind": "zone_edge", "bufferAtr": 0.25 },
+  "extraExit": null,
+  "target": { "kind": "r", "r": 1 },
+  "watch": false,
+  "chart": false
+}
+```
+
+Weitere Formen: `{ "kind": "funding_extreme", "is": "with", "reading": "contra" }`, `{ "kind": "next_level" }` (Invalidierung
+oder Ziel), `{ "kind": "trigger_extreme" }`, `{ "kind": "none" }` (Ziel), `"extraExit": { "kind": "acceptance",
+"candleMin": 15, "n": 2 }`. `oi_price` braucht die OI-Datei (`research oi`).
 
 ```bash
 npm run lab -- validate setups/va-edge-touch.json          # Schema, Stufen, Setup-Hash, Familien-Hash
@@ -233,6 +280,11 @@ npm run lab -- unlock <setup_hash>                         # gesperrten Zeitraum
 - **Ergebnis** je Versuch unter `results/<setup_hash>/<kern-revision>_<daten-fingerabdruck>/`: `summary.json`,
   `events.jsonl`, `days.jsonl`, `report.txt` (Textbericht, auch auf stdout). Gleicher Versuch → bitgleicher Bericht
   (fester Startwert, keine Uhrzeit im Ergebnis); ältere Versuche bleiben liegen.
+- **Nachbar-Setups** (§3.1): mit Kontextfilter wird dasselbe Setup ohne Filter, mit Kerzen-Auslöser dasselbe Setup mit
+  `touch` mitgerechnet – jedes mit eigenem Hash, eigenem gezählten Versuch, eigenem Ergebnisordner und eigenem
+  Öffnungsstand; der Bericht zeigt beide als „Ohne Kontextfilter" / „Ohne Auslöser". Liegt ein Nachbar-Ergebnis schon
+  vor (z. B. `va-edge-touch` als touch-Nachbar von `va-edge-absorption`), bleibt es unverändert.
+- **Daten-Fingerabdruck je Setup:** Tagesdateien und Funding der Entwicklung; Open Interest nur für Setups mit `oi_price`.
 - **Ein Versuch ist (Setup-Hash, Kern-Revision, Daten):** jeder echte Lauf eines neuen Versuchs schreibt eine Zeile in
   `trials.jsonl` (nur anfügen, Hash-Kette) und den Kettenkopf `setups/TRIALS-HEAD` – **diesen nach jedem Lauf
   committen**. Neue Kern-Revision oder andere Daten → neuer, gezählter Versuch mit Hinweis auf den Vorgänger.
@@ -249,7 +301,7 @@ npm run lab -- unlock <setup_hash>                         # gesperrten Zeitraum
   (Wegwerf-DB, komplett: `scripts/lab-equality-throwaway.sh <data-dir mit raw/>`) oder `… equality --export <datei>`
   (Export der Produktions-DB, nur lesend).
 - Golden-Tests (opt-in, `npm run test:golden`): Umzug `computeTpo` alt = neu und Verfälschungstest auf echten Tagen
-  des Entwicklungszeitraums.
+  des Entwicklungszeitraums (alle Bausteine; OI nur, wenn `oi.jsonl` vorliegt).
 
 ## Deployment (VPS)
 

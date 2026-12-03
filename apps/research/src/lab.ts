@@ -1,4 +1,4 @@
-// Setup-Labor auf der Kommandozeile (KONZEPT-DAILY-BIAS §4.1, LAB-2a) – nur auf dem Mac, liest die
+// Setup-Labor auf der Kommandozeile (KONZEPT-DAILY-BIAS §4.1, LAB-2a/2b) – nur auf dem Mac, liest die
 // Forschungsbasis, schreibt nie in eine Datenbank. Aufruf aus dem Repo-Wurzelverzeichnis:
 //   npm run lab -- <befehl> …      bzw.   node apps/research/src/lab.ts <befehl> …
 // Befehle:
@@ -6,7 +6,8 @@
 //   run <setup.json|verzeichnis> [--dry-run]
 //                                     Auswertung auf dem ganzen Entwicklungszeitraum; schreibt Ergebnis
 //                                     (results/<hash>/summary.json, events.jsonl, days.jsonl, report.txt) und
-//                                     – für neue Setup-Hashes – eine Zeile in den Versuchszähler samt Kettenkopf.
+//                                     – für neue Versuche – eine Zeile in den Versuchszähler samt Kettenkopf. Nachbar-
+//                                     Setups (ohne Filter, mit touch) werden mitgerechnet, mitgezählt und eigen abgelegt.
 //                                     Exit 5: ein vorhandenes Ergebnis desselben Versuchs würde mit anderen
 //                                     Ereignissen/Tagesreihen überschrieben (Kern-Revision vergessen?)
 //                                     --dry-run: rechnet alles, zählt nicht, zeigt und schreibt kein Ergebnis
