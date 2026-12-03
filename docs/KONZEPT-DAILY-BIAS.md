@@ -2,7 +2,7 @@
 
 Stand: 2026-12-03 · Fassung 5 · Status: **entschieden** (alle Punkte in §1 am 2026-12-02 vom Nutzer
 entschieden). LAB-0 erledigt (Befunde §10), LAB-1 umgesetzt (Stand §11), LAB-2a umgesetzt (Stand §12), LAB-2b umgesetzt
-(Branch `feat/lab-2b`, Stand §13; läuft nur auf dem Mac). Ergänzt [`KONZEPT.md`](KONZEPT.md).
+(Stand §13), LAB-2b.2 umgesetzt (Branch `feat/lab-2b2`, Stand §14; läuft nur auf dem Mac). Ergänzt [`KONZEPT.md`](KONZEPT.md).
 
 Kennzeichnung: **[Code]** im Quelltext nachgesehen (`main`, `bcccb54`) · **[Doku]** nur aus
 `KONZEPT.md`/`deploy/RUNBOOK.md`, **in der Datenbank nicht nachgeprüft** · **[gerechnet]** nachgerechnet ·
@@ -85,6 +85,7 @@ Vorwärts-Protokoll. Ein „auffälliges" Setup ist ein **Kandidat zum Beobachte
 | E1 (2026-12-02) | Standard-Invalidierung: **weiter Puffer** – ferne Zonenkante + 0,25 × ATR; der enge Puffer (0,15 × ATR) bleibt im Labor wählbar |
 | B2d (2026-12-02) | Das Labor **wartet nicht** auf B2d (Validierung der Liquidationszonen) |
 | E2–E9 (2026-12-02) | **nach Empfehlung** der folgenden Tabelle (E4: Variante a) |
+| `funding_extreme` (2026-12-03) | **absolute Lesart**: Seite nach dem Vorzeichen des Fundings, „extrem" nur in dieser Richtung (§2.2, §14) |
 
 **Entschieden am 2026-12-02** – die Tabelle bleibt als Begründung stehen; gilt jeweils die Spalte
 „Empfehlung":
@@ -169,7 +170,7 @@ Richtung des Szenarios), `against` oder `none`. Ohne Filter zählt jeder Tag.
 |---|---|---|---|
 | `trend7` | `K4 = ln(C_{d−1}/C_{d−8}) / (√7 · A_d/C_{d−1})`; long ab `+0,5`, short ab `−0,5`, sonst keine | – | belegt auf Wochensicht (Liu/Tsyvinski), nicht auf Tagessicht |
 | `funding_sign` | `F3` = Mittel der letzten 3 abgerechneten Sätze. Lesart `sentiment`: negativ → short, positiv → long. Lesart `contra`: umgekehrt | Lesart | Funding folgt großteils dem jüngsten Trend (He et al.); Prognosewert unbelegt |
-| `funding_extreme` | nur wenn `\|zF\| ≥ 1,5` (z-Wert von `F3` über 60 Sitzungen); Seite nach Lesart `sentiment` oder `contra` | Lesart | „überfüllte Seite" – plausibel, unbelegt; selten aktiv **[zu messen]** |
+| `funding_extreme` | Seite nach dem Vorzeichen von `F3` selbst, nur wenn ungewöhnlich stark in diese Richtung: `F3 > 0` und `zF ≥ +1,5` → Longs überfüllt; `F3 < 0` und `zF ≤ −1,5` → Shorts überfüllt; sonst keine (z-Wert von `F3` gegen die 60 Vorsitzungen ohne heute). Darauf Lesart `sentiment` oder `contra` – **absolute Lesart, vom Nutzer am 2026-12-03 bestätigt** (Kern `lab-2b.2`, §14) | Lesart | „überfüllte Seite" – plausibel, unbelegt; aktiv an ≈ 13–17 % der Tage (§14) |
 | `oi_price` | OI-Änderung über 24 h mit z ≥ +0,5: Seite = Vorzeichen der 24-h-Rendite (neue Positionen in Trendrichtung); sonst keine | – | belegt nur für Rohstoffe auf Monatssicht (Hong/Yogo) |
 | `open_location` | `P_ref` über der **Volumenprofil**-Value-Area des Vortags → long, darunter → short, darin → keine | – | Folklore |
 
@@ -1117,8 +1118,8 @@ stehen zusätzlich unter „Offen":
   gilt der Zeit-Ausstieg zum selben Preis.
 - **Kontextfilter:** Seite `unknown` (Eingaben fehlen) erfüllt keine Forderung, auch nicht `none`, und zählt als
   `filtered`. `funding_extreme`: z gegen die F3-Werte zu Beginn der 60 Vorsitzungen (ohne heute, Stichproben-
-  Standardabweichung, mindestens 50 Werte); **Seite nach dem Vorzeichen von zF** (zF ≥ +1,5 = Funding ungewöhnlich hoch
-  = Longs überfüllt; `sentiment` → long, `contra` → short). `oi_price`: ΔOI = OI(S_d − 5 min)/OI(S_d − 5 min − 24 h) − 1
+  Standardabweichung, mindestens 50 Werte); in `lab-2b.1` Seite nach dem Vorzeichen von zF; **seit `lab-2b.2` absolute Lesart,
+  vom Nutzer am 2026-12-03 bestätigt** (§2.2, §14). `oi_price`: ΔOI = OI(S_d − 5 min)/OI(S_d − 5 min − 24 h) − 1
   (jüngster zu S_d verfügbarer Punkt, Lücken bis 15 min überbrückt), z gegen ΔOI der 60 Vorsitzungen; 24-h-Rendite =
   P_ref(d)/P_ref(d−1) − 1. `open_location`: Vergleich mit VAH/VAL als Level-Preise (Zeilenmitte).
 - **Blocklänge** (§3.1): Filterseite je Tag = alle (Symbol, Filter)-Seiten zusammen; Tage ohne Plan zählen als eigener
@@ -1204,11 +1205,7 @@ nicht. Nachgewiesen ist:
 
 - **Nutzerbestätigung** (alles LAB-2b-Festlegungen ohne Vorgabe, nicht ausdrücklich bestätigt):
   - **Zählung der Nachbar-Setups:** nach §3.1/§3.3 mitgezählt → N = 14 statt der im Auftrag erwarteten 8.
-  - **Lesart von `funding_extreme` (Review M3):** heute Seite nach dem Vorzeichen von zF. Problem: zF misst F3 relativ zu
-    seinem 60-Tage-Mittel; da Funding meist positiv ist, ist zF ≤ −1,5 oft noch positives Funding (Longs zahlen), wird aber
-    als „Shorts überfüllt" gelesen (`contra` → long). Alternative: Seite nach dem Vorzeichen von F3 selbst, |zF| ≥ 1,5 nur
-    als Auslöser. `confluence-funding-extreme` (Versuche 12–14) ist unter der heutigen Lesart gezählt; eine Änderung wäre
-    eine neue Kern-Revision und neue gezählte Versuche.
+  - ~~Lesart von `funding_extreme` (Review M3)~~ – vom Nutzer am 2026-12-03 entschieden: absolute Lesart (§14).
   - **z-Fenster:** 60 Vorsitzungen ohne heute (funding_extreme, oi_price), ≥ 50 Werte; 24-h-Bezug von `oi_price`.
   - **Zonen-Arten von `confluence-funding-extreme`:** VAH/VAL (VP, TPO) mit Konfluenz ≥ 2.
   - **Blocklänge aus der gemeinsamen Filterseite (Review N3):** alle (Symbol, Filter)-Seiten zusammen ergeben kürzere
@@ -1223,6 +1220,49 @@ nicht. Nachgewiesen ist:
   LAB-3), H-B (Funding-Fingerabdruck über die ganze Datei) unverändert.
 - Ein Web-Test (`apps/web/test/liqzone.test.ts`) fiel einmal unter Last (parallele Downloads) aus, einzeln grün –
   unverändert, nicht Teil dieser Etappe.
+
+
+## 14. Stand LAB-2b.2 (2026-12-03, Branch `feat/lab-2b2`, nur Mac)
+
+**Nutzerentscheidung 2026-12-03:** `funding_extreme` in der **absoluten Lesart** (§2.2). Die Seite folgt dem Vorzeichen
+des zeitrichtig bekannten F3 (wie bisher: Mittel der drei letzten zu S_d verfügbaren Sätze); „extrem" heißt ungewöhnlich
+stark in diese Richtung: F3 > 0 und zF ≥ +1,5 → Longs überfüllt, F3 < 0 und zF ≤ −1,5 → Shorts überfüllt, sonst (auch
+F3 = 0) keine Seite. Schwelle 1,5 und z-Fenster (60 Vorsitzungen ohne heute, ≥ 50 Werte) unverändert; `sentiment`/`contra`
+darauf wie bisher. Kern-Revision einmal erhöht: **`lab-2b.2`**. Sonst ist keine Rechenregel geändert (Diff im Kern:
+`context/funding.ts`, Revisionskonstante).
+
+**Wirkung auf die Seiten** (Entwicklung, Tage mit Plan, Richtung der Überfüllung; keine Ergebniskennzahlen): BTC
+lab-2b.1 Longs 47 / Shorts 47 / keine 424 → lab-2b.2 47 / 39 / 432; ETH 38 / 35 / 460 → 38 / 30 / 465. Gewechselt sind
+nur „Shorts überfüllt" bei noch positivem F3 (BTC 8, ETH 5 Tage) → keine Seite. F3 war nie genau 0. Die befürchtete
+Unschärfe „bei F3 < 0 ist z fast immer extrem" trifft hier nicht zu: von den Tagen mit F3 < 0 (BTC 94, ETH 110) sind 39
+bzw. 30 extrem (41 % bzw. 27 %). Bleibende Eigenheit: ein negatives F3, das weniger negativ ist als üblich (zF ≥ +1,5),
+und ein positives, das ungewöhnlich niedrig ist (zF ≤ −1,5), ergeben keine Seite (gewollt, Test vorhanden).
+
+**Zählung** (Konzept §3.1/§3.3, E4, Code unverändert): Ein Versuch ist (Setup-Hash, Kern-Revision, Daten). Unter der neuen
+Revision ist jeder Lauf ein neuer Versuch, und die Nachbar-Setups „ohne Filter" und „ohne Auslöser" werden mit eigenem
+Hash mitgezählt; eine Weiterverwendung des Nachbar-Ergebnisses aus `lab-2b.1` sehen weder Konzept noch Code vor (das
+wäre eine Änderung der Zählregel). Gezählt neu gerechnet wurde nur `confluence-funding-extreme` (Setup-Datei byte-gleich):
+Versuche 15 (Setup), 16 (ohne Filter – rechnet bitgleich wie Versuch 13, die Regel betrifft ihn nicht), 17 (ohne Auslöser,
+mit `funding_extreme`). **N = 17**, Zufallsschwelle 2,75 Standardfehler, 0 Öffnungen. Die anderen fünf Setups wurden nicht
+neu gerechnet; sie benutzen `funding_extreme` nicht (Setup-Dateien; Diff im Kern nur `funding.ts` in diesem Filter), ihre
+Ergebnisse unter `lab-2b.1` gelten fort.
+
+| `confluence-funding-extreme` | lab-2b.1 (Versuch 12) | lab-2b.2 (Versuch 15) |
+|---|---|---|
+| Ereignisse / Tage | 23 / 20 | 22 / 19 |
+| R nach Kosten [90 %] | −0,064 [−0,358; 0,182] | −0,038 [−0,342; 0,214] |
+| Vorsprung vor Placebo [90 %] | +0,067 [−0,151; 0,274] | +0,090 [−0,139; 0,310] |
+| ohne Auslöser (touch) | 28 / 25, −0,189 | 27 / 24, −0,233 |
+| Etikett | zu wenige Fälle | zu wenige Fälle |
+
+**Exit 6 am Inhalt statt am Pfad (Nachreview N-A):** Testpfade gelten auf echten Daten auch dann, wenn die Basis über
+einen Symlink oder als Kopie angegeben wird (realpath bzw. Daten-Fingerabdruck aus der echten Kette, §3.3); Tests für
+Symlink und Kopie. Der z-Vergleichstest rechnet den OI-Zugriff unabhängig von `oiAt` nach (N-B).
+
+**Tests:** Revisions-Wächter neu eingefroren. Der Ganzlauf-Hash ist auf den synthetischen Daten unter beiden Lesarten
+gleich (kein Tag wechselt dort); die Regel deckt der Randfall-Wert ab, der jetzt funding_extreme-Fälle enthält (alte
+Lesart → anderer Wert, geprüft). Leck-Nachweise gegen die neue Regel, danach entfernt: L2 (Funding 00:00 der laufenden
+Sitzung) → Invarianten-Test, z-Test, Einzeltest, Hashes rot; L7 (F3-Historie 5 min zu früh) → z-Test und beide Hashes rot.
 
 ---
 
