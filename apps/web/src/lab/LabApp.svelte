@@ -15,6 +15,8 @@
   let detail = $state<LabDetailResponse | null>(null);
   let error = $state<string | null>(null);
   let loading = $state(false);
+  /** zählt jede neu geladene Antwort: die Fehlergrenze beginnt mit jeder neuen Antwort neu */
+  let seq = $state(0);
   /** Datenbereich des Charts je Symbol: undefined = lädt noch, null = nicht erreichbar */
   let ranges = $state<Record<string, ChartRange> | null | undefined>(undefined);
   let rangesStarted = false;
@@ -22,6 +24,7 @@
 
   const onHash = () => {
     route = parseRoute(location.hash);
+    detail = null; // nie die vorige Antwort unter neuer Adresse zeigen
   };
   window.addEventListener('hashchange', onHash);
   onDestroy(() => {
@@ -45,12 +48,14 @@
         const o = await fetchJson<LabOverviewResponse>(path, my.signal);
         if (my.signal.aborted) return;
         overview = o;
+        seq++;
         document.title = 'Setup-Labor – Übersicht';
       } else {
         detail = null;
         const d = await fetchJson<LabDetailResponse>(path, my.signal);
         if (my.signal.aborted) return;
         detail = d;
+        seq++;
         document.title = `Setup-Labor – ${d.summary.setup.id}`;
         window.scrollTo(0, 0);
         if (!rangesStarted) {
@@ -90,7 +95,7 @@
 
   <!-- Fehlergrenze (LAB-3b): ein Darstellungsfehler (z. B. eine unerwartete Form älterer Ergebnisse) zeigt eine
        lesbare Meldung, statt die Seite lahmzulegen; mit jeder neuen Adresse beginnt die Grenze neu (key) -->
-  {#key JSON.stringify(route)}
+  {#key `${JSON.stringify(route)}|${seq}`}
     <svelte:boundary onerror={(e) => console.error('Laborseite: Darstellungsfehler', e)}>
       {#if !error && route.view === 'overview' && overview}
         <Overview o={overview} />
