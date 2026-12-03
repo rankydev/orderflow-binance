@@ -13,7 +13,7 @@ import {
   otherOpenTransactions,
 } from '@orderflow/importer';
 import { randomBytes } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { archive } from '../../importer/test/synth.ts';
 import { finaliseDay } from '../src/finalize.ts';
 import { toItem } from '../src/binance.ts';
@@ -46,6 +46,16 @@ beforeAll(async () => {
 });
 afterAll(async () => {
   await sql?.end();
+});
+// Unter sehr hoher Last kann ein Test (z. B. replayDay über einen ganzen Tag) das Zeitlimit überschreiten (Review
+// Guards2 (5)): vitest bricht dann nur das Warten ab, die Arbeit läuft weiter und hält den Recorder-Lock – die
+// Folgetests derselben Datei scheiterten dann am (gewollten) Lock-Schutz. Darum ein großzügiges Zeitlimit für diese
+// Datei und nach jedem Test: verwaiste Recorder-Sitzungen der Test-DB beenden (kein Test hält eine über sein Ende).
+vi.setConfig({ testTimeout: 180_000, hookTimeout: 180_000 });
+afterEach(async () => {
+  await sql`
+    SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+     WHERE datname = ${cfg.database} AND application_name = 'orderflow-recorder' AND pid <> pg_backend_pid()`;
 });
 
 describe('Recorder ↔ Datenbank', () => {
