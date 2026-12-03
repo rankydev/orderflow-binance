@@ -8,7 +8,7 @@
 //
 // Abweichung vom Konzepttext (begründet in §12): die Methoden sind synchron (die Forschungsbasis liegt
 // ganz im Speicher; die DB-Sicht für das Protokoll ab LAB-4 lädt je Sitzung vor), und Kerzen kommen
-// spaltenweise. `openInterest` und `footprint1m` kommen mit den Bausteinen, die sie brauchen (LAB-2b/5).
+// spaltenweise. `openInterest` seit LAB-2b (Kontextfilter `oi_price`), `footprint1m` mit LAB-5.
 import { DAY_MS, MINUTE_MS } from '../constants.ts';
 
 /**
@@ -28,7 +28,23 @@ export interface CandleCols {
   /** Delta seit Hoch/Tief der Minute (aggTrades, bar_1m.d_from_*); NaN ohne Trades */
   readonly dFromHigh: Float64Array;
   readonly dFromLow: Float64Array;
+  /** Hoch/Tief und Kauf/Verkauf der Minute aus den aggTrades (bar_1m); NaN ohne Trades (LAB-2b, delta_reversal) */
+  readonly aggH: Float64Array;
+  readonly aggL: Float64Array;
+  readonly aggBuy: Float64Array;
+  readonly aggSell: Float64Array;
 }
+
+/** Open Interest (5-min-Raster, Stand zum Zeitpunkt ts, oi_5m bzw. Archiv `metrics`). */
+export interface OiPoint {
+  /** Stand-Zeitpunkt (ms, Vielfaches von 5 min) */
+  readonly ts: number;
+  /** Open Interest in Lots */
+  readonly oi: number;
+}
+
+/** Verfügbarkeit eines OI-Punkts in der Rückschau: ts + 5 min (§6.1). */
+export const OI_AVAIL_DELAY_MS = 5 * 60_000;
 
 export interface FundingPoint {
   /** Abrechnungszeitpunkt (volle Stunde, ms) */
@@ -63,6 +79,8 @@ export interface PointInTimeView {
   candles1m(sym: string, from: number, to: number): CandleCols;
   /** Abgerechnete Funding-Sätze mit ts in [from, to) und availableAt ≤ asOf; wirft bei to > asOf. */
   funding(sym: string, from: number, to: number): readonly FundingPoint[];
+  /** OI-Punkte mit ts in [from, to) und ts + 5 min ≤ asOf; wirft bei to > asOf oder ohne geladene OI-Daten. */
+  openInterest(sym: string, from: number, to: number): readonly OiPoint[];
   /** Volumen je Preiszeile der Sitzung `day` (Tagesindex); nur abgeschlossene Sitzungen. */
   sessionVolume(sym: string, day: number): RowVolume;
   /** Datenqualität der Sitzung `day`; nur abgeschlossene Sitzungen. Sitzung ohne Daten: usable false. */
@@ -94,6 +112,10 @@ export interface LabDay {
   readonly sell: Float64Array;
   readonly dFromHigh: Float64Array;
   readonly dFromLow: Float64Array;
+  readonly aggH: Float64Array;
+  readonly aggL: Float64Array;
+  readonly aggBuy: Float64Array;
+  readonly aggSell: Float64Array;
   readonly vp: RowVolume;
 }
 
@@ -106,11 +128,29 @@ export interface LabSeries {
   readonly days: readonly (LabDay | null)[];
   /** aufsteigend nach ts */
   readonly funding: readonly FundingPoint[];
+  /** OI aufsteigend nach ts; fehlt, wenn kein Baustein des Laufs OI braucht (dann wirft openInterest) */
+  readonly oi?: readonly OiPoint[];
 }
 
 export interface LabData {
   readonly series: ReadonlyMap<string, LabSeries>;
 }
+
+/** Spalten je Minute (LabDay, CandleCols). */
+export const CANDLE_KEYS = [
+  'o',
+  'h',
+  'l',
+  'c',
+  'buy',
+  'sell',
+  'dFromHigh',
+  'dFromLow',
+  'aggH',
+  'aggL',
+  'aggBuy',
+  'aggSell',
+] as const;
 
 const EMPTY_VOLUME = (rowPx: number): RowVolume => ({ rowPx, px: [], buy: [], sell: [] });
 
@@ -127,6 +167,10 @@ export function emptyLabDay(rowPx: number): LabDay {
     sell: nan(),
     dFromHigh: nan(),
     dFromLow: nan(),
+    aggH: nan(),
+    aggL: nan(),
+    aggBuy: nan(),
+    aggSell: nan(),
     vp: EMPTY_VOLUME(rowPx),
   };
 }
@@ -181,6 +225,10 @@ class MemoryView implements PointInTimeView {
         sell: sub(one.sell),
         dFromHigh: sub(one.dFromHigh),
         dFromLow: sub(one.dFromLow),
+        aggH: sub(one.aggH),
+        aggL: sub(one.aggL),
+        aggBuy: sub(one.aggBuy),
+        aggSell: sub(one.aggSell),
       };
     }
     const out = {
@@ -194,6 +242,10 @@ class MemoryView implements PointInTimeView {
       sell: new Float64Array(n).fill(NaN),
       dFromHigh: new Float64Array(n).fill(NaN),
       dFromLow: new Float64Array(n).fill(NaN),
+      aggH: new Float64Array(n).fill(NaN),
+      aggL: new Float64Array(n).fill(NaN),
+      aggBuy: new Float64Array(n).fill(NaN),
+      aggSell: new Float64Array(n).fill(NaN),
     };
     let i = 0;
     while (i < n) {
@@ -203,8 +255,7 @@ class MemoryView implements PointInTimeView {
       const take = Math.min(n - i, 1440 - m0);
       const d = s.days[day - s.firstDay];
       if (d) {
-        for (const k of ['o', 'h', 'l', 'c', 'buy', 'sell', 'dFromHigh', 'dFromLow'] as const)
-          out[k].set(d[k].subarray(m0, m0 + take), i);
+        for (const k of CANDLE_KEYS) out[k].set(d[k].subarray(m0, m0 + take), i);
       }
       i += take;
     }
@@ -216,6 +267,25 @@ class MemoryView implements PointInTimeView {
     return this.series(sym).funding.filter(
       (f) => f.ts >= from && f.ts < to && f.availableAt <= this.asOf,
     );
+  }
+
+  openInterest(sym: string, from: number, to: number): readonly OiPoint[] {
+    if (to > this.asOf)
+      throw new ViewLeakError(`openInterest bis ${iso(to)} > asOf ${iso(this.asOf)}`);
+    const all = this.series(sym).oi;
+    if (!all) throw new Error(`OI für ${sym} nicht geladen`);
+    // binäre Suche nach dem ersten Punkt mit ts ≥ from
+    let lo = 0;
+    let hi = all.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (all[mid]!.ts < from) lo = mid + 1;
+      else hi = mid;
+    }
+    const out: OiPoint[] = [];
+    for (let i = lo; i < all.length && all[i]!.ts < to; i++)
+      if (all[i]!.ts + OI_AVAIL_DELAY_MS <= this.asOf) out.push(all[i]!);
+    return out;
   }
 
   private completed(day: number, what: string): void {

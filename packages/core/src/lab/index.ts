@@ -5,6 +5,7 @@ export * from './view.ts';
 export * from './session.ts';
 export * from './zones.ts';
 export * from './setup.ts';
+export * from './context/index.ts';
 export * from './trigger/index.ts';
 export * from './invalidation.ts';
 export * from './target.ts';

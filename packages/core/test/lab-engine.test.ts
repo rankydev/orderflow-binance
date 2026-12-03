@@ -113,7 +113,7 @@ describe('Engine: Zustände', () => {
 
   it('Zone vor dem Auslöser gebrochen → no_entry (broken), mit einem Auslöser, der nie auslöst', () => {
     const reg = TRIGGERS as Record<string, TriggerStep>;
-    reg.never = () => null;
+    reg.never = Object.assign(() => null, { fillsInMinute: true });
     try {
       const s = { ...SETUP, trigger: { kind: 'never' } } as unknown as Setup;
       const r = run(day({ 100: { h: 1_040_000 }, 300: { h: N } }), { setup: s });

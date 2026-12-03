@@ -8,12 +8,14 @@
 // laufenden Sitzung selbst (erst an ihrem Ende bekannt) wählt nichts aus.
 import { DAY_MS } from '../constants.ts';
 import { formatDay } from '../time.ts';
+import { contextAllows, contextValues, type ContextValue } from './context/index.ts';
 import { DEFAULT_COSTS, SLIP_STRESS, totalCostR, type CostModel } from './costs.ts';
 import { evaluateScenario, framedSession, type ScenarioResult } from './engine.ts';
 import { assertEvaluable, evaluationDays, periodOf } from './periods.ts';
 import { placeboDonors, placeboLevels } from './placebo.ts';
 import { LAB_SEED } from './rng.ts';
 import type { Setup } from './setup.ts';
+import { deltaThreshold } from './trigger/index.ts';
 import {
   blockLength,
   bootstrap,
@@ -47,6 +49,8 @@ export interface LabEvent extends ScenarioResult {
   confluence: number;
   pRef: number;
   atr: number;
+  /** Kontextwerte des Tages je Filter des Setups (Seite und Kennzahl), §2.7 */
+  context: ContextValue[];
 }
 
 export interface Funnel {
@@ -54,11 +58,16 @@ export interface Funnel {
   matching: number;
   /** davon P_ref im Band (Zone für die Sitzung nicht definiert) */
   undefinedInBand: number;
+  /** Kontextfilter nicht erfüllt (§2.7 `filtered`) */
+  filtered: number;
   early: number;
   untouched: number;
   touched: number;
   noEntry: number;
   noEntryBroken: number;
+  /** Kerzen-Auslöser: Fenster ohne Auslösung bzw. ohne |Delta|-Schwelle */
+  noEntryNoTrigger: number;
+  noEntryNoThreshold: number;
   entered: number;
   /** Szenario offen, als eine Minute fehlte (unbekannt, kein Ereignis) */
   gap: number;
@@ -67,11 +76,14 @@ export interface Funnel {
 const emptyFunnel = (): Funnel => ({
   matching: 0,
   undefinedInBand: 0,
+  filtered: 0,
   early: 0,
   untouched: 0,
   touched: 0,
   noEntry: 0,
   noEntryBroken: 0,
+  noEntryNoTrigger: 0,
+  noEntryNoThreshold: 0,
   entered: 0,
   gap: 0,
 });
@@ -95,10 +107,10 @@ export interface PeriodResult {
   meanNetStress: [number | null, number | null];
   medianNet: number | null;
   sumNet: number;
-  exits: Record<'target' | 'invalidated' | 'time', number>;
+  exits: Record<'target' | 'invalidated' | 'acceptance' | 'time', number>;
   hitRate: number | null;
   meanCostR: number | null;
-  /** Trefferquote, die bei diesem Ziel allein die Kosten deckt: (1 + Kosten)/(1 + k) */
+  /** Trefferquote, die bei Ziel r allein die Kosten deckt: (1 + Kosten)/(1 + k); null bei anderen Zielen */
   breakEvenHitRate: number | null;
   ambiguous: Record<'entry_inval' | 'inval_target' | 'target_in_entry_minute', number>;
   placebo: {
@@ -130,6 +142,18 @@ export interface PeriodResult {
     rPct: Record<string, { median: number | null }>;
     tailMarkedEvents: number;
     zonesPerSession: number | null;
+    /** Auslöserquote: Einstiege / berührte Zonen (echt) */
+    triggerRate: number | null;
+    /** Rückfallregeln: Invalidierung (next_level: kein Level / zu weit; trigger_extreme: Mindestabstand), Ziel next_level */
+    fallbacks: { inval: Record<'no_level' | 'too_far' | 'min_distance', number>; target: number };
+    /**
+     * Kontextfilter je Symbol: Tage je Seite (Sitzungen mit Plan) und mittlere Lauflänge der Seite in Tagen (§8
+     * „Lauflängen der Filterseiten")
+     */
+    context: Record<
+      string,
+      { kind: string; sides: Record<string, number>; meanRun: number | null }[]
+    >;
   };
 }
 
@@ -184,6 +208,14 @@ export function dayD(
   return { d: dc.length ? dc.reduce((s, x) => s + x, 0) / dc.length : null, skipped };
 }
 
+/** Mittlere Lauflänge einer Folge (Länge / Zahl der Läufe); null bei leerer Folge. */
+export function meanRunLength(seq: readonly string[]): number | null {
+  if (!seq.length) return null;
+  let runs = 0;
+  for (let i = 0; i < seq.length; i++) if (i === 0 || seq[i] !== seq[i - 1]) runs++;
+  return seq.length / runs;
+}
+
 function halfYear(day: string): string {
   return `${day.slice(0, 4)}-H${+day.slice(5, 7) <= 6 ? 1 : 2}`;
 }
@@ -225,6 +257,8 @@ function count(f: Funnel, r: ScenarioResult): void {
     if (r.state === 'no_entry') {
       f.noEntry++;
       if (r.noEntry === 'broken') f.noEntryBroken++;
+      if (r.noEntry === 'no_trigger') f.noEntryNoTrigger++;
+      if (r.noEntry === 'no_threshold') f.noEntryNoThreshold++;
     } else if (r.state === 'entered') f.entered++;
   }
 }
@@ -249,6 +283,8 @@ export function runSetup(
   const view = memoryView(data, (lastDay + 2) * DAY_MS);
   const plans = planCache(view);
   const sides = allowedSides(setup);
+  /** Kontextwerte je `${tag}|${symbol}` (Sitzungen mit Plan) – für Blocklänge und Lauflängen */
+  const ctxSeries = new Map<string, ContextValue[]>();
   const accs = new Map<string, Acc>();
   const acc = (period: string): Acc => {
     let a = accs.get(period);
@@ -306,6 +342,10 @@ export function runSetup(
         }
         return x;
       };
+      const ctx = setup.context.length ? contextValues(view, plan, setup.context) : [];
+      ctxSeries.set(`${d}|${sym}`, ctx);
+      const tr = setup.trigger;
+      const absDeltaMin = tr.kind === 'touch' ? null : deltaThreshold(view, sym, d, tr.quantile);
       const realZones = buildZones(plan.levels, plan.atr);
       a.zones += realZones.length;
       realZones.forEach((z, zi) => {
@@ -317,7 +357,14 @@ export function runSetup(
           a.funnel.undefinedInBand++;
           return;
         }
-        const r = evaluateScenario(view, plan, z, side, setup, fr(side), costs);
+        if (!contextAllows(ctx, setup.context, side)) {
+          a.funnel.filtered++;
+          return;
+        }
+        const r = evaluateScenario(view, plan, z, side, setup, fr(side), costs, {
+          levels: plan.levels,
+          absDeltaMin,
+        });
         if (r.state === 'pending') throw new Error(`Szenario ${date} ${sym} offen – Daten zu kurz`);
         count(a.funnel, r);
         if (r.state === 'gap' && ses.gapDays.at(-1) !== date) ses.gapDays.push(date);
@@ -334,6 +381,7 @@ export function runSetup(
             confluence: z.levels.length,
             pRef: plan.pRef,
             atr: plan.atr,
+            context: ctx,
           });
       });
       const donors = placeboDonors(sym, d, (j) => plans(sym, j), seed);
@@ -342,7 +390,8 @@ export function runSetup(
         continue;
       }
       for (const donor of donors) {
-        for (const z of buildZones(placeboLevels(donor, plan), plan.atr)) {
+        const pLevels = placeboLevels(donor, plan);
+        for (const z of buildZones(pLevels, plan.atr)) {
           if (!zoneMatches(z, setup)) continue;
           const side = sideOf(z, plan.pRef);
           if (side !== null && !sides.includes(side)) continue;
@@ -351,8 +400,15 @@ export function runSetup(
             a.placeboFunnel.undefinedInBand++;
             continue;
           }
+          if (!contextAllows(ctx, setup.context, side)) {
+            a.placeboFunnel.filtered++;
+            continue;
+          }
           if (realZones.some((rz) => overlaps(rz, z))) a.overlapZones++;
-          const r = evaluateScenario(view, plan, z, side, setup, fr(side), costs);
+          const r = evaluateScenario(view, plan, z, side, setup, fr(side), costs, {
+            levels: pLevels,
+            absDeltaMin,
+          });
           if (r.state === 'pending')
             throw new Error(`Placebo ${date} ${sym} offen – Daten zu kurz`);
           count(a.placeboFunnel, r);
@@ -366,6 +422,24 @@ export function runSetup(
       }
     }
   }
+  /**
+   * Filterseite je Tag für die Blocklänge (§3.1): alle (Symbol, Filter)-Seiten des Tages zusammen; Sitzung ohne Plan
+   * „–". Ohne Kontextfilter null (Blocklänge 10).
+   */
+  const filterStates = (pdays: readonly number[]): string[] | null =>
+    setup.context.length
+      ? pdays.map((d) =>
+          setup.symbols
+            .map(
+              (sym) =>
+                ctxSeries
+                  .get(`${d}|${sym}`)
+                  ?.map((v) => v.side)
+                  .join(',') ?? '–',
+            )
+            .join('|'),
+        )
+      : null;
   const events: LabEvent[] = [];
   const dayRows: LabRunResult['dayRows'] = [];
   const result = (period: 'development' | 'locked'): PeriodResult => {
@@ -426,7 +500,7 @@ export function runSetup(
     events.push(...ev);
     const nets = ev.map((e) => e.rNet!);
     const costsR = ev.map((e) => totalCostR(e.cost!));
-    const exits = { target: 0, invalidated: 0, time: 0 };
+    const exits = { target: 0, invalidated: 0, acceptance: 0, time: 0 };
     const amb = { entry_inval: 0, inval_target: 0, target_in_entry_minute: 0 };
     for (const e of ev) {
       exits[e.exit!]++;
@@ -482,7 +556,8 @@ export function runSetup(
       exits,
       hitRate: ev.length ? exits.target / ev.length : null,
       meanCostR: mc,
-      breakEvenHitRate: mc === null ? null : (1 + mc) / (1 + setup.target.r),
+      breakEvenHitRate:
+        mc === null || setup.target.kind !== 'r' ? null : (1 + mc) / (1 + setup.target.r),
       ambiguous: amb,
       placebo: {
         events: pN,
@@ -494,7 +569,7 @@ export function runSetup(
         meanD: mean(ds),
         overlapZones: a.overlapZones,
       },
-      boot: bootstrap(rows, blockLength(null), undefined, seed),
+      boot: bootstrap(rows, blockLength(filterStates(pdays)), undefined, seed),
       split,
       measure: {
         eventsByKind: byKind,
@@ -523,6 +598,27 @@ export function runSetup(
         })),
         tailMarkedEvents: ev.filter((e) => e.levels.some((L) => L.tail)).length,
         zonesPerSession: a.plans ? a.zones / a.plans : null,
+        triggerRate: a.funnel.touched ? a.funnel.entered / a.funnel.touched : null,
+        fallbacks: {
+          inval: {
+            no_level: ev.filter((e) => e.invalFallback === 'no_level').length,
+            too_far: ev.filter((e) => e.invalFallback === 'too_far').length,
+            min_distance: ev.filter((e) => e.invalFallback === 'min_distance').length,
+          },
+          target: ev.filter((e) => e.targetFallback).length,
+        },
+        context: perSym((sym) =>
+          setup.context.map((c, i) => {
+            const seq: string[] = [];
+            for (const d of pdays) {
+              const v = ctxSeries.get(`${d}|${sym}`);
+              if (v) seq.push(v[i]!.side);
+            }
+            const sidesN: Record<string, number> = {};
+            for (const x of seq) sidesN[x] = (sidesN[x] ?? 0) + 1;
+            return { kind: c.kind, sides: sidesN, meanRun: meanRunLength(seq) };
+          }),
+        ),
       },
     };
   };

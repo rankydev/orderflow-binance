@@ -191,11 +191,59 @@ describe('Setup-Datei', () => {
     expect(bad({ zone: { kinds: ['vp_val'], minConfluence: 3 } })).toMatch(/minConfluence/);
     expect(bad({ invalidation: { kind: 'zone_edge', bufferAtr: 0.2 } })).toMatch(/bufferAtr/);
     expect(bad({ target: { kind: 'r', r: 1.2 } })).toMatch(/target\.r/);
-    expect(bad({ trigger: { kind: 'absorption', windowMin: 30, quantile: 0.8 } })).toMatch(
-      /LAB-2b/,
+    expect(bad({ trigger: { kind: 'zone_delta' } })).toMatch(/LAB-5/);
+    expect(bad({ zone: { kinds: ['naked'], minConfluence: 1 } })).toMatch(/LAB-5/);
+    // Stufen der LAB-2b-Bausteine
+    const abs = { kind: 'absorption', windowMin: 30, quantile: 0.8 };
+    expect(bad({ trigger: { ...abs, windowMin: 20 } })).toMatch(/windowMin/);
+    expect(bad({ trigger: { ...abs, quantile: 0.75 } })).toMatch(/quantile/);
+    expect(bad({ trigger: { kind: 'absorption' } })).toMatch(/Feld "windowMin" fehlt/);
+    expect(bad({ extraExit: { kind: 'acceptance', candleMin: 5, n: 1 } })).toMatch(/candleMin/);
+    expect(bad({ extraExit: { kind: 'acceptance', candleMin: 15, n: 3 } })).toMatch(/extraExit\.n/);
+    expect(bad({ target: { kind: 'next_level', r: 1 } })).toMatch(/unbekanntes Feld "r"/);
+    expect(bad({ invalidation: { kind: 'next_level', bufferAtr: 0.15 } })).toMatch(
+      /unbekanntes Feld "bufferAtr"/,
     );
-    expect(bad({ context: [{ kind: 'trend7', is: 'with' }] })).toMatch(/LAB-2b/);
-    expect(bad({ extraExit: { kind: 'acceptance' } })).toMatch(/LAB-2b/);
+    expect(bad({ context: [{ kind: 'trend7', is: 'mit' }] })).toMatch(/is/);
+    expect(bad({ context: [{ kind: 'trend7', is: 'with', reading: 'contra' }] })).toMatch(
+      /unbekanntes Feld "reading"/,
+    );
+    expect(bad({ context: [{ kind: 'funding_sign', is: 'with' }] })).toMatch(/reading/);
+    expect(bad({ context: [{ kind: 'vwap', is: 'with' }] })).toMatch(/unbekannt/);
+    // ungültige Kombinationen (§2.1)
+    expect(bad({ invalidation: { kind: 'trigger_extreme' } })).toMatch(/Kerzen-Auslöser/);
+    expect(
+      bad({
+        trigger: abs,
+        invalidation: { kind: 'trigger_extreme' },
+        extraExit: { kind: 'acceptance', candleMin: 15, n: 1 },
+      }),
+    ).toMatch(/acceptance zusammen mit invalidation trigger_extreme/);
+    expect(
+      bad({
+        context: [
+          { kind: 'trend7', is: 'with' },
+          { kind: 'open_location', is: 'with' },
+          { kind: 'oi_price', is: 'none' },
+        ],
+      }),
+    ).toMatch(/höchstens 2/);
+    expect(
+      bad({
+        context: [
+          { kind: 'funding_sign', is: 'with', reading: 'sentiment' },
+          { kind: 'funding_sign', is: 'with', reading: 'contra' },
+        ],
+      }),
+    ).toMatch(/doppelt/);
+    expect(
+      bad({
+        context: [
+          { kind: 'trend7', is: 'with' },
+          { kind: 'trend7', is: 'with' },
+        ],
+      }),
+    ).toMatch(/doppelt/);
     expect(bad({ foo: 1 })).toMatch(/unbekanntes Feld/);
     expect(bad({ symbols: ['SOLUSDT'] })).toMatch(/symbols/);
   });
