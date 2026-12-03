@@ -8,6 +8,8 @@
 //                                     (results/<hash>/summary.json, events.jsonl, days.jsonl, report.txt) und
 //                                     – für neue Versuche – eine Zeile in den Versuchszähler samt Kettenkopf. Nachbar-
 //                                     Setups (ohne Filter, mit touch) werden mitgerechnet, mitgezählt und eigen abgelegt.
+//                                     Exit 6: Testpfade (--trials/--head) auf der echten Forschungsbasis nur für
+//                                     Versuche, die in der echten Kette stehen (Wiederholungen)
 //                                     Exit 5: ein vorhandenes Ergebnis desselben Versuchs würde mit anderen
 //                                     Ereignissen/Tagesreihen überschrieben (Kern-Revision vergessen?)
 //                                     --dry-run: rechnet alles, zählt nicht, zeigt und schreibt kein Ergebnis
@@ -89,6 +91,12 @@ export class LabUsageError extends Error {}
 
 /** Ein vorhandenes Ergebnis desselben Versuchs würde mit anderen Ereignissen/Tagesreihen überschrieben (Exit 5). */
 export class ResultChangedError extends Error {}
+
+/**
+ * Testpfad-Lauf auf der echten Forschungsbasis für einen Versuch, der nicht in der echten Kette steht (Exit 6,
+ * Review LAB-2b M2): ungezählt wäre er ein vollständiges Ergebnis am Zähler vorbei.
+ */
+export class UncountedRunError extends Error {}
 
 export interface LabIo {
   out: (s: string) => void;
@@ -347,11 +355,33 @@ async function runOne(file: string, p: ReturnType<typeof paths>, dry: boolean, i
     oi: parts.some((x) => usesOi(x.s)),
   });
   const tLoad = performance.now() - tl;
+  const fpOf = (x: Setup) => (usesOi(x) ? data.fingerprintOi! : data.fingerprint);
+  // Review LAB-2b M2: mit Zähler/Kopf außerhalb des Standards (Testpfade) auf der echten Forschungsbasis nur Versuche,
+  // die in der echten Kette schon stehen (gleicher Setup-Hash, Kern-Revision, Fingerabdruck) – also Wiederholungen,
+  // etwa für Determinismus-Proben. Synthetische Basen (Tests, eigenes --research) bleiben frei; --dry-run zeigt kein
+  // Ergebnis und ist immer erlaubt. Ein direkter Programmaufruf von runSetup lässt sich so nicht verhindern
+  // (Disziplinregel, KONZEPT-DAILY-BIAS §3.3).
+  if (!dry && p.offRepo && resolve(p.research) === defaultResearchDir()) {
+    const real = chainState(readTrials(join(defaultResearchDir(), 'trials.jsonl')));
+    const missing = parts.filter(
+      (x) => !real.trials.includes(resolveTrialKey(real, x.hash, LAB_CORE_REVISION, fpOf(x.s))),
+    );
+    if (missing.length)
+      throw new UncountedRunError(
+        `Testpfad (--trials/--head) auf der echten Forschungsbasis ${p.research}: ${missing
+          .map((x) => `${x.role} ${x.hash.slice(0, 12)}`)
+          .join(
+            ', ',
+          )} ist kein gezählter Versuch (Kern ${LAB_CORE_REVISION}, Daten ${fpOf(missing[0]!.s)}). ` +
+          'Auf echten Daten nur zählend rechnen (ohne --trials/--head) oder --dry-run; Testpfade nur für ' +
+          'Wiederholungen gezählter Versuche oder mit eigener (synthetischer) Forschungsbasis.',
+      );
+  }
   const tr = performance.now();
   const results = parts.map((x) => ({
     ...x,
     r: runSetup(data.data, x.s, x.hash, { unlocked: x.unlocked }),
-    fp: usesOi(x.s) ? data.fingerprintOi! : data.fingerprint,
+    fp: fpOf(x.s),
   }));
   const tRun = performance.now() - tr;
   if (dry) {
@@ -701,6 +731,10 @@ export async function labMain(
     if (e instanceof ResultChangedError) {
       io.err(`Abbruch: ${e.message}`);
       return 5;
+    }
+    if (e instanceof UncountedRunError) {
+      io.err(`Abbruch: ${e.message}`);
+      return 6;
     }
     throw e;
   }

@@ -335,6 +335,50 @@ describe('lab run', () => {
     expect(readFileSync(join(w, 'trials.jsonl'), 'utf8').trim().split('\n')).toHaveLength(2);
   }, 120_000);
 
+  it('M2: Testpfade auf der echten Forschungsbasis nur für gezählte Versuche (Exit 6), synthetische Basen frei', async () => {
+    const real = makeBase();
+    const w = tmpDir('labw-');
+    const f = setupFile(w);
+    // „echte" Kette: ein gezählter Versuch (hier im Testverzeichnis gerechnet, die Basis ist noch nicht Standard)
+    expect(await labMain(['run', f, ...opts(real, w)], io().x)).toBe(0);
+    writeFileSync(join(real.research, 'trials.jsonl'), readFileSync(join(w, 'trials.jsonl')));
+    const old = process.env.OF_RESEARCH_DIR;
+    process.env.OF_RESEARCH_DIR = real.research; // diese Basis ist jetzt der Standard
+    try {
+      // Wiederholung des gezählten Versuchs mit Kopien: erlaubt
+      const w2 = tmpDir('labw-');
+      expect(await labMain(['run', f, ...opts(real, w2)], io().x)).toBe(0);
+      // anderer Versuch mit Testpfaden auf der echten Basis: Abbruch, nichts geschrieben
+      const w3 = tmpDir('labw-');
+      const a = io();
+      expect(
+        await labMain(['run', setupFile(w3, { approach: 'from_below' }), ...opts(real, w3)], a.x),
+      ).toBe(6);
+      expect(a.err.join()).toMatch(/kein gezählter Versuch/);
+      expect(a.out.join()).toBe('');
+      expect(existsSync(join(w3, 'trials.jsonl'))).toBe(false);
+      expect(existsSync(join(w3, 'results'))).toBe(false);
+      // Trockenlauf bleibt erlaubt
+      expect(
+        await labMain(
+          ['run', setupFile(w3, { approach: 'from_below' }), '--dry-run', ...opts(real, w3)],
+          io().x,
+        ),
+      ).toBe(0);
+      // eine andere (synthetische) Basis bleibt frei
+      const w4 = tmpDir('labw-');
+      expect(
+        await labMain(
+          ['run', setupFile(w4, { approach: 'from_below' }), ...opts(base, w4)],
+          io().x,
+        ),
+      ).toBe(0);
+    } finally {
+      if (old === undefined) delete process.env.OF_RESEARCH_DIR;
+      else process.env.OF_RESEARCH_DIR = old;
+    }
+  }, 180_000);
+
   it('Testpfade ohne eigenes --results: Abbruch, bevor etwas geschrieben wird (Nachreview S-B)', async () => {
     const w = tmpDir('labw-');
     const a = io();
