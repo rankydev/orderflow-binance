@@ -32,7 +32,11 @@ import {
 } from './lab-all.ts';
 import { blockSetups, data as mkData, labDay, series, synthData } from './lab-helpers.ts';
 
-/** Ergebnis-Hashes je Kern-Revision. Neue Revision ⇒ neuer Eintrag (alte Einträge bleiben stehen). */
+/**
+ * Ergebnis-Hashes je Kern-Revision. Neue Revision ⇒ neuer Eintrag (alte Einträge bleiben stehen). Jeder Eintrag gilt für
+ * die Testdaten-Version seiner Revision (DATA_VERSION) und für den Kern seiner Revision; im heutigen Code wird nur der
+ * Eintrag der aktuellen Revision geprüft – historische Einträge sind Protokoll, mit dem heutigen Kern nicht nachrechenbar.
+ */
 const FROZEN: Record<string, { dev: string; unlocked: string }> = {
   // lab-2a.2: seit LAB-2b mit Etikett bei N = 1/10 und Etikettenregeln an ihren Grenzen im Hash (H1); Kern unverändert, nur der Hash umfasst mehr
   'lab-2a.2': {
@@ -44,11 +48,11 @@ const FROZEN: Record<string, { dev: string; unlocked: string }> = {
     dev: '0ab909de53e1b884d11b3cbe78cc4bd77c976354576be6ae9087e4c4344bd854',
     unlocked: 'cd1f52a06a8b7c58e81557f5f857c4bc4203185ce2f1c61d6d2ae2fe86096ce9',
   },
-  // lab-2b.2: funding_extreme absolute Lesart; auf diesen synthetischen Daten ohne Wirkung (gleicher Wert) – die Regel
-  // deckt der Randfall-Wert unten ab
+  // lab-2b.2: funding_extreme absolute Lesart, Testdaten v2 (mit Abschnitten „positiv, aber ungewöhnlich niedrig");
+  // die alte Lesart ergibt auf denselben Daten dev c41a584d…, unlocked 9ba52ded… (geprüft, Nachreview N-F)
   'lab-2b.2': {
-    dev: '0ab909de53e1b884d11b3cbe78cc4bd77c976354576be6ae9087e4c4344bd854',
-    unlocked: 'cd1f52a06a8b7c58e81557f5f857c4bc4203185ce2f1c61d6d2ae2fe86096ce9',
+    dev: '1a0ba2eaa20f180afa5db862e1aaae550922e205acb194e15b99f34fcfb907f1',
+    unlocked: 'a09a36635187819c5011dc479cbf8ef678377932a09693c2b0cd7f01ceba63db',
   },
 };
 
@@ -73,8 +77,37 @@ const SETUP = validateSetup({
 const FIRST = parseDay('2025-01-01');
 const at = (day: string) => parseDay(day) - FIRST;
 
+/**
+ * Version der Testdaten je Kern-Revision (Nachreview LAB-2b.2 N-F): eingefrorene Werte bleiben an die Testdaten gebunden,
+ * mit denen sie entstanden sind – ein historischer Eintrag wird nie mit neuen Testdaten umgedeutet. Neue Revisionen
+ * nehmen die neueste Version.
+ *   1  bis lab-2b.1
+ *   2  ab lab-2b.2: zusätzlich Funding-Abschnitte „positiv, aber ungewöhnlich niedrig" (alte und neue Lesart von
+ *      funding_extreme unterscheiden sich darin)
+ */
+const DATA_VERSION: Record<string, number> = { 'lab-2a.2': 1, 'lab-2b.1': 1, 'lab-2b.2': 2 };
+const dataVersion = () => DATA_VERSION[LAB_CORE_REVISION] ?? 2;
+
+/**
+ * Testdaten v2: in zwei Fenstern je Symbol Funding erst gleichmäßig positiv (≈ 0,0001, 70 Tage), dann für 6 Tage
+ * positiv, aber ungewöhnlich niedrig (0,00001) – zF ≤ −1,5 bei F3 > 0. Alte Lesart: „Shorts überfüllt"; absolute: keine.
+ */
+function lowPositiveFunding(s: LabData['series'] extends ReadonlyMap<string, infer T> ? T : never) {
+  const windows = [
+    [parseDay('2025-04-01'), parseDay('2025-06-15')],
+    [parseDay('2026-08-20'), parseDay('2026-11-01')],
+  ] as const;
+  return s.funding.map((f) => {
+    const d = Math.floor(f.ts / 86_400_000);
+    for (const [a, b] of windows)
+      if (d >= a && d <= b)
+        return { ...f, rate: d > b - 6 ? 0.00001 : 0.0001 + ((d % 5) - 2) * 0.000005 };
+    return f;
+  });
+}
+
 /** 2025-01-01 … 2025-08-31 und 2026-07-01 … 2026-11-30 (dazwischen keine Daten), mit Sonderfällen je Symbol. */
-function data(): LabData {
+function data(version = dataVersion()): LabData {
   const n = parseDay('2026-11-30') - FIRST + 1;
   const base = synthData({ days: n, seed: 31337, syms: ['BTCUSDT', 'ETHUSDT'] });
   const gapFrom = at('2025-09-01');
@@ -102,7 +135,10 @@ function data(): LabData {
         }
         return x;
       });
-      return [sym, { ...s, days }] as const;
+      return [
+        sym,
+        { ...s, days, ...(version >= 2 ? { funding: lowPositiveFunding(s) } : {}) },
+      ] as const;
     }),
   );
   return { series };
