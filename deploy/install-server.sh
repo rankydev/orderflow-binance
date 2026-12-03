@@ -33,6 +33,9 @@ getent group orderflow >/dev/null || groupadd --system --gid 10001 orderflow
 getent passwd orderflow >/dev/null || useradd --system --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin orderflow
 install -d -m 755 -o root -g root "$R" "$R/bin" "$R/sql" "$R/releases" /var/www/orderflow-acme
 install -d -m 700 -o root -g root "$E" "$V" "$V/transfer"
+# Laborergebnisse (LAB-3b, deploy/lab.sh): für die API (UID 10001) lesbar, read-only gemountet. Der Mount zeigt
+# direkt auf dieses Verzeichnis; dass $V selbst 700 ist, stört nicht (Pfadprüfung beginnt im Container am Mount).
+install -d -m 755 -o root -g root "$V/lab" "$V/lab/packs"
 install -m 644 "$STAGE/compose.prod.yml" "$R/compose.prod.yml"
 install -m 644 "$STAGE"/sql/*.sql "$R/sql/"
 install -m 755 "$STAGE/bin/restore-db.sh" "$STAGE/bin/orderflow-monitor" "$STAGE/bin/hot-chunks.sh" "$STAGE/bin/recorder-ctl.sh" "$STAGE/bin/book-ctl.sh" "$R/bin/"

@@ -152,8 +152,17 @@ services:
       # warn: keine Zeile je Anfrage im Journal (teilt SystemMaxUse=1G mit den Nachbarn); Fehler und
       # fehlgeschlagene Anfragen loggt die API auf warn/error
       OF_LOG_LEVEL: warn
+      # Setup-Labor, Berichtsseite (LAB-3b, docs/LAB-API.md): Ergebnis-Paket aus deploy/lab.sh, nur lesend
+      # gemountet. `current` ist ein RELATIVER Symlink (packs/<id>) innerhalb des Mounts – ein absolutes Ziel
+      # zeigte im Container ins Leere. Fehlt er, antwortet /api/v1/lab/results mit status "none"; die API
+      # startet unverändert.
+      OF_LAB_DIR: /lab/current
+      OF_LAB_HEAD: /lab/current/TRIALS-HEAD
     ports:
       - '127.0.0.1:8780:8780'
+    volumes:
+      # Host-Verzeichnis legt install-server.sh an (root, 755; Dateien 644 – lesbar für UID 10001)
+      - /var/lib/orderflow-binance/lab:/lab:ro
     networks: [internal]
     read_only: true
     tmpfs:
