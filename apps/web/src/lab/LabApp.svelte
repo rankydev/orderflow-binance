@@ -105,7 +105,8 @@
       {#snippet failed(e)}
         <div class="banner err" role="alert">
           Dieser Bericht lässt sich nicht darstellen ({e instanceof Error ? e.message : String(e)}).
-          Die Zahlen sind davon nicht betroffen – bitte melden, mit der Adresse dieser Seite.
+          Die Seite liest nur; die gespeicherten Dateien wurden dabei nicht verändert. Bitte die
+          Adresse dieser Seite melden.
         </div>
         <p><a href="#/">Zur Übersicht</a></p>
       {/snippet}

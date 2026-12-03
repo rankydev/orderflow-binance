@@ -24,7 +24,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, hostname, userInfo } from 'node:os';
 import { join, relative, resolve, sep } from 'node:path';
 import { labCore, labDetail, labOverview, type LabPaths } from './store.ts';
 
@@ -79,15 +79,46 @@ function inside(child: string, parent: string): boolean {
   return r === '' || (!r.startsWith('..') && !r.startsWith(sep) && r !== '..');
 }
 
-/** Absolute Pfade dieses Rechners, die nie in einer gepackten Datei stehen dürfen. */
+/** Zeichenketten dieses Rechners, die nie in einer gepackten Datei stehen dürfen (Pfade, Benutzer, Rechnername). */
 function forbiddenStrings(p: LabPaths): string[] {
-  const xs = new Set<string>([p.dir, resolve(p.dir), homedir()]);
+  const xs = new Set<string>([p.dir, resolve(p.dir), homedir(), hostname()]);
   try {
     xs.add(realpathSync(p.dir));
   } catch {
     /* fehlt */
   }
-  return [...xs].filter((x) => x.length > 4);
+  try {
+    xs.add(userInfo().username);
+  } catch {
+    /* unbekannt */
+  }
+  return [...xs].filter((x) => x.length >= 4);
+}
+
+/** Typische absolute Pfade (macOS, Linux, Windows) und user@host-Angaben (auch E-Mail-Adressen). */
+const PRIVATE_PATTERNS: [RegExp, string][] = [
+  [
+    /(?:^|[\s"'(=:,[])\/(?:Users|home|Volumes|private|var\/folders|root|mnt|media|srv|opt|tmp)\//,
+    'absoluter Pfad',
+  ],
+  [/(?:^|[\s"'(=:,[])[A-Za-z]:\\/, 'Laufwerkspfad'],
+  [/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\b/, 'user@host bzw. E-Mail-Adresse'],
+];
+
+/**
+ * Befunde zu Rechner-Angaben in einem Text: die Zeichenketten dieses Rechners (als ganzes Wort) und die allgemeinen
+ * Muster. Leer = unbedenklich. Exportiert für Tests.
+ */
+export function privacyProblems(text: string, forbid: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const x of forbid) {
+    const re = new RegExp(
+      `(?:^|[^A-Za-z0-9])${x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^A-Za-z0-9])`,
+    );
+    if (re.test(text)) out.push('Pfad, Benutzer- oder Rechnername dieses Rechners');
+  }
+  for (const [re, what] of PRIVATE_PATTERNS) if (re.test(text)) out.push(what);
+  return [...new Set(out)];
 }
 
 export interface PackResult {
@@ -169,10 +200,8 @@ export async function buildLabPack(o: {
     for (const f of PACK_FILES) {
       const st = lstatSync(join(src, f));
       if (!st.isFile()) reasons.push(`${dir}/${f}: keine gewöhnliche Datei`);
-      const s = text(f);
-      for (const x of forbid)
-        if (s.includes(x))
-          reasons.push(`${t.id} ${dir}/${f}: enthält einen absoluten Pfad dieses Rechners`);
+      for (const what of privacyProblems(text(f), forbid))
+        reasons.push(`${t.id} ${dir}/${f}: enthält ${what}`);
     }
     folders.push({
       setupHash: t.setupHash,
@@ -187,10 +216,8 @@ export async function buildLabPack(o: {
     });
   }
   for (const f of [p.trials, p.head]) {
-    const s = readFileSync(f, 'utf8');
-    for (const x of forbid)
-      if (s.includes(x))
-        reasons.push(`${f.split(sep).pop()}: enthält einen absoluten Pfad dieses Rechners`);
+    for (const what of privacyProblems(readFileSync(f, 'utf8'), forbid))
+      reasons.push(`${f.split(sep).pop()}: enthält ${what}`);
   }
   if (reasons.length) throw new PackRefused(reasons);
 

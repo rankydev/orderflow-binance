@@ -38,7 +38,7 @@ install -d -m 700 -o root -g root "$E" "$V" "$V/transfer"
 install -d -m 755 -o root -g root "$V/lab" "$V/lab/packs"
 install -m 644 "$STAGE/compose.prod.yml" "$R/compose.prod.yml"
 install -m 644 "$STAGE"/sql/*.sql "$R/sql/"
-install -m 755 "$STAGE/bin/restore-db.sh" "$STAGE/bin/orderflow-monitor" "$STAGE/bin/hot-chunks.sh" "$STAGE/bin/recorder-ctl.sh" "$STAGE/bin/book-ctl.sh" "$R/bin/"
+install -m 755 "$STAGE/bin/restore-db.sh" "$STAGE/bin/orderflow-monitor" "$STAGE/bin/hot-chunks.sh" "$STAGE/bin/recorder-ctl.sh" "$STAGE/bin/book-ctl.sh" "$STAGE/bin/lab-ctl.sh" "$R/bin/"
 [ -f "$R/.env" ] || printf 'OF_RELEASE=none\n' > "$R/.env"
 chmod 644 "$R/.env"
 

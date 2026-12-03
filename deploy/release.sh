@@ -84,7 +84,7 @@ fi
 #     Finalisierung bricht diese ab.
 PRE_FILES=compose.prod.yml
 for f in "$DEPLOY_DIR"/sql/*.sql; do PRE_FILES="$PRE_FILES sql/${f##*/}"; done
-for f in restore-db.sh orderflow-monitor hot-chunks.sh recorder-ctl.sh book-ctl.sh; do PRE_FILES="$PRE_FILES bin/$f"; done
+for f in restore-db.sh orderflow-monitor hot-chunks.sh recorder-ctl.sh book-ctl.sh lab-ctl.sh; do PRE_FILES="$PRE_FILES bin/$f"; done
 # shellcheck disable=SC2086
 PRE=$(remote "$ID" "$ROLLBACK" $PRE_FILES <<'EOF'
 set -uo pipefail

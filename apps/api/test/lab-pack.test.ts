@@ -12,10 +12,10 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
-import { buildLabPack, PackRefused } from '../src/lab/pack.ts';
+import { buildLabPack, PackRefused, privacyProblems } from '../src/lab/pack.ts';
 import { clearLabCache, labOverview, type LabPaths } from '../src/lab/store.ts';
 import { A, B, writeLab, type Fixture } from './lab-fixture.ts';
 
@@ -158,11 +158,42 @@ describe('Ergebnis-Paket', () => {
   it('verweigert: absoluter Pfad dieses Rechners in einer Datei', async () => {
     const fx = writeLab(tmp());
     writeFileSync(join(fx.dirOf(A), 'report.txt'), `Bericht aus ${fx.dir}\n`);
-    expect((await refused(fx)).join(' ')).toContain('absoluten Pfad');
+    expect((await refused(fx)).join(' ')).toMatch(
+      /Pfad, Benutzer- oder Rechnername|absoluter Pfad/,
+    );
   });
 
   it('verweigert: Ausgabe im Forschungsverzeichnis', async () => {
     const fx = writeLab(tmp());
     expect((await refused(fx, join(fx.dir, 'packs'))).join(' ')).toContain('Forschungsverzeichnis');
+  });
+
+  it.each([
+    'Quelle: /Volumes/Daten/x',
+    'Pfad "/home/someone/x"',
+    'log=/var/folders/ab/cd/T/x',
+    'Datei C:\\Daten\\x',
+    'von ranky@MacBook',
+    'Kontakt jemand@example.org',
+  ])('verweigert: fremde Rechner-Angabe „%s"', async (txt) => {
+    const fx = writeLab(tmp());
+    writeFileSync(join(fx.dirOf(A), 'report.txt'), `Bericht\n${txt}\n`);
+    expect((await refused(fx)).join(' ')).toMatch(/enthält/);
+  });
+
+  it('verweigert: Rechnername dieses Rechners', async () => {
+    const fx = writeLab(tmp());
+    writeFileSync(join(fx.dirOf(A), 'report.txt'), `Bericht auf ${hostname()}\n`);
+    expect((await refused(fx)).join(' ')).toMatch(/Rechnername/);
+  });
+
+  it('Muster ohne Fehlalarm bei gewöhnlichem Berichtstext', () => {
+    const ok = [
+      'Setup-Labor – Bericht (Kommandozeile, LAB-2b). Analysewerkzeug, keine Anlageberatung.',
+      'Daten        Forschungsbasis v2 2025-01-01 … 2026-08-31 (BTCUSDT 604/608 nutzbar)',
+      'Ausgänge: Ziel 154, invalidiert 162, Zeit 129 · 1/2 · 90 % · R/Tag',
+      '{"kind":"vp_val","price":8503500}',
+    ];
+    for (const t of ok) expect(privacyProblems(t, ['/x/research'])).toEqual([]);
   });
 });
