@@ -1431,6 +1431,22 @@ keine Befunde; Schreibversuch im Mount scheitert („Read-only file system"); Um
 `off` ohne Neustart. Übersicht im Browser zeichengleich mit dem geprüften Stand (72/72); alle 23 verlinkbaren Adressen
 (17 Ordner + Kurzadressen) geöffnet, Ereigniszahlen = Dateien, keine Fehlermeldung. Danach alles entfernt.
 
+**Nach dem Review LAB-3b:** Die Server-Seite liegt in `deploy/bin/lab-ctl.sh` (von `install-server.sh` installiert).
+- Jede Datei muss genau einen Prüfsummeneintrag haben, ohne `..`, Pfade oder Verweise.
+- Das noch inaktive Paket wird **vor dem Umschalten** im API-Container geprüft (`apps/api/src/cli/lab-check.ts`), danach
+  ein zweites Mal über die laufende API.
+- Abgewiesene Pakete werden sofort gelöscht.
+- Ein Verlauf der erfolgreich aktiven Pakete steuert `rollback` (nach `off` das vor `off` aktive) und das Aufräumen. Ein
+  fehlgeschlagener `rollback` stellt zurück.
+- Ein abgebrochener `push` wird fortgesetzt.
+- `lab:pack` erkennt zusätzlich typische absolute Pfade, Laufwerksbuchstaben, `user@host` sowie Benutzer- und
+  Rechnernamen dieses Rechners; an den echten Daten gibt es keinen Fehlalarm.
+
+Die Szenarien des Reviews liefen mit `lab-ctl.sh` in einem Wegwerf-Container aus dem API-Image (dazu ein Stellvertreter
+für `docker exec`): gutes Paket, fehlerhaftes Paket, Zusatzdatei, falsches N, zweites gutes Paket, `rollback`, `off` mit
+anschließendem `rollback`, abgebrochener `push`, `..`-Eintrag, ausgefallene API. Die Mac-Seite `deploy/lab.sh` ist nur
+mit `bash -n` geprüft, nicht als Ganzes.
+
 Zusatzbefund (behoben): Die beiden alten `va-edge-touch`-Versuche (`lab-2a.1`, `lab-2a.2`) ließen die Detailseite leer
 (`measure.context` fehlt) und legten die Seite lahm. Jetzt optional typisiert, „noch nicht erfasst", Test mit den echten
 Feldmengen aller vier Revisionen; eine Fehlergrenze hält die Seite bedienbar (geprüft mit einer absichtlich kaputten
