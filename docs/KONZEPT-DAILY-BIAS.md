@@ -364,12 +364,15 @@ Pflicht (S-B). Nach einer Öffnung liegt das Ergebnis im Ordner mit Zusatz `_geo
   (wird mitcommittet). Ein Lauf, dessen lokaler Zähler kürzer ist als der Kopf im Repo, wird verweigert –
   ein gelöschter oder zweiter Zähler fällt so auf. Der Schutz greift nur, wenn der Kopf committet ist;
   `lab run` warnt deshalb, wenn `TRIALS-HEAD` uncommittete Änderungen hat.
-- **Ungezählte Läufe (Review LAB-2b M2):** Mit Testpfaden (`--trials`/`--head` außerhalb des Standards) rechnet `lab run`
-  auf der echten Forschungsbasis nur Versuche, die in der echten Kette schon stehen (gleicher Setup-Hash, Kern-Revision,
-  Fingerabdruck) – also Wiederholungen, etwa für Determinismus-Proben; sonst Abbruch mit Exit 6. `--dry-run` zeigt kein
-  Ergebnis und bleibt frei, ebenso eigene (synthetische) Forschungsbasen. Ein direkter Programmaufruf von `runSetup`
-  (oder eine Kopie der Forschungsbasis unter anderem Pfad) lässt sich technisch nicht verhindern: Ergebnisse auf echten
-  Daten am Zähler vorbei anzusehen ist eine **Disziplinregel**, kein technischer Schutz.
+- **Ungezählte Läufe (Review LAB-2b M2, Nachreview N-A):** Mit Testpfaden (`--trials`/`--head` außerhalb des
+  Standards) rechnet `lab run` auf **echten Daten** nur Versuche, die in der echten Kette schon stehen (gleicher
+  Setup-Hash, Kern-Revision, Fingerabdruck) – also Wiederholungen, etwa für Determinismus-Proben; sonst Abbruch mit
+  Exit 6. „Echte Daten" wird am Inhalt erkannt, nicht am Pfad: dieselbe Basis nach Auflösen von Symlinks (realpath) oder
+  ein Daten-Fingerabdruck, der in der echten Kette vorkommt – Symlink und Kopie der Forschungsbasis gelten damit als
+  echt. `--dry-run` zeigt kein Ergebnis und bleibt frei, ebenso Basen mit anderem Inhalt (synthetische Testdaten). Ein
+  direkter Programmaufruf von `runSetup` lässt sich technisch nicht verhindern, ebenso wenig eine veränderte Kopie, deren
+  Fingerabdruck noch nie gezählt wurde: Ergebnisse auf echten Daten am Zähler vorbei anzusehen ist eine
+  **Disziplinregel**, kein technischer Schutz.
 - **Was das ist und was nicht:** ein **Selbstschutz für einen Einzelnutzer**, der sich nicht versehentlich
   selbst täuschen will. Es ist kein Manipulationsschutz: wer die Datei und den Kopf absichtlich
   zurücksetzt, kann das. Und Ideen, die aus dem Blick auf den Chart stammen, zählt niemand.

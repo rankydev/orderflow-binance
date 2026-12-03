@@ -15,7 +15,6 @@ import {
   deltaThreshold,
   meanSd,
   memoryView,
-  oiAt,
   rng,
   runSetup,
   setupHash,
@@ -232,8 +231,14 @@ describe('Verfälschungstest', () => {
         const w = memoryView(BASE, d * DAYMS);
         const t0 = d * DAYMS - 5 * MIN;
         const ps = w.openInterest(p.sym, t0 - 2 * DAYMS, d * DAYMS);
-        const a = oiAt(ps, t0);
-        const b = oiAt(ps, t0 - DAYMS);
+        // unabhängig von oiAt (Nachreview N-B): linearer Durchlauf, letzter Punkt mit ts ≤ t und ts ≥ t − 15 min
+        const at = (t: number) => {
+          let x: number | null = null;
+          for (const q of ps) if (q.ts <= t && q.ts >= t - 15 * MIN) x = q.oi;
+          return x;
+        };
+        const a = at(t0);
+        const b = at(t0 - DAYMS);
         return a === null || b === null ? null : a / b - 1;
       };
       const oh: number[] = [];

@@ -59,6 +59,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   statSync,
   writeFileSync,
@@ -330,6 +331,40 @@ interface Part {
   unlocked: boolean;
 }
 
+/** Realpath-Vergleich zweier Verzeichnisse (Symlinks aufgelöst); ohne Zugriff: resolve. */
+function sameDir(a: string, b: string): boolean {
+  const rp = (x: string) => {
+    try {
+      return realpathSync(x);
+    } catch {
+      return resolve(x);
+    }
+  };
+  return rp(a) === rp(b);
+}
+
+/** Exit 6, wenn ein Versuch des Laufs nicht in der echten Kette steht (Review LAB-2b M2, Nachreview N-A). */
+function checkCountedOnly(
+  real: ReturnType<typeof chainState>,
+  parts: readonly Part[],
+  fpOf: (s: Setup) => string,
+  research: string,
+): void {
+  const missing = parts.filter(
+    (x) => !real.trials.includes(resolveTrialKey(real, x.hash, LAB_CORE_REVISION, fpOf(x.s))),
+  );
+  if (missing.length)
+    throw new UncountedRunError(
+      `Testpfad (--trials/--head) auf der echten Forschungsbasis ${research}: ${missing
+        .map((x) => `${x.role} ${x.hash.slice(0, 12)}`)
+        .join(
+          ', ',
+        )} ist kein gezählter Versuch (Kern ${LAB_CORE_REVISION}, Daten ${fpOf(missing[0]!.s)}). ` +
+        'Auf echten Daten nur zählend rechnen (ohne --trials/--head) oder --dry-run; Testpfade nur für ' +
+        'Wiederholungen gezählter Versuche oder mit eigener (synthetischer) Forschungsbasis.',
+    );
+}
+
 async function runOne(file: string, p: ReturnType<typeof paths>, dry: boolean, io: LabIo) {
   const t0 = performance.now();
   const setup = readSetupFile(file);
@@ -358,24 +393,20 @@ async function runOne(file: string, p: ReturnType<typeof paths>, dry: boolean, i
   const fpOf = (x: Setup) => (usesOi(x) ? data.fingerprintOi! : data.fingerprint);
   // Review LAB-2b M2: mit Zähler/Kopf außerhalb des Standards (Testpfade) auf der echten Forschungsbasis nur Versuche,
   // die in der echten Kette schon stehen (gleicher Setup-Hash, Kern-Revision, Fingerabdruck) – also Wiederholungen,
-  // etwa für Determinismus-Proben. Synthetische Basen (Tests, eigenes --research) bleiben frei; --dry-run zeigt kein
+  // etwa für Determinismus-Proben. Erkannt wird die echte Basis am Inhalt (realpath oder ein Daten-Fingerabdruck aus der
+  // echten Kette), nicht am Pfad – Symlink und Kopie zählen als echt. Andere (synthetische) Basen bleiben frei; --dry-run zeigt kein
   // Ergebnis und ist immer erlaubt. Ein direkter Programmaufruf von runSetup lässt sich so nicht verhindern
   // (Disziplinregel, KONZEPT-DAILY-BIAS §3.3).
-  if (!dry && p.offRepo && resolve(p.research) === defaultResearchDir()) {
-    const real = chainState(readTrials(join(defaultResearchDir(), 'trials.jsonl')));
-    const missing = parts.filter(
-      (x) => !real.trials.includes(resolveTrialKey(real, x.hash, LAB_CORE_REVISION, fpOf(x.s))),
-    );
-    if (missing.length)
-      throw new UncountedRunError(
-        `Testpfad (--trials/--head) auf der echten Forschungsbasis ${p.research}: ${missing
-          .map((x) => `${x.role} ${x.hash.slice(0, 12)}`)
-          .join(
-            ', ',
-          )} ist kein gezählter Versuch (Kern ${LAB_CORE_REVISION}, Daten ${fpOf(missing[0]!.s)}). ` +
-          'Auf echten Daten nur zählend rechnen (ohne --trials/--head) oder --dry-run; Testpfade nur für ' +
-          'Wiederholungen gezählter Versuche oder mit eigener (synthetischer) Forschungsbasis.',
-      );
+  if (!dry && p.offRepo) {
+    // echte Daten erkennen nicht am Pfad (Symlink, Kopie), sondern am Inhalt (Nachreview LAB-2b N-A): dieselbe Basis
+    // (realpath) oder ein Daten-Fingerabdruck, der in der echten Kette vorkommt
+    const realLines = readTrials(join(defaultResearchDir(), 'trials.jsonl'));
+    const realFps = new Set(realLines.map((l) => l.dataFingerprint).filter((x) => !!x));
+    const isReal =
+      sameDir(p.research, defaultResearchDir()) ||
+      realFps.has(data.fingerprint) ||
+      parts.some((x) => realFps.has(fpOf(x.s)));
+    if (isReal) checkCountedOnly(chainState(realLines), parts, fpOf, p.research);
   }
   const tr = performance.now();
   const results = parts.map((x) => ({

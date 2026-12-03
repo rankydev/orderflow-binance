@@ -3,7 +3,16 @@
 // bitgleicher Bericht, Sperre (gesperrte/Vorwärts-Tage werden ohne Öffnung nicht einmal gelesen),
 // Öffnung mit Rückfrage und Budget, Kopf-Prüfung, Funding-Lücken (Review 13 N3), compare.
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { formatDay, parseDay } from '@orderflow/core';
@@ -365,11 +374,28 @@ describe('lab run', () => {
           io().x,
         ),
       ).toBe(0);
-      // eine andere (synthetische) Basis bleibt frei
+      // Symlink und Kopie der echten Basis gelten als echt (Nachreview N-A: Inhalt, nicht Pfad)
+      const link = join(tmpDir('lablink-'), 'basis');
+      symlinkSync(real.research, link);
+      const copy = join(tmpDir('labcopy-'), 'basis');
+      cpSync(real.research, copy, { recursive: true });
+      for (const research of [link, copy]) {
+        const w5 = tmpDir('labw-');
+        const b = io();
+        const s5 = setupFile(w5, { approach: 'from_below' });
+        expect(await labMain(['run', s5, ...opts({ ...real, research }, w5)], b.x)).toBe(6);
+        expect(b.err.join()).toMatch(/kein gezählter Versuch/);
+        expect(existsSync(join(w5, 'results'))).toBe(false);
+        // Wiederholung des gezählten Versuchs bleibt erlaubt
+        const w6 = tmpDir('labw-');
+        expect(await labMain(['run', f, ...opts({ ...real, research }, w6)], io().x)).toBe(0);
+      }
+      // eine andere (synthetische) Basis mit anderem Fingerabdruck bleibt frei
+      const other = makeBase({ start: 10_700_000 });
       const w4 = tmpDir('labw-');
       expect(
         await labMain(
-          ['run', setupFile(w4, { approach: 'from_below' }), ...opts(base, w4)],
+          ['run', setupFile(w4, { approach: 'from_below' }), ...opts(other, w4)],
           io().x,
         ),
       ).toBe(0);
