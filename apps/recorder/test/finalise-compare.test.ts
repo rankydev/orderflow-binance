@@ -26,7 +26,7 @@ import {
 } from '../src/finalize.ts';
 import { failureBackoffMs, finaliseDue, type LoopSymbol } from '../src/finaliseloop.ts';
 import { CRASH_ERROR, FINALISE_STATE_FILE, FinaliseState } from '../src/finalisestate.ts';
-import { childEnv, finaliseIsolated, raiseOomScore } from '../src/finaliseproc.ts';
+import { childEnv, finaliseIsolated, raiseOomScore, settleWithin } from '../src/finaliseproc.ts';
 import { synthDay } from './fixtures/synth-day.ts';
 
 /** Früheres Verfahren (finalize.ts bis bcc301f, Offline-Teil wörtlich) als Referenz. */
@@ -226,6 +226,28 @@ describe('Finalisierung im Kindprozess: Fehler beenden nie den Recorder (Vorfall
     );
   }, 30_000);
 
+  it('Abbruch: das Promise endet erst, wenn das Kind beendet ist (M-neu-1)', async () => {
+    const d = mkdtempSync(join(tmpdir(), 'ofb-term-'));
+    try {
+      const ac = new AbortController();
+      const p = finaliseIsolated({ ...job('SLOWTERM'), dataDir: d, signal: ac.signal });
+      setTimeout(() => ac.abort(), 500);
+      await expect(p).rejects.toThrow(/abgebrochen/);
+      // das Kind hat seinen Abbruchpfad vollständig durchlaufen, bevor das Promise endete
+      expect(readFileSync(join(d, 'closed'), 'utf8')).toBe('ja');
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('settleWithin: wartet höchstens die Frist', async () => {
+    expect(await settleWithin(null, 10)).toBe(true);
+    expect(await settleWithin(Promise.reject(new Error('x')), 1000)).toBe(true);
+    const t0 = Date.now();
+    expect(await settleWithin(new Promise(() => {}), 200)).toBe(false);
+    expect(Date.now() - t0).toBeLessThan(2000);
+  });
+
   it('Kind erbt keine Passwort-Variablen (N4)', async () => {
     process.env.OF_RECORDER_DB_PASSWORD = 'geheim-test';
     try {
@@ -408,5 +430,30 @@ describe('Fehlschläge der Finalisierung: Abstand und Neustart (Vorfall 2026-12-
     );
     const st = new FinaliseState(dir, () => {});
     expect([...st.failures]).toEqual([['BTCUSDT|1', { count: 2, lastAt: 5, error: 'unbekannt' }]]);
+  });
+
+  it('lock_busy in Folge: Beginn wird gemerkt, jedes andere Ergebnis löscht ihn (M-neu-1)', async () => {
+    const s: LoopSymbol = { spec, final: { day: today - 2 }, days: new Map() };
+    const busy = new Map<string, number>();
+    let r: 'lock_busy' | 'ok' = 'lock_busy';
+    const run = (now: number) =>
+      finaliseDue({
+        now,
+        symbols: [['BTCUSDT', s]],
+        attempts: new Map(),
+        lockBusySince: busy,
+        everyMs: EVERY,
+        finalise: async () => (r === 'lock_busy' ? 'lock_busy' : { quality: null }),
+        afterFinal: async () => {},
+        onPostCommitError: () => {},
+        log: () => {},
+      });
+    const key = `BTCUSDT|${today - 1}`;
+    await run(t0);
+    await run(t0 + 40 * 60_000);
+    expect(busy.get(key)).toBe(t0);
+    r = 'ok';
+    await run(t0 + 80 * 60_000);
+    expect(busy.size).toBe(0);
   });
 });

@@ -39,6 +39,11 @@ export interface FinaliseLoopOptions {
   attempts: Map<string, number>;
   /** Fehler in Folge je `${symbol}|${day}` (wird fortgeschrieben; Erfolg löscht den Eintrag) */
   failures?: Map<string, FinaliseFailure>;
+  /**
+   * Seit wann (ms) die Importer-Sperre für `${symbol}|${day}` belegt ist (lock_busy in Folge; jedes
+   * andere Ergebnis löscht den Eintrag). Dauert das an, meldet Health es (finaliseLockBusy).
+   */
+  lockBusySince?: Map<string, number>;
   everyMs?: number;
   finalise: (spec: SymbolSpec, day: number) => Promise<FinaliseResult>;
   /** Tag ist final: Zustand nachladen (markFinal), Rohdaten aufräumen … */
@@ -76,6 +81,9 @@ export async function finaliseDue(o: FinaliseLoopOptions): Promise<void> {
       o.onAttemptStart?.(key);
       try {
         const r = await o.finalise(s.spec, d);
+        if (r === 'lock_busy') {
+          if (!o.lockBusySince?.has(key)) o.lockBusySince?.set(key, o.now);
+        } else o.lockBusySince?.delete(key);
         if (r === 'not_available' || r === 'lock_busy') {
           o.log('finalise later', { symbol: name, day: formatDay(d), reason: r });
           break;
@@ -85,6 +93,7 @@ export async function finaliseDue(o: FinaliseLoopOptions): Promise<void> {
         await o.afterFinal(name, s.spec, d);
         o.log('finalised', { symbol: name, day: formatDay(d) });
       } catch (e) {
+        o.lockBusySince?.delete(key);
         if (o.aborted?.()) {
           o.log('finalise aborted (shutdown), not counted', { symbol: name, day: formatDay(d) });
           return;

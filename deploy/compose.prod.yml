@@ -304,7 +304,11 @@ services:
       # aggTrades, 2 Mio. fp_1m-Zeilen): Heap ≈ 80 MB, RSS ≈ 0,3–0,5 GB; Test: 6 Mio. Zeilen
       # < 192 MB Heap. Die Grenze gilt NUR für den V8-Heap, nicht für den RSS des Kindes (Typed
       # Arrays, ZIP-Puffer); den deckt mem_limit unten. Bei cgroup-Speichermangel trifft der
-      # OOM-Killer das Kind (oom_score_adj 1000, setzt es selbst), nicht den Recorder.
+      # OOM-Killer in der Regel das Kind (oom_score_adj 1000, setzt es selbst), aber nur solange
+      # RSS(Recorder) − RSS(Kind) < 0,3 · mem_limit (Kernel-Regel: Punkte = RSS + adj/1000 · Limit;
+      # bei 2048m < ≈ 614 MB, im Review im Container bestätigt). Darüber trifft es den Recorder.
+      # oom_score_adj des Containers (700) bleibt bewusst (Reihenfolge am Host). Folgepunkt:
+      # „LiveDays abgeschlossener Tage freigeben" hält den Recorder-RSS klein.
       OF_FINALISE_HEAP_MB: '512'
       # Zeitlimit eines Finalisierungsversuchs (min): danach SIGKILL des Kindes, Fehlschlag mit Abstand
       OF_FINALISE_TIMEOUT_MIN: '90'

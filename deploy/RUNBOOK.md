@@ -261,11 +261,26 @@ ops-Container als `of_admin` an:
   Tages als Strings (BTC 2026-12-03: ≈ 1 GB Heap) → Heap-Abbruch → Neustartschleife.
   - `OF_FINALISE_HEAP_MB` begrenzt nur den V8-Heap des Kindes, nicht seinen RSS (Typed Arrays,
     ZIP-Puffer; BTC 2026-12-03 ≈ 0,3–0,5 GB). Den deckt `mem_limit` des Recorders (vorübergehend
-    2048m). Bei Speichermangel im Container trifft der OOM-Killer das Kind (es setzt
-    `oom_score_adj` 1000), nicht den Recorder. Ein Versuch hat ein Zeitlimit
+    2048m). Bei Speichermangel im Container trifft der OOM-Killer in der Regel das Kind (es setzt
+    `oom_score_adj` 1000), aber nur solange RSS(Recorder) − RSS(Kind) < 0,3 · `mem_limit` ist
+    (Kernel-Regel Punkte = RSS + adj/1000 · Limit; bei 2048m < ≈ 614 MB; im Container bestätigt).
+    Ist der Recorder größer, trifft es ihn (Neustart; der Versuch zählt dann über die Marke als
+    Fehlschlag). `oom_score_adj` des Containers bleibt 700 (Reihenfolge am Host). **Folgepunkt:**
+    LiveDays abgeschlossener, noch nicht finaler Tage aus dem Speicher freigeben (der Recorder wächst
+    sonst je offenem Tag um 130–300 MB). Ein Versuch hat ein Zeitlimit
     (`OF_FINALISE_TIMEOUT_MIN`, Standard 90): danach SIGKILL, Fehlschlag mit Abstand.
   - Ein Beenden des Recorders (SIGTERM, Release, `recorder.sh stop`) während eines Versuchs bricht
-    ihn ab, ohne ihn als Fehlschlag zu zählen (kein Alarm, kein Abstand).
+    ihn ab, ohne ihn als Fehlschlag zu zählen (kein Alarm, kein Abstand). Der Recorder wartet dabei
+    höchstens 10 s, bis das Kind beendet ist (`stop_grace_period` 120 s), erst dann endet er: das
+    beendete Kind schließt seine Sockets, Postgres sieht das Verbindungsende und rollt die offene
+    Transaktion zurück, die Importer-Sperre wird frei. Endet der Container, bevor das Kind beendet
+    ist (> 10 s, SIGKILL des Containers), kann die Sitzung verwaist stehen bleiben („active /
+    ClientRead", hält Sperre, Transaktion und einen der 4 Plätze von of_recorder) – bis TCP-Keepalive
+    sie nach ≈ 2 h beendet. Prüfen: `SELECT pid, application_name, state, wait_event,
+now() - xact_start FROM pg_stat_activity WHERE usename = 'of_recorder'` (normal ≤ 3; eine
+    `orderflow-db-tools`-Sitzung ohne laufendes Kind ist verwaist); Abhilfe gezielt
+    `SELECT pg_terminate_backend(<pid>)` als of_admin. Hält die Sperre über 30 min an, meldet Health
+    `finaliseLockBusy` und `finaliseAlert` („Importer-Sperre seit … min belegt").
   - **Rückweg eines Releases mit diesem Mechanismus (Reihenfolge wichtig):** `release.sh --rollback`
     setzt nur das Image zurück; `compose.prod.yml` bleibt die Server-Fassung, und die hat nach
     `install-server.sh` `OF_RECORDER_FINALISE: '1'`. Ein älteres Image (vor dem Vorfall 2026-12-04)

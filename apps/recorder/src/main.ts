@@ -72,6 +72,7 @@ import {
   FINALISE_HEAP_MB_DEFAULT,
   FINALISE_TIMEOUT_MIN_DEFAULT,
   finaliseIsolated,
+  settleWithin,
 } from './finaliseproc.ts';
 import { PartialChunkTracker, type PartialChunkState } from './partialchunks.ts';
 import { LiveWriter } from './livewriter.ts';
@@ -295,6 +296,22 @@ async function run(): Promise<number> {
       key: finState.recovered,
       failures: finState.failures.get(finState.recovered)?.count,
     });
+  // Importer-Sperre dauerhaft belegt (z. B. verwaiste Sitzung eines abgebrochenen Imports): nach
+  // 30 min Alarm statt stillem „finalise later" (Review M-neu-1)
+  const lockBusySince = new Map<string, number>();
+  const LOCK_BUSY_ALERT_MS = 30 * 60_000;
+  const finaliseLockBusy = () =>
+    [...lockBusySince]
+      .filter(([, since]) => Date.now() - since > LOCK_BUSY_ALERT_MS)
+      .map(([k, since]) => {
+        const [symbol, d] = k.split('|');
+        return {
+          symbol: symbol!,
+          day: formatDay(Number(d)),
+          since: new Date(since).toISOString(),
+          minutes: Math.round((Date.now() - since) / 60_000),
+        };
+      });
   const finaliseFailures = () =>
     [...finState.failures].map(([k, f]) => {
       const [symbol, d] = k.split('|');
@@ -363,12 +380,17 @@ async function run(): Promise<number> {
       lastPostCommitError,
       // Finalisierung schlägt fehl (Fehler, Abbruch des Kindprozesses, Prozessende im Versuch): Live-Betrieb
       // läuft weiter, Tag bleibt provisorisch; nie normal → Monitor meldet es
-      finaliseAlert: finState.failures.size
-        ? finaliseFailures()
-            .map((f) => `${f.symbol} ${f.day}: ${f.failures}x (${f.lastError.slice(0, 120)})`)
-            .join('; ')
-        : null,
+      finaliseAlert:
+        [
+          ...finaliseFailures().map(
+            (f) => `${f.symbol} ${f.day}: ${f.failures}x (${f.lastError.slice(0, 120)})`,
+          ),
+          ...finaliseLockBusy().map(
+            (b) => `${b.symbol} ${b.day}: Importer-Sperre seit ${b.minutes} min belegt (lock_busy)`,
+          ),
+        ].join('; ') || null,
       finaliseFailures: finaliseFailures(),
+      finaliseLockBusy: finaliseLockBusy(),
       wsConnected: rec.stream?.connected ?? false,
       wsReconnects: rec.stream?.reconnects ?? 0,
       wsRotations: rec.stream?.rotations ?? 0,
@@ -445,15 +467,17 @@ async function run(): Promise<number> {
   // tägliche Finalisierung: Tage vor heute, die noch nicht final sind, ab 06:00 UTC des Folgetags
   // Ein Durchlauf zur Zeit (ein Versuch kann länger als das Intervall dauern); Fehler bleiben hier.
   let finRunning = false;
+  let finPromise: Promise<void> | null = null;
   // Beenden (SIGTERM/Release): laufendes Kind beenden, Versuch nicht als Fehlschlag zählen (N1)
   const finAbort = new AbortController();
   const fin = setInterval(() => {
     if (!cfg.finalise || finRunning) return;
     finRunning = true;
-    runFinalise()
+    finPromise = runFinalise()
       .catch((e: unknown) => logLine('finalise loop error', { error: String(e) }))
       .finally(() => {
         finRunning = false;
+        finPromise = null;
       });
   }, 60_000);
   const runFinalise = () =>
@@ -466,6 +490,7 @@ async function run(): Promise<number> {
       onAttemptStart: (key) => finState.start(key, Date.now()),
       onAttemptEnd: () => finState.end(),
       aborted: () => finAbort.signal.aborted,
+      lockBusySince,
       finalise: (spec, day) =>
         finaliseIsolated({
           dataDir: cfg.dataDir,
@@ -524,6 +549,14 @@ async function run(): Promise<number> {
     process.once('SIGINT', () => stop('SIGINT'));
     process.once('SIGTERM', () => stop('SIGTERM'));
   });
+  // Review M-neu-1: auf das abgebrochene Kind warten (höchstens 10 s; stop_grace_period des
+  // Containers 120 s), damit es seine DB-Sitzungen beendet, bevor der Container endet
+  if (finPromise) {
+    const ok = await settleWithin(finPromise, 10_000);
+    logLine(
+      ok ? 'finalise child ended before shutdown' : 'finalise child still running at shutdown',
+    );
+  }
   clearInterval(status);
   clearInterval(statsLog);
   clearInterval(fin);

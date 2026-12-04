@@ -10,7 +10,8 @@
 // Die Heap-Grenze (--max-old-space-size) begrenzt nur den V8-Heap, NICHT den RSS des Kindes: der
 // liegt überwiegend in ArrayBuffers (Typed Arrays des Tages, ZIP-Puffer), BTC 2026-12-03 ≈ 0,3–0,5 GB.
 // Gegen den cgroup-OOM-Killer setzt das Kind als Erstes oom_score_adj = 1000 (Review H1): bei
-// Speichermangel im Container trifft es dann das Kind und nicht den größeren Recorder-Prozess.
+// Speichermangel im Container trifft es dann in der Regel das Kind – solange RSS(Recorder) −
+// RSS(Kind) < 0,3 · Limit (Kernel-Regel Punkte = RSS + adj/1000 · Limit), sonst den Recorder.
 // Aufruf als Kind: node --max-old-space-size=<MB> finaliseproc.ts --orderflow-finalise-child
 import { getSymbol, type DbConfig } from '@orderflow/core';
 import { connect } from '@orderflow/db';
@@ -123,6 +124,29 @@ export function finaliseIsolated(o: IsolatedOptions): Promise<FinaliseResult> {
   });
 }
 
+/**
+ * Auf das Ende eines Versuchs warten, höchstens `ms` (Beenden des Recorders, Review M-neu-1): das
+ * abgebrochene Kind soll beendet sein, bevor der Recorder (und mit ihm der Container) endet – sonst
+ * kann seine DB-Sitzung samt Transaktion und Importer-Sperre verwaist stehen bleiben, bis TCP-
+ * Keepalive sie beendet (≈ 2 h). Ein beendetes Kind schließt seine Sockets; Postgres sieht das Ende
+ * und rollt die offene Transaktion zurück. true = rechtzeitig beendet.
+ */
+export async function settleWithin(p: Promise<unknown> | null, ms: number): Promise<boolean> {
+  if (!p) return true;
+  let t: NodeJS.Timeout | undefined;
+  const done = await Promise.race([
+    p.then(
+      () => true,
+      () => true,
+    ),
+    new Promise<boolean>((r) => {
+      t = setTimeout(() => r(false), ms);
+    }),
+  ]);
+  clearTimeout(t);
+  return done;
+}
+
 function logLine(msg: string, fields: Record<string, unknown> = {}): void {
   console.log(JSON.stringify({ t: new Date().toISOString(), c: 'recorder', msg, ...fields }));
 }
@@ -155,7 +179,8 @@ async function childMain(job: Job): Promise<void> {
 
 if (process.argv.includes(CHILD_FLAG) && process.send) {
   raiseOomScore();
-  // Eltern weg (Recorder beendet): abbrechen; eine offene Transaktion rollt die DB zurück
+  // Eltern weg (Recorder beendet): abbrechen. Das Prozessende schließt die Sockets; solange der
+  // Container noch läuft (der Recorder wartet bis 10 s), rollt Postgres die Transaktion zurück
   process.once('disconnect', () => process.exit(1));
   process.once('message', (job: Job) => void childMain(job));
 }
