@@ -11,13 +11,12 @@ import {
   formatDay,
   MINUTE_MS,
   pgTimestamptz,
-  sha256Hex,
   type DayData,
   type DbConfig,
   type SymbolSpec,
 } from '@orderflow/core';
 
-const createHashLine = (lines: string[]) => sha256Hex(lines.join('\n'));
+import { createHash, type Hash } from 'node:crypto';
 import {
   downloadFile,
   IMPORTER_VERSION,
@@ -42,10 +41,110 @@ export interface QualityResult {
 const BAR_ROW =
   'ROW(sym_id, ts, open_px, high_px, low_px, close_px, buy_q, sell_q, buy_a, sell_a, notional, first_agg_id, last_agg_id, first_trade_ms, last_trade_ms, run_max, run_min, d_from_low, d_from_high)::text';
 
+/** Live-Stand eines Tages je Minute (ms): fp_1m-Hash, bar_1m-Text, big_order-Text. */
+export interface LiveMinutes {
+  fp: Map<number, string>;
+  bar: Map<number, string>;
+  big: Map<number, string>;
+}
+
+/** SHA-256 (hex) des leeren Textes: Minute ohne fp_1m-Zeilen (= sha256Hex([].join('\n'))). */
+const EMPTY_SHA256 = createHash('sha256').digest('hex');
+
+/** Textform einer offiziellen fp_1m-Zeile (= ROW(sym_id, ts, px, …)::text in UTC). */
+function fpLine(symId: number, t: DayData['fp']['fp_1m'], i: number): string {
+  return `(${symId},"${pgTimestamptz(t.ts[i]!)}",${t.px[i]},${t.buyQ[i]},${t.sellQ[i]},${t.buyA[i]},${t.sellA[i]})`;
+}
+
 /**
- * Minutenweiser Vergleich des gespeicherten (live) Tages mit dem offiziellen Ergebnis: eine Minute
- * ist identisch, wenn fp_1m, bar_1m (ohne source/check_state) und ihre big_order-Zeilen gleich sind.
- * Dazu je Tabelle der Tages-Digest (inkl. big_order und der Ordersummen in data_day, `order_day`).
+ * Je Minute SHA-256 über die offiziellen fp_1m-Zeilen (Zeilen mit '\n' verbunden, in Tabellen-
+ * reihenfolge = (ts, px) aufsteigend), inkrementell: Speicher O(Minuten) statt O(Zeilen). Ergebnis
+ * je Minute bitgleich zu sha256Hex(zeilen.join('\n')) (Vorfall 2026-12-04: die Zeilen des ganzen
+ * Tages als Strings, ≈ 1 GB Heap bei 2 Mio. fp_1m-Zeilen, sprengten das Heap-Limit).
+ */
+export function officialFpMinuteHashes(
+  symId: number,
+  t: DayData['fp']['fp_1m'],
+): Map<number, string> {
+  const out = new Map<number, string>();
+  let cur = -1;
+  let h: Hash | null = null;
+  for (let i = 0; i < t.n; i++) {
+    const ts = t.ts[i]!;
+    if (ts !== cur) {
+      if (ts < cur) throw new Error('officialFpMinuteHashes: fp_1m nicht nach ts sortiert');
+      if (h) out.set(cur, h.digest('hex'));
+      h = createHash('sha256');
+      h.update(fpLine(symId, t, i), 'utf8');
+      cur = ts;
+    } else {
+      h!.update('\n', 'utf8');
+      h!.update(fpLine(symId, t, i), 'utf8');
+    }
+  }
+  if (h) out.set(cur, h.digest('hex'));
+  return out;
+}
+
+/**
+ * Minutenweiser Vergleich ohne DB (rein): eine Minute ist identisch, wenn fp_1m (Hash), bar_1m
+ * (ohne source/check_state) und ihre big_order-Zeilen gleich sind. `tablesEqual` füllt der Aufrufer.
+ */
+export function compareMinutes(live: LiveMinutes, data: DayData): QualityResult {
+  const symId = data.spec.symId;
+  const obigLines = new Map<number, string[]>();
+  for (const o of data.agg.bigOrders) {
+    const m = o.ts - (o.ts % MINUTE_MS);
+    const a = obigLines.get(m) ?? [];
+    a.push(bigOrderLine(symId, o));
+    obigLines.set(m, a);
+  }
+  const obig = new Map<number, string>([...obigLines].map(([m, a]) => [m, a.join('\n')]));
+  const of = officialFpMinuteHashes(symId, data.fp.fp_1m);
+  const ob = new Map<number, string>();
+  for (const b of data.bar_1m) {
+    ob.set(
+      b.ts,
+      `(${symId},"${pgTimestamptz(b.ts)}",${b.open},${b.high},${b.low},${b.close},${b.buyQ},${b.sellQ},${b.buyA},${b.sellA},${b.notional},${b.firstAggId},${b.lastAggId},${b.firstTradeMs},${b.lastTradeMs},${b.runMax},${b.runMin},${b.dFromLow},${b.dFromHigh})`,
+    );
+  }
+  const r: QualityResult = {
+    liveMinutes: live.bar.size,
+    officialMinutes: ob.size,
+    identical: 0,
+    differing: 0,
+    missing: 0,
+    extra: 0,
+    tablesEqual: {},
+    firstDiff: [],
+  };
+  for (const [ts, bar] of ob) {
+    const lbar = live.bar.get(ts);
+    if (lbar === undefined) {
+      r.missing++;
+      continue;
+    }
+    const fpSame = live.fp.get(ts) === (of.get(ts) ?? EMPTY_SHA256);
+    const bigSame = (live.big.get(ts) ?? '') === (obig.get(ts) ?? '');
+    if (fpSame && lbar === bar && bigSame) r.identical++;
+    else {
+      r.differing++;
+      if (r.firstDiff.length < 10) {
+        r.firstDiff.push({
+          minute: new Date(ts).toISOString(),
+          what: !fpSame ? 'fp_1m' : lbar !== bar ? 'bar_1m' : 'big_order',
+        });
+      }
+    }
+  }
+  for (const ts of live.bar.keys()) if (!ob.has(ts)) r.extra++;
+  return r;
+}
+
+/**
+ * Minutenweiser Vergleich des gespeicherten (live) Tages mit dem offiziellen Ergebnis
+ * (compareMinutes). Dazu je Tabelle der Tages-Digest (inkl. big_order und der Ordersummen in
+ * data_day, `order_day`).
  */
 export async function compareLiveDay(sql: Sql, data: DayData): Promise<QualityResult> {
   const symId = data.spec.symId;
@@ -72,66 +171,14 @@ export async function compareLiveDay(sql: Sql, data: DayData): Promise<QualityRe
     );
     return [a, b, c] as const;
   });
-  const lbig = new Map<number, string>(
-    liveBig.map((r) => [(r.m as Date).getTime(), r.t as string]),
+  const r = compareMinutes(
+    {
+      fp: new Map(liveFp.map((x) => [(x.ts as Date).getTime(), x.h as string])),
+      bar: new Map(liveBar.map((x) => [(x.ts as Date).getTime(), x.t as string])),
+      big: new Map(liveBig.map((x) => [(x.m as Date).getTime(), x.t as string])),
+    },
+    data,
   );
-  const obigLines = new Map<number, string[]>();
-  for (const o of data.agg.bigOrders) {
-    const m = o.ts - (o.ts % MINUTE_MS);
-    const a = obigLines.get(m) ?? [];
-    a.push(bigOrderLine(symId, o));
-    obigLines.set(m, a);
-  }
-  const obig = new Map<number, string>([...obigLines].map(([m, a]) => [m, a.join('\n')]));
-  const lf = new Map<number, string>(liveFp.map((r) => [(r.ts as Date).getTime(), r.h as string]));
-  const lb = new Map<number, string>(liveBar.map((r) => [(r.ts as Date).getTime(), r.t as string]));
-  // offiziell: gleiche Textform
-  const of = new Map<number, string[]>();
-  const t = data.fp.fp_1m;
-  for (let i = 0; i < t.n; i++) {
-    const ts = t.ts[i]!;
-    const line = `(${symId},"${pgTimestamptz(ts)}",${t.px[i]},${t.buyQ[i]},${t.sellQ[i]},${t.buyA[i]},${t.sellA[i]})`;
-    const a = of.get(ts) ?? [];
-    a.push(line);
-    of.set(ts, a);
-  }
-  const ob = new Map<number, string>();
-  for (const b of data.bar_1m) {
-    ob.set(
-      b.ts,
-      `(${symId},"${pgTimestamptz(b.ts)}",${b.open},${b.high},${b.low},${b.close},${b.buyQ},${b.sellQ},${b.buyA},${b.sellA},${b.notional},${b.firstAggId},${b.lastAggId},${b.firstTradeMs},${b.lastTradeMs},${b.runMax},${b.runMin},${b.dFromLow},${b.dFromHigh})`,
-    );
-  }
-  const r: QualityResult = {
-    liveMinutes: lb.size,
-    officialMinutes: ob.size,
-    identical: 0,
-    differing: 0,
-    missing: 0,
-    extra: 0,
-    tablesEqual: {},
-    firstDiff: [],
-  };
-  for (const [ts, bar] of ob) {
-    const live = lb.get(ts);
-    if (live === undefined) {
-      r.missing++;
-      continue;
-    }
-    const fpSame = lf.get(ts) === createHashLine(of.get(ts) ?? []);
-    const bigSame = (lbig.get(ts) ?? '') === (obig.get(ts) ?? '');
-    if (fpSame && live === bar && bigSame) r.identical++;
-    else {
-      r.differing++;
-      if (r.firstDiff.length < 10) {
-        r.firstDiff.push({
-          minute: new Date(ts).toISOString(),
-          what: !fpSame ? 'fp_1m' : live !== bar ? 'bar_1m' : 'big_order',
-        });
-      }
-    }
-  }
-  for (const ts of lb.keys()) if (!ob.has(ts)) r.extra++;
   // big orders in Minuten, die offiziell keinen Bar haben, fallen über tablesEqual.big_order auf
   // Tabellen außer bar_1m (dessen source sich zwangsläufig unterscheidet)
   for (const tbl of Object.keys(data.digests)) {
