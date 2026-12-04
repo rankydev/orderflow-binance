@@ -299,6 +299,10 @@ services:
       # --max-old-space-size=512 (und 384) V8-„heap out of memory" nach minutenlangem GC, mit 704
       # und 1024 problemlos. 896 lässt ≈ 300 MB über der Spitze (+ Live-Zustand ≈ 50 MB); siehe unten.
       NODE_OPTIONS: --max-old-space-size=896
+      # Finalisierung im Kindprozess mit eigener Heap-Grenze (Vorfall 2026-12-04): Überschreiten
+      # beendet nur das Kind, der Recorder läuft weiter. Gemessen BTC 2026-12-03 (10,1 Mio.
+      # aggTrades, 2 Mio. fp_1m-Zeilen): Heap ≈ 80 MB, RSS ≈ 0,5 GB; Test: 6 Mio. Zeilen < 192 MB.
+      OF_FINALISE_HEAP_MB: '512'
     volumes:
       - /var/lib/orderflow-binance/data:/data
     networks: [internal]

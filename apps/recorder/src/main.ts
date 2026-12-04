@@ -15,13 +15,19 @@
 //   OF_RECORDER_HTTP_PORT    Health-/Ereignis-Port (Standard 7701, 0 = aus)
 //   OF_RECORDER_HTTP_HOST    Bind-Adresse (Standard 127.0.0.1; im Container 0.0.0.0 nur ohne Host-Port)
 //   OF_RECORDER_DB_USER / OF_RECORDER_DB_PASSWORD   eigene Rolle (Pflicht; OF_DB_* nur Host/Port/Name)
-//   OF_RECORDER_FINALISE     tägliche Finalisierung im Prozess (Standard 1)
+//   OF_RECORDER_FINALISE     tägliche Finalisierung (Standard 1); läuft in einem Kindprozess
+//   OF_FINALISE_HEAP_MB      Heap-Grenze (Old Space) des Finalisierungs-Kindprozesses in MB (Standard 512,
+//                            64…4096); Überschreiten beendet nur das Kind, nicht den Recorder
 //   OF_LIVE                  Live-Tap GET /live (KONZEPT §5.7, Etappe 1; Standard 1, 0 = aus)
 //   OF_LIVE_HZ               Durchgänge der Live-Tap je Sekunde (Standard 4, 1…20)
 //
 // Betrieb (Review-Hinweise):
-//  - Speicher: Recorder ≈ 0,2–0,35 GB (gemessen, Nachholen zweier Symbole); die Finalisierung im
-//    Prozess importiert einen ganzen Tag (≈ +0,5 GB Spitze) → systemd MemoryMax ≥ 1,2 GB.
+//  - Speicher: Recorder ≈ 0,2–0,35 GB (gemessen, Nachholen zweier Symbole). Die Finalisierung
+//    importiert einen ganzen Tag in einem Kindprozess (eigene Heap-Grenze OF_FINALISE_HEAP_MB);
+//    gemessen BTC 2026-12-03 (10,1 Mio. aggTrades, 2 Mio. fp_1m-Zeilen): Heap ≈ 80 MB, RSS ≈ 0,56 GB
+//    (vor dem Fix 2026-12-04: Heap ≈ 1,05 GB → Neustartschleife). Fehlgeschlagene Versuche werden
+//    mit wachsendem Abstand (15 min … 6 h) wiederholt, auch über Neustarts (.finalise-state.json im
+//    Spool-Verzeichnis); Health: finaliseAlert / finaliseFailures.
 //  - Watchdog: WATCHDOG=1 nur bei Trades jünger als 30 s; bei einem Binance-Ausfall startet systemd
 //    den Recorder daher wiederholt neu (gewollt, §2.5). Ein Neustart ist billig: Spool-Wiedergabe
 //    (abgeschnittene Frames werden gekürzt) + REST ab der letzten ID.
@@ -53,11 +59,13 @@ import {
 import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
 import { EventHub } from './events.ts';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { BinanceRest, DEFAULT_REST_BASE, DEFAULT_WS_BASE, WeightBudget } from './binance.ts';
-import { finaliseDay } from './finalize.ts';
-import { finaliseDue } from './finaliseloop.ts';
+import { failureBackoffMs, finaliseDue } from './finaliseloop.ts';
+import { FinaliseState } from './finalisestate.ts';
+import { FINALISE_HEAP_MB_DEFAULT, finaliseIsolated } from './finaliseproc.ts';
 import { PartialChunkTracker, type PartialChunkState } from './partialchunks.ts';
 import { LiveWriter } from './livewriter.ts';
 import { LIVE_HZ_DEFAULT, LiveTap } from './livetap.ts';
@@ -81,6 +89,8 @@ export interface RecorderConfig {
   httpPort: number;
   httpHost: string;
   finalise: boolean;
+  /** Heap-Grenze des Finalisierungs-Kindprozesses (MB). */
+  finaliseHeapMb: number;
   /** Live-Tap an (GET /live). */
   live: boolean;
   liveHz: number;
@@ -118,6 +128,9 @@ export function recorderConfig(env: Env): RecorderConfig {
   const weightPerMin = num('OF_REST_WEIGHT_PER_MIN', 1200);
   const liveHz = num('OF_LIVE_HZ', LIVE_HZ_DEFAULT);
   if (liveHz < 1 || liveHz > 20) throw new Error('OF_LIVE_HZ muss in 1…20 liegen');
+  const finaliseHeapMb = num('OF_FINALISE_HEAP_MB', FINALISE_HEAP_MB_DEFAULT);
+  if (!Number.isInteger(finaliseHeapMb) || finaliseHeapMb < 64 || finaliseHeapMb > 4096)
+    throw new Error('OF_FINALISE_HEAP_MB muss eine ganze Zahl in 64…4096 sein');
   if (weightPerMin > 2400) throw new Error('OF_REST_WEIGHT_PER_MIN über dem IP-Limit 2400');
   return {
     symbols,
@@ -134,6 +147,7 @@ export function recorderConfig(env: Env): RecorderConfig {
     // aber nie auf dem Host veröffentlichen.
     httpHost: env.OF_RECORDER_HTTP_HOST?.trim() || '127.0.0.1',
     finalise: (env.OF_RECORDER_FINALISE ?? '1') !== '0',
+    finaliseHeapMb,
     live: (env.OF_LIVE ?? '1') !== '0',
     liveHz,
   };
@@ -255,6 +269,33 @@ async function run(): Promise<number> {
   }, 5 * 60_000);
   void checkPartialChunks().catch(() => {});
   const attempts = new Map<string, number>();
+  const FINALISE_EVERY_MS = 15 * 60_000;
+  // Fehlschläge der Finalisierung über Neustarts (Vorfall 2026-12-04)
+  try {
+    mkdirSync(cfg.spoolDir, { recursive: true });
+  } catch {
+    // FinaliseState meldet einen Schreibfehler selbst
+  }
+  const finState = new FinaliseState(cfg.spoolDir, logLine);
+  if (finState.recovered)
+    logLine('FINALISE ALERT: previous process ended during finalisation, retry with backoff', {
+      key: finState.recovered,
+      failures: finState.failures.get(finState.recovered)?.count,
+    });
+  const finaliseFailures = () =>
+    [...finState.failures].map(([k, f]) => {
+      const [symbol, d] = k.split('|');
+      return {
+        symbol: symbol!,
+        day: formatDay(Number(d)),
+        failures: f.count,
+        lastError: f.error.split('\n')[0]!.slice(0, 300),
+        lastAt: new Date(f.lastAt).toISOString(),
+        nextAttemptAt: new Date(
+          f.lastAt + failureBackoffMs(f.count, FINALISE_EVERY_MS),
+        ).toISOString(),
+      };
+    });
   const health = () => {
     const now = Date.now();
     const free = freeBytes(cfg.spoolDir);
@@ -305,6 +346,14 @@ async function run(): Promise<number> {
       partialChunkAlertReason: partialState.alertReason,
       postCommitErrors,
       lastPostCommitError,
+      // Finalisierung schlägt fehl (Fehler, Abbruch des Kindprozesses, Prozessende im Versuch): Live-Betrieb
+      // läuft weiter, Tag bleibt provisorisch; nie normal → Monitor meldet es
+      finaliseAlert: finState.failures.size
+        ? finaliseFailures()
+            .map((f) => `${f.symbol} ${f.day}: ${f.failures}x (${f.lastError.slice(0, 120)})`)
+            .join('; ')
+        : null,
+      finaliseFailures: finaliseFailures(),
       wsConnected: rec.stream?.connected ?? false,
       wsReconnects: rec.stream?.reconnects ?? 0,
       wsRotations: rec.stream?.rotations ?? 0,
@@ -364,6 +413,7 @@ async function run(): Promise<number> {
             partialChunkFirstSeen: partialState.firstSeen, // H2a: übersteht Neustarts
             postCommitErrors: h.postCommitErrors,
             lastPostCommitError: h.lastPostCommitError,
+            finaliseFailures: h.finaliseFailures.filter((f) => f.symbol === name),
           },
         })
         .catch((e: unknown) => logLine('status write failed', { error: String(e) }));
@@ -378,25 +428,39 @@ async function run(): Promise<number> {
   }, 10_000);
   const statsLog = setInterval(() => logLine('stats', health()), 60_000);
   // tägliche Finalisierung: Tage vor heute, die noch nicht final sind, ab 06:00 UTC des Folgetags
-  const fin = setInterval(async () => {
-    if (!cfg.finalise) return;
-    await finaliseDue({
+  // Ein Durchlauf zur Zeit (ein Versuch kann länger als das Intervall dauern); Fehler bleiben hier.
+  let finRunning = false;
+  const fin = setInterval(() => {
+    if (!cfg.finalise || finRunning) return;
+    finRunning = true;
+    runFinalise()
+      .catch((e: unknown) => logLine('finalise loop error', { error: String(e) }))
+      .finally(() => {
+        finRunning = false;
+      });
+  }, 60_000);
+  const runFinalise = () =>
+    finaliseDue({
       now: Date.now(),
       symbols: rec.sym,
       attempts,
+      failures: finState.failures,
+      everyMs: FINALISE_EVERY_MS,
+      onAttemptStart: (key) => finState.start(key, Date.now()),
+      onAttemptEnd: () => finState.end(),
       finalise: (spec, day) =>
-        finaliseDay({
+        finaliseIsolated({
           dataDir: cfg.dataDir,
           cfg: db,
-          spec,
+          symbol: spec.name,
           day,
-          sql: writer.db,
-          log: (m) => logLine(m),
+          heapMb: cfg.finaliseHeapMb,
         }),
       afterFinal: async (name, spec) => {
         const st = await writer.startState(spec);
         if (st.final) rec.markFinal(name, st.final);
         const finalDay = rec.sym.get(name)!.final?.day ?? -1;
+        if (finalDay >= 0) finState.forgetUpTo(name, finalDay);
         lastFinalised = {
           ...lastFinalised,
           [name]: finalDay >= 0 ? formatDay(finalDay) : null,
@@ -425,7 +489,6 @@ async function run(): Promise<number> {
       },
       log: (m, f) => logLine(m, f),
     });
-  }, 60_000);
   void DAY_MS;
   await new Promise<void>((resolve) => {
     const stop = (sig: string) => {

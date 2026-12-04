@@ -248,6 +248,17 @@ ops-Container als `of_admin` an:
   die Markierungsdatei `<OF_DATA_DIR>/raw/binance-vision/.of-recorder-raw-cache` und verweigert
   Verzeichnisse mit Monatsdateien. Auf dem VPS die Markierung **vor** `OF_RAW_KEEP_DAYS=14`
   anlegen; im Import-Archiv auf dem Mac darf sie **nie** existieren.
+- **Finalisierung schlägt fehl** (Health `finaliseAlert` / `finaliseFailures`, Monitor „finalise
+  failing", Log `finalise failed` bzw. `FINALISE ALERT`): Die Finalisierung läuft in einem
+  Kindprozess (Heap `OF_FINALISE_HEAP_MB`, Standard 512); ein Fehler oder Speicherabbruch beendet
+  nur das Kind, der Live-Betrieb läuft weiter, der Tag bleibt provisorisch und wird nach 15, 30,
+  60 … höchstens 360 min erneut versucht – auch über Neustarts (`/data/live/.finalise-state.json`;
+  endet der ganze Prozess während eines Versuchs, zählt der nächste Start ihn als Fehlschlag).
+  Abhilfe ohne Warten: den Tag mit dem Importer finalisieren,
+  `deploy/recorder.sh catchup import --symbol <SYM> --from <TAG> --to <TAG> --db --online`
+  (gleiches Tagesergebnis; es entsteht nur keine `recorder_quality`-Zeile für diesen Tag). Vorfall
+  2026-12-04 (vor diesem Mechanismus): Vergleich live ↔ offiziell hielt alle fp_1m-Zeilen des
+  Tages als Strings (BTC 2026-12-03: ≈ 1 GB Heap) → Heap-Abbruch → Neustartschleife.
 - `transfer-db.sh` funktioniert für Quellen bei 0012, 0013 und 0014 (lokal getestet), ein erneuter
   Transfer (`--replace`) nach dem Recorder-Start würde aber Live-Daten des VPS überschreiben – dann
   nicht mehr ohne Abstimmung verwenden.

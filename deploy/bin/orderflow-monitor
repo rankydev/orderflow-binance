@@ -72,7 +72,7 @@ elif docker inspect "$RECC" >/dev/null 2>&1; then
   [ "$sm" != stale ] || echo "info: Haltemarke des Recorders ungültig (Container lief danach weiter oder wurde nie gestartet) – wird ignoriert"
   h=$(health "$RECC")
   [ "$h" = healthy ] || reasons+=("$RECC: $h")
-  r=$(docker exec "$RECC" node -e "fetch('http://127.0.0.1:7701/health').then(r=>r.json()).then(j=>{const o=[];if(j.hotCompressedChunks)o.push('hotCompressedChunks='+j.hotCompressedChunks);if(j.partialChunkAlert)o.push('partialChunkAlert '+(j.partialChunkAlertReason||''));if(j.postCommitErrors)o.push('postCommitErrors='+j.postCommitErrors);if(!j.spoolEnabled)o.push('spool disabled');console.log(o.join('; '))},e=>console.log('recorder health unreachable'))" 2>/dev/null) || r="recorder health unreachable"
+  r=$(docker exec "$RECC" node -e "fetch('http://127.0.0.1:7701/health').then(r=>r.json()).then(j=>{const o=[];if(j.hotCompressedChunks)o.push('hotCompressedChunks='+j.hotCompressedChunks);if(j.partialChunkAlert)o.push('partialChunkAlert '+(j.partialChunkAlertReason||''));if(j.postCommitErrors)o.push('postCommitErrors='+j.postCommitErrors);if(j.finaliseAlert)o.push('finalise failing: '+j.finaliseAlert);if(!j.spoolEnabled)o.push('spool disabled');console.log(o.join('; '))},e=>console.log('recorder health unreachable'))" 2>/dev/null) || r="recorder health unreachable"
   [ -z "$r" ] || reasons+=("recorder: $r")
   # dbWriteErrors zählt seit dem Start (auch erfolgreich wiederholte Schreibversuche) → nur ins
   # Journal, kein Alarm; eingefrorene Tage und Rückstand zeigen echte Probleme (Health „unhealthy")

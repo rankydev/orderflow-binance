@@ -16,6 +16,7 @@ import { randomBytes } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { archive } from '../../importer/test/synth.ts';
 import { finaliseDay } from '../src/finalize.ts';
+import { finaliseIsolated } from '../src/finaliseproc.ts';
 import { toItem } from '../src/binance.ts';
 import { LiveWriter } from '../src/livewriter.ts';
 import { Recorder } from '../src/recorder.ts';
@@ -117,8 +118,14 @@ describe('Recorder ↔ Datenbank', () => {
     expect(bad).toHaveLength(0);
   });
 
-  it('Finalisierung ersetzt den provisorischen Tag: Qualität 1440/1440, Digest = Import, immutable', async () => {
-    const res = await finaliseDay({ dataDir: dir, cfg, spec: BTC, day: DAY, sql, log: () => {} });
+  it('Finalisierung (wie im Betrieb im Kindprozess) ersetzt den provisorischen Tag: Qualität 1440/1440, Digest = Import, immutable', async () => {
+    const res = await finaliseIsolated({
+      dataDir: dir,
+      cfg,
+      symbol: 'BTCUSDT',
+      day: DAY,
+      heapMb: 256,
+    });
     expect(res).toMatchObject({
       quality: { identical: 1440, officialMinutes: 1440, differing: 0 },
     });
