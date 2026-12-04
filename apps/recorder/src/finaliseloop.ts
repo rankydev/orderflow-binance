@@ -47,6 +47,11 @@ export interface FinaliseLoopOptions {
   /** Unmittelbar vor bzw. nach einem Versuch (z. B. Marke „Versuch läuft" persistieren). */
   onAttemptStart?: (key: string) => void;
   onAttemptEnd?: (key: string) => void;
+  /**
+   * true, sobald der Recorder beendet wird (SIGTERM, Release): kein neuer Versuch, ein dadurch
+   * abgebrochener Versuch zählt nicht als Fehlschlag (Review N1).
+   */
+  aborted?: () => boolean;
   log: (msg: string, fields: Record<string, unknown>) => void;
 }
 
@@ -56,6 +61,7 @@ export async function finaliseDue(o: FinaliseLoopOptions): Promise<void> {
   for (const [name, s] of o.symbols) {
     const from = s.final ? s.final.day + 1 : today - 1;
     for (let d = from; d < today; d++) {
+      if (o.aborted?.()) return;
       const key = `${name}|${d}`;
       const fail = o.failures?.get(key);
       const at = Math.max(
@@ -79,6 +85,10 @@ export async function finaliseDue(o: FinaliseLoopOptions): Promise<void> {
         await o.afterFinal(name, s.spec, d);
         o.log('finalised', { symbol: name, day: formatDay(d) });
       } catch (e) {
+        if (o.aborted?.()) {
+          o.log('finalise aborted (shutdown), not counted', { symbol: name, day: formatDay(d) });
+          return;
+        }
         const f: FinaliseFailure = {
           count: (fail?.count ?? 0) + 1,
           lastAt: o.now,

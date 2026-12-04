@@ -12,7 +12,7 @@ import {
   sha256Hex,
   type DayData,
 } from '@orderflow/core';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -26,7 +26,7 @@ import {
 } from '../src/finalize.ts';
 import { failureBackoffMs, finaliseDue, type LoopSymbol } from '../src/finaliseloop.ts';
 import { CRASH_ERROR, FINALISE_STATE_FILE, FinaliseState } from '../src/finalisestate.ts';
-import { finaliseIsolated } from '../src/finaliseproc.ts';
+import { childEnv, finaliseIsolated, raiseOomScore } from '../src/finaliseproc.ts';
 import { synthDay } from './fixtures/synth-day.ts';
 
 /** Früheres Verfahren (finalize.ts bis bcc301f, Offline-Teil wörtlich) als Referenz. */
@@ -190,6 +190,7 @@ describe('Finalisierung im Kindprozess: Fehler beenden nie den Recorder (Vorfall
     symbol,
     day: parseDay('2026-12-03'),
     heapMb: 64,
+    timeoutMs: 60_000,
     entry,
   });
 
@@ -205,6 +206,53 @@ describe('Finalisierung im Kindprozess: Fehler beenden nie den Recorder (Vorfall
     await expect(finaliseIsolated(job('EXIT'))).rejects.toThrow(/ohne Ergebnis beendet \(Code 3\)/);
     expect(process.memoryUsage().heapUsed).toBeGreaterThan(0); // noch am Leben
   }, 60_000);
+
+  it('hängendes Kind: nach dem Zeitlimit per SIGKILL beendet, Promise abgelehnt (M1)', async () => {
+    const t0 = Date.now();
+    await expect(finaliseIsolated({ ...job('HANG'), timeoutMs: 1500 })).rejects.toThrow(
+      /Zeitlimit .* SIGKILL/,
+    );
+    expect(Date.now() - t0).toBeLessThan(15_000);
+  }, 30_000);
+
+  it('Abbruch von außen (Recorder wird beendet): Kind beendet, eigener Fehlertext (N1)', async () => {
+    const ac = new AbortController();
+    const p = finaliseIsolated({ ...job('HANG'), signal: ac.signal });
+    setTimeout(() => ac.abort(), 500);
+    await expect(p).rejects.toThrow(/abgebrochen \(Recorder wird beendet\)/);
+    ac.abort();
+    await expect(finaliseIsolated({ ...job('BTCUSDT'), signal: ac.signal })).rejects.toThrow(
+      /abgebrochen/,
+    );
+  }, 30_000);
+
+  it('Kind erbt keine Passwort-Variablen (N4)', async () => {
+    process.env.OF_RECORDER_DB_PASSWORD = 'geheim-test';
+    try {
+      const r = (await finaliseIsolated(job('ENV'))) as unknown as { pw: string[] };
+      expect(r.pw).toEqual([]);
+    } finally {
+      delete process.env.OF_RECORDER_DB_PASSWORD;
+    }
+    expect(childEnv({ A: '1', OF_DB_PASSWORD: 'x', API_TOKEN: 'y', MY_SECRET: 'z' })).toEqual({
+      A: '1',
+    });
+  });
+
+  it('oom_score_adj: schreibt den Wert, ohne Datei bzw. ohne Recht kein Fehler (H1)', () => {
+    const d = mkdtempSync(join(tmpdir(), 'ofb-oom-'));
+    try {
+      const f = join(d, 'oom_score_adj');
+      writeFileSync(f, '700');
+      expect(raiseOomScore(f)).toBe(true);
+      expect(readFileSync(f, 'utf8')).toBe('1000');
+      expect(raiseOomScore(join(d, 'fehlt', 'oom_score_adj'))).toBe(false);
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+    // auf Linux: der echte Aufruf im Kind; anderswo (macOS) ein stilles false
+    expect(typeof raiseOomScore()).toBe('boolean');
+  });
 });
 
 describe('Fehlschläge der Finalisierung: Abstand und Neustart (Vorfall 2026-12-04)', () => {
@@ -316,5 +364,49 @@ describe('Fehlschläge der Finalisierung: Abstand und Neustart (Vorfall 2026-12-
     const s = new FinaliseState(dir, (m) => logs.push(m));
     expect(s.failures.size).toBe(0);
     expect(logs).toContain('finalise state unreadable, starting empty');
+  });
+
+  it('Abbruch durch Beenden des Recorders zählt nicht als Fehlschlag (N1)', async () => {
+    const s: LoopSymbol = { spec, final: { day: today - 3 }, days: new Map() };
+    const failures = new Map();
+    let aborted = false;
+    const calls: number[] = [];
+    const logs: string[] = [];
+    await finaliseDue({
+      now: t0,
+      symbols: [
+        ['BTCUSDT', s],
+        ['ETHUSDT', { spec: getSymbol('ETHUSDT'), final: { day: today - 3 }, days: new Map() }],
+      ],
+      attempts: new Map(),
+      failures,
+      everyMs: EVERY,
+      aborted: () => aborted,
+      finalise: async (_sp, day) => {
+        calls.push(day);
+        aborted = true; // SIGTERM während des Versuchs
+        throw new Error('Finalisierung abgebrochen (Recorder wird beendet)');
+      },
+      afterFinal: async () => {},
+      onPostCommitError: () => {},
+      log: (m) => logs.push(m),
+    });
+    expect(calls).toEqual([today - 2]); // weder Folgetag noch anderes Symbol
+    expect(failures.size).toBe(0);
+    expect(logs).toEqual(['finalise aborted (shutdown), not counted']);
+  });
+
+  it('Zustandsdatei mit unvollständigem Eintrag: Eintrag ohne error bleibt nutzbar (N3)', () => {
+    dir = mkdtempSync(join(tmpdir(), 'ofb-finstate-'));
+    writeFileSync(
+      join(dir, FINALISE_STATE_FILE),
+      JSON.stringify({
+        v: 1,
+        failures: { 'BTCUSDT|1': { count: 2, lastAt: 5 }, 'X|2': { count: 'a' }, 'Y|3': null },
+        inflight: null,
+      }),
+    );
+    const st = new FinaliseState(dir, () => {});
+    expect([...st.failures]).toEqual([['BTCUSDT|1', { count: 2, lastAt: 5, error: 'unbekannt' }]]);
   });
 });

@@ -38,7 +38,13 @@ export class FinaliseState {
     }
     if (p && p.v === 1) {
       for (const [k, f] of Object.entries(p.failures ?? {})) {
-        if (Number.isFinite(f?.count) && Number.isFinite(f?.lastAt)) this.failures.set(k, f);
+        // Review N3: nur vollständige Einträge; error notfalls ersetzen
+        if (Number.isFinite(f?.count) && f.count > 0 && Number.isFinite(f?.lastAt))
+          this.failures.set(k, {
+            count: f.count,
+            lastAt: f.lastAt,
+            error: typeof f.error === 'string' ? f.error : 'unbekannt',
+          });
       }
       if (p.inflight && typeof p.inflight.key === 'string' && Number.isFinite(p.inflight.at)) {
         const prev = this.failures.get(p.inflight.key);

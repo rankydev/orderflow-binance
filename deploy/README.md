@@ -79,6 +79,8 @@ dafür umgebaut werden.
   `shared_buffers` + Cache. Die in KONZEPT §2.4 vorgesehene Anhebung auf 2,5 GB / 640 MB passt neben
   dem 1,5-GB-Recorder nicht mehr (Summe ≈ 4,6 GB = alles Verfügbare); nur anheben, wenn Nachbarn
   (PulseBot/mongod) gestoppt sind und dadurch nachweislich Speicher frei wird.
+  Seit 2026-12-05 (Vorfall 2026-12-04) steht der Recorder vorübergehend auf 2048 MB, für den Abbau
+  des Rückstaus großer Tage; Begründung und Rückkehr auf 1536 MB in `compose.prod.yml`.
 - Einstellungen: `shared_buffers=512MB`, `effective_cache_size=1280MB`, `work_mem=32MB` (die Rolle
   `of_api` bekommt per Migration 0010 16 MB), `maintenance_work_mem=256MB`,
   `autovacuum_max_workers=2` + `autovacuum_work_mem=64MB` (sonst bis 3 × 256 MB im 2-GB-Limit),

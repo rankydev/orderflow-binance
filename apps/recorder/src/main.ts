@@ -17,7 +17,10 @@
 //   OF_RECORDER_DB_USER / OF_RECORDER_DB_PASSWORD   eigene Rolle (Pflicht; OF_DB_* nur Host/Port/Name)
 //   OF_RECORDER_FINALISE     tägliche Finalisierung (Standard 1); läuft in einem Kindprozess
 //   OF_FINALISE_HEAP_MB      Heap-Grenze (Old Space) des Finalisierungs-Kindprozesses in MB (Standard 512,
-//                            64…4096); Überschreiten beendet nur das Kind, nicht den Recorder
+//                            64…4096); Überschreiten beendet nur das Kind, nicht den Recorder. Begrenzt
+//                            NICHT den RSS des Kindes (Typed Arrays/ZIP-Puffer, BTC 03.12. ≈ 0,3–0,5 GB)
+//   OF_FINALISE_TIMEOUT_MIN  Zeitlimit eines Finalisierungsversuchs in min (Standard 90, 1…1440);
+//                            danach SIGKILL des Kindes, zählt als Fehlschlag
 //   OF_LIVE                  Live-Tap GET /live (KONZEPT §5.7, Etappe 1; Standard 1, 0 = aus)
 //   OF_LIVE_HZ               Durchgänge der Live-Tap je Sekunde (Standard 4, 1…20)
 //
@@ -65,7 +68,11 @@ import { parseArgs } from 'node:util';
 import { BinanceRest, DEFAULT_REST_BASE, DEFAULT_WS_BASE, WeightBudget } from './binance.ts';
 import { failureBackoffMs, finaliseDue } from './finaliseloop.ts';
 import { FinaliseState } from './finalisestate.ts';
-import { FINALISE_HEAP_MB_DEFAULT, finaliseIsolated } from './finaliseproc.ts';
+import {
+  FINALISE_HEAP_MB_DEFAULT,
+  FINALISE_TIMEOUT_MIN_DEFAULT,
+  finaliseIsolated,
+} from './finaliseproc.ts';
 import { PartialChunkTracker, type PartialChunkState } from './partialchunks.ts';
 import { LiveWriter } from './livewriter.ts';
 import { LIVE_HZ_DEFAULT, LiveTap } from './livetap.ts';
@@ -91,6 +98,8 @@ export interface RecorderConfig {
   finalise: boolean;
   /** Heap-Grenze des Finalisierungs-Kindprozesses (MB). */
   finaliseHeapMb: number;
+  /** Zeitlimit eines Finalisierungsversuchs (ms). */
+  finaliseTimeoutMs: number;
   /** Live-Tap an (GET /live). */
   live: boolean;
   liveHz: number;
@@ -131,6 +140,9 @@ export function recorderConfig(env: Env): RecorderConfig {
   const finaliseHeapMb = num('OF_FINALISE_HEAP_MB', FINALISE_HEAP_MB_DEFAULT);
   if (!Number.isInteger(finaliseHeapMb) || finaliseHeapMb < 64 || finaliseHeapMb > 4096)
     throw new Error('OF_FINALISE_HEAP_MB muss eine ganze Zahl in 64…4096 sein');
+  const finaliseTimeoutMin = num('OF_FINALISE_TIMEOUT_MIN', FINALISE_TIMEOUT_MIN_DEFAULT);
+  if (!Number.isFinite(finaliseTimeoutMin) || finaliseTimeoutMin < 1 || finaliseTimeoutMin > 1440)
+    throw new Error('OF_FINALISE_TIMEOUT_MIN muss in 1…1440 liegen');
   if (weightPerMin > 2400) throw new Error('OF_REST_WEIGHT_PER_MIN über dem IP-Limit 2400');
   return {
     symbols,
@@ -148,6 +160,7 @@ export function recorderConfig(env: Env): RecorderConfig {
     httpHost: env.OF_RECORDER_HTTP_HOST?.trim() || '127.0.0.1',
     finalise: (env.OF_RECORDER_FINALISE ?? '1') !== '0',
     finaliseHeapMb,
+    finaliseTimeoutMs: Math.round(finaliseTimeoutMin * 60_000),
     live: (env.OF_LIVE ?? '1') !== '0',
     liveHz,
   };
@@ -289,7 +302,9 @@ async function run(): Promise<number> {
         symbol: symbol!,
         day: formatDay(Number(d)),
         failures: f.count,
-        lastError: f.error.split('\n')[0]!.slice(0, 300),
+        lastError: String(f.error ?? '')
+          .split('\n')[0]!
+          .slice(0, 300),
         lastAt: new Date(f.lastAt).toISOString(),
         nextAttemptAt: new Date(
           f.lastAt + failureBackoffMs(f.count, FINALISE_EVERY_MS),
@@ -430,6 +445,8 @@ async function run(): Promise<number> {
   // tägliche Finalisierung: Tage vor heute, die noch nicht final sind, ab 06:00 UTC des Folgetags
   // Ein Durchlauf zur Zeit (ein Versuch kann länger als das Intervall dauern); Fehler bleiben hier.
   let finRunning = false;
+  // Beenden (SIGTERM/Release): laufendes Kind beenden, Versuch nicht als Fehlschlag zählen (N1)
+  const finAbort = new AbortController();
   const fin = setInterval(() => {
     if (!cfg.finalise || finRunning) return;
     finRunning = true;
@@ -448,6 +465,7 @@ async function run(): Promise<number> {
       everyMs: FINALISE_EVERY_MS,
       onAttemptStart: (key) => finState.start(key, Date.now()),
       onAttemptEnd: () => finState.end(),
+      aborted: () => finAbort.signal.aborted,
       finalise: (spec, day) =>
         finaliseIsolated({
           dataDir: cfg.dataDir,
@@ -455,6 +473,8 @@ async function run(): Promise<number> {
           symbol: spec.name,
           day,
           heapMb: cfg.finaliseHeapMb,
+          timeoutMs: cfg.finaliseTimeoutMs,
+          signal: finAbort.signal,
         }),
       afterFinal: async (name, spec) => {
         const st = await writer.startState(spec);
@@ -494,6 +514,11 @@ async function run(): Promise<number> {
     const stop = (sig: string) => {
       logLine('shutdown', { signal: sig });
       sdNotify('STOPPING=1');
+      // sofort (nicht erst nach dem Kind): die Marke „Versuch läuft" entfernen, sonst zählte der
+      // nächste Start einen sauber abgebrochenen Versuch als Fehlschlag
+      if (finRunning) logLine('finalise aborted by shutdown');
+      finAbort.abort();
+      finState.end();
       resolve();
     };
     process.once('SIGINT', () => stop('SIGINT'));

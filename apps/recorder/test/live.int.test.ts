@@ -125,6 +125,7 @@ describe('Recorder ↔ Datenbank', () => {
       symbol: 'BTCUSDT',
       day: DAY,
       heapMb: 256,
+      timeoutMs: 5 * 60_000,
     });
     expect(res).toMatchObject({
       quality: { identical: 1440, officialMinutes: 1440, differing: 0 },

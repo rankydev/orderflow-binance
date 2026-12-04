@@ -259,6 +259,27 @@ ops-Container als `of_admin` an:
   (gleiches Tagesergebnis; es entsteht nur keine `recorder_quality`-Zeile für diesen Tag). Vorfall
   2026-12-04 (vor diesem Mechanismus): Vergleich live ↔ offiziell hielt alle fp_1m-Zeilen des
   Tages als Strings (BTC 2026-12-03: ≈ 1 GB Heap) → Heap-Abbruch → Neustartschleife.
+  - `OF_FINALISE_HEAP_MB` begrenzt nur den V8-Heap des Kindes, nicht seinen RSS (Typed Arrays,
+    ZIP-Puffer; BTC 2026-12-03 ≈ 0,3–0,5 GB). Den deckt `mem_limit` des Recorders (vorübergehend
+    2048m). Bei Speichermangel im Container trifft der OOM-Killer das Kind (es setzt
+    `oom_score_adj` 1000), nicht den Recorder. Ein Versuch hat ein Zeitlimit
+    (`OF_FINALISE_TIMEOUT_MIN`, Standard 90): danach SIGKILL, Fehlschlag mit Abstand.
+  - Ein Beenden des Recorders (SIGTERM, Release, `recorder.sh stop`) während eines Versuchs bricht
+    ihn ab, ohne ihn als Fehlschlag zu zählen (kein Alarm, kein Abstand).
+  - **Rückweg eines Releases mit diesem Mechanismus (Reihenfolge wichtig):** `release.sh --rollback`
+    setzt nur das Image zurück; `compose.prod.yml` bleibt die Server-Fassung, und die hat nach
+    `install-server.sh` `OF_RECORDER_FINALISE: '1'`. Ein älteres Image (vor dem Vorfall 2026-12-04)
+    finalisiert große Tage im Prozess und fiele sofort wieder in die Neustartschleife. Daher zuerst
+    am Server `OF_RECORDER_FINALISE: '0'` setzen und den Recorder neu erstellen, erst danach
+    zurückrollen:
+    1. `ssh <host> "sed -i \"s/^\( *OF_RECORDER_FINALISE:\) '1'/\1 '0'/\" /opt/orderflow-binance/compose.prod.yml && grep -n OF_RECORDER_FINALISE /opt/orderflow-binance/compose.prod.yml"`
+       (erwartet `OF_RECORDER_FINALISE: '0'`)
+    2. `deploy/recorder.sh start 15` (erstellt den Recorder mit der geänderten Konfiguration neu;
+       oft reicht das schon: neuer Code, nur ohne Finalisierung)
+    3. nur wenn der neue Code selbst das Problem ist: `deploy/release.sh --rollback` (die
+       compose-Abweichung meldet die Vorprüfung als Warnung und fährt fort; hier gewollt)
+    4. offene Tage dann per `deploy/recorder.sh catchup import …` (siehe oben) finalisieren; das
+       nächste `install-server.sh` setzt den Wert wieder auf `'1'`.
 - `transfer-db.sh` funktioniert für Quellen bei 0012, 0013 und 0014 (lokal getestet), ein erneuter
   Transfer (`--replace`) nach dem Recorder-Start würde aber Live-Daten des VPS überschreiben – dann
   nicht mehr ohne Abstimmung verwenden.

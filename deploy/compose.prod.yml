@@ -301,8 +301,13 @@ services:
       NODE_OPTIONS: --max-old-space-size=896
       # Finalisierung im Kindprozess mit eigener Heap-Grenze (Vorfall 2026-12-04): Überschreiten
       # beendet nur das Kind, der Recorder läuft weiter. Gemessen BTC 2026-12-03 (10,1 Mio.
-      # aggTrades, 2 Mio. fp_1m-Zeilen): Heap ≈ 80 MB, RSS ≈ 0,5 GB; Test: 6 Mio. Zeilen < 192 MB.
+      # aggTrades, 2 Mio. fp_1m-Zeilen): Heap ≈ 80 MB, RSS ≈ 0,3–0,5 GB; Test: 6 Mio. Zeilen
+      # < 192 MB Heap. Die Grenze gilt NUR für den V8-Heap, nicht für den RSS des Kindes (Typed
+      # Arrays, ZIP-Puffer); den deckt mem_limit unten. Bei cgroup-Speichermangel trifft der
+      # OOM-Killer das Kind (oom_score_adj 1000, setzt es selbst), nicht den Recorder.
       OF_FINALISE_HEAP_MB: '512'
+      # Zeitlimit eines Finalisierungsversuchs (min): danach SIGKILL des Kindes, Fehlschlag mit Abstand
+      OF_FINALISE_TIMEOUT_MIN: '90'
     volumes:
       - /var/lib/orderflow-binance/data:/data
     networks: [internal]
@@ -319,8 +324,16 @@ services:
     # belegt (gemessen) DB 1,2 GiB, API 0,17 GiB. Budget im Limit: Old-Space 896 + Young/Code ≈ 100
     # + Nicht-Heap ≈ 230 MB (RSS − heapTotal an der Spitze, inkl. external) ≈ 1,23 GB → ≈ 300 MB
     # Abstand zu 1536 MB, bevor der cgroup-OOM-Killer statt V8 eingreift.
-    mem_limit: 1536m
-    memswap_limit: 1536m
+    # VORÜBERGEHEND 2048m (Vorfall 2026-12-04): für den Abbau des Rückstaus großer Tage (03./04.12.).
+    # Unfinalisierte Tage liegen bis zur Finalisierung als LiveDay im Recorder (BTC+ETH 03.12.
+    # ≈ 300 MB, fast ganz Typed Arrays), dazu das Kind der Finalisierung (RSS ≈ 0,3–0,5 GB);
+    # nachgestellt (Review, amd64): cgroup-Spitze 1441 MB unter 1536m. Rückkehr auf 1536m erst nach
+    # der Folgeverbesserung „LiveDays abgeschlossener Tage freigeben" prüfen. Host-Bilanz: Summe der
+    # Limits steigt um 0,5 GB (DB 2 + API 0,6 + Recorder 2 = 4,6 GB, dazu Book/oi/funding-Recorder
+    # 0,9 GB); tatsächlich belegt ist deutlich weniger, und bei globalem Speichermangel trifft der
+    # Kernel wegen oom_score_adj zuerst den Recorder bzw. sein Kind.
+    mem_limit: 2048m
+    memswap_limit: 2048m
     cpus: 1.0
     pids_limit: 100
     # Bei globalem Speichermangel zuerst der Recorder (Neustart billig: Spool + REST ab letzter ID)
