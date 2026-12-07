@@ -332,6 +332,16 @@ harden_check() { # $1 = Bezeichnung (vor/nach den Migrationen)
     line=$(grep -E '^apirefill[|]' <<<"$h" || true)
     bad="$bad; of_api-Leserechte auf refill_* nicht wie nach Migration 0023 (${line:-keine apirefill-Zeile})"
   fi
+  # Tagestabelle der Kandidaten (ab 0024, Refill R3b): API liest nur, refill-batch schreibt
+  applied=$(dbq "SELECT count(*) FROM schema_migrations WHERE version = '0024'") \
+    || { say "Härtung ($1): Abfrage schema_migrations (0024) fehlgeschlagen – Abbruch"; exit 1; }
+  [[ $applied =~ ^[0-9]+$ ]] \
+    || { say "Härtung ($1): unerwartete Antwort für 0024: '$applied' – Abbruch"; exit 1; }
+  if [ "$applied" != 0 ] \
+    && ! grep -qx 'refillcand|api_read=true|api_write=false|refill_write=true' <<<"$h"; then
+    line=$(grep -E '^refillcand[|]' <<<"$h" || true)
+    bad="$bad; Rechte auf refill_cand* nicht wie nach Migration 0024 (${line:-keine refillcand-Zeile})"
+  fi
   [ -z "$bad" ] || { say "Härtung ($1) nicht wie erwartet:${bad#;} – Abbruch, API bleibt auf dem bisherigen Release"; exit 1; }
 }
 cd "$R/releases"

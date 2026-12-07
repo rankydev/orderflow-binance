@@ -59,3 +59,15 @@ SELECT 'apirefill|' || coalesce(
          || '|status=' || has_table_privilege('of_api', to_regclass('public.refill_status'), 'SELECT')
          || '|probe=' || has_table_privilege('of_api', to_regclass('public.refill_probe'), 'SELECT'),
          'none');
+-- Kontrolle (ab Migration 0024, Refill R3b): Tagestabelle der Kandidaten – of_api liest, schreibt nicht; of_refill
+-- schreibt; 'none' vor 0024.
+SELECT 'refillcand|' || coalesce(
+         'api_read=' || (has_table_privilege('of_api', to_regclass('public.refill_cand'), 'SELECT')
+                         AND has_table_privilege('of_api', to_regclass('public.refill_cand_hour'), 'SELECT')
+                         AND has_table_privilege('of_api', to_regclass('public.refill_cand_day'), 'SELECT'))
+         || '|api_write=' || has_table_privilege('of_api', to_regclass('public.refill_cand'), 'INSERT,UPDATE,DELETE')
+         || '|refill_write=' || (has_table_privilege('of_refill', to_regclass('public.refill_cand'), 'INSERT')
+                                 AND has_table_privilege('of_refill', to_regclass('public.refill_cand'), 'DELETE')
+                                 AND has_table_privilege('of_refill', to_regclass('public.refill_cand_hour'), 'INSERT')
+                                 AND has_table_privilege('of_refill', to_regclass('public.refill_cand_day'), 'INSERT')),
+         'none');

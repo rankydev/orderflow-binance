@@ -7,14 +7,15 @@
 #   Open Interest (oi-recorder, Etappe B2a): oi-start [MIN] | oi-stop | oi-health | oi-report | oi-import FROM TO [SYM]
 #   Refill R1 (refill-batch): refill-status [TAGE] | refill-measure TAG [SYM] |
 #                             refill-day TAG [SYM] [--force] [--allow-degrade] |
-#                             refill-backfill VON BIS [SYM] [--redo] [--force] [--allow-degrade] | refill-stop
+#                             refill-backfill VON BIS [SYM] [--redo] [--force] [--allow-degrade] |
+#                             refill-cand [VON BIS] [SYM] [--all] | refill-stop
 #   Funding (funding-recorder, LAB-1): funding-start [MIN] | funding-stop | funding-health | funding-report |
 #                                      funding-import FROM TO [SYM]   (FROM/TO YYYY-MM)
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 resolve_host "${1:-}"
 [ "$SHIFTED" = 1 ] && shift
-sub=${1:?Unterbefehl fehlt (start|stop|health|live|report|recompress|verify|oi-start|oi-stop|oi-health|oi-report|oi-import|funding-start|funding-stop|funding-health|funding-report|funding-import|refill-status|refill-measure|refill-day|refill-backfill|refill-stop)}
+sub=${1:?Unterbefehl fehlt (start|stop|health|live|report|recompress|verify|oi-start|oi-stop|oi-health|oi-report|oi-import|funding-start|funding-stop|funding-health|funding-report|funding-import|refill-status|refill-measure|refill-day|refill-backfill|refill-cand|refill-stop)}
 shift
 if [ "$sub" = report ]; then
   name=${1:?report braucht einen Namen, z. B. nach-start}

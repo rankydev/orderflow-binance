@@ -1138,9 +1138,10 @@ für `tail_pending`-Tage des Vortags `refill-day <vorgestern>`.
 1. Daten eines Tages verwerfen und neu rechnen: `refill-day TAG` (ersetzt).
 2. Alle Refill-Daten leeren (behält Schema und Rolle; **nicht wiederherstellbar**, sobald die Rohdaten abgelaufen sind):
    im ops-Container als `of_admin`
-   `TRUNCATE refill_episode, refill_probe, refill_hour, refill_gap, refill_status;`.
-3. Migration zurück: `… run --rm -T ops node packages/db/src/cli.ts down 2 --yes` (entfernt 0023 und 0022 samt
-   Daten und Rechten; die Rolle bleibt ohne Rechte bestehen). Ist 0023 noch nicht angewendet, `down 1`. Vorher mit
+   `TRUNCATE refill_episode, refill_probe, refill_hour, refill_gap, refill_status;` (mit 0024 zusätzlich
+   `refill_cand, refill_cand_hour, refill_cand_day`).
+3. Migration zurück: `… run --rm -T ops node packages/db/src/cli.ts down 3 --yes` (entfernt 0024, 0023 und 0022 samt
+   Daten und Rechten; die Rolle bleibt ohne Rechte bestehen). Ohne 0024 `down 2`, ohne 0023 `down 1`. Vorher mit
    `… cli.ts status` prüfen, welche Migration oben liegt – `down 1` nimmt immer nur die oberste zurück.
 4. Release zurück: `deploy/release.sh --rollback` – 0022 kann bleiben (das alte Image kennt die Tabellen nicht).
 
@@ -1181,6 +1182,39 @@ bleibt auf dem bisherigen Release (liest `refill_*` nicht, 0023 schadet ihr nich
 **Rückweg**: Release zurück (`deploy/release.sh --rollback`; 0023 kann bleiben – das alte Image liest die Tabellen
 nicht, der Rollback prüft die Härtung nicht). Migration zurück: `… run --rm -T ops node packages/db/src/cli.ts down 1
 --yes` (nur die oberste, 0023: gibt `of_api` wieder SELECT auf `refill_probe`, Stand nach 0022).
+Liegt 0024 schon darüber, zuerst 0024 zurücknehmen (s. R3b), dann `down 1` für 0023.
+
+## Refill R3b (Tagestabelle der Kandidaten, Migration 0024) – vorbereitet, nicht ausgeführt
+
+Voraussetzung: R3 ausgerollt (0023). Vertrag: `docs/REFILL-API.md` („Tagestabelle der Kandidaten"); Konzept:
+`docs/KONZEPT-REFILL.md` §11.
+
+- **Migration 0024** (additiv, `lock_timeout` 5 s): neue Tabellen `refill_cand` (Hypertable, Columnstore nach 4 Tagen),
+  `refill_cand_hour`, `refill_cand_day`; `of_refill_open_day` öffnet auch komprimierte `refill_cand`-Chunks; Rechte
+  `of_refill` schreibt, `of_api` liest. Keine Änderung an bestehenden Tabellen.
+- **`sql/harden-db.sql`** liefert `refillcand|…`; `harden_check` verlangt nach 0024
+  `refillcand|api_read=true|api_write=false|refill_write=true`.
+- **API** liest nur noch `refill_cand`. Tage ohne Ableitung gelten als `not_computed` (Band „nicht berechnet"),
+  bis der Nachfüll-Befehl gelaufen ist – zwischen Schritt 2 und 3 zeigt die Ebene daher kurz nichts.
+- **Batch** schreibt die Tagestabelle ab jetzt in derselben Transaktion wie den Tag.
+
+**Schritte:**
+
+1. `deploy/install-server.sh` (neue `bin/book-ctl.sh` mit `refill-cand`, neue `sql/harden-db.sql`).
+2. `deploy/release.sh "$ID" --migrate 0024` – Härtung vor/nach, `up 0024_refill_cand`, API neu.
+3. Nachfüllen aus `refill_episode` (keine Rohdaten nötig, Server 30.11.–06.12.):
+   `deploy/book.sh refill-cand` (ohne Argumente: alle gespeicherten Tage, nur fehlende/veraltete; je Tag eine
+   Transaktion; nimmt die Refill-Sperre, also nicht parallel zu `refill-day`). Erneut aufrufbar.
+4. Messen: im Browser bzw. per `curl` die Kopfzeile mit `dbMs`/gelesenen Zeilen für 1m/5m/15m/1h Standard, kalt
+   (erste Anfrage nach API-Neustart) und warm; Ziel < 300 ms je Standardanfrage. `deploy/book.sh refill-status`
+   zeigt die Größen inkl. `refill_cand`.
+
+**Wiederanlauf**, falls 2. nach angewendeter 0024 abbricht: `deploy/install-server.sh`, dann dasselbe Release ohne
+`--migrate`. Bricht 3. ab: erneut aufrufen (fertige Tage werden übersprungen).
+
+**Rückweg**: Release zurück (`deploy/release.sh --rollback`; das R3-Image liest `refill_episode` und ignoriert die
+neuen Tabellen; 0024 kann bleiben). Migration zurück: `… cli.ts down 1 --yes` (entfernt die drei Tabellen samt Daten
+und stellt `of_refill_open_day` auf den Stand von 0022 zurück); jederzeit aus `refill_episode` neu ableitbar.
 
 ## Nach dem Rollout – wichtig
 

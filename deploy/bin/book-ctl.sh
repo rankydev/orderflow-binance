@@ -60,6 +60,11 @@
 #                    [schreibt] Tage aufsteigend (älteste zuerst), je Tag beide Symbole; ok-Tage nur mit --redo.
 #                               Ein gespeicherter ok/tail_pending-Tag wird nie durch schlechtere Daten ersetzt
 #                               (Rohdaten teilweise abgelaufen u. a.), außer mit --allow-degrade
+#   refill-cand [VON BIS] [SYM] [--all]
+#                    [schreibt] Tagestabelle der Kandidaten (R3b, Migration 0024) aus den gespeicherten Episoden ableiten –
+#                               ohne Rohdaten; je fehlendem, veraltetem oder nach einer Wiederholung nicht mehr passendem
+#                               Symbol-Tag eine Transaktion (Standard: alle gespeicherten Tage); --all leitet alle Tage im
+#                               Bereich neu ab. Ein neuer Tag (refill-day/-backfill) leitet selbst ab
 #   refill-stop      [schreibt] laufende refill-batch-Container beenden (SIGTERM, 30 s): die DB-Verbindung endet,
 #                               eine offene Schreibtransaktion wird zurückgerollt, die Sperre 7042029 fällt; der Tag
 #                               bleibt unverändert (Status run=running bis zum nächsten Lauf). Strg-C am Mac reicht
@@ -316,6 +321,26 @@ SQL
     # shellcheck disable=SC2086
     docker stop -t 30 $ids >/dev/null
     say "refill-batch beendet: $(printf '%s' "$ids" | tr '\n' ' ')"
+    ;;
+  refill-cand)
+    [ -f /etc/orderflow-binance/refill.env ] || [ -n "${OF_ROOT:-}" ] || { say "refill.env fehlt – zuerst install-server.sh"; exit 1; }
+    migrated 0024 || { say "Migration 0024 fehlt – zuerst release.sh … --migrate 0024"; exit 1; }
+    isday() { grep -qE '^20[0-9]{2}-[01][0-9]-[0-3][0-9]$' <<<"${1:-}"; }
+    issym() { grep -qE '^(BTCUSDT|ETHUSDT)(,(BTCUSDT|ETHUSDT))?$' <<<"${1:-}"; }
+    args=(cand)
+    if [ $# -ge 2 ] && isday "$1"; then
+      isday "$2" || { say "refill-cand [VON BIS] [SYM] [--all]"; exit 2; }
+      args+=(--from "$1" --to "$2"); shift 2
+    fi
+    sym=BTCUSDT,ETHUSDT
+    for a in "$@"; do
+      case "$a" in
+        --all) args+=(--all) ;;
+        *) issym "$a" || { say "unbekanntes Argument: $a"; exit 2; }; sym=$a ;;
+      esac
+    done
+    say "Refill: ${args[*]} $sym"
+    $C run --rm -T refill-batch node apps/refill/src/main.ts "${args[@]}" --symbol "$sym" </dev/null
     ;;
   refill-status | refill-measure | refill-day | refill-backfill)
     [ -f /etc/orderflow-binance/refill.env ] || [ -n "${OF_ROOT:-}" ] || { say "refill.env fehlt – zuerst install-server.sh"; exit 1; }

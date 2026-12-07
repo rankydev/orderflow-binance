@@ -334,10 +334,25 @@ k größten (Antwort ≤ 10 000 Kandidaten), Bar-Summen über alle.
 **Nächste Schritte:** Kalibrierung in R2 (Quantile q95(G)/q90(N) je Stunde über 7 Vortage, Mindest-V0, X relativ zu
 A_d/ATR); Ortsfilter mit Sitzungsbeginn und TPO-Leveln aus dem Labor.
 
-**Nächster Schritt für lange Zeiträume (geplant, nicht gebaut): Tagestabelle der Kandidaten.** Heute liest jede
-Anfrage die Episoden selbst (`maxSourceRows` = 2,5 Mio. Zeilen ≈ 2,5–5 BTC-Tage); der Browser teilt am sichtbaren
-Bereich und lädt beim Scrollen nach, sodass das Sichtbare geladen wird, solange es in 16 Stücke passt. In 1h/4h/1d
-über Wochen und Monate reicht das nicht. Vorschlag: eine aus `refill_episode` neu rechenbare Verdichtung je
-(Symbol, Tag oder Stunde, Seite, Preiszeile) mit Anzahl, Σ G, Σ N und den größten Kandidaten je Regler-Stufe
-(bzw. die Kandidaten der Standardregel vorgerechnet), geschrieben vom Batch nach jedem Tag; die API läse für große
-Zeitrahmen nur diese Tabelle.
+**Tagestabelle der Kandidaten: gebaut in R3b, s. §11.** (Der hier zuvor beschriebene Vorschlag einer Verdichtung
+mit Summen ist nicht gebaut; gebaut ist die schlankere Variante „Kandidaten vorgefiltert".)
+
+## 11. Tagestabelle der Kandidaten (R3b, Migration 0024) [gebaut: `packages/core/src/refill/cand-sql.ts`, `apps/refill/src/cand.ts`]
+
+Warum: Auf dem Server las jede Anfrage `refill_episode` (inkl. Stichprobe, alle Größen); 1h über einen Tag waren
+≈ 1,9 Mio. Zeilen, kalt 6,5 s bzw. 503 nach 5 s. Die Tagestabelle enthält nur, was eine erlaubte Reglereinstellung
+überhaupt zeigen kann, mit Größenklasse `ub`, sodass hohe `min` nur die nötigen Klassen lesen.
+
+- Inhalt `refill_cand`: Obermenge der Filter (Ausschluss-Kennzeichen 0, V0/X/V1 vorhanden, V1 > 0, N > 0,
+  X < 50 Bp); Spalten `sym_id, t0, side, px, rv, dv, ub, dur, g, v0, v1, x10, n_trades, flags`.
+- `ub = least(15, greatest(0, floor(log2(G·P / 10 000))))`, in `numeric` gerechnet; die Abfrage nutzt denselben
+  Ausdruck für `min` (`rflClassSql`), monoton → `ub ≥ Klasse(min)` verliert nichts.
+- Ableitungsversion `dv` (`RFL_CAND_DV` = 1) und `src_finished` = `refill_status.finished_at`: ändert sich der Lauf,
+  gilt der Tag bis zur neuen Ableitung als `not_computed`.
+- Geschrieben im selben Batch-Lauf und derselben Transaktion wie der Tag; `refill-batch cand` leitet gespeicherte
+  Tage nach (fehlend, veraltet, anderer Lauf; `--all` alle). Rechte: `of_refill` schreibt, `of_api` liest; im
+  Härtungscheck geprüft (`refillcand|…`).
+- API: liest nur `refill_cand`; Vorab-Zählung über `refill_cand_hour` je Klasse, Grenze 400 000 Zeilen.
+  Gleichheit mit der alten Abfrage durch Test belegt. Ortsfilter: Level als Arrays je Tag bzw. Minute (4-h-Extrem
+  in JS gerechnet, Test gegen die SQL-Fensterfunktion).
+
