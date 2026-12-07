@@ -8,7 +8,7 @@
 #                                                                    Endzustand nachprüfen; läuft am Server abgekoppelt
 #   deploy/db.sh [root@host] log                          [liest]    Ergebnis und Log des letzten apply
 #
-# Exit 255 = SSH-Verbindung verloren: apply läuft am Server weiter → deploy/db.sh log bzw. erneut deploy/db.sh apply
+# Exit 255 = SSH-Verbindung verloren, Exit 5 = Verfolgen nach 30 min beendet: apply läuft am Server weiter → deploy/db.sh log bzw. erneut deploy/db.sh apply
 # (verfolgt einen laufenden Lauf oder prüft den Endzustand nach). compose.prod.yml und bin/db-ctl.sh überträgt nur
 # deploy/install-server.sh (erstellt eine laufende DB nicht neu).
 set -euo pipefail
@@ -27,5 +27,5 @@ remote "$sub" "$@" <<'EOF' || rc=$?
 set -euo pipefail
 /opt/orderflow-binance/bin/db-ctl.sh "$@"
 EOF
-[ "$rc" != 255 ] || warn "SSH-Verbindung verloren – ein apply läuft am Server weiter: deploy/db.sh log, danach ggf. deploy/db.sh apply (prüft nach)"
+[ "$rc" != 255 ] && [ "$rc" != 5 ] || warn "Verbindung verloren bzw. Verfolgen beendet – ein apply läuft am Server weiter: deploy/db.sh log, danach ggf. deploy/db.sh apply (prüft nach)"
 exit "$rc"

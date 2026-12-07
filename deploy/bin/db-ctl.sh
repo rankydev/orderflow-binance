@@ -25,7 +25,10 @@
 #                                  book_gap-Zeilen um den Neustart. Exit 0 ok · 1 Fehler (DB nicht healthy, Einstellung
 #                                  nicht wirksam, DB nicht abfragbar, apply-Prozess ohne Ergebnis) · 2 DB ok, aber ein
 #                                  Client nicht binnen OF_DBCTL_RECONNECT_S wieder da bzw. Recorder-Tag neu eingefroren ·
-#                                  3 Vorbedingung verletzt (nichts geändert)
+#                                  3 Vorbedingung verletzt (nichts geändert) · 5 Verfolgen nach OF_DBCTL_FOLLOW_MAX_S
+#                                  (1800 s) beendet, der Lauf am Server läuft weiter (deploy/db.sh log)
+#                                  Gleichzeitige Läufe schließt eine Sperre aus (flock auf /run/orderflow-db-apply.lock,
+#                                  fällt mit dem Ende des Laufs); die PID-Datei daneben dient nur der Anzeige. Log 0640.
 #   log                 [liest]    Ergebnis und Log des letzten apply (läuft er noch: Hinweis)
 #   guard               [liest]    Exit 0, wenn die db-Konfiguration der compose.prod.yml der laufenden DB entspricht (oder
 #                                  es noch keine DB gibt); sonst Meldung und Exit 3; Soll-Hash nicht ermittelbar: Exit 1.
@@ -43,7 +46,7 @@
 # Pfade/Namen für lokale Tests überschreibbar: OF_ROOT, OF_COMPOSE, OF_DB_CONTAINER, OF_DB_NAME, OF_COMPOSE_PROJECT,
 # OF_API_CONTAINER, OF_REC_CONTAINER, OF_BOOK_CONTAINER, OF_OI_CONTAINER, OF_FUNDING_CONTAINER, OF_BOOK_CTL,
 # OF_API_URL, OF_DBCTL_STATE, OF_DBCTL_NOW (Epoch-Sekunden), OF_DBCTL_MEMINFO, OF_DBCTL_RECONNECT_S,
-# OF_DBCTL_SLEEP_S, OF_DBCTL_FOLLOW_S, OF_DBCTL_START_WAIT_S.
+# OF_DBCTL_SLEEP_S, OF_DBCTL_FOLLOW_S, OF_DBCTL_FOLLOW_MAX_S, OF_DBCTL_START_WAIT_S, OF_DBCTL_RUN.
 set -euo pipefail
 R=${OF_ROOT:-/opt/orderflow-binance}
 C=${OF_COMPOSE:-docker compose -p orderflow-binance -f $R/compose.prod.yml --env-file $R/.env}
@@ -58,7 +61,11 @@ FDC=${OF_FUNDING_CONTAINER:-orderflow-funding-recorder}
 BOOK_CTL=${OF_BOOK_CTL:-$R/bin/book-ctl.sh}
 API_URL=${OF_API_URL:-http://127.0.0.1:8780/api/v1/symbols}
 STATE=${OF_DBCTL_STATE:-/var/lib/orderflow-binance}
-LOG=$STATE/db-apply.log PIDF=$STATE/db-apply.pid RCF=$STATE/db-apply.rc
+RUNDIR=${OF_DBCTL_RUN:-/run}
+# Log und Ergebnis bleiben über einen Neustart erhalten; Sperre und PID liegen in /run (tmpfs, beim Reboot weg)
+LOG=$STATE/db-apply.log RCF=$STATE/db-apply.rc
+LOCKF=$RUNDIR/orderflow-db-apply.lock PIDF=$RUNDIR/orderflow-db-apply.pid
+FOLLOW_MAX_S=${OF_DBCTL_FOLLOW_MAX_S:-1800}
 MEMINFO=${OF_DBCTL_MEMINFO:-/proc/meminfo}
 RECONNECT_S=${OF_DBCTL_RECONNECT_S:-300}
 SLEEP_S=${OF_DBCTL_SLEEP_S:-5}
@@ -92,10 +99,18 @@ dbstate() {
     *) echo stopped ;;
   esac
 }
-want_hash() { $C config --hash db </dev/null 2>/dev/null | awk '$1 == "db" { print $2 }'; }
+# leer, wenn compose scheitert (nie Abbruch durch set -e/pipefail – die Aufrufer melden „nicht ermittelbar")
+want_hash() { { $C config --hash db </dev/null 2>/dev/null || true; } | awk '$1 == "db" { print $2 }' || true; }
 cur_hash() { docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$DBC" 2>/dev/null || true; }
 # Soll-Limit (Bytes) aus der Compose-Datei; `config` normalisiert mem_limit auf Bytes
-want_mem() { $C config db </dev/null 2>/dev/null | sed -n 's/^    mem_limit: "\{0,1\}\([0-9][0-9]*\)"\{0,1\}$/\1/p' | head -1; }
+want_mem() { { $C config db </dev/null 2>/dev/null || true; } | sed -n 's/^    mem_limit: "\{0,1\}\([0-9][0-9]*\)"\{0,1\}$/\1/p' | head -1 || true; }
+# -c-Einstellungen des SOLL-Befehls (compose config, Liste unter `command:`), eine je Zeile, name=wert
+want_cmd_settings() {
+  { $C config db </dev/null 2>/dev/null || true; } | awk '
+    /^    command:/ { inc = 1; next }
+    inc && /^    [^ ]/ { inc = 0 }
+    inc && /^      - / { v = substr($0, 9); gsub(/"/, "", v); gsub(/\047/, "", v); if (p) { print v; p = 0 } else if (v == "-c") p = 1 }' || true
+}
 limits() { docker inspect -f 'mem={{.HostConfig.Memory}}|memswap={{.HostConfig.MemorySwap}}|nanocpus={{.HostConfig.NanoCpus}}|shm={{.HostConfig.ShmSize}}|stop_timeout={{.Config.StopTimeout}}' "$DBC" 2>/dev/null || echo missing; }
 # Alter (ms) der letzten erfolgreichen Katalog-Aktualisierung der API (Detail-Health im Container; -1 = unbekannt).
 # Der Katalog fragt die DB jede Sekunde (eigener Pool orderflow-api-catalog) – ein Alter jünger als der Start heißt:
@@ -111,15 +126,21 @@ cmd_settings() {
 # ---- SQL (je eine Funktion; apps/api/test/deploy-db-ctl.int.test.ts lässt sie gegen ein echtes Postgres laufen) ----
 # Je -c-Einstellung: name|aktuell|source|gleich (Speicherwerte über pg_size_bytes, ganze/reelle Zahlen ohne Einheit
 # numerisch, Zeitwerte und Aufzählungen „-": z. B. wal_compression=on zeigt pglz)
-settings_sql() {
+# name=wert-Zeilen (stdin) → VALUES-Liste ('name','wert'),…; Zeichen streng begrenzt (kein Anführungszeichen → SQL-sicher)
+values_list() {
   local vals= n v l
   while IFS= read -r l; do
     [ -n "$l" ] || continue
     n=${l%%=*} v=${l#*=}
-    [[ $n =~ ^[a-z_.]+$ && $v =~ ^[A-Za-z0-9._]+$ ]] || { say "unerwartete Einstellung im Befehl: $l"; return 1; }
+    [[ $n =~ ^[A-Za-z_.]+$ && $v =~ ^[A-Za-z0-9._,-]+$ ]] || { say "unerwartete Einstellung im Befehl: $l"; return 1; }
     vals="$vals${vals:+,}('$n','$v')"
   done
-  [ -n "$vals" ] || { say "keine -c-Einstellungen im Befehl des Containers"; return 1; }
+  [ -n "$vals" ] || { say "keine -c-Einstellungen im Befehl"; return 1; }
+  printf '%s' "$vals"
+}
+settings_sql() {
+  local vals
+  vals=$(values_list) || return 1
   cat <<SQL
 SELECT v.n || '|' || coalesce(current_setting(v.n, true), '?') || '|' || coalesce(s.source, '?') || '|' ||
        CASE WHEN s.name IS NULL THEN 'unbekannt'
@@ -127,6 +148,22 @@ SELECT v.n || '|' || coalesce(current_setting(v.n, true), '?') || '|' || coalesc
             WHEN s.unit IS NULL AND s.vartype IN ('integer', 'real') THEN (s.setting::numeric = v.w::numeric)::text
             ELSE '-' END
   FROM (VALUES $vals) v(n, w) LEFT JOIN pg_settings s ON lower(s.name) = lower(v.n) -- z. B. timezone → TimeZone
+ ORDER BY v.n;
+SQL
+}
+# Vorab (check, vor dem Neustart): ist jede -c-Einstellung des SOLL-Befehls prüfbar? name|ok bzw. name|Grund.
+# Speicherwerte brauchen eine Einheit (eine nackte Zahl hieße 8-kB-Blöcke o. ä. und würde nachher falsch verglichen)
+presettings_sql() {
+  local vals
+  vals=$(values_list) || return 1
+  cat <<SQL
+SELECT v.n || '|' ||
+       CASE WHEN s.name IS NULL THEN 'unbekannte Einstellung'
+            WHEN s.context = 'internal' THEN 'nicht setzbar'
+            WHEN s.unit IN ('B', 'kB', '8kB', 'MB') AND v.w !~ '^(-1|[0-9]+(B|kB|MB|GB|TB))\$' THEN 'Speicherwert ohne Einheit oder ungültig'
+            WHEN s.unit IS NULL AND s.vartype IN ('integer', 'real') AND v.w !~ '^-?[0-9]+(\.[0-9]+)?\$' THEN 'keine Zahl'
+            ELSE 'ok' END
+  FROM (VALUES $vals) v(n, w) LEFT JOIN pg_settings s ON lower(s.name) = lower(v.n)
  ORDER BY v.n;
 SQL
 }
@@ -161,10 +198,11 @@ sql_book_ok() {
            AND coalesce((SELECT min(updated_at) > '$2'::timestamptz FROM book_status
                           WHERE updated_at > '$1'::timestamptz - interval '10 minutes'), false)"
 }
-# Live eingefrorene Recorder-Tage (data_day.live_frozen, z. B. nach dauerhaftem Schreibfehler)
+# Live eingefrorene Recorder-Tage (data_day.live_frozen, z. B. nach dauerhaftem Schreibfehler), einer je Zeile
 sql_frozen() {
-  echo "SELECT coalesce(string_agg(s.name || ' ' || d.day || ': ' || d.live_frozen, '; ' ORDER BY d.day, s.name), '')
-          FROM data_day d JOIN symbol s USING (sym_id) WHERE d.state = 'provisional' AND d.live_frozen IS NOT NULL"
+  echo "SELECT s.name || ' ' || d.day || ': ' || d.live_frozen
+          FROM data_day d JOIN symbol s USING (sym_id) WHERE d.state = 'provisional' AND d.live_frozen IS NOT NULL
+         ORDER BY d.day, s.name"
 }
 sql_ingest() {
   echo "SELECT 'ingest|' || s.name || '|updated=' || i.updated_at || '|last_committed=' || coalesce(i.last_committed_minute::text, '-')
@@ -209,9 +247,11 @@ mem_problem() {
 
 # Hindernisse für apply, eine Zeile `problem|…` je Befund auf stdout; Rückgabe 0 = keine
 problems() {
-  local ign=$1 out= now mod h t ids s held sess st
+  local ign=$1 out= now mod h t ids s held sess st pre res bad
   add() { out="${out}problem|$*"$'\n'; }
   $C config -q </dev/null 2>/dev/null || add "compose.prod.yml ungültig ($C config -q)"
+  [ -n "$(want_hash)" ] || add "Soll-Hash der db-Konfiguration nicht ermittelbar ($C config --hash db)"
+  command -v flock >/dev/null || add "flock fehlt (Paket util-linux) – apply braucht es für die Sperre"
   st=$(dbstate)
   [ "$st" = healthy ] || add "$DBC nicht healthy ($st)"
   if [ "$ign" != 1 ]; then
@@ -241,6 +281,15 @@ problems() {
     [ -z "$held" ] || add "Sperre gehalten (7042024 Migration, 7042025 Importer/Finalisierung, 7042029 Refill/oi-Import, 7042030 Funding-Import): $held"
     sess=$(q "$(sql_sessions)" 2>/dev/null) || sess='Abfrage fehlgeschlagen'
     [ -z "$sess" ] || add "fremde DB-Sitzung (Finalisierung, Importer, Werkzeug, Monitor-psql, Tunnel? – ggf. kurz warten und wiederholen): $sess"
+    # Soll-Befehl schon jetzt prüfen: was hier nicht prüfbar ist, fiele sonst erst nach dem Neustart auf
+    if ! pre=$(want_cmd_settings | presettings_sql 2>&1); then
+      add "Soll-Befehl (command: in compose.prod.yml) nicht prüfbar: ${pre##*] }"
+    elif ! res=$(printf '%s\n' "$pre" | psql_admin 2>&1); then
+      add "Vorabprüfung des Soll-Befehls fehlgeschlagen: $res"
+    else
+      bad=$(printf '%s\n' "$res" | grep -v '|ok$' | grep . || true)
+      [ -z "$bad" ] || add "Soll-Befehl: Einstellung nicht prüfbar: $(printf '%s' "$bad" | tr '\n' ' ')"
+    fi
   fi
   s=$(mem_problem)
   [ -z "$s" ] || out="$out$s"$'\n'
@@ -249,10 +298,22 @@ problems() {
 }
 
 # ---- apply: Lauf am Server (abgekoppelt) und Verfolgen seines Logs ----
-alive() { [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; }
+# Läuft ein apply? Maßgeblich ist die Sperre (fällt mit dem Ende des Laufs von selbst), nicht die PID-Datei
+alive() { [ -f "$LOCKF" ] && ! flock -n "$LOCKF" true 2>/dev/null; }
+# PID des laufenden Laufs zur Anzeige – nur, wenn sie plausibel ist (Prozess mit __run-apply)
+run_pid() {
+  local p
+  p=$(cat "$PIDF" 2>/dev/null || true)
+  [[ $p =~ ^[0-9]+$ ]] || { echo unbekannt; return; }
+  if [ -r "/proc/$p/cmdline" ]; then
+    tr '\0' ' ' <"/proc/$p/cmdline" | grep -q -- '__run-apply' || { echo "unbekannt (PID-Datei veraltet)"; return; }
+  fi
+  echo "$p"
+}
 # Log von Anfang an ausgeben, bis der Lauf sein Ergebnis geschrieben hat; Rückgabe = dessen Exit-Code
 follow() {
-  local shown=0 n rc gone=0
+  local shown=0 n rc gone=0 t0
+  t0=$(date +%s)
   while :; do
     if [ -f "$LOG" ]; then
       n=$(wc -l <"$LOG" | tr -d ' ')
@@ -281,6 +342,10 @@ follow() {
         return 1
       fi
     fi
+    if [ $(($(date +%s) - t0)) -ge "$FOLLOW_MAX_S" ]; then
+      say "!!! Verfolgen nach $FOLLOW_MAX_S s beendet – der Lauf am Server läuft weiter (pid $(run_pid)): deploy/db.sh log; hängt er, RUNBOOK „DB-Limits anheben\" (Exit 5)"
+      return 5
+    fi
     sleep "$FOLLOW_S"
   done
 }
@@ -289,7 +354,7 @@ follow() {
 # Start von Postgres), $2 = vorher eingefrorene Recorder-Tage (nur neue gelten als Fehler; „?" = unbekannt),
 # $3–$6 = vorher liefen Recorder/Book/oi/funding (0/1)
 verify() {
-  local t0=$1 frozen0=$2 rec=$3 bk=$4 oi=$5 fd=$6 w st t1 t1e sql res bad= n v src eq waited=0 age frozen gaps
+  local t0=$1 frozen0=$2 rec=$3 bk=$4 oi=$5 fd=$6 w st t1 t1e sql res bad= n v src eq waited=0 age frozen gaps new
   local ok_api=0 ok_rec ok_bk ok_oi ok_fd
   w=$(want_hash)
   st=$(dbstate)
@@ -355,7 +420,7 @@ verify() {
   # Bericht: Recorder-Stand, eingefrorene Tage, Orderbuch-Lücken um den Neustart, Book-Health
   q "$(sql_ingest)" 2>/dev/null || true
   frozen=$(q "$(sql_frozen)" 2>/dev/null) || frozen='?'
-  printf 'frozen|%s\n' "${frozen:-keiner}"
+  if [ -z "$frozen" ]; then echo 'frozen|keiner'; else printf '%s\n' "$frozen" | sed 's/^/frozen|/'; fi
   gaps=$(q "$(sql_gaps "$t0")" 2>/dev/null) || gaps='book_gap|Abfrage fehlgeschlagen'
   printf '%s\n' "${gaps:-book_gap|keine Lücke um den Neustart (ab $t0 − 2 min)}"
   if [ "$bk" = 1 ] && [ -x "$BOOK_CTL" ]; then "$BOOK_CTL" health || true; fi
@@ -363,9 +428,13 @@ verify() {
     say "!!! DB healthy mit der Soll-Konfiguration, aber nicht alle Clients binnen $RECONNECT_S s wieder da (API=$ok_api Recorder=$ok_rec Book=$ok_bk oi=$ok_oi funding=$ok_fd; 1 = ok) – deploy/recorder.sh health, deploy/book.sh health/oi-health/funding-health, docker logs"
     return 2
   fi
-  if [ "$frozen0" != '?' ] && [ "$frozen" != '?' ] && [ -n "$frozen" ] && [ "$frozen" != "$frozen0" ]; then
-    say "!!! Recorder-Tag neu eingefroren (vorher: ${frozen0:-keiner}) – RUNBOOK „DB-Limits anheben\", Folgepunkt EAI_AGAIN"
-    return 2
+  # neu = eingefroren jetzt, aber nicht vorher (je Tag verglichen; ein inzwischen finalisierter Tag zählt nicht)
+  if [ "$frozen0" != '?' ] && [ "$frozen" != '?' ] && [ -n "$frozen" ]; then
+    new=$(printf '%s\n' "$frozen" | grep -vxF -f <(printf '%s\n' "$frozen0") || true)
+    if [ -n "$new" ]; then
+      say "!!! Recorder-Tag neu eingefroren: $(printf '%s' "$new" | tr '\n' ';') – RUNBOOK „DB-Limits anheben\", Folgepunkt EAI_AGAIN"
+      return 2
+    fi
   fi
   say "fertig: DB healthy mit der Soll-Konfiguration (Postgres seit $t1); Clients verbunden"
 }
@@ -374,6 +443,12 @@ verify() {
 run_apply() {
   local ign=$1 w st have t0= frozen0='?' rec=0 bk=0 oi=0 fd=0 p waited=0 s0 rc=0
   trap '' HUP PIPE
+  umask 027
+  # Sperre: vom Starter geerbt (fd 9, DBCTL_LOCKED=1) oder hier genommen (direkter Aufruf)
+  if [ "${DBCTL_LOCKED:-0}" != 1 ]; then
+    exec 9>>"$LOCKF"
+    flock -n 9 || { say "!!! ein anderer apply hält die Sperre $LOCKF – nichts geändert"; exit 1; }
+  fi
   echo $$ >"$PIDF"
   trap 'rc=$?; printf "%s\n" "$rc" >"$RCF.tmp" && mv -f "$RCF.tmp" "$RCF"; rm -f "$PIDF"' EXIT
   say "apply gestartet (pid $$)"
@@ -478,20 +553,28 @@ case "$cmd" in
     exit "$rc"
     ;;
   apply)
-    mkdir -p "$STATE"
-    if alive; then
-      say "apply läuft bereits (pid $(cat "$PIDF")) – verfolge $LOG"
+    command -v flock >/dev/null || { say "flock fehlt (Paket util-linux) – nichts geändert"; exit 1; }
+    umask 027
+    mkdir -p "$STATE" "$RUNDIR"
+    exec 9>>"$LOCKF"
+    if ! flock -n 9; then
+      exec 9>&-
+      say "apply läuft bereits (pid $(run_pid)) – verfolge $LOG"
     else
       [ ! -f "$LOG" ] || mv -f "$LOG" "$LOG.prev"
       rm -f "$RCF" "$PIDF"
+      : >"$LOG"
       # Abgekoppelt: eigene Sitzung (setsid), SIGHUP ignoriert, Ausgabe nur in die Datei – ein Abriss der SSH-Verbindung
-      # (geschlossene Pipe, Strg-C am Mac) beendet nur das Verfolgen unten, nie compose
+      # (geschlossene Pipe, Strg-C am Mac) beendet nur das Verfolgen unten, nie compose. Die Sperre (fd 9) erbt der Lauf;
+      # der Starter gibt seine Kopie danach ab, sie fällt erst mit dem Ende des Laufs.
+      a=__run-apply
       if command -v setsid >/dev/null; then
-        if [ "$IGN" = 1 ]; then setsid nohup bash "$0" __run-apply --ignore-window >"$LOG" 2>&1 </dev/null & else setsid nohup bash "$0" __run-apply >"$LOG" 2>&1 </dev/null & fi
+        if [ "$IGN" = 1 ]; then DBCTL_LOCKED=1 setsid nohup bash "$0" $a --ignore-window >>"$LOG" 2>&1 </dev/null & else DBCTL_LOCKED=1 setsid nohup bash "$0" $a >>"$LOG" 2>&1 </dev/null & fi
       else
-        if [ "$IGN" = 1 ]; then nohup bash "$0" __run-apply --ignore-window >"$LOG" 2>&1 </dev/null & else nohup bash "$0" __run-apply >"$LOG" 2>&1 </dev/null & fi
+        if [ "$IGN" = 1 ]; then DBCTL_LOCKED=1 nohup bash "$0" $a --ignore-window >>"$LOG" 2>&1 </dev/null & else DBCTL_LOCKED=1 nohup bash "$0" $a >>"$LOG" 2>&1 </dev/null & fi
       fi
       echo $! >"$PIDF"
+      exec 9>&-
       say "apply gestartet (pid $!), Log $LOG – bricht die Verbindung ab, läuft es am Server weiter (deploy/db.sh log)"
     fi
     rc=0
@@ -503,7 +586,7 @@ case "$cmd" in
     ;;
   log)
     if alive; then
-      echo "status|läuft (pid $(cat "$PIDF"))"
+      echo "status|läuft (pid $(run_pid))"
     elif [ -f "$RCF" ]; then
       echo "status|beendet, Exit $(cat "$RCF")"
     else

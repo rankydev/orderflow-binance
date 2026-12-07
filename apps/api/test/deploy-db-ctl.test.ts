@@ -12,6 +12,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -48,6 +49,7 @@ beforeEach(() => {
   fake = join(dir, 'bin');
   mkdirSync(fake);
   mkdirSync(join(dir, 'state'));
+  mkdirSync(join(dir, 'run'));
   log = join(dir, 'calls.log');
   writeFileSync(log, '');
   reset();
@@ -63,8 +65,10 @@ if [ "$1" = compose ]; then
   echo "compose $*" >> "$FAKE_LOG"
   case "$*" in
     "config -q") exit "\${FAKE_CONFIG_RC:-0}" ;;
-    "config --hash db") [ -z "\${FAKE_NOHASH:-}" ] && echo "db \${FAKE_WANT:-newhash}" ;;
-    "config db") printf 'services:\\n  db:\\n    cpus: 2\\n    mem_limit: "%s"\\n' "\${FAKE_WANT_MEM:-6442450944}" ;;
+    "config --hash db") [ -n "\${FAKE_HASH_RC:-}" ] && exit "$FAKE_HASH_RC"; [ -z "\${FAKE_NOHASH:-}" ] && echo "db \${FAKE_WANT:-newhash}" ;;
+    "config db")
+      printf 'services:\\n  db:\\n    command:\\n      - postgres\\n      - -c\\n      - %s\\n      - -c\\n      - timezone=UTC\\n    cpus: 2\\n    mem_limit: "%s"\\n' \\
+        "\${FAKE_WANT_SET:-shared_buffers=1536MB}" "\${FAKE_WANT_MEM:-6442450944}" ;;
     up*)
       sleep "\${FAKE_UP_SLEEP:-0}"
       [ "\${FAKE_UP_RC:-0}" = 0 ] || exit 1
@@ -105,6 +109,9 @@ case "$1" in
       *pg_postmaster_start_time*) echo "2026-12-07T12:31:00Z|$(( $(date +%s) - 100 ))" ;;
       *"to_char(now()"*) echo 2026-12-07T12:30:00Z ;;
       *live_frozen*) cat "$D/frozen" ;;
+      *"ohne Einheit"*)
+        echo "sql presettings $(printf '%s' "$sql" | grep -o "VALUES .*" | head -1)" >> "$FAKE_LOG"
+        printf '%s\\ntimezone|ok\\n' "\${FAKE_PRE:-shared_buffers|ok}" ;;
       *"FROM (VALUES"*)
         echo "sql settings $(printf '%s' "$sql" | grep -o "VALUES .*" | head -1)" >> "$FAKE_LOG"
         printf 'effective_cache_size|4GB|command line|true\\nmax_connections|30|command line|true\\nshared_buffers|1536MB|%s|%s\\n' \\
@@ -128,6 +135,16 @@ exit 0`,
 esac`,
   );
   exe('curl', 'echo 200');
+  // flock wie util-linux (macOS hat keins): `flock -n FD` bzw. `flock -n DATEI BEFEHL…`, BSD-Sperre über perl
+  exe(
+    'flock',
+    `exec /usr/bin/perl -MFcntl=:flock -e '
+my $nb = 0; while (@ARGV && $ARGV[0] =~ /^-/) { $nb = 1 if shift(@ARGV) eq "-n"; }
+my $t = shift @ARGV; my $fh;
+if ($t =~ /^\\d+$/) { open($fh, ">&=", $t) or exit 1 } else { open($fh, ">>", $t) or exit 1 }
+flock($fh, LOCK_EX | ($nb ? LOCK_NB : 0)) or exit 1;
+exit(@ARGV ? system(@ARGV) >> 8 : 0);' -- "$@"`,
+  );
 });
 
 afterEach(() => {
@@ -142,6 +159,7 @@ function env(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
     OF_ROOT: dir,
     OF_COMPOSE: 'docker compose',
     OF_DBCTL_STATE: join(dir, 'state'),
+    OF_DBCTL_RUN: join(dir, 'run'),
     OF_DBCTL_NOW: String(NOON),
     OF_DBCTL_MEMINFO: join(dir, 'meminfo'),
     OF_DBCTL_SLEEP_S: '0',
@@ -267,7 +285,9 @@ describe('db-ctl.sh apply', () => {
     expect(r.stdout).toContain('API wieder verbunden');
     expect(r.stdout).toContain('frozen|keiner');
     expect(readFileSync(rcFile(), 'utf8').trim()).toBe('0');
-    expect(existsSync(join(dir, 'state', 'db-apply.pid'))).toBe(false);
+    expect(existsSync(join(dir, 'run', 'orderflow-db-apply.pid'))).toBe(false);
+    // Log nicht weltlesbar (H-f)
+    expect(statSync(join(dir, 'state', 'db-apply.log')).mode & 0o777).toBe(0o640);
   });
 
   it('Hindernis: Exit 3, nichts geändert (kein CHECKPOINT, kein up)', () => {
@@ -405,6 +425,112 @@ describe('db-ctl.sh apply', () => {
   it('unbekannter Unterbefehl/Schalter: Exit 64', () => {
     expect(run(['restart']).code).toBe(64);
     expect(run(['apply', '--force']).code).toBe(64);
+  });
+});
+
+describe('db-ctl.sh Nachreview (N1, H-a, H-b, H-d, H-j)', () => {
+  const runDir = () => join(dir, 'run');
+
+  it('verwaiste PID-Datei mit fremder lebender PID: apply startet trotzdem und endet (N1)', async () => {
+    const other = spawn('sleep', ['30'], { stdio: 'ignore' });
+    try {
+      writeFileSync(join(runDir(), 'orderflow-db-apply.pid'), `${other.pid}\n`);
+      writeFileSync(join(runDir(), 'orderflow-db-apply.lock'), '');
+      const r = run(['apply'], {}, SCRIPT, 20_000);
+      expect(r.code, r.out).toBe(0);
+      expect(r.out).not.toContain('läuft bereits');
+      expect(ups()).toHaveLength(1);
+      expect(run(['log']).stdout).toContain('status|beendet, Exit 0');
+    } finally {
+      other.kill();
+    }
+  });
+
+  it('Sperre gehalten (anderer Lauf): zweiter Start legt keinen eigenen Lauf an, auch nicht direkt über __run-apply', async () => {
+    const holder = spawn('flock', ['-n', join(runDir(), 'orderflow-db-apply.lock'), 'sleep', '3'], {
+      env: env(),
+      stdio: 'ignore',
+    });
+    const gone = new Promise((r) => holder.on('exit', r));
+    await new Promise((r) => setTimeout(r, 300));
+    const direct = run(['__run-apply']);
+    expect(direct.code).toBe(1);
+    expect(direct.out).toContain('hält die Sperre');
+    expect(ups()).toEqual([]);
+    expect(existsSync(rcFile())).toBe(false); // der Verlierer fasst Ergebnis/PID nicht an
+    expect(run(['log']).stdout).toContain('status|läuft');
+    await gone;
+  });
+
+  it('check meldet fehlendes flock; apply verweigert ohne flock (N1)', () => {
+    rmSync(join(fake, 'flock'));
+    const r = run(['check']);
+    expect(r.code).toBe(3);
+    expect(r.stdout).toContain('problem|flock fehlt (Paket util-linux)');
+    const a = run(['apply']);
+    expect(a.code).toBe(1);
+    expect(a.out).toContain('flock fehlt');
+    expect(ups()).toEqual([]);
+  });
+
+  it('Zeitlimit beim Verfolgen: Exit 5 mit Hinweis, der Lauf am Server endet trotzdem (H-d)', async () => {
+    const r = run(['apply'], { FAKE_UP_SLEEP: '3', OF_DBCTL_FOLLOW_MAX_S: '1' });
+    expect(r.code).toBe(5);
+    expect(r.out).toContain('der Lauf am Server läuft weiter');
+    expect(r.out).toContain('deploy/db.sh log');
+    await waitFor(() => existsSync(rcFile()));
+    expect(readFileSync(rcFile(), 'utf8').trim()).toBe('0');
+  });
+
+  it('compose config --hash scheitert: check meldet es, apply und guard brechen mit Meldung ab (H-a)', () => {
+    const c = run(['check'], { FAKE_HASH_RC: '1' });
+    expect(c.code).toBe(3);
+    expect(c.stdout).toContain('problem|Soll-Hash der db-Konfiguration nicht ermittelbar');
+    const a = run(['apply'], { FAKE_HASH_RC: '1' });
+    expect(a.code).toBe(1);
+    expect(a.out).toContain('Soll-Hash nicht ermittelbar');
+    const g = run(['guard'], { FAKE_HASH_RC: '1' });
+    expect(g.code).toBe(1);
+    expect(g.out).toContain('nicht ermittelbar');
+  });
+
+  it('check prüft den Soll-Befehl vorab gegen pg_settings; unprüfbare Werte sind ein Hindernis (H-b)', () => {
+    const ok = run(['check']);
+    expect(ok.calls.find((c) => c.startsWith('sql presettings'))).toContain(
+      "('shared_buffers','1536MB'),('timezone','UTC')",
+    );
+    const bad = run(['check'], {
+      FAKE_PRE: 'shared_buffers|Speicherwert ohne Einheit oder ungültig',
+    });
+    expect(bad.code).toBe(3);
+    expect(bad.stdout).toContain(
+      'problem|Soll-Befehl: Einstellung nicht prüfbar: shared_buffers|Speicherwert ohne Einheit',
+    );
+    const quote = run(['check'], { FAKE_WANT_SET: 'log_line_prefix=%m' });
+    expect(quote.code).toBe(3);
+    expect(quote.stdout).toContain(
+      'problem|Soll-Befehl (command: in compose.prod.yml) nicht prüfbar',
+    );
+    // negative und Listenwerte sind zugelassen (z. B. autovacuum_work_mem=-1)
+    const neg = run(['check'], { FAKE_WANT_SET: 'autovacuum_work_mem=-1' });
+    expect(neg.calls.filter((c) => c.startsWith('sql presettings')).at(-1)).toContain(
+      "('autovacuum_work_mem','-1')",
+    );
+  });
+
+  it('eingefrorene Tage werden je Tag verglichen: ein finalisierter fällt weg ohne Alarm, ein neuer alarmiert (H-j)', () => {
+    put('running', 'orderflow-db\norderflow-api\n');
+    put('frozen', 'BTCUSDT 2026-12-05: alt\nETHUSDT 2026-12-06: alt\n');
+    const a = run(['apply'], { FAKE_FROZEN_ON_UP: 'ETHUSDT 2026-12-06: alt' });
+    expect(a.code, a.out).toBe(0);
+    expect(a.stdout).toContain('frozen|ETHUSDT 2026-12-06: alt');
+    reset();
+    put('frozen', 'ETHUSDT 2026-12-06: alt\n');
+    const b = run(['apply'], {
+      FAKE_FROZEN_ON_UP: 'ETHUSDT 2026-12-06: alt\nBTCUSDT 2026-12-07: neu',
+    });
+    expect(b.code).toBe(2);
+    expect(b.out).toContain('Recorder-Tag neu eingefroren: BTCUSDT 2026-12-07: neu');
   });
 });
 

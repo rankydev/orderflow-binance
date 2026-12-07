@@ -6,7 +6,7 @@
 import { getSymbol, parseConfig, type DbConfig } from '@orderflow/core';
 import { connect, dropAndCreateDatabase, migrateUp, type Sql } from '@orderflow/db';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -20,6 +20,13 @@ const BTC = getSymbol('BTCUSDT');
 const unit = (d: number) => (d === 0 ? '1' : `0.${'0'.repeat(d - 1)}1`);
 
 let dir: string;
+// command: des Dienstes db aus deploy/compose.prod.yml (nur die Listeneinträge)
+function prodCommand(): string[] {
+  const y = readFileSync(resolve(import.meta.dirname, '../../../deploy/compose.prod.yml'), 'utf8');
+  const db = y.slice(y.indexOf('\n  db:\n'), y.indexOf('\n  api:\n'));
+  const cmd = db.slice(db.indexOf('    command:\n'), db.indexOf('    healthcheck:'));
+  return [...cmd.matchAll(/^ {6}- (\S+)$/gm)].map((m) => m[1]!);
+}
 let admin: Sql;
 const extra: Sql[] = [];
 
@@ -43,6 +50,7 @@ function run(args: string[], env: Record<string, string> = {}) {
       OF_DB_CONTAINER: CONTAINER!,
       OF_DB_NAME: cfg.database,
       OF_DBCTL_STATE: join(dir, 'state'),
+      OF_DBCTL_RUN: join(dir, 'run'),
       OF_DBCTL_NOW: String(Date.UTC(2026, 11, 7, 12, 30) / 1000),
       OF_DBCTL_MEMINFO: join(dir, 'meminfo'),
       OF_DBCTL_SLEEP_S: '1',
@@ -60,6 +68,14 @@ suite('db-ctl.sh gegen die DB', () => {
     dir = mkdtempSync(join(tmpdir(), 'db-ctl-int-'));
     mkdirSync(join(dir, 'bin'));
     mkdirSync(join(dir, 'state'));
+    mkdirSync(join(dir, 'run'));
+    // Soll-Befehl = command: der echten compose.prod.yml (als YAML-Ausgabe von `compose config db`), außer FAKE_WANT_CMD
+    writeFileSync(
+      join(dir, 'config-db.yml'),
+      `services:\n  db:\n    command:\n${prodCommand()
+        .map((a) => `      - ${a}\n`)
+        .join('')}    mem_limit: "6442450944"\n`,
+    );
     writeFileSync(join(dir, 'meminfo'), 'MemAvailable: 13000000 kB\n');
     const exe = (n: string, body: string) => {
       writeFileSync(join(dir, 'bin', n), `#!/bin/bash\n${body}\n`);
@@ -67,13 +83,23 @@ suite('db-ctl.sh gegen die DB', () => {
     };
     exe('curl', 'echo 200');
     exe('systemctl', 'exit 1');
+    // flock wie util-linux (macOS hat keins), BSD-Sperre über perl
+    exe(
+      'flock',
+      `exec /usr/bin/perl -MFcntl=:flock -e '
+my $nb = 0; while (@ARGV && $ARGV[0] =~ /^-/) { $nb = 1 if shift(@ARGV) eq "-n"; }
+my $t = shift @ARGV; my $fh;
+if ($t =~ /^\\d+$/) { open($fh, ">&=", $t) or exit 1 } else { open($fh, ">>", $t) or exit 1 }
+flock($fh, LOCK_EX | ($nb ? LOCK_NB : 0)) or exit 1;
+exit(@ARGV ? system(@ARGV) >> 8 : 0);' -- "$@"`,
+    );
     exe(
       'docker',
       `if [ "$1" = compose ]; then
   shift
   case "$*" in
     "config --hash db") echo "db \${FAKE_WANT:-h1}" ;;
-    "config db") printf 'services:\\n  db:\\n    mem_limit: "6442450944"\\n' ;;
+    "config db") if [ -n "\${FAKE_WANT_CMD:-}" ]; then printf "services:\\n  db:\\n    command:\\n$FAKE_WANT_CMD    mem_limit: \\"6442450944\\"\\n"; else cat "$OF_ROOT/config-db.yml"; fi ;;
     up*) echo "up nicht erwartet" >&2; exit 1 ;;
   esac
   exit 0
@@ -143,6 +169,25 @@ exit 0`,
     const r = run(['check'], { FAKE_WANT: 'h2' });
     expect(r.out).not.toContain('problem|');
     expect(r.code, r.out).toBe(0);
+  });
+
+  it('check: der Soll-Befehl der echten compose.prod.yml ist vorab gegen pg_settings prüfbar (H-b)', () => {
+    expect(prodCommand().length).toBeGreaterThan(20);
+    const r = run(['check'], { FAKE_WANT: 'h2' });
+    expect(r.out).not.toContain('Soll-Befehl');
+    expect(r.code, r.out).toBe(0);
+  });
+
+  it('check: Speicherwert ohne Einheit und unbekannte Einstellung im Soll-Befehl sind Hindernisse (H-b)', () => {
+    const r = run(['check'], {
+      FAKE_WANT: 'h2',
+      FAKE_WANT_CMD:
+        '      - postgres\\n      - -c\\n      - shared_buffers=196608\\n      - -c\\n      - no_such_setting=1\\n      - -c\\n      - autovacuum_work_mem=-1\\n',
+    });
+    expect(r.code).toBe(3);
+    expect(r.out).toContain('shared_buffers|Speicherwert ohne Einheit oder ungültig');
+    expect(r.out).toContain('no_such_setting|unbekannte Einstellung');
+    expect(r.out).not.toContain('autovacuum_work_mem|');
   });
 
   it('check: Sperre 7042025 und eine Werkzeug-Sitzung werden erkannt', async () => {
