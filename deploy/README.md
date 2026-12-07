@@ -36,7 +36,7 @@ Erste Ausbaustufe: nur DB (übertragene Historie BTCUSDT 2026-06-10…2026-11-23
 /opt/orderflow-binance/            root, 0755
   compose.prod.yml                 diese Datei aus deploy/ (überträgt nur install-server.sh; release.sh prüft die Gleichheit)
   .env                             nur OF_RELEASE=<id> (kein Secret)
-  bin/  restore-db.sh, orderflow-monitor
+  bin/  restore-db.sh, orderflow-monitor, *-ctl.sh (u. a. db-ctl.sh: DB neu erstellen), orderflow-refill
   sql/  roles.sql, post-restore.sql, verify-db.sql, harden-db.sql
   releases/<id>/                   je Release: web/, RELEASE, SHA256SUMS (Image-Tar nach load gelöscht)
   current -> releases/<id>         nginx-root = current/web; Umschalten atomar per mv -T
@@ -70,24 +70,38 @@ dafür umgebaut werden.
   Restore setzt identische Postgres- und Timescale-Versionen voraus.
 - Port nur `127.0.0.1:54320` (für Werkzeuge auf dem Host und SSH-Tunnel vom Mac); die API spricht
   die DB über das interne Netz an. Daten im benannten Volume.
-- Speicher: `mem_limit 2g` (Page-Cache zählt mit), `shm_size 256mb`, `cpus 1.5`,
+- Speicher: `mem_limit 6g` (= `memswap_limit`, kein Swap; Page-Cache zählt mit), `shm_size 256mb`, `cpus 2`,
   `oom_score_adj 300` (bei globalem Speichermangel ohne Swap trifft der OOM-Killer zuerst uns, nicht
-  genius/mongod). Begründung der Werte: ≈ 4,6 GB verfügbar, die Nachbarn wachsen (genius 1,4 GB).
-  Summe der Limits DB 2 GB + API 0,6 GB + Recorder 1,5 GB (1536 MB, Heap-Grenze per
-  `NODE_OPTIONS=--max-old-space-size=896`, Begründung in `compose.prod.yml`) = 4,1 GB → ≈ 0,5 GB
-  Reserve; tatsächlich belegt (gemessen) DB 1,2 GiB, API 0,17 GiB. Die DB (≈ 0,8 GB) passt ganz in
-  `shared_buffers` + Cache. Die in KONZEPT §2.4 vorgesehene Anhebung auf 2,5 GB / 640 MB passt neben
-  dem 1,5-GB-Recorder nicht mehr (Summe ≈ 4,6 GB = alles Verfügbare); nur anheben, wenn Nachbarn
-  (PulseBot/mongod) gestoppt sind und dadurch nachweislich Speicher frei wird.
+  genius/mongod), `stop_grace_period 120s` (Fast Shutdown schreibt die schmutzigen `shared_buffers` im
+  Abschluss-Checkpoint). Stand seit der Anhebung (RUNBOOK „DB-Limits anheben"; vorher 2 GiB / 1,5 CPU /
+  `shared_buffers` 512 MB / `effective_cache_size` 1280 MB): Server 16 GB RAM, 4 Kerne, ≈ 13 GB verfügbar.
+  **Summe der Limits** (MiB): DB 6144 + API 600 + Recorder 2048 + Book-Recorder 512 + oi 192 + funding 192
+  = 9688 (9,5 GiB) dauerhaft; mit dem Refill-Lauf des Timers (768) 10 456 (10,2 GiB ≈ 11,0 GB); nur wenn
+  zusätzlich Importer (1200) und ops (512) von Hand laufen 12 168 (11,9 GiB ≈ 12,8 GB) – das ist die
+  Obergrenze, die nie dauerhaft belegt ist (Limits sind Deckel, keine Reservierung; der Page-Cache der DB
+  ist zurückholbar, `shared_buffers` nicht). CPU-Limits sind Quoten, keine Reservierung (Summe 6,7 auf 4
+  Kernen; die DB allein höchstens 2). `shm_size` bleibt 256 MB: `/dev/shm` nutzt Postgres nur für den
+  dynamischen Shared Memory paralleler Abfragen (höchstens 2 parallele Worker), `shared_buffers` liegt in
+  mmap-Speicher und braucht dort keinen Platz.
   Seit 2026-12-05 (Vorfall 2026-12-04) steht der Recorder vorübergehend auf 2048 MB, für den Abbau
   des Rückstaus großer Tage; Begründung und Rückkehr auf 1536 MB in `compose.prod.yml`.
-- Einstellungen: `shared_buffers=512MB`, `effective_cache_size=1280MB`, `work_mem=32MB` (die Rolle
+- Änderungen am Dienst `db` (Limits, `command`, Image) wirken erst nach dem Neuerstellen des Containers.
+  `install-server.sh` überträgt `compose.prod.yml`, erstellt eine **vorhandene** DB aber nie neu
+  (`up --no-recreate`, Hinweis „db-Konfiguration … geändert"); `release.sh` bricht ab, solange die
+  db-Konfiguration der Server-Datei von der laufenden DB abweicht (jedes `up`/`run` ohne `--no-deps` würde
+  sie sonst ungeprüft mit neu erstellen). Angewendet wird nur mit `deploy/db.sh check` / `deploy/db.sh apply`
+  (`bin/db-ctl.sh`): Vorbedingungen (Zeitfenster, kein Refill-/Importer-Lauf, keine Sperren, keine fremden
+  Sitzungen, Speicher), `CHECKPOINT`, `up -d --no-deps --wait db`, Nachprüfung (Hash, jede `-c`-Einstellung
+  aus der Befehlszeile, Wiederverbindung von API/Recorder/Book-Recorder, neue `book_gap`-Zeilen).
+- Einstellungen: `shared_buffers=1536MB`, `effective_cache_size=4GB` (≈ 6 GiB Limit − `shared_buffers` −
+  Prozesse; reine Planer-Annahme), `work_mem=32MB` (die Rolle
   `of_api` bekommt per Migration 0010 16 MB), `maintenance_work_mem=256MB`,
-  `autovacuum_max_workers=2` + `autovacuum_work_mem=64MB` (sonst bis 3 × 256 MB im 2-GB-Limit),
+  `autovacuum_max_workers=2` + `autovacuum_work_mem=64MB` (aus der 2-GB-Zeit beibehalten),
   `max_connections=30`,
   `max_parallel_workers_per_gather=1`, `max_parallel_workers=2`, `max_worker_processes=10`,
   `timescaledb.max_background_workers=4`, `timescaledb.telemetry_level=off` (+ `NO_TS_TUNE`,
-  damit `timescaledb-tune` nichts in `postgresql.conf` schreibt), `random_page_cost=1.1`,
+  damit `timescaledb-tune` nichts in `postgresql.conf` schreibt; die `-c`-Werte der Befehlszeile hätten
+  ohnehin Vorrang vor `postgresql.conf` und `ALTER SYSTEM`), `random_page_cost=1.1`,
   `log_min_duration_statement=2000`. Healthcheck `pg_isready`, `restart: unless-stopped`, Logs per
   journald-Treiber (Rotation über die vorhandene journald-Konfiguration, `daemon.json` bleibt
   unberührt).

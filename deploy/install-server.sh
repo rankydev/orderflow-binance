@@ -5,7 +5,8 @@
 #   systemd-Units orderflow-monitor.{service,timer} und orderflow-refill.{service,timer}.
 # Nichts an nginx, certbot, anderen Containern oder Diensten.
 #
-#   deploy/install-server.sh [root@host]                 Dateien, Secrets, DB-Container starten
+#   deploy/install-server.sh [root@host]                 Dateien, Secrets, DB-Container starten (eine vorhandene DB
+#                                                        wird nie neu erstellt – dafür deploy/db.sh apply)
 #   deploy/install-server.sh [root@host] --enable-monitor  zusätzlich Monitor-Timer einschalten
 #   deploy/install-server.sh [root@host] --enable-refill   zusätzlich Refill-Timer einschalten (verlangt R1/0022)
 #   (beide Schalter kombinierbar; ein eingeschalteter Timer bleibt bei späteren Aufrufen ohne Schalter an)
@@ -49,7 +50,7 @@ install -d -m 755 -o root -g root "$V/lab" "$V/lab/packs"
 install -d -m 700 -o 10001 -g 10001 "$V/refill"
 install -m 644 "$STAGE/compose.prod.yml" "$R/compose.prod.yml"
 install -m 644 "$STAGE"/sql/*.sql "$R/sql/"
-install -m 755 "$STAGE/bin/restore-db.sh" "$STAGE/bin/orderflow-monitor" "$STAGE/bin/hot-chunks.sh" "$STAGE/bin/recorder-ctl.sh" "$STAGE/bin/book-ctl.sh" "$STAGE/bin/lab-ctl.sh" "$STAGE/bin/orderflow-refill" "$R/bin/"
+install -m 755 "$STAGE/bin/restore-db.sh" "$STAGE/bin/orderflow-monitor" "$STAGE/bin/hot-chunks.sh" "$STAGE/bin/recorder-ctl.sh" "$STAGE/bin/book-ctl.sh" "$STAGE/bin/lab-ctl.sh" "$STAGE/bin/orderflow-refill" "$STAGE/bin/db-ctl.sh" "$R/bin/"
 [ -f "$R/.env" ] || printf 'OF_RELEASE=none\n' > "$R/.env"
 chmod 644 "$R/.env"
 
@@ -99,7 +100,19 @@ rm -rf -- "$STAGE"
 C="docker compose -p orderflow-binance -f $R/compose.prod.yml --env-file $R/.env"
 $C config -q </dev/null
 $C pull -q db </dev/null
-$C up -d --wait db </dev/null
+# Eine vorhandene DB wird hier NIE neu erstellt (--no-recreate): geänderte Limits/Einstellungen/Image wendet nur
+# bin/db-ctl.sh apply an (deploy/db.sh apply: Vorbedingungen, CHECKPOINT, Nachprüfung). Bis dahin läuft die DB mit
+# der alten Konfiguration weiter; release.sh bricht in dieser Lage ab.
+if docker inspect orderflow-db >/dev/null 2>&1; then
+  $C up -d --no-recreate --wait db </dev/null
+  want=$($C config --hash db </dev/null | awk '$1 == "db" { print $2 }')
+  have=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' orderflow-db)
+  if [ "$want" != "$have" ]; then
+    echo "!!! db-Konfiguration in compose.prod.yml geändert, laufende DB unverändert – anwenden mit: deploy/db.sh check, dann deploy/db.sh apply (RUNBOOK „DB-Limits anheben\")" >&2
+  fi
+else
+  $C up -d --wait db </dev/null
+fi
 # Produktionsmarker: reset/down des Migrationswerkzeugs verweigern diese Datenbank (guard.ts)
 docker exec orderflow-db psql -X -q -U of_admin -d orderflow -c "COMMENT ON DATABASE orderflow IS 'orderflow:production'" </dev/null
 docker exec orderflow-db psql -X -At -U of_admin -d orderflow -c "SELECT 'db ok: ' || version()" -c "SELECT 'timescaledb ' || extversion FROM pg_extension WHERE extname='timescaledb'"

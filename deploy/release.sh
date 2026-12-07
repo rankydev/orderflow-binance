@@ -82,9 +82,11 @@ fi
 #     ohne data_day-Zeile, und 05:30 UTC des Folgetags vorbei – 30 min Marge vor 06:00) bzw. das nicht
 #     prüfbar ist → Warnung + Bestätigung (OF_YES=1 überspringt sie). Ein Neustart mitten in der
 #     Finalisierung bricht diese ab.
+#  3. Weicht die db-Konfiguration der Server-compose.prod.yml von der laufenden DB ab (Hash), bricht es ab – auch
+#     beim Rollback: `up -d api` würde die DB sonst ungeprüft mit neu erstellen. Anwenden: deploy/db.sh apply.
 PRE_FILES=compose.prod.yml
 for f in "$DEPLOY_DIR"/sql/*.sql; do PRE_FILES="$PRE_FILES sql/${f##*/}"; done
-for f in restore-db.sh orderflow-monitor hot-chunks.sh recorder-ctl.sh book-ctl.sh lab-ctl.sh orderflow-refill; do PRE_FILES="$PRE_FILES bin/$f"; done
+for f in restore-db.sh orderflow-monitor hot-chunks.sh recorder-ctl.sh book-ctl.sh lab-ctl.sh orderflow-refill db-ctl.sh; do PRE_FILES="$PRE_FILES bin/$f"; done
 # shellcheck disable=SC2086
 PRE=$(remote "$ID" "$ROLLBACK" $PRE_FILES <<'EOF'
 set -uo pipefail
@@ -101,6 +103,10 @@ if [ "$ROLLBACK" = 1 ]; then # Ziel wie im Rollback unten bestimmen
   ID=$(ls -1 "$R/releases" 2>/dev/null | grep -E '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]+$' | sort | awk -v cur="$PREV" '$0 < cur' | tail -1)
   printf 'target|id|%s\n' "${ID:-none}"
 fi
+# db-Konfiguration: weicht die Server-compose.prod.yml von der laufenden DB ab, würde jedes `up`/`run` ohne --no-deps
+# (API, Recorder, ops) die DB ungeprüft mit neu erstellen
+printf 'db|want|%s\n' "$($C config --hash db 2>/dev/null </dev/null | awk '$1 == "db" {print $2}')"
+printf 'db|have|%s\n' "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' orderflow-db 2>/dev/null)"
 bk=$(docker inspect -f '{{.State.Running}}' orderflow-book-recorder 2>/dev/null || echo false)
 printf 'bk|running|%s\n' "$bk"
 oi=$(docker inspect -f '{{.State.Running}}' orderflow-oi-recorder 2>/dev/null || echo false)
@@ -184,6 +190,10 @@ if [ "$srv" != "$loc" ]; then
   else
     die "$msg. Bewusst mit der Server-Fassung: OF_ALLOW_COMPOSE_DIFF=1"
   fi
+fi
+dbw=$(pre 'db|want') dbh=$(pre 'db|have')
+if [ -n "$dbw" ] && [ -n "$dbh" ] && [ "$dbw" != "$dbh" ]; then
+  die "db-Konfiguration auf dem Server (compose.prod.yml, $(short "$dbw")…) ≠ laufende DB ($(short "$dbh")…): das Release würde die DB ungeprüft neu erstellen. Zuerst deploy/db.sh check, dann deploy/db.sh apply (RUNBOOK „DB-Limits anheben\"), dann dieses Release"
 fi
 other=
 for f in $PRE_FILES; do
