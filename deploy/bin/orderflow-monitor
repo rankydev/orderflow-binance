@@ -147,7 +147,8 @@ mem_mb=$(awk '/MemAvailable/{print int($2/1024)}' "${OF_MEMINFO:-/proc/meminfo}"
 # überfällige bzw. failed/refused Symbol-Tage aus orderflow-refill --check) sind zunächst nur HINWEISE: ein offener
 # Refill-Tag darf den Gesamtzustand nicht tagelang auf UNHEALTHY halten und damit neue Ausfälle (Recorder, API)
 # verdecken. Zum Alarm wird erst „alarm:" von --check: kürzeste Restzeit bis zum Verfall der Rohdaten ≤ 5 Tage
-# (OF_REFILL_ALARM_LEFT_DAYS) oder Regelversion nicht ermittelbar. Früh meldet optional ein eigener healthchecks-Check
+# (OF_REFILL_ALARM_LEFT_DAYS), seit > 36 h kein erfolgreicher Lauf, Prüfabfrage scheitert bei erreichbarer DB oder
+# Regelversion nicht ermittelbar. Früh meldet optional ein eigener healthchecks-Check
 # (HC_REFILL_PING_URL, s. u.). refill_issues sammelt alle Refill-Befunde für diesen Check.
 refill_issues=()
 if systemctl is-enabled --quiet orderflow-refill.timer 2>/dev/null; then
@@ -155,13 +156,15 @@ if systemctl is-enabled --quiet orderflow-refill.timer 2>/dev/null; then
     infos+=("info: refill: letzter Lauf fehlgeschlagen (journalctl -u orderflow-refill.service)")
     refill_issues+=("letzter Lauf fehlgeschlagen")
   fi
-  ro=$("$ROOT/bin/orderflow-refill" --check 2>&1) || ro="warn: Refill-Prüfung fehlgeschlagen: ${ro:-ohne Ausgabe}"
-  case "$ro" in
-    alarm:*) reasons+=("refill: ${ro#alarm: }"); refill_issues+=("${ro#alarm: }") ;;
-    warn:*) infos+=("info: refill: ${ro#warn: }"); refill_issues+=("${ro#warn: }") ;;
-    '') ;;
-    *) infos+=("info: refill: unerwartete Ausgabe der Prüfung: $ro"); refill_issues+=("Prüfung: $ro") ;;
-  esac
+  ro=$("$ROOT/bin/orderflow-refill" --check 2>&1) || ro="alarm: Refill-Prüfung fehlgeschlagen: ${ro:-ohne Ausgabe}"
+  while IFS= read -r l; do
+    case "$l" in
+      alarm:*) reasons+=("refill: ${l#alarm: }"); refill_issues+=("${l#alarm: }") ;;
+      warn:*) infos+=("info: refill: ${l#warn: }"); refill_issues+=("${l#warn: }") ;;
+      '') ;;
+      *) infos+=("info: refill: unerwartete Ausgabe der Prüfung: $l"); refill_issues+=("Prüfung: $l") ;;
+    esac
+  done <<<"$ro"
 fi
 }
 

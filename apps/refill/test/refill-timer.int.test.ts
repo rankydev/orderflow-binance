@@ -24,7 +24,7 @@ const unit = (d: number) => (d === 0 ? '1' : `0.${'0'.repeat(d - 1)}1`);
 let admin: Sql;
 let dir: string;
 
-function run(args: string[] = []) {
+function run(args: string[] = [], extra: Record<string, string> = {}) {
   const log = join(dir, 'calls.log');
   writeFileSync(log, '');
   const r = spawnSync('bash', [SCRIPT, ...args], {
@@ -41,6 +41,8 @@ function run(args: string[] = []) {
       OF_REFILL_DB_TRIES: '1',
       OF_REFILL_RV_CACHE: join(dir, 'rv'),
       OF_REFILL_STATE: join(dir, 'state'),
+      OF_REFILL_LAST_OK: join(dir, 'last-ok'),
+      ...extra,
     },
     encoding: 'utf8',
     timeout: 60_000,
@@ -109,7 +111,18 @@ suite('orderflow-refill gegen die DB', () => {
     expect(r.out).toContain(`BTCUSDT ${day(7)}: nur in einer anderen Regelversion`);
   });
 
+  it('Abfragefehler bei erreichbarer DB (Schema fehlt): Exit 1 bzw. alarm, nicht „vertagt“', () => {
+    // Basis-DB des Wegwerf-Servers: erreichbar, aber ohne Migrationen (refill_status fehlt)
+    const r = run([], { OF_DB_NAME: base.database });
+    expect(r.code).toBe(1);
+    expect(r.out).toContain('Kandidatenabfrage scheitert bei erreichbarer DB');
+    expect(r.out).toContain('does not exist');
+    const c = run(['--check'], { OF_DB_NAME: base.database });
+    expect(c.out).toMatch(/alarm: Refill-Prüfabfrage scheitert bei erreichbarer DB/);
+  });
+
   it('--check: überfällige Tage samt Restzeit aus der Retention-Policy (14 Tage)', () => {
+    writeFileSync(join(dir, 'last-ok'), `${Math.floor(Date.now() / 1000)}\n`);
     const r = run(['--check']);
     expect(r.code).toBe(0);
     // BTC −10, −9, −8, −6 (−5 ok, −7 nur rv 9), −4 tail_pending, −3 failed; ETH −1 und BTC −1/−2 nicht überfällig;

@@ -157,6 +157,21 @@ describe('orderflow-monitor: Refill-Befunde', () => {
     ]);
   });
 
+  it('mehrere Zeilen der Prüfung: jede einzeln eingeordnet (alarm → UNHEALTHY, warn → Hinweis)', () => {
+    const r = run({
+      FAKE_CHECK:
+        'alarm: seit 40 h kein erfolgreicher Refill-Lauf\nwarn: 1 Symbol-Tag(e) nicht ok (rv 1) …\n',
+    });
+    expect(r.code).toBe(1);
+    expect(r.out).toContain(
+      'orderflow UNHEALTHY: refill: seit 40 h kein erfolgreicher Refill-Lauf',
+    );
+    expect(r.out).not.toContain(
+      'UNHEALTHY: refill: seit 40 h kein erfolgreicher Refill-Lauf;refill: 1',
+    );
+    expect(r.out).toContain('info: refill: 1 Symbol-Tag(e) nicht ok (rv 1) …');
+  });
+
   it('Timer aus: keine Refill-Prüfung, kein Refill-Ping', () => {
     const r = run({ FAKE_TIMER_OFF: '1', FAKE_CHECK: 'alarm: x', FAKE_UNIT_FAILED: '1' });
     expect(r.code).toBe(0);

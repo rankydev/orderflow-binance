@@ -328,7 +328,7 @@ SQL
     # Dienst refill-batch (dessen Container gelten dem Timer als „Lauf aktiv")
     rel=$(sed -n 's/^OF_RELEASE=//p' "$R/.env")
     grep -qE '^[A-Za-z0-9._-]+$' <<<"$rel" && [ "$rel" != none ] || { say "OF_RELEASE in $R/.env fehlt"; exit 1; }
-    exec docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 256m \
+    exec docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 256m \
       --entrypoint node "orderflow-api:$rel" -e \
       "import('@orderflow/core/refill').then(m=>console.log(m.REFILL_RULE_VERSION),e=>{console.error(String(e));process.exit(1)})" </dev/null
     ;;
@@ -352,7 +352,7 @@ SQL
     psql_admin <<'SQL'
 SELECT 'lock|7042029|' || CASE WHEN count(*) = 0 THEN 'frei' ELSE 'gehalten pid=' || string_agg(pid::text, ',') END
   FROM pg_locks WHERE locktype = 'advisory' AND classid = 0 AND objid = 7042029 AND objsubid = 1 AND granted;
-SELECT 'session|' || pid || '|' || application_name || '|' || state || '|' || coalesce(now() - xact_start, interval '0')::text
+SELECT 'session|' || pid || '|' || application_name || '|' || coalesce(state, '-') || '|' || coalesce(now() - xact_start, interval '0')::text
   FROM pg_stat_activity WHERE application_name LIKE 'orderflow-refill%' ORDER BY pid;
 SELECT 'sessions|' || count(*) FROM pg_stat_activity WHERE application_name LIKE 'orderflow-refill%';
 SELECT 'status|' || s.name || '|' || r.day || '|rv' || r.rv || '|' || r.state || '|run=' || r.run_state || '@' || r.run_started

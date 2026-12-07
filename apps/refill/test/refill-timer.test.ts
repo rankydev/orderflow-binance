@@ -32,7 +32,13 @@ beforeEach(() => {
   // FAKE_DIR/psql-fail-after N: ab dem (N+1)-ten Aufruf Fehler)
   exe(
     'docker',
-    `echo "docker $1" >> "$FAKE_LOG"
+    `case "$*" in
+  *"-c SELECT 1"*)
+    echo "docker select1" >> "$FAKE_LOG"
+    [ "\${FAKE_PSQL_RC:-0}" = 0 ] || exit 2
+    echo 1; exit 0 ;;
+esac
+echo "docker $1" >> "$FAKE_LOG"
 case "$1" in
   ps) printf '%s' "\${FAKE_PS:-}" ;;
   exec)
@@ -43,6 +49,9 @@ case "$1" in
       n=$(grep -c '^docker exec' "$FAKE_LOG")
       [ "$n" -le "$(cat "$FAKE_DIR/psql-fail-after")" ] || { echo "psql: connection refused" >&2; exit 2; }
     fi
+    case "$sql" in *pg_locks*) ;; *)
+      [ -z "\${FAKE_QUERY_ERR:-}" ] || { echo 'ERROR:  permission denied for table refill_status' >&2; exit 3; } ;;
+    esac
     case "$sql" in
       *pg_locks*) echo "\${FAKE_LOCK:-0}" ;;
       *drop_after*) cat "$FAKE_DIR/check-rows" 2>/dev/null ;;
@@ -63,7 +72,7 @@ grep -qx "$f" "$FAKE_DIR/vision" 2>/dev/null`,
     'ctl',
     `echo "ctl $*" >> "$FAKE_LOG"
 [ "$1" = refill-stop ] && exit 0
-[ "$1" = refill-rv ] && { [ -n "\${FAKE_RV-1}" ] && echo "\${FAKE_RV-1}"; exit 0; }
+[ "$1" = refill-rv ] && { [ -n "\${FAKE_RV-1}" ] && echo "\${FAKE_RV-1}" || echo "Unable to find image 'orderflow-api:rel-a' locally" >&2; exit 0; }
 n=$(grep -c '^ctl refill-backfill' "$FAKE_LOG")
 rc=$(sed -n "\${n}p" "$FAKE_DIR/rcs" 2>/dev/null); rc=\${rc:-0}
 case "$rc" in
@@ -94,6 +103,7 @@ function env(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
     OF_REFILL_RV_CACHE: join(dir, 'rv'),
     OF_REFILL_STATE: join(dir, 'state'),
     OF_REFILL_DB_WAIT_S: '0',
+    OF_REFILL_LAST_OK: join(dir, 'last-ok'),
     ...extra,
   };
 }
@@ -191,6 +201,44 @@ describe('orderflow-refill: Auswahl der Symbol-Tage', () => {
     expect(r.code).toBe(1);
     expect(r.runs).toEqual([]);
     expect(r.out).toContain('Regelversion nicht ermittelbar');
+    expect(r.out).toContain("Unable to find image 'orderflow-api:rel-a' locally"); // Ursache im Journal
+  });
+
+  it('Abfragefehler bei erreichbarer DB (SQL/Rechte/Schema): Exit 1, nie still vertagt', () => {
+    rows('2026-12-05|2026-12-06|true|BTCUSDT|missing|-|true|false');
+    const r = run([], { FAKE_QUERY_ERR: '1' });
+    expect(r.code).toBe(1);
+    expect(r.runs).toEqual([]);
+    expect(r.out).toContain(
+      'Kandidatenabfrage scheitert bei erreichbarer DB: ERROR:  permission denied',
+    );
+    expect(r.calls.filter((c) => c === 'docker exec')).toHaveLength(1); // keine Wartezeit
+  });
+
+  it('Zeitpunkt des letzten erfolgreichen Laufs: bei Erfolg/nichts fällig ja, bei vertagt/Fehler nein', () => {
+    const lastOk = join(dir, 'last-ok');
+    const has = () => {
+      try {
+        return /^\d{10}$/.test(readFileSync(lastOk, 'utf8').trim());
+      } catch {
+        return false;
+      }
+    };
+    rows('2026-12-05|2026-12-06|true|BTCUSDT|missing|-|true|false');
+    vision('BTCUSDT-aggTrades-2026-12-05');
+    rcs('3', '1', '0');
+    run(); // Exit 3 → vertagt
+    expect(has()).toBe(false);
+    run(); // Fehlschlag
+    expect(has()).toBe(false);
+    run([], { FAKE_PSQL_RC: '2', OF_REFILL_DB_TRIES: '1' }); // DB nicht erreichbar → vertagt
+    expect(has()).toBe(false);
+    run(); // Erfolg
+    expect(has()).toBe(true);
+    rmSync(lastOk);
+    rows('2026-12-05|2026-12-06|true|BTCUSDT|ok|done|true|false');
+    run(); // nichts fällig
+    expect(has()).toBe(true);
   });
 
   it('nichts fällig: kein Batch-Aufruf, Exit 0', () => {
@@ -308,6 +356,7 @@ describe('orderflow-refill: Fehlerfälle', () => {
     const r = run([], { FAKE_PSQL_RC: '2', OF_REFILL_DB_TRIES: '3' });
     expect(r.code).toBe(0);
     expect(r.calls.filter((c) => c === 'docker exec')).toHaveLength(3);
+    expect(r.calls.filter((c) => c === 'docker select1')).toHaveLength(3);
     expect(r.out).toContain('DB nicht erreichbar (3 Versuche) – vertagt');
     expect(r.runs).toEqual([]);
   });
@@ -333,6 +382,27 @@ describe('orderflow-refill --check (Monitor)', () => {
   function checkRows(...r: string[]): void {
     writeFileSync(join(dir, 'check-rows'), r.join('\n') + '\n');
   }
+  const now = () => Math.floor(Date.now() / 1000);
+  beforeEach(() => writeFileSync(join(dir, 'last-ok'), `${now() - 3600}\n`));
+
+  it('seit > 36 h kein erfolgreicher Lauf bzw. keiner aufgezeichnet: alarm', () => {
+    checkRows();
+    writeFileSync(join(dir, 'last-ok'), `${now() - 37 * 3600}\n`);
+    expect(run(['--check']).out).toBe(
+      'alarm: seit 37 h kein erfolgreicher Refill-Lauf (> 36 h; journalctl -u orderflow-refill.service)\n',
+    );
+    writeFileSync(join(dir, 'last-ok'), `${now() - 35 * 3600}\n`);
+    expect(run(['--check']).out).toBe('');
+    rmSync(join(dir, 'last-ok'));
+    expect(run(['--check']).out).toMatch(/^alarm: kein erfolgreicher Refill-Lauf aufgezeichnet/);
+  });
+
+  it('Prüfabfrage scheitert bei erreichbarer DB: alarm (nicht nur Hinweis)', () => {
+    const r = run(['--check'], { FAKE_QUERY_ERR: '1' });
+    expect(r.out).toMatch(
+      /^alarm: Refill-Prüfabfrage scheitert bei erreichbarer DB: ERROR: {2}permission denied/,
+    );
+  });
 
   it('überfällige und failed/refused-Tage: Hinweis (warn), solange die Restzeit > 5 Tage ist', () => {
     checkRows(
@@ -370,7 +440,7 @@ describe('orderflow-refill --check (Monitor)', () => {
     expect(run(['--check']).out).toBe('');
     const bad = run(['--check'], { FAKE_PSQL_RC: '2' });
     expect(bad.code).toBe(0);
-    expect(bad.out).toBe('warn: Refill-Prüfung: DB-Abfrage fehlgeschlagen\n');
+    expect(bad.out).toBe('warn: Refill-Prüfung: DB nicht erreichbar\n');
     rmSync(join(dir, 'rv'), { force: true });
     expect(run(['--check'], { FAKE_RV: '' }).out).toMatch(
       /^alarm: Refill-Prüfung: Regelversion nicht ermittelbar/,

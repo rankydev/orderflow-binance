@@ -112,6 +112,8 @@ if [ "$RFL" = 1 ]; then
   # Refill-Tageslauf (R4): verlangt Migration 0022 (refill_status); läuft ab dem nächsten Zeitpunkt des Timers
   [ "$(docker exec orderflow-db psql -X -At -U of_admin -d orderflow -c "SELECT to_regclass('public.refill_status') IS NOT NULL" </dev/null)" = t ] \
     || { echo "refill_status fehlt (Migration 0022) – Refill-Timer NICHT eingeschaltet" >&2; exit 1; }
+  # Startmarke für die Überwachung „seit > 36 h kein erfolgreicher Lauf" (nur wenn noch kein Lauf erfolgreich war)
+  [ -f "$V/refill-timer.last-ok" ] || date -u +%s > "$V/refill-timer.last-ok"
   systemctl enable --now orderflow-refill.timer
   systemctl list-timers orderflow-refill.timer --no-pager
 fi
