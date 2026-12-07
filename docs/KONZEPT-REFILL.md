@@ -124,7 +124,7 @@ n_trades = angreifende Trades bei P in [τ, τ + 1 s]; Xmax ab τ.
 | Stufenraster | 1 Tick, Band 3 Ticks, Zeile 10 Ticks | eingebrannt |
 | Pause g | 1 s | eingebrannt (größer per Zusammenfassen) |
 | Höchstdauer | 60 s mit Vorgänger | eingebrannt (folgenlos, zusammenfassbar) |
-| Mindestgröße F | **Vorschlag BTC 10 000 / ETH 5 000 USDT, Festlegung nach R0** (§4) | eingebrannt, bis zur Messung konfigurierbar (`OF_REFILL_MIN_USDT`) [offen] |
+| Mindestgröße F | **BTC 10 000 / ETH 10 000 USDT** – Nutzerentscheidung 2026-12-07 (§4) | eingebrannt; je Symbol konfigurierbar (`OF_REFILL_MIN_USDT`) |
 | V0-Messpunkte | streng vor t0; −1/−5/−30 s | eingebrannt |
 | V1-Messpunkte | t_last + 100 ms + {0; 0,3; 1; 3; 10 s} | eingebrannt; Auswahl änderbar |
 | Tiefensummen | ±10 Bp, bei t0 und T_m(1 s) | eingebrannt |
@@ -156,9 +156,22 @@ Dauer (Histogramme mit konstantem Speicher); dazu Laufzeit und Speicher.
 | gespeichert bei F = 100 000 USDT | BTC 115 797 / 22 907; ETH 36 435 / 9 345 |
 | Regel (30 MB, 106 B, aktivster Tag) | **BTC 100 000 USDT, ETH 50 000 USDT** → gemessen 22,6 MB Episoden + 1,8 MB Stichprobe = **24,4 MB** am 03.12. (komprimiert, beide Symbole) |
 
-Der Vorschlag der Festlegung (10 000 / 5 000 USDT) ergäbe am 03.12. ≈ 110–130 MB/Tag (1,25 Mio. Zeilen · 84–106 B),
-an einem ruhigen Tag (12-06) ≈ 55–65 MB. **F ist eine Nutzerentscheidung** (Budget erhöhen oder F wie die Regel); im Code und in
-`compose.prod.yml` steht der Regelwert.
+**Entscheidung (Nutzer, 2026-12-07): F = 10 000 USDT für BTC und ETH**, mit Stichprobe unter F (1/32). Die
+30-MB-Regel gilt damit nicht mehr als Grenze; gemessen 138 MB am Extremtag und 70 MB an einem normalen Tag (≈ 98 B je
+Zeile), also grob 25–50 GB im Jahr. F bleibt je Symbol
+konfigurierbar (`OF_REFILL_MIN_USDT`, Standard im Code und in `compose.prod.yml`).
+
+**Nach den Review-Korrekturen gemessen** (Zeilen und Größe je Tag, komprimiert, beide Symbole, mit den neuen Spalten,
+Stichprobe unter F 1/32 und Nicht-Ereignis-Stichprobe; ≈ 98–106 B je Zeile):
+
+| Variante | 03.12. Zeilen (gesp. + Stichprobe) | 03.12. MB | 06.12. Zeilen | 06.12. MB |
+|---|---|---|---|---|
+| BTC 100 000 / ETH 50 000 | 212 763 + 313 945 | **57,3** | 55 849 + 178 587 | **26,6** |
+| BTC 10 000 / ETH 5 000 | 1 248 994 + 281 192 | **151,8** | 616 203 + 161 305 | **78,9** |
+| **BTC 10 000 / ETH 10 000 (entschieden)** | 1 102 181 + 285 777 | **138,1** | 527 297 + 164 036 | **70,0** |
+
+Die Stichprobe unter F (1/32) wäre bei hohem F größer als der gespeicherte Teil selbst; `decideMinNotional` zählt sie
+mit.
 
 **Befunde für R2** (Klassen sind änderbar, nicht eingebrannt): Mit X = 10 Ticks sind 94–97 % aller Episoden
 „Durchbruch" – bei BTC sind 10 Ticks 1 USDT (≈ 0,2 Bp), das handelt der Markt in 10 s fast immer. X muss in R2 neu

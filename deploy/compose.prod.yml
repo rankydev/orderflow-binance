@@ -280,10 +280,9 @@ services:
       OF_REFILL_DB_USER: of_refill
       OF_DATA_DIR: /data
       OF_REFILL_WORK_DIR: /work
-      # Mindestgröße F je Symbol in USDT (eingebrannt). Wert aus der Entscheidungsregel R0 (≤ 30 MB/Tag komprimiert,
-      # gemessen 106 B/Zeile, aktivster Tag 2026-12-03: 24,4 MB): BTC 100 000, ETH 50 000 – NUTZERENTSCHEIDUNG vor dem Build
-      # (Festlegung schlug 10 000 / 5 000 vor ≈ 110–130 MB/Tag am 03.12.; Bericht R1)
-      OF_REFILL_MIN_USDT: BTCUSDT:100000,ETHUSDT:50000
+      # Mindestgröße F je Symbol in USDT (eingebrannt): Nutzerentscheidung 2026-12-07 BTC 10 000, ETH 10 000 (je Symbol
+      # konfigurierbar). Größe inkl. Stichprobe unter F (1/32) und Nicht-Ereignis-Stichprobe: Bericht R1-Korrektur
+      OF_REFILL_MIN_USDT: BTCUSDT:10000,ETHUSDT:10000
       OF_REFILL_DOWNLOAD: '1'
       # Leselast: Pause zwischen den Stundenabfragen auf book_diff; kein Start im Finalisierungsfenster
       OF_REFILL_PAUSE_MS: '500'
