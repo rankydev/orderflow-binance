@@ -46,6 +46,21 @@
 #                    [schreibt] Archivimport (importer funding --db) im ops-Profil (Dienst importer,
 #                               of_admin, /data); FROM/TO YYYY-MM, TO höchstens Vormonat; Standard beide
 #
+# Refill R1 (Nachrechnung, Dienst refill-batch im Profil „ops", Rolle of_refill, Migration 0022, docs/KONZEPT-REFILL.md):
+#   refill-status [TAGE]
+#                    [liest]    Status je Symbol-Tag (Zustand, Episoden, Laufzeit, RSS, Prüfwerte), Größen der Tabellen,
+#                               Beginn der Buch-Rohdaten, Lücken der letzten TAGE (Standard 20)
+#   refill-measure TAG [SYM]
+#                    [liest]    Messlauf R0 für einen Symbol-Tag (Standard beide): Verteilungen je Mindestgröße-Kandidat
+#                               als JSON auf stdout, schreibt NICHTS in die DB (Rohdaten lesend, Vision-Dateien ggf. nach
+#                               /var/lib/orderflow-binance/refill geladen)
+#   refill-day TAG [SYM] [--force]
+#                    [schreibt] einen Tag ersetzen (idempotent: Löschen + Schreiben in einer Transaktion)
+#   refill-backfill VON BIS [SYM] [--redo] [--force]
+#                    [schreibt] Tage aufsteigend (älteste zuerst), je Tag beide Symbole; ok-Tage nur mit --redo
+#   Alle verlangen refill.env und Migration 0022; nicht im Finalisierungsfenster 07:45–09:30 UTC und nicht, solange
+#   Importer/Finalisierung ihre Sperre halten (--force übergeht beides); schreibende brechen unter 15 GB freiem Platz ab.
+#
 # Pfade/Namen für lokale Tests überschreibbar: OF_ROOT, OF_COMPOSE, OF_DB_CONTAINER, OF_DB_NAME,
 # OF_BOOK_CONTAINER, OF_OI_CONTAINER, OF_FUNDING_CONTAINER.
 set -euo pipefail
@@ -287,6 +302,41 @@ SQL
       $C run --rm -T importer node apps/importer/src/main.ts funding --symbol "$sym" --from "$from" --to "$to" --db --quiet </dev/null || rc=$?
     done
     exit $rc
+    ;;
+  refill-status | refill-measure | refill-day | refill-backfill)
+    [ -f /etc/orderflow-binance/refill.env ] || [ -n "${OF_ROOT:-}" ] || { say "refill.env fehlt – zuerst install-server.sh"; exit 1; }
+    migrated 0022 || { say "Migration 0022 fehlt – zuerst release.sh … --migrate 0022"; exit 1; }
+    isday() { grep -qE '^20[0-9]{2}-[01][0-9]-[0-3][0-9]$' <<<"${1:-}"; }
+    issym() { grep -qE '^(BTCUSDT|ETHUSDT)(,(BTCUSDT|ETHUSDT))?$' <<<"${1:-}"; }
+    RB=(node apps/refill/src/main.ts)
+    extra=()
+    case "$cmd" in
+      refill-status)
+        n=${1:-20}; grep -qE '^[0-9]{1,3}$' <<<"$n" || { say "refill-status [TAGE]"; exit 2; }
+        exec $C run --rm -T refill-batch "${RB[@]}" status --days "$n" </dev/null ;;
+      refill-measure)
+        isday "${1:-}" || { say "refill-measure TAG [SYM]"; exit 2; }
+        [ -z "${2:-}" ] || issym "$2" || { say "Symbol BTCUSDT/ETHUSDT"; exit 2; }
+        exec $C run --rm -T refill-batch "${RB[@]}" measure --date "$1" --symbol "${2:-BTCUSDT,ETHUSDT}" </dev/null ;;
+    esac
+    free=$(df -BG --output=avail / | tail -1 | tr -dc 0-9)
+    [ "$free" -ge 15 ] || { say "nur $free GB frei (< 15) – Abbruch"; exit 1; }
+    if [ "$cmd" = refill-day ]; then
+      isday "${1:-}" || { say "refill-day TAG [SYM] [--force]"; exit 2; }
+      args=(day --date "$1"); shift
+    else
+      isday "${1:-}" && isday "${2:-}" || { say "refill-backfill VON BIS [SYM] [--redo] [--force]"; exit 2; }
+      args=(backfill --from "$1" --to "$2"); shift 2
+    fi
+    sym=BTCUSDT,ETHUSDT
+    for a in "$@"; do
+      case "$a" in
+        --force|--redo) extra+=("$a") ;;
+        *) issym "$a" || { say "unbekanntes Argument: $a"; exit 2; }; sym=$a ;;
+      esac
+    done
+    say "Refill: ${args[*]} $sym ${extra[*]:-} (Platz frei $free GB)"
+    $C run --rm -T refill-batch "${RB[@]}" "${args[@]}" --symbol "$sym" ${extra[@]+"${extra[@]}"} </dev/null
     ;;
   *) sed -n '2,/^set -euo/p' "$0" | sed '$d' >&2; exit 2 ;;
 esac

@@ -119,6 +119,12 @@ const API_READABLE = [
   // Funding (0021, Setup-Labor LAB-1): Lesen für spätere Etappen (Tagesplan); die API nutzt sie noch nicht
   'funding_rate',
   'funding_month',
+  // Refill (0022, R1): für die Chart-Etappe R3, nur lesend
+  'refill_episode',
+  'refill_gap',
+  'refill_hour',
+  'refill_probe',
+  'refill_status',
 ];
 
 function apiCfg(over: Partial<ApiConfig> = {}): ApiConfig {

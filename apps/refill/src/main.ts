@@ -1,0 +1,277 @@
+// Refill R1 – Nachrechnung und Messlauf (docs/KONZEPT-REFILL.md, RUNBOOK „Refill R1").
+// Auf dem Server im Compose-Dienst refill-batch (Profil ops, Rolle of_refill, 384 MB), vom Mac über
+// deploy/book.sh refill-…; lokal gegen eine Test-DB (OF_DB_*, OF_REFILL_DB_*).
+//
+//   main.ts day      --symbol BTCUSDT --date 2026-12-03 [--force]          einen Symbol-Tag ersetzen
+//   main.ts backfill --from 2026-11-30 --to 2026-12-10 [--symbol S[,S]] [--redo] [--force]
+//                                                     Tage aufsteigend, je Tag alle Symbole; ok-Tage nur mit --redo
+//   main.ts measure  --symbol S[,S] --date D[,D] [--out DATEI]            Messlauf R0, schreibt NICHTS in die DB
+//   main.ts decide   DATEI…                                                Entscheidungsregel F aus Messergebnissen
+//   main.ts status   [--days 20]                                           Status, Größen, Lücken (nur lesend)
+//
+// Schutz des laufenden Betriebs: kein Start im Ruhefenster (OF_REFILL_QUIET_*, Standard 07:45–09:30 UTC) und nicht,
+// solange Importer/Finalisierung die Sperre 7042025 halten (beides mit --force übergehbar); höchstens ein Lauf
+// (Sperre 7042029); book_diff stundenweise mit Pause; Rolle mit statement_timeout.
+import { readFileSync, writeFileSync } from 'node:fs';
+import { parseArgs } from 'node:util';
+import { getSymbol } from '@orderflow/core';
+import {
+  decideMinNotional,
+  REFILL_RULE_VERSION,
+  WARMUP_MS,
+  type MeasureResult,
+} from '@orderflow/core/refill';
+import { connect, type Sql } from '@orderflow/db';
+import { inQuiet, parseRefillConfig, type RefillAppConfig } from './config.ts';
+import {
+  dayBounds,
+  IMPORTER_LOCK,
+  markStatus,
+  REFILL_LOCK_KEY,
+  runDay,
+  type RunDayResult,
+} from './run-day.ts';
+
+const DAY = 86_400_000;
+const log = (s: string) => console.error(`[refill ${new Date().toISOString().slice(11, 19)}] ${s}`);
+
+function days(from: string, to: string): string[] {
+  const a = dayBounds(from).dayStart;
+  const b = dayBounds(to).dayStart;
+  if (b < a) throw new Error('--to vor --from');
+  if ((b - a) / DAY > 62) throw new Error('höchstens 62 Tage je Aufruf');
+  const out: string[] = [];
+  for (let t = a; t <= b; t += DAY) out.push(new Date(t).toISOString().slice(0, 10));
+  return out;
+}
+
+function summary(r: RunDayResult): string {
+  return (
+    `${r.symbol} ${r.day}: ${r.state}, ${r.episodes} Episoden, ${r.probes} Stichproben, ` +
+    `${(r.runtimeMs / 1000).toFixed(1)} s, RSS ≤ ${r.rssPeakMb} MB, Heap ≤ ${r.heapPeakMb} MB, ` +
+    `Buch ${r.book.msgs} Nachr. (${(r.book.bytes / 1048576).toFixed(0)} MB, Proben ${r.book.snapshotsChecked}/` +
+    `${r.book.snapshotMismatches} Abw., REST ${r.book.restChecked}/${r.book.restMismatches} Abw., ` +
+    `unentdeckt ${r.book.undetectedGaps}), Trades ${r.trades.used} (${r.trades.files.map((f) => `${f.day}:${f.source}`).join(' ')})`
+  );
+}
+
+async function guards(sql: Sql, cfg: RefillAppConfig, force: boolean): Promise<void> {
+  const [l] = await sql`SELECT pg_try_advisory_lock(${REFILL_LOCK_KEY}) AS ok`;
+  if (!l?.ok) throw new Error('ein anderer Refill-Lauf hält die Sperre 7042029 – abgebrochen');
+  if (force) return;
+  if (inQuiet(Date.now(), cfg.quiet))
+    throw new Error(
+      'Ruhefenster (Finalisierung, OF_REFILL_QUIET_FROM/TO) – später starten oder --force',
+    );
+  const [i] = await sql`
+    SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND classid = 0
+                    AND objid = ${IMPORTER_LOCK} AND objsubid = 1 AND granted) AS held`;
+  if (i?.held)
+    throw new Error('Importer/Finalisierung hält die Sperre 7042025 – später starten oder --force');
+}
+
+async function oneDay(
+  sql: Sql,
+  sqlRead: Sql,
+  cfg: RefillAppConfig,
+  symbol: string,
+  day: string,
+  measure: boolean,
+): Promise<RunDayResult> {
+  const spec = getSymbol(symbol);
+  const minUsdt = cfg.minUsdt[symbol];
+  if (!minUsdt) throw new Error(`keine Mindestgröße für ${symbol} (OF_REFILL_MIN_USDT)`);
+  const minNotional = Math.round(minUsdt * 10 ** (spec.priceDecimals + spec.qtyDecimals));
+  // Rohdaten vollständig? (Vorlauf vor Tagesbeginn, Aufbewahrung 14 Tage)
+  const { dayStart } = dayBounds(day);
+  const [cov] = await sql`
+    SELECT min(ts) AS a, max(t_last) AS b FROM book_diff
+     WHERE sym_id = ${spec.symId} AND ts >= ${new Date(dayStart - WARMUP_MS - 3_600_000)}
+       AND ts < ${new Date(dayStart + DAY + 3_600_000)}`;
+  const a = cov?.a ? (cov.a as Date).getTime() : null;
+  if (a === null)
+    throw new Error(`${symbol} ${day}: keine book_diff-Daten (Aufbewahrung abgelaufen?)`);
+  if (a > dayStart - WARMUP_MS)
+    log(
+      `${symbol} ${day}: Rohdaten erst ab ${new Date(a).toISOString()} – Episoden davor ohne Buch (Kennzeichen)`,
+    );
+  if (!measure) await markStatus(sql, spec.symId, day, 'running', minUsdt, minNotional, null);
+  try {
+    return await runDay({
+      sql,
+      sqlRead,
+      spec,
+      day,
+      minUsdt,
+      measure,
+      trades: { dataDir: cfg.dataDir, workDir: cfg.workDir, download: cfg.download, log },
+      workDir: cfg.workDir,
+      pauseMs: cfg.pauseMs,
+      log,
+    });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (!measure)
+      await markStatus(sql, spec.symId, day, 'failed', minUsdt, minNotional, msg.slice(0, 500));
+    throw e;
+  }
+}
+
+async function status(sql: Sql, nDays: number): Promise<void> {
+  const rows = await sql`
+    SELECT s.name, r.day::text AS day, r.rv, r.state, r.n_episodes, r.n_probes, r.f_usdt::text AS f, r.written_to,
+           r.started_at, r.finished_at, (r.stats->>'runtimeMs')::int AS ms, (r.stats->>'rssPeakMb')::int AS rss,
+           r.stats->'checks' AS checks, left(coalesce(r.note, ''), 160) AS note
+      FROM refill_status r JOIN symbol s USING (sym_id)
+     WHERE r.day > current_date - ${nDays}::int ORDER BY r.day, s.name`;
+  for (const r of rows)
+    console.log(
+      [
+        'status',
+        r.name,
+        r.day,
+        `rv${r.rv}`,
+        r.state,
+        `ep=${r.n_episodes ?? '-'}`,
+        `probes=${r.n_probes ?? '-'}`,
+        `F=${r.f}`,
+        `s=${r.ms === null ? '-' : (r.ms / 1000).toFixed(0)}`,
+        `rss=${r.rss ?? '-'}`,
+        `checks=${JSON.stringify(r.checks ?? {})}`,
+        r.note,
+      ].join('|'),
+    );
+  const sizes = await sql`
+    SELECT h.hypertable_name AS t, pg_size_pretty(hypertable_size(format('%I', h.hypertable_name)::regclass)) AS total,
+           (SELECT count(*) FROM timescaledb_information.chunks c WHERE c.hypertable_name = h.hypertable_name) AS chunks,
+           (SELECT count(*) FROM timescaledb_information.chunks c WHERE c.hypertable_name = h.hypertable_name AND c.is_compressed) AS compressed
+      FROM timescaledb_information.hypertables h WHERE h.hypertable_name IN ('refill_episode', 'refill_probe') ORDER BY 1`;
+  for (const s of sizes)
+    console.log(`size|${s.t}|${s.total}|chunks=${s.chunks}|columnstore=${s.compressed}`);
+  const raw = await sql`
+    SELECT s.name, min(d.ts) AS a FROM book_diff d JOIN symbol s USING (sym_id) GROUP BY s.name ORDER BY 1`;
+  for (const r of raw) console.log(`book_diff_from|${r.name}|${(r.a as Date).toISOString()}`);
+  const gaps = await sql`
+    SELECT s.name, g.reason, count(*)::int AS n, sum(extract(epoch FROM g.to_ts - g.from_ts))::int AS secs
+      FROM refill_gap g JOIN symbol s USING (sym_id) WHERE g.from_ts > now() - make_interval(days => ${nDays})
+     GROUP BY 1, 2 ORDER BY 1, 2`;
+  for (const g of gaps) console.log(`gap|${g.name}|${g.reason}|n=${g.n}|s=${g.secs}`);
+}
+
+async function main(argv: string[]): Promise<number> {
+  const [cmd, ...rest] = argv;
+  const { values: v, positionals } = parseArgs({
+    args: rest,
+    allowPositionals: true,
+    options: {
+      symbol: { type: 'string' },
+      date: { type: 'string' },
+      from: { type: 'string' },
+      to: { type: 'string' },
+      days: { type: 'string' },
+      out: { type: 'string' },
+      redo: { type: 'boolean' },
+      force: { type: 'boolean' },
+      'row-bytes': { type: 'string' },
+    },
+  });
+  if (cmd === 'decide') {
+    const res = positionals.flatMap((f) => {
+      const j = JSON.parse(readFileSync(f, 'utf8')) as MeasureResult | MeasureResult[];
+      return Array.isArray(j) ? j : [j];
+    });
+    const bpr = v['row-bytes'] ? Number(v['row-bytes']) : undefined;
+    console.log(
+      JSON.stringify(decideMinNotional(res, bpr ? { compressedRowBytes: bpr } : {}), null, 1),
+    );
+    return 0;
+  }
+  const cfg = parseRefillConfig(process.env);
+  const sql = connect(cfg.db, cfg.db.database, { applicationName: 'orderflow-refill' });
+  const sqlRead = connect(cfg.db, cfg.db.database, { applicationName: 'orderflow-refill-read' });
+  try {
+    if (cmd === 'status') {
+      await sql`SET default_transaction_read_only = on`;
+      await status(sql, Number(v.days ?? 20));
+      return 0;
+    }
+    const syms = (v.symbol ?? 'BTCUSDT,ETHUSDT').split(',').map((s) => s.trim());
+    for (const s of syms) getSymbol(s);
+    await sqlRead`SET default_transaction_read_only = on`;
+    if (cmd === 'measure') {
+      if (!v.date) throw new Error('--date fehlt');
+      await guards(sql, cfg, !!v.force);
+      const out: MeasureResult[] = [];
+      for (const d of v.date.split(','))
+        for (const s of syms) {
+          const r = await oneDay(sql, sqlRead, cfg, s, d.trim(), true);
+          log(summary(r));
+          out.push(r.measure!);
+        }
+      const text = JSON.stringify(out, null, 1);
+      if (v.out) writeFileSync(v.out, text);
+      else console.log(text);
+      console.error(JSON.stringify(decideMinNotional(out)));
+      return 0;
+    }
+    if (cmd === 'day' || cmd === 'backfill') {
+      const list = cmd === 'day' ? [v.date ?? ''] : days(v.from ?? '', v.to ?? '');
+      if (cmd === 'day' && !v.date) throw new Error('--date fehlt');
+      const yesterday = new Date(Math.floor(Date.now() / DAY) * DAY - DAY)
+        .toISOString()
+        .slice(0, 10);
+      await guards(sql, cfg, !!v.force);
+      let rc = 0;
+      for (const d of list) {
+        if (d > yesterday) throw new Error(`${d}: höchstens gestern (${yesterday})`);
+        for (const s of syms) {
+          if (cmd === 'backfill' && !v.redo) {
+            const [st] = await sql`
+              SELECT state, rv FROM refill_status WHERE sym_id = ${getSymbol(s).symId} AND day = ${d}::date`;
+            if (st?.state === 'ok' && st.rv === REFILL_RULE_VERSION) {
+              log(`${s} ${d}: schon ok – übersprungen (--redo zum Wiederholen)`);
+              continue;
+            }
+          }
+          try {
+            const r = await oneDay(sql, sqlRead, cfg, s, d, false);
+            log(summary(r));
+            console.log(
+              JSON.stringify({
+                symbol: s,
+                day: d,
+                state: r.state,
+                episodes: r.episodes,
+                checks: r.checks,
+              }),
+            );
+            if (r.state === 'failed') rc = 1;
+          } catch (e) {
+            log(`${s} ${d}: FEHLER ${e instanceof Error ? e.message : String(e)}`);
+            rc = 1;
+            if (cmd === 'day') throw e;
+          }
+        }
+      }
+      return rc;
+    }
+    console.error(
+      'Verwendung: main.ts day|backfill|measure|decide|status … (siehe Kopf der Datei)',
+    );
+    return 2;
+  } finally {
+    await sql`SELECT pg_advisory_unlock_all()`.catch(() => {});
+    await sql.end();
+    await sqlRead.end();
+  }
+}
+
+main(process.argv.slice(2)).then(
+  (c) => {
+    process.exitCode = c;
+  },
+  (e: unknown) => {
+    console.error(e instanceof Error ? e.message : e);
+    process.exitCode = 1;
+  },
+);

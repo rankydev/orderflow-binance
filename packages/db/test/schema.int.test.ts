@@ -51,6 +51,12 @@ const P1_TABLES = [
   // Funding, Setup-Labor LAB-1 (Migration 0021): normale Tabellen, keine Hypertables
   'funding_rate',
   'funding_month',
+  // Refill R1 (Migration 0022)
+  'refill_episode',
+  'refill_probe',
+  'refill_hour',
+  'refill_gap',
+  'refill_status',
 ];
 // KONZEPT §3.9: Chunk-Intervall und Columnstore-Frist je Hypertable
 // afterDays null = kein Columnstore (Jahres-Chunk-Tabellen, Migration 0006 / Review N5).
@@ -70,6 +76,9 @@ const HYPERTABLES: Record<string, { chunkDays: number; afterDays: number | null 
   book_snap: { chunkDays: 1, afterDays: null },
   book_1m: { chunkDays: 1, afterDays: 4 },
   liq_event: { chunkDays: 30, afterDays: 4 },
+  // 0022: Refill-Episoden und Stichprobe, dauerhaft
+  refill_episode: { chunkDays: 1, afterDays: 4 },
+  refill_probe: { chunkDays: 1, afterDays: 4 },
   fp_1d_b100: { chunkDays: 365, afterDays: null },
   fp_1d_b1000: { chunkDays: 365, afterDays: null },
   bar_1h: { chunkDays: 365, afterDays: null },
@@ -181,6 +190,7 @@ describe('Migrationen', () => {
     const all = loadMigrations(MIGRATIONS_DIR);
     const i17 = all.findIndex((m) => m.version === '0017');
     expect(await migrateDown(sql, all.length - i17)).toEqual([
+      '0022_refill',
       '0021_funding',
       '0020_oi',
       '0019_book_liq_written',
@@ -266,7 +276,8 @@ describe('Migrationen', () => {
     } else {
       await sql`SELECT of_recompress_chunk(${ch!.c as string}::regclass)`;
     }
-    expect(await migrateDown(sql, 5)).toEqual([
+    expect(await migrateDown(sql, 6)).toEqual([
+      '0022_refill',
       '0021_funding',
       '0020_oi',
       '0019_book_liq_written',

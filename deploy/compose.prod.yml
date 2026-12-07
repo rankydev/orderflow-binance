@@ -257,6 +257,57 @@ services:
     command: ['node', 'apps/importer/src/main.ts', 'repair-open-chunks', '--dry-run']
     logging: *logging
 
+  # Refill-Nachrechnung (R1, docs/KONZEPT-REFILL.md): Profil „ops", startet nie von selbst; nur über
+  # deploy/book.sh refill-… (bin/book-ctl.sh) als `run --rm`. Eigene Rolle of_refill (refill.env): liest book_* und
+  # symbol, schreibt nur refill_*. aggTrades aus den Vision-Tagesdateien des Recorders (nur lesend), fehlende Tage
+  # lädt der Dienst mit .CHECKSUM nach /work. Kein Port, kein Netz außer dem Compose-Netz (DB) und HTTPS zu Binance
+  # Vision (nur beim Nachladen).
+  #   … run --rm -T refill-batch node apps/refill/src/main.ts backfill --from … --to …
+  refill-batch:
+    image: orderflow-api:${OF_RELEASE:?OF_RELEASE in /opt/orderflow-binance/.env setzen}
+    profiles: [ops]
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - /etc/orderflow-binance/refill.env # OF_REFILL_DB_PASSWORD (Rolle of_refill)
+    environment:
+      OF_DB_HOST: db
+      OF_DB_PORT: '5432'
+      OF_DB_NAME: orderflow
+      OF_REFILL_DB_USER: of_refill
+      OF_DATA_DIR: /data
+      OF_REFILL_WORK_DIR: /work
+      # Mindestgröße F je Symbol (eingebrannt; Vorschlag der Festlegung bis zur Entscheidung nach R0)
+      OF_REFILL_MIN_USDT: BTCUSDT:10000,ETHUSDT:5000
+      OF_REFILL_DOWNLOAD: '1'
+      # Leselast: Pause zwischen den Stundenabfragen auf book_diff; kein Start im Finalisierungsfenster
+      OF_REFILL_PAUSE_MS: '500'
+      OF_REFILL_QUIET_FROM: '07:45'
+      OF_REFILL_QUIET_TO: '09:30'
+      OF_LOG_LEVEL: info
+      # Heap: Zustand begrenzt durch das Zeitfenster (offene Episoden, ≈ 125 s Buchhistorie), unabhängig von der
+      # Tagesgröße; Grenze unter dem Containerlimit (Messwert: RUNBOOK „Refill R1")
+      NODE_OPTIONS: --max-old-space-size=256
+    volumes:
+      - /var/lib/orderflow-binance/data/raw:/data/raw:ro
+      - /var/lib/orderflow-binance/refill:/work
+    networks: [internal]
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    init: true
+    # 384 MB hart (Festlegung §6), bei globalem Speichermangel zuerst dieser Lauf (idempotent wiederholbar)
+    mem_limit: 384m
+    memswap_limit: 384m
+    cpus: 0.5
+    pids_limit: 32
+    oom_score_adj: 1000
+    command: ['node', 'apps/refill/src/main.ts', 'status']
+    logging: *logging
+
   # Recorder (Live-Daten, KONZEPT §4.2): Profil „recorder" – `up -d` ohne Profil startet ihn nie;
   # gestartet nur ausdrücklich über deploy/recorder.sh start (bin/recorder-ctl.sh).
   recorder:

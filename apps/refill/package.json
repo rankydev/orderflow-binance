@@ -1,0 +1,21 @@
+{
+  "name": "@orderflow/refill",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Refill R1: Nachrechnung je Symbol-Tag aus book_diff/book_snap (DB) und Binance-Vision-aggTrades, Messlauf R0",
+  "scripts": {
+    "start": "node --env-file-if-exists=../../.env src/main.ts",
+    "role:password": "node --env-file-if-exists=../../.env src/cli/refill-role-password.ts",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2"
+  },
+  "dependencies": {
+    "@orderflow/core": "0.0.0",
+    "@orderflow/db": "0.0.0",
+    "@orderflow/importer": "0.0.0",
+    "postgres": "4.1.1"
+  }
+}

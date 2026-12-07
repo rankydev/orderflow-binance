@@ -36,6 +36,9 @@ install -d -m 700 -o root -g root "$E" "$V" "$V/transfer"
 # Laborergebnisse (LAB-3b, deploy/lab.sh): für die API (UID 10001) lesbar, read-only gemountet. Der Mount zeigt
 # direkt auf dieses Verzeichnis; dass $V selbst 700 ist, stört nicht (Pfadprüfung beginnt im Container am Mount).
 install -d -m 755 -o root -g root "$V/lab" "$V/lab/packs"
+# Refill-Nachrechnung (R1, Dienst refill-batch): Arbeitsverzeichnis für Zwischendateien je Symbol-Tag und ggf.
+# nachgeladene Vision-Tagesdateien; nur für den Container (UID 10001) beschreibbar
+install -d -m 700 -o 10001 -g 10001 "$V/refill"
 install -m 644 "$STAGE/compose.prod.yml" "$R/compose.prod.yml"
 install -m 644 "$STAGE"/sql/*.sql "$R/sql/"
 install -m 755 "$STAGE/bin/restore-db.sh" "$STAGE/bin/orderflow-monitor" "$STAGE/bin/hot-chunks.sh" "$STAGE/bin/recorder-ctl.sh" "$STAGE/bin/book-ctl.sh" "$STAGE/bin/lab-ctl.sh" "$R/bin/"
@@ -71,7 +74,13 @@ if [ ! -f "$E/oi.env" ]; then
   printf 'OF_OI_DB_PASSWORD=%s\n' "$(gen)" > "$E/oi.env"
   echo "oi.env erzeugt"
 fi
-chmod 600 "$E/db.env" "$E/api.env" "$E/recorder.env" "$E/book.env" "$E/oi.env"
+if [ ! -f "$E/refill.env" ]; then
+  # Passwort der Rolle of_refill (Migration 0022, refill-batch); gesetzt von release.sh nach den Migrationen,
+  # gelesen vom Dienst refill-batch
+  printf 'OF_REFILL_DB_PASSWORD=%s\n' "$(gen)" > "$E/refill.env"
+  echo "refill.env erzeugt"
+fi
+chmod 600 "$E/db.env" "$E/api.env" "$E/recorder.env" "$E/book.env" "$E/oi.env" "$E/refill.env"
 
 # systemd-Units (nur eigene Dateien)
 install -m 644 "$STAGE/systemd/orderflow-monitor.service" "$STAGE/systemd/orderflow-monitor.timer" /etc/systemd/system/

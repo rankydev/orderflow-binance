@@ -17,6 +17,8 @@
 !apps/recorder/src/**
 !apps/book-recorder/package.json
 !apps/book-recorder/src/**
+!apps/refill/package.json
+!apps/refill/src/**
 !apps/web/package.json
 **/*.test.ts
 **/.env

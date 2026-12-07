@@ -21,11 +21,12 @@ COPY apps/api/package.json apps/api/
 COPY apps/importer/package.json apps/importer/
 COPY apps/recorder/package.json apps/recorder/
 COPY apps/book-recorder/package.json apps/book-recorder/
+COPY apps/refill/package.json apps/refill/
 COPY apps/web/package.json apps/web/
 # Nur Produktionsabhängigkeiten der Node-Dienste (API; Importer/Recorder teilen dieselben Pakete).
 RUN npm ci --omit=dev --ignore-scripts \
       --workspace=@orderflow/api --workspace=@orderflow/importer --workspace=@orderflow/recorder \
-      --workspace=@orderflow/book-recorder \
+      --workspace=@orderflow/book-recorder --workspace=@orderflow/refill \
       --include-workspace-root=false \
  && npm cache clean --force
 
@@ -50,6 +51,8 @@ COPY apps/recorder/package.json apps/recorder/
 COPY apps/recorder/src apps/recorder/src
 COPY apps/book-recorder/package.json apps/book-recorder/
 COPY apps/book-recorder/src apps/book-recorder/src
+COPY apps/refill/package.json apps/refill/
+COPY apps/refill/src apps/refill/src
 # Eigene, auf dem Host nicht vergebene UID (nicht 1000 = „ubuntu" auf dem VPS); Dateien gehören root
 # und sind nur lesbar, der Container läuft zusätzlich mit read_only-Dateisystem (Compose).
 USER 10001:10001

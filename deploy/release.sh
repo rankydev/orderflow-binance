@@ -276,7 +276,7 @@ dbq() { docker exec orderflow-db psql -X -At -v ON_ERROR_STOP=1 -U of_admin -d o
 # Produktionsmarker (install-server.sh / post-restore.sql); ohne ihn kein Release
 marker_ok() { [ "$(dbq "SELECT coalesce(shobj_description(oid, 'pg_database') LIKE '%orderflow:production%', false) FROM pg_database WHERE datname = 'orderflow'")" = t ]; }
 # Härtung ausführen und prüfen. Je Anwendungsrolle gilt: ist ihre Migration angewendet (of_recorder
-# 0013, of_book 0018, of_oi 0020) ODER existiert die Rolle, muss sie genau CONNECT auf orderflow haben
+# 0013, of_book 0018, of_oi 0020, of_refill 0022) ODER existiert die Rolle, muss sie genau CONNECT auf orderflow haben
 # (sonst darf sie fehlen – vor den Migrationen eines Releases). Jede verletzte Bedingung wird einzeln
 # mit den gelesenen Werten gemeldet, damit ein Abbruch ohne Nachfragen erklärbar ist.
 harden_check() { # $1 = Bezeichnung (vor/nach den Migrationen)
@@ -297,7 +297,7 @@ harden_check() { # $1 = Bezeichnung (vor/nach den Migrationen)
   ! grep -q '_temp=true' <<<"$h" || bad="$bad; TEMPORARY für eine Anwendungsrolle"
   ! grep -q '_create=true' <<<"$h" || bad="$bad; CREATE für eine Anwendungsrolle"
   grep -q '^public_connect|false|public_temp|false|' <<<"$h" || bad="$bad; PUBLIC darf verbinden"
-  for role in of_recorder:0013 of_book:0018 of_oi:0020; do
+  for role in of_recorder:0013 of_book:0018 of_oi:0020 of_refill:0022; do
     ver=${role#*:} role=${role%%:*}
     applied=$(dbq "SELECT count(*) FROM schema_migrations WHERE version = '$ver'") \
       || { say "Härtung ($1): Abfrage schema_migrations ($ver) fehlgeschlagen – Abbruch"; exit 1; }
@@ -387,6 +387,17 @@ else
       || { say "Release enthält oi-role-password nicht, Schema ist ab 0020 – Abbruch"; exit 1; }
     say "Passwort der Rolle of_oi aus oi.env setzen"
     OF_RELEASE=$ID $C run --rm -T ops node apps/book-recorder/src/cli/oi-role-password.ts </dev/null
+  fi
+  # Rolle of_refill (ab 0022, refill-batch): Passwort aus refill.env, gleiches Verfahren
+  if [ "$(dbq "SELECT count(*) FROM schema_migrations WHERE version = '0022'")" = 1 ]; then
+    [ -f /etc/orderflow-binance/refill.env ] || {
+      say "Abbruch: Migration 0022 ist angewendet, aber /etc/orderflow-binance/refill.env fehlt – zuerst deploy/install-server.sh ausführen (erzeugt refill.env), dann dieses Release erneut OHNE --migrate (0022 ist schon da). API und Recorder laufen unverändert auf dem bisherigen Release."
+      exit 1
+    }
+    OF_RELEASE=$ID $C run --rm -T ops test -f apps/refill/src/cli/refill-role-password.ts </dev/null \
+      || { say "Release enthält refill-role-password nicht, Schema ist ab 0022 – Abbruch"; exit 1; }
+    say "Passwort der Rolle of_refill aus refill.env setzen"
+    OF_RELEASE=$ID $C run --rm -T ops node apps/refill/src/cli/refill-role-password.ts </dev/null
   fi
 fi
 

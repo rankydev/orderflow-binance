@@ -94,19 +94,19 @@ SELECT 'content|' || c.relname || '|'
 SELECT 'migration|' || version || '|' || name || '|' || checksum FROM schema_migrations ORDER BY version;
 
 -- Nur lesende API-Rolle: Attribute, Rolleneinstellungen, Rechte
--- Anwendungsrollen (of_api ab 0009, of_recorder ab 0013, of_book ab 0018, of_oi ab 0020): Attribute, Einstellungen, Rechte.
+-- Anwendungsrollen (of_api ab 0009, of_recorder ab 0013, of_book ab 0018, of_oi ab 0020, of_refill ab 0022): Attribute, Einstellungen, Rechte.
 -- Zeilen nur für Rollen, die existieren – auf beiden Seiten gleich, wenn roles-source.sql stimmt.
 SELECT 'role|' || rolname || '|super=' || rolsuper || '|login=' || rolcanlogin || '|inherit='
        || rolinherit || '|createdb=' || rolcreatedb || '|createrole=' || rolcreaterole
        || '|replication=' || rolreplication || '|bypassrls=' || rolbypassrls || '|connlimit='
        || rolconnlimit || '|config=' || coalesce(array_to_string(ARRAY(SELECT unnest(rolconfig) ORDER BY 1), ','), '')
-  FROM pg_roles WHERE rolname IN ('of_api', 'of_recorder', 'of_book', 'of_oi') ORDER BY rolname;
+  FROM pg_roles WHERE rolname IN ('of_api', 'of_recorder', 'of_book', 'of_oi', 'of_refill') ORDER BY rolname;
 SELECT 'grant|' || r.rolname || '|connect=' || has_database_privilege(r.oid, current_database(), 'CONNECT')
        || '|create_db=' || has_database_privilege(r.oid, current_database(), 'CREATE')
        || '|temp=' || has_database_privilege(r.oid, current_database(), 'TEMPORARY')
        || '|schema_usage=' || has_schema_privilege(r.oid, 'public', 'USAGE')
        || '|schema_create=' || has_schema_privilege(r.oid, 'public', 'CREATE')
-  FROM pg_roles r WHERE r.rolname IN ('of_api', 'of_recorder', 'of_book', 'of_oi') ORDER BY r.rolname;
+  FROM pg_roles r WHERE r.rolname IN ('of_api', 'of_recorder', 'of_book', 'of_oi', 'of_refill') ORDER BY r.rolname;
 SELECT 'grant|' || r.rolname || '|tables=' || count(*)
        || '|select=' || count(*) FILTER (WHERE has_table_privilege(r.oid, c.oid, 'SELECT'))
        || '|write=' || count(*) FILTER (WHERE has_table_privilege(r.oid, c.oid,
@@ -117,19 +117,19 @@ SELECT 'grant|' || r.rolname || '|tables=' || count(*)
        || '|truncate=' || count(*) FILTER (WHERE has_table_privilege(r.oid, c.oid, 'TRUNCATE'))
        || '|owner=' || count(*) FILTER (WHERE c.relowner = r.oid)
   FROM pg_roles r CROSS JOIN pg_class c JOIN pg_namespace s ON s.oid = c.relnamespace
- WHERE r.rolname IN ('of_api', 'of_recorder', 'of_book', 'of_oi') AND s.nspname = 'public' AND c.relkind IN ('r', 'p', 'v')
+ WHERE r.rolname IN ('of_api', 'of_recorder', 'of_book', 'of_oi', 'of_refill') AND s.nspname = 'public' AND c.relkind IN ('r', 'p', 'v')
  GROUP BY r.rolname ORDER BY r.rolname;
 -- Welche Tabellen jede Rolle schreiben darf (Liste, damit eine Verschiebung auffällt)
 SELECT 'grant_write|' || r.rolname || '|' || coalesce(string_agg(c.relname, ',' ORDER BY c.relname), '')
   FROM pg_roles r CROSS JOIN pg_class c JOIN pg_namespace s ON s.oid = c.relnamespace
- WHERE r.rolname IN ('of_api', 'of_recorder', 'of_book', 'of_oi') AND s.nspname = 'public' AND c.relkind IN ('r', 'p')
+ WHERE r.rolname IN ('of_api', 'of_recorder', 'of_book', 'of_oi', 'of_refill') AND s.nspname = 'public' AND c.relkind IN ('r', 'p')
    AND has_table_privilege(r.oid, c.oid, 'INSERT,UPDATE,DELETE')
  GROUP BY r.rolname ORDER BY r.rolname;
 -- Projektfunktionen in public (nicht die der Timescale-Erweiterung): wer darf sie ausführen,
 -- welche sind SECURITY DEFINER (z. B. of_recompress_chunk ab Migration 0014)
 SELECT 'grant_exec|' || r.rolname || '|' || coalesce(string_agg(p.oid::regprocedure::text, ',' ORDER BY p.oid::regprocedure::text), '')
   FROM pg_roles r CROSS JOIN pg_proc p JOIN pg_namespace s ON s.oid = p.pronamespace
- WHERE r.rolname IN ('of_api', 'of_recorder', 'of_book', 'of_oi') AND s.nspname = 'public'
+ WHERE r.rolname IN ('of_api', 'of_recorder', 'of_book', 'of_oi', 'of_refill') AND s.nspname = 'public'
    AND NOT EXISTS (SELECT FROM pg_depend dp WHERE dp.classid = 'pg_proc'::regclass AND dp.objid = p.oid AND dp.deptype = 'e')
    AND has_function_privilege(r.oid, p.oid, 'EXECUTE')
  GROUP BY r.rolname ORDER BY r.rolname;
@@ -151,7 +151,7 @@ SELECT 'member|' || r.rolname || '|'
        || coalesce((SELECT string_agg(g.rolname, ',' ORDER BY g.rolname)
                       FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid
                      WHERE m.member = r.oid), '')
-  FROM pg_roles r WHERE r.rolname IN ('of_api', 'of_recorder', 'of_book', 'of_oi') ORDER BY r.rolname;
+  FROM pg_roles r WHERE r.rolname IN ('of_api', 'of_recorder', 'of_book', 'of_oi', 'of_refill') ORDER BY r.rolname;
 -- Datenbankrechte und -einstellungen (pg_dump ohne --create sichert sie nicht → post-restore.sql;
 -- timescaledb.restoring=on hieße: timescaledb_post_restore() fehlt)
 SELECT 'datacl|' || coalesce(array_to_string(ARRAY(SELECT unnest(datacl)::text ORDER BY 1), ','), 'default')
@@ -160,7 +160,7 @@ SELECT 'dbsetting|' || coalesce(pg_get_userbyid(nullif(setrole, 0)), '*') || '|'
        || array_to_string(ARRAY(SELECT unnest(setconfig) ORDER BY 1), ',')
   FROM pg_db_role_setting
  WHERE setdatabase = (SELECT oid FROM pg_database WHERE datname = current_database())
-    OR (setdatabase = 0 AND setrole IN (SELECT oid FROM pg_roles WHERE rolname IN ('of_api', 'of_recorder', 'of_book', 'of_oi')))
+    OR (setdatabase = 0 AND setrole IN (SELECT oid FROM pg_roles WHERE rolname IN ('of_api', 'of_recorder', 'of_book', 'of_oi', 'of_refill')))
  ORDER BY 1;
 
 -- Informativ (darf abweichen): Größen, Jobzeitpunkte
