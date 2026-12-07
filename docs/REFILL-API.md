@@ -52,7 +52,7 @@ Unbekannte, doppelte oder leere Parameter: 400.
 |---|---|---|
 | Bars je Anfrage | 2 500 (`limits.refills.maxBars`) | 400 |
 | Zeitspanne | 1 100 Tage (`maxSpanDays`; ein Abschnitt des Browsers im Zeitrahmen 1d umfasst 1 000 Tage) | 400 |
-| gelesene Kandidatenzeilen (laut `refill_cand_hour`, nur Größenklassen ≥ Klasse(`min`)) | 400 000 (`maxSourceRows`) | 422 `source_rows_exceeded` mit `suggestTo` (größtes an `tf` ausgerichtetes `to`, das passt) |
+| gelesene Kandidatenzeilen (laut `refill_cand_hour`, nur Größenklassen ≥ Klasse(`min`)) | 200 000 (`maxSourceRows`) | 422 `source_rows_exceeded` mit `suggestTo` (größtes an `tf` ausgerichtetes `to`, das passt) |
 | Ortsfilter: Tage vom ersten bis zum letzten gespeicherten Tag im Bereich | 14 (`locMaxDays`) | 422 `loc_span_exceeded` mit `days`, `limit`, `suggestTo` |
 | Kandidaten je Antwort | 10 000 (`maxRows`) | Ausdünnung: je (Bar, Seite) die `k` größten nach G · P; `total`, `omitted`, `k` im Header |
 
@@ -65,16 +65,18 @@ s. Messung. Der Browser teilt bei 422 **am sichtbaren Bereich**: zuerst an desse
 eigenes Stück), ein Stück ganz im Sichtbaren am `suggestTo`; Stücke außerhalb des Bildes werden nicht geteilt,
 sondern zurückgestellt (Band „nicht geladen – wird beim Hineinscrollen geladen") und beim Hineinscrollen erneut
 angefragt und geteilt. Höchstens 16 Stücke je Abschnitt, 2 Anfragen gleichzeitig; was trotzdem nicht passt
-(z. B. eine sichtbare Spanne über mehr als 16 · 400 000 Kandidatenzeilen) bleibt als Band „nicht geladen – keine
+(z. B. eine sichtbare Spanne über mehr als 16 · 200 000 Kandidatenzeilen) bleibt als Band „nicht geladen – keine
 Aussage". Von einem geteilten Stück werden nur die Teile angefragt, die im Sichtbaren oder höchstens eine
 Bildbreite daneben liegen; die übrigen bleiben zurückgestellt. Weitere Teilungen fassen nicht mehr sichtbare
 Nachbarstücke zusammen (M6), die Grenze 16 zählt nur noch nicht geladene Stücke.
 Die Zeilenzahl wird vor der Abfrage exakt aus `refill_cand_hour` bestimmt (je Stunde und Größenklasse).
 
 **Bremse bei langsamem Server (R3b):** Antwortet die API mit 503 oder läuft eine Anfrage in den Zeitablauf, setzt
-die Refill-Schicht für **alle** Abschnitte eine gemeinsame Pause (2, 4, 8 … höchstens 60 s, mindestens
-`Retry-After`). In der Pause werden keine neuen Anfragen gestellt, auch nicht durch Scrollen oder Zoomen; danach
-geht es mit dem Sichtbaren weiter. Die bisherige Wiederholung je Schlüssel (2 s, 4 s, Parken 30 s) bleibt. Vorher
+die Refill-Ebene eine gemeinsame Pause für alle Abschnitte **und beide Panels** (Split View; je API-Basis im
+Browser-Tab): 2, 4, 8 … höchstens 60 s, mindestens `Retry-After`. In der Pause werden keine neuen Anfragen gestellt,
+auch nicht durch Scrollen oder Zoomen; danach geht es mit dem Sichtbaren weiter. Eine erfolgreiche Antwort hebt die
+Pause nicht auf (sie kann aus dem Browser-Cache stammen) und setzt die Steigerung erst zurück, wenn seit dem letzten
+Fehler mindestens 10 s bzw. die letzte Wartezeit vergangen sind. Mehrere Browser-Tabs bremsen getrennt. Die bisherige Wiederholung je Schlüssel (2 s, 4 s, Parken 30 s) bleibt. Vorher
 wiederholten mehrere Abschnitte/Panels unabhängig voneinander, daher die vielen 503 im Sekundentakt.
 
 ## Tagestabelle der Kandidaten (R3b, Migration 0024)
@@ -82,14 +84,22 @@ wiederholten mehrere Abschnitte/Panels unabhängig voneinander, daher die vielen
 `refill_cand` enthält je gespeichertem Tag genau die Episoden, die **irgendeine** erlaubte Reglereinstellung zeigen
 kann (gültig, keine Stichprobe, keine Ausschluss-Kennzeichen, V1 > 0, N > 0, X < 50 Bp; gespeichert ist ohnehin nur G · P ≥ F),
 mit nur den nötigen Spalten und der Größenklasse `ub = ⌊log2(G·P / 10 000)⌋` (0 … 15). Die API liest nur Klassen
-`ub ≥ Klasse(min)`; die Feinfilter sind dieselben wie zuvor, das Ergebnis ist bitgleich zur alten Abfrage über
-`refill_episode` (Test „Tagestabelle der Kandidaten" in `apps/api/test/refills.int.test.ts`). Daneben
+`ub ≥ Klasse(min)`; die Feinfilter sind dieselben wie zuvor. Gleich zur alten Abfrage über `refill_episode`
+**durch Konstruktion** (Ableitung = Obermenge aller erlaubten Reglerstellungen, gleiche strikte Arithmetik, Klasse
+mit demselben monotonen Ausdruck); der Test „Tagestabelle der Kandidaten" in `apps/api/test/refills.int.test.ts`
+prüft das an Stichproben (Reglerfälle, Ausdünnung, Ortsfilter über mehrere Tage, x10 an der Grenze 50 Bp). Daneben
 `refill_cand_hour` (Anzahl je Stunde und Klasse, für die Vorab-Zählung) und `refill_cand_day` (Ableitungsversion
-`dv`, Anzahl, `src_finished` = `finished_at` des Laufs). Ein Tag gilt nur als gespeichert, wenn er für genau diesen
-Lauf abgeleitet ist; sonst `not_computed`.
+`dv`, Anzahl, `src_finished` = `finished_at` des Laufs, Einheiten `tick_ref`/`units` des Symbols). Ein Tag gilt nur
+als gespeichert, wenn er für genau diesen Lauf und mit den aktuellen Einheiten abgeleitet ist; sonst
+`not_computed`. Die Abfrage liest nur Kandidaten dieser gespeicherten Tage – Altzeilen eines nicht (mehr) passend
+abgeleiteten Nachbartags erscheinen weder als Marker noch in Bar-Summen oder `total`.
 
-Geschrieben vom Batch in derselben Transaktion wie der Tag (Wiederholung ersetzt). Nachfüllen ohne Rohdaten:
-`refill-batch cand [--from] [--to] [--symbol] [--all]` bzw. `deploy/book.sh refill-cand`. Columnstore nach 4 Tagen
+Geschrieben vom Batch in derselben Transaktion wie der Tag (`refill-day`/`refill-backfill`, auch der tägliche
+Lauf; Wiederholung ersetzt, Zeilen älterer Ableitungsversionen des Tages werden mit entfernt). Ein Tag, dessen
+Episoden schon da, aber nicht (passend) abgeleitet sind, wird vom normalen Lauf **nicht** nachgezogen (`refill-backfill`
+überspringt ok-Tage) – dafür `refill-batch cand [--from] [--to] [--symbol] [--all] [--force]` bzw.
+`deploy/book.sh refill-cand`; `refill-status` zeigt solche Tage als `cand=fehlt`. `cand` hält wie der Tageslauf im
+Ruhefenster und bei gehaltener Importer-Sperre mit Exit 3 an. Columnstore nach 4 Tagen
 (`segmentby sym_id, dv, ub`). Größe: ≈ 90–170 Tsd. Zeilen je BTC-Tag (statt 0,9 Mio. Episoden + Stichprobe).
 
 ## Seitenbedeutung
@@ -175,9 +185,13 @@ API-Cache. Werte sind DB-Zeit (`dbMs`), Zeilen = gelesene Kandidatenzeilen.
 | 4h-Stück 9 Tage | – | 72 ms |
 | 1d-Stück 12 Tage, `min` 250 000 | – | 31 ms |
 
-Grob ≈ 0,13–0,26 µs je gelesener Zeile plus ≈ 1,2 µs je Kandidat in der Antwort; 400 000 Zeilen ≈ 0,1–0,5 s im
-ungünstigsten Fall. 1h/4h/1d über ganze extreme Abschnitte → 422 und Teilung (das Sichtbare zuerst). Auf dem VPS
-(weniger CPU, 2-GiB-Container) nachmessen.
+Grob ≈ 0,28 µs je gelesener Zeile bei Standardschwellen, ≈ 1,1 µs bei den kleinsten Schwellen (dort ist fast jede
+Zeile ein Kandidat; Rang, Sortierung, Summen ≈ 1,2 µs je Kandidat). Der VPS war bei der alten Abfrage ≈ 4–5 ×
+langsamer als der Mac. **Hochrechnung, nicht gemessen** (Faktor 5, warm) für ein volles Stück von 200 000 Zeilen:
+Standard ≈ 0,3 s, kleinste Schwellen ≈ 1,1 s; 1m/5m Standard lesen meist nur einige 10 Tsd. Zeilen (erwartet
+< 300 ms). Kalt nicht gemessen. Die Grenze wurde deshalb von 400 000 auf 200 000 gesenkt (Messwerte oben mit 400 000).
+1h/4h/1d über ganze extreme Abschnitte → 422 und Teilung (das Sichtbare zuerst). Auf dem VPS nachmessen
+(`dbMs` im Anfrage-Log der API).
 
 ## Messung R3 (Mac, Wegwerf-DB mit echten Daten BTC/ETH 2026-12-03 und -06, warm, erste Anfrage = ohne API-Cache; alte Abfrage über `refill_episode`)
 

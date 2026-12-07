@@ -65,9 +65,14 @@ SELECT 'refillcand|' || coalesce(
          'api_read=' || (has_table_privilege('of_api', to_regclass('public.refill_cand'), 'SELECT')
                          AND has_table_privilege('of_api', to_regclass('public.refill_cand_hour'), 'SELECT')
                          AND has_table_privilege('of_api', to_regclass('public.refill_cand_day'), 'SELECT'))
-         || '|api_write=' || has_table_privilege('of_api', to_regclass('public.refill_cand'), 'INSERT,UPDATE,DELETE')
-         || '|refill_write=' || (has_table_privilege('of_refill', to_regclass('public.refill_cand'), 'INSERT')
+         || '|api_write=' || (has_table_privilege('of_api', to_regclass('public.refill_cand'), 'INSERT,UPDATE,DELETE,TRUNCATE')
+                              OR has_table_privilege('of_api', to_regclass('public.refill_cand_hour'), 'INSERT,UPDATE,DELETE,TRUNCATE')
+                              OR has_table_privilege('of_api', to_regclass('public.refill_cand_day'), 'INSERT,UPDATE,DELETE,TRUNCATE'))
+         -- of_refill: Ableitung = DELETE + INSERT je Tag, die Tageszeile per ON CONFLICT DO UPDATE
+         || '|refill_write=' || (has_table_privilege('of_refill', to_regclass('public.refill_cand'), 'SELECT,INSERT')
                                  AND has_table_privilege('of_refill', to_regclass('public.refill_cand'), 'DELETE')
                                  AND has_table_privilege('of_refill', to_regclass('public.refill_cand_hour'), 'INSERT')
-                                 AND has_table_privilege('of_refill', to_regclass('public.refill_cand_day'), 'INSERT')),
+                                 AND has_table_privilege('of_refill', to_regclass('public.refill_cand_hour'), 'DELETE')
+                                 AND has_table_privilege('of_refill', to_regclass('public.refill_cand_day'), 'INSERT')
+                                 AND has_table_privilege('of_refill', to_regclass('public.refill_cand_day'), 'UPDATE')),
          'none');

@@ -1192,11 +1192,17 @@ Voraussetzung: R3 ausgerollt (0023). Vertrag: `docs/REFILL-API.md` („Tagestabe
 - **Migration 0024** (additiv, `lock_timeout` 5 s): neue Tabellen `refill_cand` (Hypertable, Columnstore nach 4 Tagen),
   `refill_cand_hour`, `refill_cand_day`; `of_refill_open_day` öffnet auch komprimierte `refill_cand`-Chunks; Rechte
   `of_refill` schreibt, `of_api` liest. Keine Änderung an bestehenden Tabellen.
-- **`sql/harden-db.sql`** liefert `refillcand|…`; `harden_check` verlangt nach 0024
+- **`sql/harden-db.sql`** liefert `refillcand|…` (alle drei Tabellen: of_api nur lesend, of_refill SELECT/INSERT/
+  DELETE und UPDATE auf `refill_cand_day`); `harden_check` verlangt nach 0024
   `refillcand|api_read=true|api_write=false|refill_write=true`.
 - **API** liest nur noch `refill_cand`. Tage ohne Ableitung gelten als `not_computed` (Band „nicht berechnet"),
   bis der Nachfüll-Befehl gelaufen ist – zwischen Schritt 2 und 3 zeigt die Ebene daher kurz nichts.
-- **Batch** schreibt die Tagestabelle ab jetzt in derselben Transaktion wie den Tag.
+- **Batch** schreibt die Tagestabelle ab jetzt in derselben Transaktion wie den Tag – auch der normale Tageslauf
+  (`refill-day`, `refill-backfill`, ein späterer Timer darauf) füllt sie also automatisch mit. Ein Tag, dessen
+  Episoden vorhanden, aber nicht (passend) abgeleitet sind (z. B. unter dem R3-Image neu gerechnet, oder nach
+  geänderten Symbol-Einheiten), wird vom normalen Lauf **nicht** nachgezogen (`refill-backfill` überspringt ok-Tage):
+  dafür `deploy/book.sh refill-cand`. `deploy/book.sh refill-status` zeigt solche Tage als `cand=fehlt` und am Ende
+  `cand_missing|N|…`.
 
 **Schritte:**
 
@@ -1204,17 +1210,29 @@ Voraussetzung: R3 ausgerollt (0023). Vertrag: `docs/REFILL-API.md` („Tagestabe
 2. `deploy/release.sh "$ID" --migrate 0024` – Härtung vor/nach, `up 0024_refill_cand`, API neu.
 3. Nachfüllen aus `refill_episode` (keine Rohdaten nötig, Server 30.11.–06.12.):
    `deploy/book.sh refill-cand` (ohne Argumente: alle gespeicherten Tage, nur fehlende/veraltete; je Tag eine
-   Transaktion; nimmt die Refill-Sperre, also nicht parallel zu `refill-day`). Erneut aufrufbar.
-4. Messen: im Browser bzw. per `curl` die Kopfzeile mit `dbMs`/gelesenen Zeilen für 1m/5m/15m/1h Standard, kalt
-   (erste Anfrage nach API-Neustart) und warm; Ziel < 300 ms je Standardanfrage. `deploy/book.sh refill-status`
-   zeigt die Größen inkl. `refill_cand`.
+   Transaktion; nimmt die Refill-Sperre, also nicht parallel zu `refill-day`). **Außerhalb des Ruhefensters
+   07:45–09:30 UTC** – im Fenster bzw. bei gehaltener Importer-Sperre hält es vor dem nächsten Tag mit Exit 3 an
+   (`--force` übergeht). Erneut aufrufbar. Danach `deploy/book.sh refill-status`: kein `cand=fehlt` mehr.
+4. Messen (Mess-URLs im Bericht R3b): `dbMs`, `cache` und `src` stehen je Anfrage im JSON-Log der API
+   (`docker logs --since 15m orderflow-api 2>&1 | grep '/api/v1/refills'`); `cache: "miss"` heißt, die DB wurde
+   gefragt. Kalt = erste Anfrage nach Neustart von DB bzw. API; warm = dieselbe Anfrage mit `min` um 1 USDT
+   verändert (neuer Cache-Schlüssel, praktisch dieselben Zeilen). Erwartet: 1m/5m Standard < 300 ms; volle Stücke
+   (15m/1h) warm bis ≈ 0,3 s, kleinste Schwellen bis ≈ 1 s – Hochrechnung, nicht gemessen.
 
 **Wiederanlauf**, falls 2. nach angewendeter 0024 abbricht: `deploy/install-server.sh`, dann dasselbe Release ohne
-`--migrate`. Bricht 3. ab: erneut aufrufen (fertige Tage werden übersprungen).
+`--migrate`. Bricht 3. ab (oder Exit 3): erneut aufrufen (fertige Tage werden übersprungen).
 
-**Rückweg**: Release zurück (`deploy/release.sh --rollback`; das R3-Image liest `refill_episode` und ignoriert die
-neuen Tabellen; 0024 kann bleiben). Migration zurück: `… cli.ts down 1 --yes` (entfernt die drei Tabellen samt Daten
-und stellt `of_refill_open_day` auf den Stand von 0022 zurück); jederzeit aus `refill_episode` neu ableitbar.
+**Rückweg** – Reihenfolge einhalten:
+
+1. Release zurück: `deploy/release.sh --rollback` (das R3-Image liest `refill_episode` und ignoriert die neuen
+   Tabellen; 0024 kann bleiben).
+2. Nur falls 0024 weg soll, **erst danach**: `… cli.ts down 1 --yes` (entfernt die drei Tabellen samt Daten und
+   stellt `of_refill_open_day` auf den Stand von 0022 zurück). Umgekehrt (down bei laufendem R3b-Image) scheitert
+   jeder `refill-day`/`refill-backfill` vollständig (die Ableitung in derselben Transaktion findet `refill_cand`
+   nicht, der ganze Tag wird zurückgerollt) und die API meldet „Refills nicht verfügbar".
+3. **Erneuter Rollout von R3b** danach: wie oben (mit `--migrate 0024`, falls zurückgenommen), und **immer**
+   `deploy/book.sh refill-cand` – unter dem R3-Image neu gerechnete Tage sind sonst nicht abgeleitet und erscheinen
+   als „nicht berechnet" (`refill-status`: `cand=fehlt`).
 
 ## Nach dem Rollout – wichtig
 

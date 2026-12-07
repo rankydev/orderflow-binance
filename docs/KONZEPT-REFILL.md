@@ -352,7 +352,11 @@ Warum: Auf dem Server las jede Anfrage `refill_episode` (inkl. Stichprobe, alle 
 - Geschrieben im selben Batch-Lauf und derselben Transaktion wie der Tag; `refill-batch cand` leitet gespeicherte
   Tage nach (fehlend, veraltet, anderer Lauf; `--all` alle). Rechte: `of_refill` schreibt, `of_api` liest; im
   Härtungscheck geprüft (`refillcand|…`).
-- API: liest nur `refill_cand`; Vorab-Zählung über `refill_cand_hour` je Klasse, Grenze 400 000 Zeilen.
-  Gleichheit mit der alten Abfrage durch Test belegt. Ortsfilter: Level als Arrays je Tag bzw. Minute (4-h-Extrem
+- API: liest nur `refill_cand` und darin nur die gespeicherten Tage; Vorab-Zählung über `refill_cand_hour` je
+  Klasse, Grenze 200 000 Zeilen. Gleichheit mit der alten Abfrage durch Konstruktion, an Stichproben getestet.
+- Einheiten: `refill_cand_day` hält `tick_ref_units` und `price_unit · qty_unit` der Ableitung; weichen sie vom
+  aktuellen `symbol` ab, gilt der Tag als nicht abgeleitet. Neuableitung löscht Zeilen aller Versionen des Tages.
+- Normaler Lauf (`refill-day`/`refill-backfill`, auch per Timer) leitet jeden geschriebenen Tag mit ab; ein nur nicht
+  abgeleiteter Tag (Episoden vorhanden) wird nur von `cand` nachgezogen, `refill-status` zeigt ihn (`cand=fehlt`). Ortsfilter: Level als Arrays je Tag bzw. Minute (4-h-Extrem
   in JS gerechnet, Test gegen die SQL-Fensterfunktion).
 

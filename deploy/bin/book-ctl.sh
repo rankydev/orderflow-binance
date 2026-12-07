@@ -60,11 +60,14 @@
 #                    [schreibt] Tage aufsteigend (älteste zuerst), je Tag beide Symbole; ok-Tage nur mit --redo.
 #                               Ein gespeicherter ok/tail_pending-Tag wird nie durch schlechtere Daten ersetzt
 #                               (Rohdaten teilweise abgelaufen u. a.), außer mit --allow-degrade
-#   refill-cand [VON BIS] [SYM] [--all]
+#   refill-cand [VON BIS] [SYM] [--all] [--force]
 #                    [schreibt] Tagestabelle der Kandidaten (R3b, Migration 0024) aus den gespeicherten Episoden ableiten –
 #                               ohne Rohdaten; je fehlendem, veraltetem oder nach einer Wiederholung nicht mehr passendem
 #                               Symbol-Tag eine Transaktion (Standard: alle gespeicherten Tage); --all leitet alle Tage im
-#                               Bereich neu ab. Ein neuer Tag (refill-day/-backfill) leitet selbst ab
+#                               Bereich neu ab. Ein neu geschriebener Tag (refill-day/-backfill) leitet selbst ab; ein Tag,
+#                               dessen Episoden schon da, aber nicht (passend) abgeleitet sind, wird NUR hier nachgezogen
+#                               (refill-status zeigt ihn als cand=fehlt). Ruhefenster/Importer-Sperre wie refill-day
+#                               (Exit 3, später erneut aufrufen; --force übergeht)
 #   refill-stop      [schreibt] laufende refill-batch-Container beenden (SIGTERM, 30 s): die DB-Verbindung endet,
 #                               eine offene Schreibtransaktion wird zurückgerollt, die Sperre 7042029 fällt; der Tag
 #                               bleibt unverändert (Status run=running bis zum nächsten Lauf). Strg-C am Mac reicht
@@ -329,13 +332,13 @@ SQL
     issym() { grep -qE '^(BTCUSDT|ETHUSDT)(,(BTCUSDT|ETHUSDT))?$' <<<"${1:-}"; }
     args=(cand)
     if [ $# -ge 2 ] && isday "$1"; then
-      isday "$2" || { say "refill-cand [VON BIS] [SYM] [--all]"; exit 2; }
+      isday "$2" || { say "refill-cand [VON BIS] [SYM] [--all] [--force]"; exit 2; }
       args+=(--from "$1" --to "$2"); shift 2
     fi
     sym=BTCUSDT,ETHUSDT
     for a in "$@"; do
       case "$a" in
-        --all) args+=(--all) ;;
+        --all|--force) args+=("$a") ;;
         *) issym "$a" || { say "unbekanntes Argument: $a"; exit 2; }; sym=$a ;;
       esac
     done

@@ -8,7 +8,7 @@
 #   Refill R1 (refill-batch): refill-status [TAGE] | refill-measure TAG [SYM] |
 #                             refill-day TAG [SYM] [--force] [--allow-degrade] |
 #                             refill-backfill VON BIS [SYM] [--redo] [--force] [--allow-degrade] |
-#                             refill-cand [VON BIS] [SYM] [--all] | refill-stop
+#                             refill-cand [VON BIS] [SYM] [--all] [--force] | refill-stop
 #   Funding (funding-recorder, LAB-1): funding-start [MIN] | funding-stop | funding-health | funding-report |
 #                                      funding-import FROM TO [SYM]   (FROM/TO YYYY-MM)
 set -euo pipefail
