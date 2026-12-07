@@ -10,11 +10,13 @@
 //   wird nie geschrieben.
 //   main.ts measure  --symbol S[,S] --date D[,D] [--out DATEI]            Messlauf R0, schreibt NICHTS in die DB
 //   main.ts decide   DATEI…                                                Entscheidungsregel F aus Messergebnissen
-//   main.ts calib    --episodes DIR --phase tech|tune|test|followup [--cell ID] [--out DIR] [--data DIR] [--work DIR]
-//                    [--download] [--symbol S[,S]] [--reps N]
+//   main.ts calib    --episodes DIR --phase tech|tune|test|followup [--selection DATEI] [--rerun] [--out DIR]
+//                    [--data DIR] [--work DIR] [--download]
 //                                                     Kalibrierung R2 (docs/REFILL-KALIBRIERUNG.md) auf exportierten
 //                                                     Dateien (deploy/refill-export.sh) und Vision-aggTrades, OHNE DB;
-//                                                     tech = Blindlauf (nur Anzahlen/Laufzeit, keine Zielgröße)
+//                                                     tech = Blindlauf (nur Anzahlen/Laufzeit, keine Zielgröße);
+//                                                     test/followup nur mit der selection.json von tune, einmal
+//                                                     (Protokoll <episodes>/calib-protocol.jsonl; --rerun sichtbar)
 //   main.ts status   [--days 20]                                           Status, Größen, Lücken (nur lesend)
 //   main.ts cand     [--from D] [--to D] [--symbol S[,S]] [--all] [--force]  Tagestabelle der Kandidaten (R3b) aus
 //                                                     den gespeicherten Episoden nachfüllen (ohne Rohdaten): je fehlendem,
@@ -243,11 +245,11 @@ async function main(argv: string[]): Promise<number> {
       'row-bytes': { type: 'string' },
       episodes: { type: 'string' },
       phase: { type: 'string' },
-      cell: { type: 'string' },
+      selection: { type: 'string' },
+      rerun: { type: 'boolean' },
       data: { type: 'string' },
       work: { type: 'string' },
       download: { type: 'boolean' },
-      reps: { type: 'string' },
     },
   });
   if (cmd === 'calib') {
@@ -256,16 +258,12 @@ async function main(argv: string[]): Promise<number> {
     if (!phase || !['tech', 'tune', 'test', 'followup'].includes(phase))
       throw new Error('--phase tech|tune|test|followup fehlt');
     if (!v.episodes) throw new Error('--episodes DIR fehlt (Export von deploy/refill-export.sh)');
-    const reps = v.reps === undefined ? undefined : Number(v.reps);
-    if (reps !== undefined && !(Number.isInteger(reps) && reps >= 100 && reps <= 100_000))
-      throw new Error('--reps in 100 … 100 000');
     const r = await runCalib({
       episodesDir: v.episodes,
       outDir: v.out ?? `refill-calib-${phase}`,
       phase,
-      cellId: v.cell,
-      symbols: v.symbol?.split(',').map((x) => x.trim()),
-      reps,
+      selectionFile: v.selection,
+      rerun: !!v.rerun,
       trades: {
         dataDir: v.data ?? process.env.OF_DATA_DIR?.trim() ?? 'data',
         workDir: v.work ?? process.env.OF_REFILL_WORK_DIR?.trim() ?? 'data/refill-work',

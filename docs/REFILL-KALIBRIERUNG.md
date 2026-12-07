@@ -1,319 +1,353 @@
 # Refill R2 – Kalibrierung: vorab festgelegte Auswertung (Präregistrierung)
 
-Festgelegt am 2026-12-07, **bevor irgendein Ergebnis der Zielgröße vorlag**. Fassung `r2-prereg-1`
-(`CALIB_VERSION` in `packages/core/src/refill/calib.ts`; alle Zahlen dieses Dokuments stehen dort als Konstanten).
-Werkzeug: `node apps/refill/src/main.ts calib …` (§12). Nach dem ersten Lauf der Phase `tune` wird diese Datei
-inhaltlich nicht mehr geändert; Nachträge stehen unten als datierte Abweichungen mit Begründung. Eine inhaltliche
-Änderung an Ereignis, Zielgröße, Kontrollen, Raster oder Regeln ist eine **neue Fassung** (`r2-prereg-2` …) mit
-neuen, noch nicht angesehenen Prüftagen.
+Fassung **`r2-prereg-2`**, festgelegt am 2026-12-07, **bevor irgendein Ergebnis der Zielgröße angesehen wurde**.
+Alle Zahlen stehen als Konstanten in `packages/core/src/refill/calib.ts` (`CALIB_VERSION`, `CALIB`, `CALIB_GRID`,
+Tageslisten). Werkzeug: `node apps/refill/src/main.ts calib …` (§12). Die Fassung `r2-prereg-1` wurde nie
+eingefroren und nie benutzt; sie wurde nach einem unabhängigen Review vor dem Einfrieren ersetzt (Gründe in §14).
+
+Ab dem ersten Lauf der Phase `tune` wird diese Datei inhaltlich nicht mehr geändert; Nachträge stehen unten als
+datierte Abweichungen mit Begründung. Eine Änderung an Ereignis, Zielgröße, Kontrollen, Raster oder Regeln ist eine
+**neue Fassung** mit neuen, noch nicht angesehenen Prüftagen.
 
 Begriffe wie in `docs/KONZEPT-REFILL.md`: „Refill" bzw. „nachgeladen", nie „Iceberg" oder „versteckte Order". Alle
 Buchwerte sind Schätzungen aus dem sichtbaren Buch (L2, 100-ms-Takt); der Nachschub N ist eine Untergrenze.
 
-## 0. Worum es geht (in Kürze)
+## 0. Worum es geht – und was am Ende im Chart passiert
 
-Im Chart zeigt die Refill-Ebene Stellen, an denen gehandelt wurde und das sichtbare Buch danach wieder auffüllte.
-Die heutigen Schwellen sind vorläufig und von Hand gesetzt. Diese Auswertung soll klären, **ob es eine
-Einstellung gibt, bei der der Preis an Refill-Stellen messbar öfter hält als an vergleichbaren Stellen ohne
-Refill** – und wenn ja, welche. Gedacht ist das als Hinweis auf verteidigte Stellen für Umkehr-Einstiege an Levels,
-Zeithorizont Minuten bis etwa eine Stunde.
+Die Refill-Ebene zeigt Stellen, an denen gehandelt wurde und das sichtbare Buch danach wieder auffüllte. Die
+heutigen Schwellen sind von Hand gesetzt. Diese Auswertung klärt, **ob es eine Einstellung gibt, nach der sich der
+Kurs messbar öfter in die verteidigte Richtung bewegt als nach vergleichbaren Stellen ohne Nachschub** – gedacht
+als Hinweis für Umkehr-Einstiege an Levels, Zeithorizont Minuten bis etwa eine Stunde.
 
-Damit wir uns nicht selbst täuschen, wird **alles vorher festgelegt**: was ein Ereignis ist, was „hält" heißt,
-womit verglichen wird, welche wenigen Einstellungen probiert werden, an welchen Tagen eingestellt und an welchen
-geprüft wird, und ab wann ein Unterschied „klar" ist. „Kein Standard ableitbar" ist ein zulässiges, gleichwertiges
-Ergebnis. Die manuellen Regler im Chart bleiben in jedem Fall vollständig erhalten; ein kalibriertes Ergebnis
-käme nur als zusätzlicher, wählbarer Modus dazu.
+| Ergebnis | was du im Chart bekommst |
+|---|---|
+| **bestanden** (§7.2) | zusätzlich zu den manuellen Reglern einen wählbaren Modus „kalibriert" mit genau der geprüften Einstellung; „manuell" bleibt Standard und unverändert |
+| **kein Standard ableitbar** | nichts ändert sich; die manuellen Regler bleiben, wie sie sind |
+| **nicht auswertbar** (§7.3) | Daten unvollständig – später mit vollständigen Daten prüfen |
+
+„Kein Standard ableitbar" ist ein zulässiges, gleichwertiges Ergebnis. Damit wir uns nicht selbst täuschen, ist
+alles vorher festgelegt: was ein Ereignis ist, was gemessen wird, womit verglichen wird, welche 24 Einstellungen
+probiert werden, an welchen Tagen eingestellt und geprüft wird, und ab wann ein Unterschied „klar" ist.
 
 ## 1. Frage
 
-Hält der Preis nach einem Refill-Ereignis (§2) innerhalb von 15 Minuten öfter, als er durchbricht – **und zwar
-klar öfter als** (A) nach gleich großem Handel an einer sichtbaren Wand ohne Nachschub und (B) nach zufälligen
-Berührungen derselben Preisstufe am selben Tag ohne Refill-Ereignis?
+Bewegt sich der Kurs nach einem Refill-Ereignis (§2) innerhalb von 15 Minuten öfter zuerst um einen festen Betrag
+in die verteidigte Richtung als in die Gegenrichtung – **und zwar klar öfter als** (A) nach gleich großem Handel an
+einer sichtbaren Wand ohne nennenswerten Nachschub und (B) nach Berührungen derselben Preisstufe zu anderen Zeiten
+desselben Tags ohne Refill-Ereignis?
 
-## 2. Ereignis: Episoden fest zusammenfassen
+## 2. Ereignis
 
-Grundlage sind die gespeicherten Episoden (`refill_episode`, Regelversion 1, nur Nachrechnung `src = 1`, ohne die
-Stichprobe unter F). Eine Episode ist ein Angriff auf **eine** Preisstufe (KONZEPT-REFILL §2). Weil der Markt eine
-Stufe selten nur auf einem Tick verteidigt, werden Episoden **fest und unabhängig vom Zoom** zu Ereignissen
-zusammengefasst:
+Grundlage: gespeicherte Episoden (`refill_episode`, Regelversion 1, nur Nachrechnung `src = 1`, ohne die Stichprobe
+unter F). Eine Episode ist ein Angriff auf **eine** Preisstufe (KONZEPT-REFILL §2). Episoden werden **fest und
+unabhängig vom Zoom** zu Ereignissen zusammengefasst:
 
 | Regel | Wert |
 |---|---|
 | gleiche Seite | Bid-Stufe (Verkäufer greifen an, Käufer laden nach) bzw. Ask-Stufe |
-| Pause | eine Episode schließt sich an, wenn ihr Beginn höchstens **30 s** nach dem spätesten Ende des Ereignisses liegt |
-| Breite | höchste minus tiefste Stufe des Ereignisses höchstens **2 Bp** des Preises (BTC bei 90 000 USDT: 18 USDT) |
-| Höchstdauer | erste bis letzte Episode höchstens **10 min**; danach beginnt ein neues Ereignis |
-| mehrere passende | das Ereignis mit dem spätesten Ende, dann die kleinste Entfernung zur Kernstufe, dann die tiefere Kernstufe |
+| Pause | eine Episode gehört dazu, wenn sie höchstens **30 s** nach dem spätesten Ende des Ereignisses beginnt |
+| Breite | höchste minus tiefste Stufe höchstens **2 Bp** des Preises (BTC bei 90 000 USDT: 18 USDT) |
+| Dauer | **keine Höchstdauer**: ein Ereignis endet erst, wenn 30 s lang nichts Passendes kam – so fällt die Erkennung nie mitten in einen laufenden Angriff |
+| mehrere passende | das mit dem spätesten Ende, dann die kleinste Entfernung zur Kernstufe, dann die tiefere Kernstufe |
 
-Werte eines Ereignisses:
+Werte eines Ereignisses: **Kernstufe** P = Stufe der einzelnen Episode mit dem größten G (bei Gleichstand die
+frühere); **Rand** = äußerste Stufe in Durchbruchsrichtung (Bid: tiefste, Ask: höchste); **G** = Σ gehandelt,
+**Größe** = Σ G · P in USDT; **N** = Σ max(0, G − (V0 − V1)) je Episode (nachgeladen, Untergrenze); **V0** = Summe
+über die verschiedenen Stufen, jeweils sichtbar vor der ersten Episode dort. **Ungültig**, wenn eine Episode ein
+Ausschluss-Kennzeichen trägt (Lücken, Stufe außerhalb des bekannten Buchs, kein Buch, Datenende) oder V0/V1 fehlen –
+nie ausgewertet, aber gezählt.
 
-- **Kernstufe** P = Stufe der Episode mit dem größten G (bei Gleichstand die frühere). Halt und Durchbruch werden
-  daran gemessen.
-- **Rand** = äußerste Stufe in Durchbruchsrichtung (Bid-Ereignis: tiefste, Ask-Ereignis: höchste Stufe).
-- **G** = Σ G der Episoden (gehandelt), **Größe** = Σ G · P in USDT.
-- **N** = Σ max(0, G − (V0 − V1)) je Episode (nachgeladen, Untergrenze; V1 = sichtbar 1 s nach dem Ende).
-- **V0** = Summe über die verschiedenen Stufen: sichtbar vor der **ersten** Episode an dieser Stufe.
-- **ungültig**, wenn auch nur eine Episode ein Ausschluss-Kennzeichen trägt (Lücke Buch/Trades/Detektor, Stufe
-  außerhalb des bekannten Bereichs, kein Buch, Datenende) oder V0/V1 fehlen. Ungültige Ereignisse werden nie
-  ausgewertet, aber gezählt.
-- **Erkennung** = spätestes Ende + 30 s. Erst dann steht fest, dass sich nichts mehr anschließt; **ab hier wird
-  gemessen**. (Würde man früher messen, wüsste man schon, dass der Preis in den 30 s nicht zurückkam – das wäre ein
-  Blick in die Zukunft.)
+**Erkennung = Messbeginn = spätestes Ende + 30 s + 61 s.** Bis dahin ist jede Episode, die sich noch hätte
+anschließen können (Beginn ≤ Ende + 30 s), sicher beendet (Episoden dauern höchstens 60 s) und erkannt (+ 1 s).
+Live steht das Ereignis zu diesem Zeitpunkt also eindeutig fest; offline wird kein späteres Wissen benutzt.
 
-**Tagesgrenzen.** Ein Ereignis gehört zum UTC-Tag seiner ersten Episode. Gebildet wird über den ganzen Vortag und die
-ersten 15 min des Folgetags, damit nichts an Mitternacht zerschnitten wird. Fehlt die Datei des Vortags, werden
-Ereignisse mit Beginn in den ersten 30 s des Tags ausgeschlossen; fehlt die des Folgetags, solche, deren Erkennung
-nach Mitternacht läge. Beide werden gezählt („Tagesgrenze").
+**Tagesgrenzen.** Ein Ereignis gehört zum UTC-Tag seiner ersten Episode. Gebildet wird über den ganzen Vortag (falls
+gespeichert), damit nichts an Mitternacht zerschnitten wird; ohne Vortag werden Ereignisse aus den ersten 30 s des
+Tags ausgeschlossen. **Ereignisse, deren längstes Messfenster (Erkennung + 60 min) über Mitternacht reicht, werden
+ausgeschlossen** (gezählt): kein Ereignis misst Kurse eines anderen Tags, also auch kein Einstelltag Kurse eines
+Prüftags. Gelesen werden aus dem Vortag nur Episoden (für die Ereignisbildung) und Kurse der letzten gut 70 min
+(Schwankung und Volumen vor den ersten Ereignissen) – das betrifft auch Prüftage als Vortage (2.12. für 3.12.,
+5.12. für 6.12.), aber nie deren Ergebnisse.
 
-## 3. Zielgröße: Was kommt zuerst – Halt oder Durchbruch?
+## 3. Zielgröße: Was kommt zuerst?
 
-Ab der ersten vollen Sekunde nach der Erkennung wird im Sekundenverlauf (Hoch/Tief je Sekunde aus den aggTrades der
-Binance-Vision-Tagesdateien) geprüft, was zuerst eintritt:
+Gemessen wird **ab dem Kurs bei Messbeginn**: S = letzter gehandelter Preis bis zum Ende der Sekunde der Erkennung
+(live: „ab hier ± d"). In den folgenden H Sekunden (Sekundenhoch/-tief aus den aggTrades der Binance-Vision-Dateien):
 
-- **Halt**: der Preis entfernt sich um mindestens **d** von der Kernstufe in Halte-Richtung (Bid-Stufe: Hoch ≥ P + d;
-  Ask-Stufe: Tief ≤ P − d).
-- **Durchbruch**: der Preis geht um mindestens **d** über die Kernstufe hinaus (Bid: Tief ≤ P − d; Ask: Hoch ≥ P + d).
-- **gleichzeitig**: beides in derselben Sekunde – zählt **halb** als Halt.
-- **offen**: keines von beiden im Horizont – zählt nicht zur Quote, wird berichtet.
-- **ohne vollen Horizont**: Daten enden vorher oder eine Tagesdatei fehlt im Fenster – ausgeschlossen, gezählt.
+- **Halt**: der Kurs erreicht zuerst S + d (Bid-Stufe) bzw. S − d (Ask-Stufe) – also die Richtung, die die Stufe
+  verteidigt;
+- **Durchbruch**: der Kurs erreicht zuerst S − d (Bid) bzw. S + d (Ask);
+- **gleichzeitig**: beides in derselben Sekunde – zählt halb;
+- **offen**: keines von beiden im Horizont – zählt nicht zur Quote, wird berichtet;
+- **ohne vollen Horizont**: Daten fehlen im Fenster – ausgeschlossen, gezählt.
 
-**Betrag d relativ zur Schwankung.** ATR = mittlere Spanne (Hoch − Tief) der 1-min-Bars der **60 min vor dem
-Ereignis** (nur Minuten mit Handel; mindestens 30 solche Minuten und die ganze Stunde mit Daten, sonst „ohne
-Kontext", ausgeschlossen und gezählt). **d(H) = 0,5 · ATR · √(H in Minuten)**, mindestens 2 Ticks:
+**Betrag d relativ zur Schwankung.** ATR = mittlere Spanne der 1-min-Kerzen der **60 min vor dem Ereignis** (nur
+Minuten mit Handel, mindestens 30, die ganze Stunde mit Daten; sonst „ohne Kontext", ausgeschlossen).
+**d(H) = 0,5 · ATR · √(H in Minuten)**, mindestens 2 Ticks:
 
-| Horizont H | d | Rolle |
+| Horizont | d | Beispiel BTC, ATR 60 USDT | Beispiel ETH, ATR 3 USDT | Rolle |
+|---|---|---|---|---|
+| 5 min | 1,12 · ATR | 67 USDT | 3,4 USDT | Nebenwert |
+| **15 min** | **1,94 · ATR** | **116 USDT** | **5,8 USDT** | **Hauptwert** |
+| 60 min | 3,87 · ATR | 232 USDT | 11,6 USDT | Nebenwert |
+
+**Haltquote** = (Halt + ½ · gleichzeitig) / (Halt + Durchbruch + gleichzeitig). Weil die Schranken symmetrisch um S
+liegen, ergibt ein **zufälliger Kursverlauf für jede Gruppe 50 %** – egal, wo der Kurs bei Messbeginn relativ zur
+Stufe steht. Ein Unterschied zwischen den Gruppen kann deshalb nicht mechanisch aus dem Startpunkt kommen (ein
+Placebo-Test mit zufälligem Kursverlauf belegt das, auch wenn Fälle nach ihrem Startpunkt sortiert werden). Aussagekraft
+hat nur der **Unterschied** zu den Kontrollen, nicht die Quote allein.
+
+**Startabstand (nur Kennzahl):** wie weit der Kurs bei Messbeginn schon in Halte-Richtung von der Kernstufe weg ist,
+in ATR. Wird je Zelle und Gruppe berichtet (Ereignis/A/B), beeinflusst die Zielgröße aber nicht.
+
+## 4. Kandidatenraster: 24 Einstellungen, vorab fest
+
+Ein gültiges Ereignis mit Kontext ist in einer Einstellung (Zelle) ein **Refill-Ereignis**, wenn alles gilt:
+
+| Bedingung | in Worten | Werte |
 |---|---|---|
-| 5 min | 1,12 · ATR | Nebenwert |
-| **15 min** | **1,94 · ATR** | **Hauptwert der Entscheidung** |
-| 60 min | 3,87 · ATR | Nebenwert |
-
-**Haltquote** = (Halt + ½ · gleichzeitig) / (Halt + Durchbruch + gleichzeitig). 50 % hieße „wie ein Münzwurf".
-
-## 4. Kandidatenraster: 24 Zellen, vorab fest
-
-Ein gültiges Ereignis mit Kontext ist in einer Zelle ein **Refill-Ereignis**, wenn alle vier Bedingungen gelten:
-
-| Bedingung | Bedeutung | Werte |
-|---|---|---|
-| Größe | Größe ≥ s · Volumen (USDT, beide Seiten) der Stunde vor dem Ereignis | s ∈ {0,1 %; 0,2 %; 0,4 %} |
-| Mindest-V0 | V0 ≥ v · G (vorher sichtbare Wand, kein Staub) | v ∈ {10 %; 30 %} |
-| Nachschub | N > 0 und N ≥ k · V0 | k ∈ {1; 2} |
+| Größe | gehandelt (USDT) ≥ s · Gesamtumsatz der Stunde davor | s ∈ {0,1 %; 0,2 %; 0,4 %} |
+| vorher sichtbar | V0 ≥ v · G (eine echte Wand, kein Staub) | v ∈ {10 %; 30 %} |
+| Wand aufgebraucht | G ≥ V0: mindestens so viel gehandelt, wie vorher sichtbar war | fest |
+| nachgeladen | N > 0 und N ≥ k · V0 | k ∈ {1; 2} |
 | Preis hält bis zur Erkennung | vom ersten Trade bis zur Erkennung höchstens x · ATR über den Rand hinaus gehandelt | x ∈ {0,25; 0,5} |
 
-3 · 2 · 2 · 2 = **24 Zellen** (Kennung z. B. `s0.002-v0.3-k1-x0.25`). Mehr wird nicht probiert. Größe relativ zum
-laufenden Volumen statt fester USDT-Schwelle, damit ruhige und bewegte Tage vergleichbar sind; „Preis hält" relativ
-zur ATR statt fester 2 Bp.
+3 · 2 · 2 · 2 = **24 Zellen** (Kennung z. B. `s0.002-v0.3-k1-x0.25`). Mehr wird nicht probiert.
 
-**Woher die Werte des Rasters kommen (offen gelegt).** Die Größen-Stufen wurden zweimal verschoben, und zwar nur
-anhand der **Anzahl** Ereignisse je Zelle im Blindlauf auf 3.12./6.12. (keine Zielgröße berechnet): zuerst
-{0,01 %; 0,03 %; 0,1 %} (zu viele Marker, mehrere tausend je Symbol-Tag), dann {0,1 %; 0,3 %; 1 %} (oberste Stufe
-fast leer), jetzt {0,1 %; 0,2 %; 0,4 %}; Mindest-V0 von {10 %; 50 %} auf {10 %; 30 %} (50 % mit k = 2 fast leer).
-Das ist Kalibrierung auf Eingangsgrößen (KONZEPT-REFILL §9) und vor jeder Ergebnisrechnung geschehen.
+**Woher die Werte kommen (offengelegt).** Nur anhand von **Anzahlen** im Blindlauf auf 3.12./6.12. (keine
+Zielgröße): Größe zuerst {0,01; 0,03; 0,1 %} (mehrere tausend Marker je Symbol-Tag), dann {0,1; 0,3; 1 %} (oberste
+Stufe fast leer), dann {0,1; 0,2; 0,4 %}; vorher sichtbar {10; 50 %} → {10; 30 %} (50 % mit k = 2 fast leer). Nach
+den Änderungen dieser Fassung (symmetrische Zielgröße, G ≥ V0, Erkennung + 61 s, keine Höchstdauer) wurde das
+Raster **nicht** mehr verändert; die neuen Anzahlen stehen in §13.
 
-## 5. Kontrollen
+## 5. Kontrollen – womit verglichen wird
 
-**Kontrolle A – gleich viel Handel, kaum Nachschub.** Ereignisse, die in der Zelle Größe, Mindest-V0 und „Preis hält
-bis zur Erkennung" ebenso erfüllen, aber **N < ¼ · V0** haben (die sichtbare Wand wurde abgehandelt und kaum
-nachgeladen). Damit unterscheiden sich die Gruppen nur im Nachschub. Ereignisse mit ¼ V0 ≤ N < k · V0 sind weder
-noch. Weil Größe die Quote beeinflussen kann, wird A auf die Verteilung der Refill-Ereignisse **geschichtet**
-(Schicht = Symbol, Seite, Größenklasse ⌊log2(Größe / 10 000 USDT)⌋): Quote A = Σ über Schichten (Anteil der
-Ereignisse in der Schicht · Quote A in der Schicht). Ereignisse in Schichten ohne A werden für Δ_A nicht verglichen
-(gezählt).
+**Kontrolle A – gleich viel Handel an einer Wand, aber kaum nachgeladen.** Dieselben Bedingungen wie oben (Größe,
+vorher sichtbar, **Wand aufgebraucht G ≥ V0**, Preis hält), nur: nachgeladen **N < ¼ · V0**. Ereignisse mit
+¼ V0 ≤ N < k · V0 zählen zu keiner Gruppe. Die Frage ist also: „Wenn eine Wand weggehandelt wurde – hält der Kurs
+öfter, wenn sie nachgeladen wurde, als wenn nicht?" Weil große Ereignisse anders laufen können als kleine, wird A
+**auf die Mischung der Refill-Ereignisse umgerechnet**: Für jede Kombination aus Symbol, Seite und Größenklasse
+(Größe 10–20 Tsd., 20–40 Tsd., … USDT) wird die Haltquote von A bestimmt und mit dem Anteil der Refill-Ereignisse in
+dieser Kombination gewichtet. Refill-Ereignisse in Kombinationen ganz ohne A werden für A nicht verglichen (gezählt).
 
-**Kontrolle B – dieselbe Stufe, andere Zeit, kein Refill-Ereignis.** Je Refill-Ereignis bis zu **3** Sekunden τ
-desselben UTC-Tags im Abstand **5–60 min** vom Beginn, in denen an der Kernstufe gehandelt wurde (Tief ≤ P ≤ Hoch),
-in zufälliger, aus Symbol/Zeit/Seite/Stufe fest bestimmter Reihenfolge (höchstens 200 geprüft). Angenommen nur,
-wenn von τ bis τ + (dieselbe Wartezeit wie beim Ereignis) an dieser Stufe (± 2 Bp) **kein Refill-Ereignis dieser
-Zelle**, kein ungültiges oder unklares Ereignis und keine Lücke der Erkennung lag, die ATR bei τ bestimmbar ist und
-der Preis bis dahin ebenso „hielt" (höchstens x · ATR über denselben Rand). Gemessen wird ab τ + Wartezeit mit dem
-d aus der ATR bei τ. Gepaart: Δ_B vergleicht nur Ereignisse, zu denen es Ziehungen gibt; jedes Ereignis und seine
-Ziehungen zählen je einmal.
+**Kontrolle B – dieselbe Preisstufe zu anderer Zeit, ohne Refill-Ereignis.** Je Refill-Ereignis bis zu **3** Sekunden
+desselben UTC-Tags im Abstand bis 3 h, in denen an der Kernstufe gehandelt wurde, in einer aus Symbol/Zeit/Seite/Stufe
+fest bestimmten Zufallsreihenfolge (höchstens 200 geprüft). Angenommen nur, wenn
+- sich die Messfenster nicht überschneiden: das Fenster der Ziehung (bis 60 min nach ihrer Erkennung) endet vor dem
+  Ereignis oder beginnt erst nach dessen 60-min-Fenster – kein gemeinsamer Kursverlauf;
+- in der Wartezeit an dieser Stufe (± 2 Bp) kein Refill-Ereignis dieser Zelle **derselben Seite**, kein ungültiges
+  oder unklares Ereignis dieser Seite und keine Lücke der Erkennung lag;
+- der Kurs bis zur gleichen Wartezeit ebenso „hielt" (höchstens x · ATR über denselben Rand).
 
-## 6. Tage: Einstellen, Prüfen, Nachmessen
+Gemessen genauso (ab dem Kurs bei der Erkennung der Ziehung, d aus der ATR dort). **Paarung:** Δ_B vergleicht nur
+Ereignisse, die entschieden sind **und** mindestens eine entschiedene Ziehung haben; jedes solche Ereignis zählt
+einmal, seine entschiedenen Ziehungen zusammen ebenfalls einmal (Gewicht 1/Anzahl). **Bekannte Schwäche:** Ziehungen
+gibt es nur, wenn der Kurs die Stufe in den 3 h erneut berührt; Ziehungen vor dem Ereignis wissen, dass der Kurs
+später wieder bei P war. Bei symmetrischen Schranken verschiebt das die Haltquote nicht, erhöht aber den Anteil
+„offen" und kann B weniger trennscharf machen.
+
+## 6. Tage
 
 Daten liegen für 30.11. (ab 12:32 UTC) bis 7.12. vor, je BTCUSDT und ETHUSDT; 3.–5.12. sind Extremtage.
 
-| Rolle | Tage | Begründung |
+| Rolle | Tage | Bemerkung |
 |---|---|---|
-| **Einstelltage** | 30.11., 1.12., **3.12.**, **6.12.** | 3.12. und 6.12. sind schon „angesehen" (lokale Entwicklungsdaten, Blindlauf, Chartbilder der vorläufigen Regel) und müssen deshalb hierher; ein Extremtag |
-| **Prüftage** | 2.12., 4.12., 5.12., 7.12. | zwei Extremtage, zwei normale; werden genau **einmal** geöffnet, mit genau **einer** Zelle |
-| **Nachmessung** | ab 8.12., mindestens 10 neue Tage, frühestens am 22.12. ausgewertet | unverändertes Werkzeug (`r2-prereg-1`), dieselbe Zelle, dieselbe Regel (§7.2) |
+| **Einstelltage** | 30.11., 1.12., **3.12.**, **6.12.** | 3.12./6.12. sind schon „angesehen" (§13) und müssen deshalb hierher; alle 8 Symbol-Tage nötig |
+| **Prüftage** | 2.12., 4.12., 5.12., 7.12. | zwei Extremtage; genau **einmal** geöffnet, genau **die** von `tune` gewählte Zelle |
+| **Nachmessung** | **8.12.–21.12.2026** (14 Tage, alle, keine Auswahl) | frühestens am 22.12.; unverändertes Werkzeug, dieselbe Zelle, dieselben Regeln |
 
-Ehrlichkeit über das schon Gesehene: Bei der Vorbereitung wurden auf 3.12./6.12. **nur** technische Kennzahlen
-betrachtet (Anzahl Episoden, Ereignisse, Kontrollen je Zelle, Laufzeit); die Zielgröße wurde dort nie berechnet
-(Blindlauf, §12). Die vorläufigen Marker sind aber seit R3 für **alle** Tage im Chart sichtbar; ein Eindruck aus dem
-Chart ist keine Messung und hat das Raster nicht bestimmt, ganz ausschließen lässt er sich für die Prüftage nicht.
-Deshalb ist die **Nachmessung auf Tagen nach dieser Festlegung** die eigentlich unberührte Prüfung (§7.4).
+Ereignisse je Symbol-Tag werden auf **24 h Daten** umgerechnet (30.11. ist nur ein halber Tag).
 
-Das Werkzeug liest in jeder Phase nur deren Tage (für Tagesgrenzen auch Episoden und Trades der Nachbartage, aber
-keine Ereignisse und Kontrollen anderer Tage).
+## 7. Regeln in Zahlen
 
-## 7. Statistik und Regeln
+**Warum nicht einfach Ereignisse zählen:** Ereignisse kurz nacheinander am selben Coin teilen sich den Kursverlauf
+– 500 Ereignisse an einem Tag sind keine 500 unabhängigen Beobachtungen. Deshalb:
 
-Ereignisse desselben Tages und derselben Stunden hängen zusammen. Unsicherheit deshalb per **Block-Bootstrap**:
-Block = UTC-Tag × 4-h-Abschnitt (beide Symbole gemeinsam, 6 Blöcke je Tag), **10 000** Ziehungen mit Zurücklegen,
-fester Startwert 20261207; berichtet wird das **90-%-Intervall** (5. bis 95. Perzentil) von
-Δ_A = Quote Ereignis − Quote A (standardisiert) und Δ_B = Quote Ereignis − Quote B. Eine Ziehung, in der ein Δ nicht
-bestimmbar ist, zählt mit −100 Prozentpunkten (nur vorsichtiger).
+- **Entclusterung:** je Symbol und Gruppe (Refill-Ereignis bzw. A; beide Seiten zusammen) zählt für einen Horizont H
+  nur ein Fall, dessen Messbeginn mindestens H nach dem des zuletzt gezählten liegt (der frühere gewinnt). So
+  überlappen gezählte Messfenster einer Gruppe nie (15 min: höchstens 96 Fälle je Symbol-Tag). B-Ziehungen gibt es
+  nur für gezählte Ereignisse.
+- **Unsicherheit:** Bootstrap über feste 4-h-Blöcke (Tag × 6 Blöcke, beide Symbole gemeinsam, auch leere Blöcke),
+  10 000 Wiederholungen, Startwert 20261207 + Index des Horizonts; berichtet wird das 90-%-Intervall (5. bis 95.
+  Perzentil) der Unterschiede Δ_A = Quote Refill − Quote A und Δ_B = Quote Refill − Quote B. Nicht bestimmbares Δ
+  zählt in einer Wiederholung mit −100 Prozentpunkten. **Ehrlich:** Das Intervall behandelt die Blöcke eines Tags als
+  unabhängig und erfasst die Abhängigkeit zwischen ganzen Tagen (Extremtage) nicht. Die eigentliche Absicherung
+  sind deshalb die Tages- und Symbolregeln unten.
+- **Konsistenz je Symbol-Tag:** Δ_A > 0 **und** Δ_B > 0 an mindestens **¾** der Symbol-Tage (6 von 8; Nachmessung
+  21 von 28).
 
 ### 7.1 Auswahl auf den Einstelltagen
 
-1. Wählbar sind nur Zellen mit **20 bis 500** entschiedenen Ereignissen je Symbol-Tag im Mittel (weniger: zu wenig
-   für eine Aussage; mehr: Markerflut, kein brauchbarer Hinweis).
-2. Gewählt wird die Zelle mit dem größten **min(5.-Perzentil Δ_A, 5.-Perzentil Δ_B)** im Hauptwert (15 min);
-   Gleichstand → mehr Ereignisse.
-3. Ist dieser Wert **≤ 0** oder keine Zelle wählbar: **Abbruch, „kein Standard ableitbar"** (§7.3). Die Prüftage
-   bleiben dann ungeöffnet.
+Wählbar sind Zellen mit (je 24 h Daten) mindestens **20** gezählten, entschiedenen Refill-Ereignissen, höchstens
+**500** Markern (alle Refill-Ereignisse vor der Entclusterung – mehr wäre Markerflut), je Kontrolle mindestens **10**
+Vergleichsfällen (A: entschiedene Fälle; B: Ereignisse mit Gegenstück) und konsistentem Vorzeichen an ≥ 6 von 8
+Symbol-Tagen. Gewählt wird die mit dem größten **min(5.-Perzentil Δ_A, 5.-Perzentil Δ_B)** bei 15 min; Gleichstand →
+mehr Ereignisse. Ist dieser Wert **≤ 0** oder nichts wählbar: **„kein Standard ableitbar"**, die Prüftage bleiben
+ungeöffnet. Das Ergebnis steht in `selection.json` (Fassung, Zelle, Prüfsummen der gelesenen Dateien, eigene
+Prüfsumme); nur diese Datei öffnet die Prüftage.
 
-Hier werden 24 Zellen × 3 Horizonte gerechnet – das ist das Probieren. Es geschieht nur auf den Einstelltagen;
-die Prüftage sehen genau eine Zelle.
+### 7.2 Entscheidung auf den Prüftagen („klar besser")
 
-### 7.2 Entscheidung auf den Prüftagen („klar besser" als Zahl)
-
-Für die **eine** gewählte Zelle müssen **alle** Bedingungen gelten:
+Für die eine gewählte Zelle müssen **alle** Prüfungen gelten (Hauptwert 15 min):
 
 | Prüfung | Bedingung |
 |---|---|
-| Anzahl | mindestens **200** entschiedene Ereignisse (Hauptwert, alle Prüftage) |
-| Abstand | Δ_A ≥ **5 Prozentpunkte** und Δ_B ≥ **5 Prozentpunkte** (Punktschätzung, 15 min) |
-| Unsicherheit | 5.-Perzentil von Δ_A **und** Δ_B **> 0** |
-| beide Symbole | Δ_A > 0 und Δ_B > 0 je für BTCUSDT und ETHUSDT allein |
-| Tage | an mindestens **3 von 4** Prüftagen Δ_A > 0 und Δ_B > 0 |
-| Nebenhorizonte | bei 5 und 60 min Δ_A ≥ 0 und Δ_B ≥ 0 (nicht schlechter) |
+| Anzahl | ≥ 20 gezählte entschiedene Ereignisse je vorhandenem Symbol-Tag (bei 8: ≥ 160) |
+| Kontrollen | A ≥ 10 und Ereignisse mit Gegenstück in B ≥ 10 je Symbol-Tag – weniger: der Vergleich ist nicht belegbar |
+| Abstand | Δ_A ≥ **5 Prozentpunkte** und Δ_B ≥ **5 Prozentpunkte** |
+| Unsicherheit | unteres Ende (5. Perzentil) von Δ_A **und** Δ_B **> 0** |
+| beide Symbole | Δ_A > 0 und Δ_B > 0 für BTCUSDT und ETHUSDT je allein |
+| Symbol-Tage | an ≥ 6 von 8 Symbol-Tagen Δ_A > 0 und Δ_B > 0 |
+| ohne einzelnen Tag | lässt man irgendeinen Prüftag weg, bleiben Δ_A > 0 und Δ_B > 0 |
+| Nebenhorizonte | bei 5 und 60 min Δ_A ≥ 0 und Δ_B ≥ 0 |
 
-Sonst lautet das Ergebnis **„kein Standard ableitbar"**. Es wird nicht nachträglich an Zelle, Kontrollen oder
-Schwellen gedreht, bis es passt.
+Sonst: **„kein Standard ableitbar"**. Es wird nicht nachträglich an Zelle, Kontrollen oder Schwellen gedreht.
 
-### 7.3 Abbruch und „nicht auswertbar"
+### 7.3 „Nicht auswertbar" (vom Werkzeug hart geprüft)
 
-- Keine Zelle wählbar oder bestes unteres Ende ≤ 0 auf den Einstelltagen → **kein Standard ableitbar**, Prüftage
-  bleiben ungeöffnet (für eine spätere Fassung).
-- Weniger als 6 der 8 Prüf-Symbol-Tage verfügbar (Export, Datenlücken) oder mehr als 10 % der Ereignisse ohne
-  vollen Horizont → **nicht auswertbar** (nicht „kein Standard"); Prüfung später mit vollständigen Daten.
-- Prüfung nicht bestanden → **kein Standard ableitbar**; die manuellen Regler bleiben, wie sie sind. Ein neuer Versuch
-  braucht eine neue Fassung und Prüftage, die diese Fassung noch nicht gesehen hat.
+- Einstelltage: nicht alle 8 Symbol-Tage vorhanden (gespeichert, `ok`/`tail_pending`).
+- Prüftage: weniger als 6 von 8, Nachmessung weniger als 21 von 28 Symbol-Tagen vorhanden – fehlende Tage zählen
+  dagegen, es wird nicht still mit weniger gerechnet.
+- Mehr als 10 % der gezählten Fälle (Ereignisse + A, 15 min) ohne vollen Horizont.
 
-### 7.4 Nachmessung
+Dann Exit 5 und Bericht „nicht auswertbar" – nicht „kein Standard". Prüfung später mit vollständigen Daten.
 
-Nach mindestens 10 weiteren Tagen (ab 8.12., frühestens am 22.12.) wird die gewählte Zelle mit **unverändertem**
-Werkzeug (`--phase followup --cell …`) nach §7.2 geprüft (Tage-Regel: ¾ der Tage). Erst ein bestandener Nachtest
-erlaubt die Beschriftung „bestätigt"; scheitert er, verliert der kalibrierte Modus diese Beschriftung (Entwurf im
-Bericht zu R2, §13).
+### 7.4 Einmaligkeit und Nachmessung
 
-## 8. Daten
+`test` und `followup` lesen die Zelle nur aus `selection.json` und laufen je Fassung **einmal**: jeder Lauf wird in
+`calib-protocol.jsonl` (im Exportverzeichnis) eingetragen; ein zweiter Lauf geht nur mit `--rerun` und steht dann
+fett als „WIEDERHOLUNG" im Bericht. Die Nachmessung prüft 8.–21.12. nach §7.2 (Symbol-Tage: 21 von 28, „ohne
+einzelnen Tag" über alle 14 Tage). Erst sie erlaubt die Beschriftung „bestätigt".
+
+## 8. Daten und Export
 
 | Daten | Quelle | Weg |
 |---|---|---|
-| Episoden je Symbol-Tag | `refill_episode` (Server, dauerhaft) | `deploy/refill-export.sh` (nur lesend, §8.1) |
-| Status, Lücken der Erkennung, Einheiten | `refill_status`, `refill_gap`, `symbol` | dieselbe Metadatei |
-| Preisverlauf 1 s, Volumen, ATR | aggTrades der Binance-Vision-Tagesdateien (öffentlich, dauerhaft) | Datenverzeichnis wie die Nachrechnung; fehlende mit `--download` (mit `.CHECKSUM`) |
-| Levels (pdh/pdl, VAH/VAL) | – | **nicht gebraucht**: Kontrolle B nimmt dieselbe Stufe; der Ortsfilter `loc` ist nicht Teil der Kalibrierung |
+| Episoden je Symbol-Tag | `refill_episode` (Server, dauerhaft) | `deploy/refill-export.sh` (nur lesend) |
+| Status, Lücken der Erkennung, Einheiten | `refill_status`, `refill_gap`, `symbol` | in derselben Abfrage |
+| Kurse je Sekunde, Volumen, ATR | aggTrades der Binance-Vision-Tagesdateien (öffentlich, dauerhaft) | Datenverzeichnis wie die Nachrechnung; fehlende mit `--download` (mit `.CHECKSUM`) |
+| Levels | – | nicht gebraucht; der Ortsfilter `loc` ist nicht Teil der Kalibrierung |
 
-Nicht gebraucht werden `book_diff`/`book_snap` (Rohbuch, nach 14 Tagen gelöscht) – die Auswertung ist jederzeit
-wiederholbar, solange `refill_episode` und die Vision-Dateien da sind. Für 30.11.–7.12. braucht das Werkzeug die
-Vision-Dateien 29.11.–8.12.
-
-### 8.1 Export vom Server (nur lesend)
+Nicht gebraucht werden die Rohbuch-Tabellen (nach 14 Tagen gelöscht); die Auswertung ist jederzeit wiederholbar.
+Für 30.11.–7.12. braucht das Werkzeug die Vision-Dateien 29.11.–7.12., für die Nachmessung 7.12.–21.12.
 
 ```
 deploy/bin/mask.sh ~/.cache/orderflow-binance/state/refill-export.log \
   deploy/refill-export.sh 2026-11-30 2026-12-07
 ```
 
-Je Symbol-Tag eine lesende Abfrage (`deploy/sql/refill-export.sql`: `BEGIN … READ ONLY`, `statement_timeout`
-300 s, `lock_timeout` 2 s), über ssh als Text übergeben; die gzip-komprimierte Ausgabe wird nur auf dem Mac
-gespeichert (`~/.cache/orderflow-binance/refill-export/`, mit `SHA256SUMS`). Auf dem Server wird **nichts**
-geschrieben – keine Datei, keine Tabelle, kein Release. Vor dem Lesen bricht das Skript mit Exit 3 ab, wenn es dort
-07:45–09:30 UTC ist oder ein Refill-Lauf läuft (Timer `orderflow-refill` 10:00–22:00 UTC alle 2 h, Sperre 7042029).
-Die Zeilenzahl jeder Datei wird gegen einen Zähler aus derselben Momentaufnahme geprüft. Voraussetzung: 7.12. ist
-gespeichert (`deploy/book.sh refill-status 10` zeigt `ok`; das gibt es erst nach dem Timerlauf, sobald die
-Vision-Datei des 8.12. vorliegt).
-
-Erwartung (lokal gemessen an 3.12./6.12. in einer Wegwerf-DB mit derselben Abfrage): BTC 3.12. 725 016 Zeilen →
-10,6 MB, ETH 3.12. 6,3 MB, BTC 6.12. 5,0 MB, ETH 6.12. 3,1 MB; je Symbol-Tag 0–2 s Abfragezeit. Für 16 Symbol-Tage
-grob **60–110 MB** und – geschätzt, auf dem Server nicht gemessen (Columnstore, 2 vCPU, Übertragung) – **3–6 min**.
+- Je Symbol-Tag **eine** psql-Sitzung als **`of_api`** (nur Leserechte; Rollen-Standard und Sitzung
+  `default_transaction_read_only = on`) mit **einer** Transaktion `REPEATABLE READ READ ONLY`: Metadaten, Zähler und
+  Episoden aus derselben Momentaufnahme; `statement_timeout` 120 s, `lock_timeout` 2 s. Der Server sortiert nicht
+  (keine Sortier-Temp-Dateien), sortiert wird auf dem Mac. Ausgabe gzip über ssh, gespeichert nur auf dem Mac
+  (`~/.cache/orderflow-binance/refill-export/`, mit `SHA256SUMS`); abgebrochene `*.tmp` werden entfernt.
+- Auf dem Server wird **nichts** geschrieben (keine Datei, keine Tabelle, kein Release, kein Compose-Aufruf – die
+  DB-Sperre `db-ctl.sh guard` wird nicht berührt).
+- **Vor jedem Symbol-Tag** geprüft, sonst Exit 3: nicht 07:40–09:30 UTC, nicht in den 5 min vor einem Refill-Timerlauf
+  (10:00, 12:00, …, 22:00 UTC) oder während er läuft (Dienst aktiv, Sperre 7042029), und höchstens 13 der 16
+  Verbindungen von `of_api` belegt (die API hat Vorrang).
+- Voraussetzung: alle Tage gespeichert (`deploy/book.sh refill-status 10`).
+- Erwartung (lokal gemessen 3.12./6.12., Wegwerf-DB): 10,6 / 6,3 / 5,0 / 3,1 MB je Symbol-Tag, Abfrage 0–2 s; für
+  16 Symbol-Tage grob 60–110 MB und – geschätzt, am Server nicht gemessen – 3–6 min.
 
 ## 9. Was ausdrücklich NICHT behauptet wird
 
-- Kein Handelssignal und keine Aussage über Gewinn: gemessen wird nur, ob der Preis eher um d wegläuft als um d
-  durchbricht – ohne Kosten, Einstieg, Stopp, Größe.
-- Keine Ursache: Ein Unterschied heißt nicht, dass der Nachschub das Halten bewirkt (beides kann z. B. von einem
-  dritten Umstand kommen).
-- Nicht „ein großer Teilnehmer", nicht „versteckte Order": N ist eine Untergrenze aus dem sichtbaren Buch;
-  Market Maker, Storno/Neuanlage und Spoofing sind nicht unterscheidbar (KONZEPT-REFILL §8).
-- Keine Aussage über einzelne Ereignisse – nur über Anteile vieler.
-- Keine Aussage über andere Coins, andere Zeiträume oder andere Marktphasen als die gemessenen; acht Tage, davon
-  drei extrem, sind wenig.
-- Die gewählte Zelle ist nicht „das Optimum", nur die beste von 24 vorab festgelegten.
-- Der Ortsfilter (Levels) ist nicht kalibriert; er bleibt ein manueller Regler.
+- Kein Handelssignal und keine Aussage über Gewinn: gemessen wird nur, ob der Kurs ab Messbeginn eher d in die
+  verteidigte Richtung als d in die Gegenrichtung läuft – ohne Kosten, Einstieg, Stopp, Größe.
+- Keine Ursache: ein Unterschied heißt nicht, dass der Nachschub das Halten bewirkt.
+- Nicht „ein großer Teilnehmer", nicht „versteckte Order": N ist eine Untergrenze aus dem sichtbaren Buch (KONZEPT-REFILL §8).
+- Keine Aussage über einzelne Ereignisse, nur über Anteile vieler; keine über andere Coins, Zeiträume, Marktphasen.
+- Geprüft wird auf der Nachrechnung (`src = 1`); ob Live-Episoden (R4) dieselben Ereignisse ergeben, gehört nicht
+  zur Aussage.
+- Die gewählte Zelle ist nicht „das Optimum", nur die beste von 24 vorab festgelegten. Der Ortsfilter ist nicht
+  kalibriert; „kalibriert" zusammen mit dem Ortsfilter ist eine ungeprüfte Kombination.
 
-## 10. Durchgerechnetes Beispiel
+## 10. Durchgerechnetes Beispiel (auch als Test: `packages/core/test/refill-calib.test.ts`)
 
-BTCUSDT, Kurs um 90 000 USDT, Bid-Seite (Verkäufer greifen an). Drei gespeicherte Episoden:
+BTCUSDT, Kurs um 90 000 USDT, Bid-Seite. Drei gespeicherte Episoden:
 
-| Beginn (UTC) | Stufe | G | V0 | V1 | N = G − (V0 − V1) |
-|---|---|---|---|---|---|
-| 10:00:05 | 90 000,0 | 2,0 BTC | 1,5 | 1,2 | 1,7 |
-| 10:00:20 | 89 998,5 | 3,0 BTC | 0,5 | 0,8 | 3,3 |
-| 10:00:40 (Ende 10:00:41) | 90 000,0 | 1,5 BTC | 1,2 | 1,0 | 1,3 |
+| Beginn (UTC) | Ende | Stufe | G | V0 | V1 | N = G − (V0 − V1) |
+|---|---|---|---|---|---|---|
+| 10:00:05 | 10:00:06 | 90 000,0 | 2,0 BTC | 1,5 | 1,2 | 1,7 |
+| 10:00:20 | 10:00:22 | 89 998,5 | 3,0 BTC | 0,5 | 0,8 | 3,3 |
+| 10:00:40 | 10:00:41 | 90 000,0 | 1,5 BTC | 1,2 | 1,0 | 1,3 |
 
-**Ereignis:** Pausen 15 s und 20 s (≤ 30 s), Breite 1,5 USDT (≤ 18 USDT) → ein Ereignis. Kernstufe 89 998,5
-(größtes G), Rand 89 998,5 (tiefste Stufe). G = 6,5 BTC ≈ 585 000 USDT; N = 1,7 + 3,3 + 1,3 = 6,3 BTC; V0 = 1,5
-(Stufe 90 000,0, erste Episode dort) + 0,5 (Stufe 89 998,5) = 2,0 BTC. Erkennung = 10:00:41 + 30 s = 10:01:11.
+**Ereignis:** Pausen ≤ 30 s, Breite 1,5 USDT → eines. Kernstufe 89 998,5 (größte einzelne Episode), Rand 89 998,5.
+G = 6,5 BTC (585 000 USDT), N = 6,3 BTC, V0 = 1,5 + 0,5 = 2,0 BTC, G ≥ V0 erfüllt. Erkennung = 10:00:41 + 30 s +
+61 s = **10:02:12**.
 
-**Kontext:** Volumen 9:00–10:00 = 250 Mio. USDT; ATR der 1-min-Bars 9:00–10:00 = 60 USDT. Tiefster Trade
-10:00:05–10:01:11 = 89 990,0 → 8,5 USDT unter dem Rand.
+**Kontext und Zellen:** Umsatz 9:00–10:00 = 250 Mio. USDT → 0,23 % (erfüllt 0,1 % und 0,2 %, nicht 0,4 %); V0/G =
+31 % (10 % und 30 %); N/V0 = 3,15 (k = 1 und 2); ATR = 60 USDT, tiefster Trade bis 10:02:12 = 89 990,0 → 8,5 USDT
+unter dem Rand ≤ 0,25 · 60 = 15 (x = 0,25 und 0,5). → Refill-Ereignis in **16** Zellen (alle mit s ≤ 0,2 %).
 
-**Zellen:** Größe 585 000 / 250 Mio. = 0,23 % → erfüllt s = 0,1 % und 0,2 %, nicht 0,4 %. V0/G = 31 % → v = 10 % und
-30 %. N/V0 = 3,15 → k = 1 und 2. 8,5 USDT ≤ 0,25 · 60 = 15 → x = 0,25 und 0,5. Also Refill-Ereignis in den
-2 · 2 · 2 · 2 = 16 Zellen mit s ∈ {0,1 %; 0,2 %}.
+**Zielgröße (15 min):** d = 0,5 · 60 · √15 = 116,19 USDT. Kurs bei 10:02:12: S = 90 010,0 (Startabstand
+(90 010 − 89 998,5) / 60 = 0,19 ATR – nur berichtet). Halt bei ≥ 90 126,19, Durchbruch bei ≤ 89 893,81, gemessen
+10:02:13–10:17:12. Erreicht der Kurs um 10:07:30 90 126,30 und war vorher nie bei 89 893,81 → **Halt**. Ein Treffer
+erst um 10:17:13 zählte nicht mehr (offen).
 
-**Zielgröße (15 min):** d = 0,5 · 60 · √15 = 116,2 USDT. Halt = Hoch ≥ 89 998,5 + 116,2 = 90 114,7; Durchbruch =
-Tief ≤ 89 882,3; gemessen von 10:01:12 bis 10:16:11. Steigt der Kurs um 10:07:30 auf 90 115 und war vorher nie
-unter 89 882,3 → **Halt**. Bei 5 min (d = 67,1 USDT) wäre z. B. bis 10:06:11 keines erreicht → **offen** (zählt
-nicht zur Quote).
+**Kontrolle A:** ein anderes Bid-Ereignis mit G = 6,0 BTC, V0 = 3,0 (G ≥ V0), N = 0,4 < ¼ · 3,0 → A, Größenklasse wie
+das Beispiel. **Kontrolle B:** z. B. um 12:40:05 wurde bei 89 998,5 gehandelt (innerhalb von 3 h nach 10:00:05), dort lief
+kein Refill-Ereignis, und das Fenster beginnt nach dem 60-min-Fenster des Ereignisses (bis 11:02:12) → Erkennung nach
+derselben Wartezeit (127 s) um 12:42:12, gemessen ab dem Kurs dort.
 
-**Kontrolle A:** Um 11:20 ein anderes Bid-Ereignis mit G = 6,0 BTC (540 000 USDT, Größenklasse ⌊log2 54⌋ = 5 wie das
-Beispiel), V0 = 3,0, N = 0,4 < ¼ · 3,0 → kaum Nachschub → Kontrolle A in derselben Schicht, gemessen genauso.
+**Entscheidungsbeispiel (erfunden):** Refill 58 %, A 50 %, B 51 % → Δ_A = 8, Δ_B = 7 Prozentpunkte; unteres Ende
++2 bzw. +1 → Abstand und Unsicherheit erfüllt; dazu müssen Anzahl, Kontrollen, beide Symbole, Symbol-Tage, „ohne
+einzelnen Tag" und Nebenhorizonte stimmen. Läge das untere Ende bei −1 → „kein Standard ableitbar".
 
-**Kontrolle B:** Zufällige Sekunden 9:00–9:55 oder 10:05–11:00, in denen bei 89 998,5 gehandelt wurde, z. B. 10:41:12;
-Wartezeit wie beim Ereignis (66 s) → gemessen ab 10:42:18 mit der ATR von 9:41–10:41.
+## 11. Ausgaben und Exit-Codes
 
-**Entscheidungsbeispiel (erfunden):** Ereignisse 58 % Halt, A (standardisiert) 50 %, B 51 % → Δ_A = 8, Δ_B = 7
-Prozentpunkte; 5.-Perzentil Δ_A = +2, Δ_B = +1 → Abstand und Unsicherheit erfüllt; zusätzlich müssen Anzahl, beide
-Symbole, Tage und Nebenhorizonte stimmen. Wäre das 5.-Perzentil −1 → „kein Standard ableitbar", auch wenn 8 Punkte
-nach viel aussehen.
-
-## 11. Ausgaben
-
-`report.md` (technische Kennzahlen; je Zelle Ereignisse, Kontrolle A, Ziehungen B, Ereignisse ohne B, ohne vollen
-Horizont; ab `tune` Quoten, Δ mit Intervall, Auswahl bzw. Entscheidung), `cells.csv` (je Zelle und Horizont alle
-Zahlen), `tech.json` (je Symbol-Tag Episoden, Ereignisse, Ausschlüsse nach Grund, Trades, Dateien, Laufzeit,
-Speicher). Exit 0 = Standard ableitbar bzw. Zelle gewählt, 4 = kein Standard ableitbar.
+`report.md` (Kennzahlen je Symbol-Tag, je Zelle Marker/24 h, Ereignisse, A, gezählte Fälle, Ereignisse mit B,
+Ziehungen, ohne vollen Horizont, Startabstände; ab `tune` Quoten, Δ mit Intervall, Konsistenz, Auswahl bzw.
+Entscheidung), `cells.csv`, `tech.json`, bei `tune` `selection.json`; `calib-protocol.jsonl` im Exportverzeichnis.
+Exit 0 = Zelle gewählt bzw. Standard ableitbar, 4 = kein Standard ableitbar, 5 = nicht auswertbar.
 
 ## 12. Ablauf
 
 ```
-# 1. Export (Server, nur lesend) – §8.1
-# 2. Blindlauf: nur Anzahlen und Laufzeit, keine Zielgröße
+# 1. Export (Server, nur lesend) – §8
+# 2. Blindlauf: nur Einstelltage, nur Anzahlen; von allen anderen Tagen nur, ob die Dateien da sind
 node apps/refill/src/main.ts calib --phase tech --episodes ~/.cache/orderflow-binance/refill-export \
   --data <Vision-Datenverzeichnis> --work <Arbeitsverzeichnis> [--download] --out <Ziel>/tech
-# 3. Einstelltage: 24 Zellen, Auswahl §7.1
+# 3. Einstelltage: 24 Zellen, Auswahl §7.1 → <Ziel>/tune/selection.json
 node apps/refill/src/main.ts calib --phase tune  … --out <Ziel>/tune
-# 4. nur wenn 3. eine Zelle wählt: Prüftage, genau diese Zelle, §7.2 – einmal
-node apps/refill/src/main.ts calib --phase test --cell <Kennung> … --out <Ziel>/test
-# 5. Nachmessung ab 22.12. (≥ 10 Tage ab 8.12.), §7.4
-node apps/refill/src/main.ts calib --phase followup --cell <Kennung> … --out <Ziel>/followup
+# 4. nur wenn 3. eine Zelle wählt: Prüftage, einmal
+node apps/refill/src/main.ts calib --phase test --selection <Ziel>/tune/selection.json … --out <Ziel>/test
+# 5. Nachmessung ab 22.12. (8.–21.12. exportiert)
+node apps/refill/src/main.ts calib --phase followup --selection <Ziel>/tune/selection.json … --out <Ziel>/followup
 ```
 
-Gemessen (Mac, 3.12./6.12., je BTC und ETH): Blindlauf 15,4 s für 4 Symbol-Tage, höchstens ≈ 0,7 GB RSS; mit
-Zielgröße und Bootstrap (24 Zellen × 3 Horizonte × 10 000) 20 s, ≈ 0,76 GB. Für 8 Tage etwa das Doppelte.
+Laufzeit (Mac): Blindlauf 14,7 s für 4 Symbol-Tage (3.12./6.12.), ≈ 0,7 GB; Bootstrap aller 24 Zellen × 3 Horizonte
+× 10 000 auf synthetischen Zählern 8,6 s. Für 8 Symbol-Tage grob 40 s erwartet.
 
-## 13. Danach
+## 13. Was vor dem Einfrieren gesehen wurde (vollständig)
 
-Liefert §7.2 einen Standard, kommt er als **zusätzlicher Modus „kalibriert"** neben die unveränderten manuellen
-Regler (Entwurf im Bericht zu R2: Parameter `mode`, Beschriftung, Umschalten, alte Links). Liefert er keinen, bleibt
-alles, wie es ist.
+- Anzahlen im Blindlauf auf 3.12./6.12. (Episoden, Ereignisse, Kontrollen, Ausschlüsse, Laufzeit) – Grundlage der
+  Rasterwahl (§4).
+- In Fassung 1 wurde einmal `tune` auf 3.12./6.12. **gerechnet** (für die Laufzeit), mit Ausgabe nach `/dev/null`;
+  Bericht, Auswahl und Exit-Code wurden nicht angesehen, das Ausgabeverzeichnis ungelesen gelöscht. Es betrifft nur
+  Einstelltage.
+- Der Reviewer hat auf BTC 3.12. und ETH 6.12. nur **Eingangsgrößen bis zur Erkennung** gezählt (Skript
+  `review-r2/offset.ts`, nicht im Repo): mittlerer Startabstand in Halte-Richtung ≈ 0,3–0,6 ATR je Gruppe und der
+  Anteil G < V0 (Kontrolle A 39–75 %, Ereignisse 0–5 %). Daraus folgten die symmetrische Zielgröße und G ≥ V0.
+- Nach den Änderungen erneut nur Anzahlen (Blindlauf, 4 Symbol-Tage): Marker je 24 h 4–718 je Zelle; gezählte
+  Refill-Ereignisse bei 15 min 15–309, Kontrolle A 24–200, Ereignisse mit B 10–167; ohne vollen Horizont 0;
+  mittlerer Startabstand Refill 0,85–1,28 ATR, A 0,72–0,94, B 0,55–1,28 (nur Kennzahl). Raster unverändert.
+- Die vorläufigen Marker sind seit R3 für **alle** Tage im Chart sichtbar. Ein Eindruck aus dem Chart ist keine
+  Messung und hat nichts hier bestimmt, lässt sich für die Prüftage aber nicht ausschließen. Deshalb ist die
+  **Nachmessung 8.–21.12.** die eigentlich unberührte Prüfung.
+
+## 14. Danach
+
+Besteht §7.2, kommt die Einstellung als **zusätzlicher, wählbarer Modus „kalibriert"** neben die unveränderten
+manuellen Regler; **„manuell" bleibt Standard**. Ob „kalibriert" je Standard wird, ist eine spätere, ausdrückliche
+Entscheidung des Nutzers. Besteht §7.2 nicht, bleibt alles, wie es ist.
+
+**Änderungen gegenüber `r2-prereg-1` (vor dem Einfrieren, nach Review):** Zielgröße symmetrisch um den Kurs bei
+Messbeginn statt um die Stufe (sonst lag die Nullerwartung je nach Startabstand bei 57–65 % statt 50 %, mechanisch
+bis ≈ 6 Prozentpunkte zugunsten der Ereignisse); G ≥ V0 für Ereignisse und Kontrolle A; Erkennung + 61 s; keine
+Höchstdauer; Messfenster nie über Mitternacht; Kontrolle B ohne gemeinsames Messfenster und gepaart nur über
+entschiedene Fälle; Entclusterung; Konsistenz-, Kontroll- und „ohne einzelnen Tag"-Regel; „nicht auswertbar" hart
+geprüft; Auswahldatei und Einmaligkeit; Nachmessung fest 8.–21.12.
 
 ## Nachträge
 

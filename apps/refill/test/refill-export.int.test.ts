@@ -1,11 +1,18 @@
 // Export der Refill-Episoden für die Kalibrierung R2 (deploy/refill-export.sh + deploy/sql/refill-export.sql) gegen
 // den Wegwerf-Server von scripts/test-db-throwaway.sh: ssh ist eine Attrappe, die das Skript lokal ausführt, docker
 // geht an den Wegwerf-Container (OF_TEST_DB_CONTAINER; ohne die Variable wird die Suite übersprungen). Geprüft:
-// Inhalt und Format (lesbar vom Werkzeug `calib`), Stichprobe unter F ausgeschlossen, Tagesgrenzen, Zähler,
-// Ruhefenster und gehaltene Refill-Sperre brechen vor dem Lesen ab, nicht gespeicherte Tage werden übersprungen,
+// Inhalt und Format (lesbar vom Werkzeug `calib`, lokal sortiert), Stichprobe unter F ausgeschlossen, Tagesgrenzen,
+// Zähler, Ruhefenster/anstehender Timerlauf und gehaltene Refill-Sperre brechen vor jedem Tag ab, Rolle of_api, nicht gespeicherte Tage werden übersprungen,
 // und die DB bleibt unverändert (nur lesend).
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
 import { join, resolve } from 'node:path';
 import { getSymbol, parseConfig, unitString, type DbConfig } from '@orderflow/core';
 import { FLAG } from '@orderflow/core/refill';
@@ -78,7 +85,7 @@ suite('deploy/refill-export.sh', () => {
               ${BTC.tickRefUnits}, ${unitString(BTC.qtyDecimals)}::numeric, ${BTC.qtyDecimals}, '2025-01-01')`;
     await admin`
       INSERT INTO refill_status (sym_id, day, rv, state, f_usdt, written_to, n_episodes, finished_at, run_state)
-      VALUES (${BTC.symId}, ${DS}::date, 1, 'ok', 10000, ${new Date(D + 86_400_000)}, 4, now(), 'done')`;
+      VALUES (${BTC.symId}, ${DS}::date, 1, 'ok', 10000, ${new Date(D + 86_400_000)}, 5, now(), 'done')`;
     await admin`
       INSERT INTO refill_gap (sym_id, from_ts, to_ts, reason, rv)
       VALUES (${BTC.symId}, ${new Date(D + 3_600_000)}, ${new Date(D + 3_660_000)}, 'book_invalid', 1),
@@ -108,6 +115,7 @@ suite('deploy/refill-export.sh', () => {
       ep(D + 5_000, 9_000_010, FLAG.V0_NULL, 0),
       ep(D + 7_000, 9_000_020, FLAG.SAMPLED_BELOW_F, 100), // Stichprobe unter F → nicht exportiert
       ep(D + 9_000, 9_000_030, FLAG.NO_BOOK, null),
+      { ...ep(D + 5_000, 8_999_990, 0, 100), side: 2 }, // gleiches t0, andere Seite: Sortierung t0, Seite, Preis
       ep(D + 86_400_000 - 1, 9_000_000, 0, 100),
       ep(D + 86_400_000, 9_000_000, 0, 100), // Folgetag
     ])}`;
@@ -125,11 +133,17 @@ suite('deploy/refill-export.sh', () => {
     expect(await fingerprint()).toBe(before);
     const meta = parseMeta(readFileSync(join(out, `BTCUSDT-${DS}.meta.txt`), 'utf8'), BTC, DS);
     expect(meta.state).toBe('ok');
-    expect(meta.count).toBe(4);
+    expect(meta.count).toBe(5);
     expect(meta.gaps).toEqual([{ from: D + 3_600_000, to: D + 3_660_000, reason: 'book_invalid' }]);
     const e = await readEpisodes(join(out, `BTCUSDT-${DS}.episodes.csv.gz`));
-    expect(e.rows).toBe(4);
-    expect(e.eps.map((x) => x.t0)).toEqual([D, D + 5_000, D + 9_000, D + 86_400_000 - 1]);
+    expect(e.rows).toBe(5);
+    expect(e.eps.map((x) => [x.t0, x.side])).toEqual([
+      [D, 1],
+      [D + 5_000, 1],
+      [D + 5_000, 2],
+      [D + 9_000, 1],
+      [D + 86_400_000 - 1, 1],
+    ]);
     expect(e.eps[0]).toMatchObject({
       tLast: D + 700,
       side: 1,
@@ -139,7 +153,7 @@ suite('deploy/refill-export.sh', () => {
       v1: 300,
       x10: 4,
     });
-    expect(e.eps[2]).toMatchObject({ v0: null, v1: null, x10: null, flags: FLAG.NO_BOOK });
+    expect(e.eps[3]).toMatchObject({ v0: null, v1: null, x10: null, flags: FLAG.NO_BOOK });
     const sums = readFileSync(join(out, 'SHA256SUMS'), 'utf8');
     expect(sums).toContain(`BTCUSDT-${DS}.episodes.csv.gz`);
     expect(sums).toContain(`BTCUSDT-${DS}.meta.txt`);
@@ -154,16 +168,15 @@ suite('deploy/refill-export.sh', () => {
     expect(existsSync(join(out, 'BTCUSDT-2026-11-11.episodes.csv.gz'))).toBe(false);
   });
 
-  it('Ruhefenster und gehaltene Refill-Sperre: Exit 3 vor dem Lesen', async () => {
+  it('Ruhefenster, anstehender Timerlauf und gehaltene Refill-Sperre: Exit 3 vor dem Lesen', async () => {
     const out = join(root, 'quiet');
-    const q = run([DS, DS, '--symbol', 'BTCUSDT', '--out', out], { OF_REFILL_EXPORT_NOW: '08:00' });
-    expect(q.status).toBe(3);
+    for (const now of ['07:40', '08:00', '09:29', '09:55', '21:59']) {
+      const q = run([DS, DS, '--symbol', 'BTCUSDT', '--out', out], { OF_REFILL_EXPORT_NOW: now });
+      expect(q.status, now).toBe(3);
+    }
     expect(existsSync(join(out, `BTCUSDT-${DS}.meta.txt`))).toBe(false);
-    // mit --force trotz Ruhefenster
     expect(
-      run([DS, DS, '--symbol', 'BTCUSDT', '--out', out, '--force'], {
-        OF_REFILL_EXPORT_NOW: '08:00',
-      }).status,
+      run([DS, DS, '--symbol', 'BTCUSDT', '--out', out], { OF_REFILL_EXPORT_NOW: '09:30' }).status,
     ).toBe(0);
     const held = connect(cfg);
     try {
@@ -175,6 +188,45 @@ suite('deploy/refill-export.sh', () => {
       await held`SELECT pg_advisory_unlock_all()`;
       await held.end();
     }
+  });
+
+  it('ungültiges Datum wird vorab abgelehnt; keine *.tmp bleiben liegen', () => {
+    const out = join(root, 'bad');
+    const r = run(['2026-13-45', '2026-13-45', '--out', out]);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('kein gültiges Datum');
+    const ok = join(root, 'out');
+    expect(readdirSync(ok).filter((f) => f.endsWith('.tmp'))).toEqual([]);
+  });
+
+  it('Rolle of_api kann nicht schreiben; das Skript ruft kein Compose auf (DB-Sperre unberührt)', () => {
+    const w = spawnSync(
+      'docker',
+      [
+        'exec',
+        '-i',
+        CONTAINER!,
+        'psql',
+        '-X',
+        '-At',
+        '-v',
+        'ON_ERROR_STOP=1',
+        '-U',
+        'of_api',
+        '-d',
+        cfg.database,
+        '-c',
+        'CREATE TABLE refill_x (a int)',
+      ],
+      { encoding: 'utf8' },
+    );
+    expect(w.status).not.toBe(0);
+    const sh = readFileSync(join(REPO, 'deploy/refill-export.sh'), 'utf8')
+      .split('\n')
+      .filter((l) => !l.trimStart().startsWith('#'))
+      .join('\n');
+    expect(sh).not.toMatch(/docker compose|\$SRV_COMPOSE|db-ctl/);
+    expect(sh).toContain('-U of_api');
   });
 
   it('die Abfrage selbst ist nur lesend', () => {

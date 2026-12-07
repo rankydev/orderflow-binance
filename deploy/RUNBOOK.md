@@ -1548,19 +1548,20 @@ Recorder und Book-Recorder puffern solange weiter. Ab ≈ 10 s Ausfall gilt der 
 
 ## Refill R2 – Export der Episoden für die Kalibrierung (nur lesend)
 
-Vorab festgelegte Auswertung: `docs/REFILL-KALIBRIERUNG.md`. Der Export ändert auf dem Server nichts (keine Datei,
-keine Tabelle, kein Release): je Symbol-Tag eine Abfrage `deploy/sql/refill-export.sql` in einer READ-ONLY-
-Transaktion, Ausgabe gzip über ssh nur auf den Mac.
+Vorab festgelegte Auswertung: `docs/REFILL-KALIBRIERUNG.md` (§8). Der Export ändert auf dem Server nichts (keine
+Datei, keine Tabelle, kein Release, kein Compose-Aufruf – `db-ctl.sh guard` bleibt unberührt): je Symbol-Tag eine
+psql-Sitzung als `of_api` (nur lesend) mit einer READ-ONLY-Momentaufnahme `deploy/sql/refill-export.sql`, ohne
+Sortierung auf dem Server; Ausgabe gzip über ssh, sortiert und gespeichert nur auf dem Mac.
 
 ```
 deploy/bin/mask.sh ~/.cache/orderflow-binance/state/refill-export.log \
   deploy/refill-export.sh 2026-11-30 2026-12-07        # [--symbol S[,S]] [--out DIR]
 ```
 
-- Exit 3: Ruhefenster 07:45–09:30 UTC oder Refill-Lauf aktiv (Timer 10:00–22:00 UTC alle 2 h, Sperre 7042029) –
-  später erneut aufrufen; Exit 1: ein Tag nicht gespeichert oder Zeilenzahl ≠ Zähler (Datei verworfen).
-- Vorher `deploy/book.sh refill-status 10`: alle gewünschten Tage `ok` (7.12. erst nach dem Timerlauf, sobald die
-  Vision-Datei des 8.12. vorliegt).
+- Vor jedem Symbol-Tag geprüft, sonst Exit 3 (später erneut aufrufen): 07:40–09:30 UTC, 5 min vor einem
+  Refill-Timerlauf (10:00–22:00 UTC alle 2 h) oder während er läuft (Dienst, Sperre 7042029), ≥ 14 Verbindungen von
+  `of_api` belegt. Exit 1: ein Tag nicht gespeichert oder Zeilenzahl ≠ Zähler (Datei verworfen).
+- Vorher `deploy/book.sh refill-status 10`: alle gewünschten Tage `ok`.
 - Erwartet ≈ 60–110 MB für 16 Symbol-Tage unter `~/.cache/orderflow-binance/refill-export/` (mit `SHA256SUMS`).
 - Auswertung danach nur lokal: `node apps/refill/src/main.ts calib --phase tech|tune|test|followup …`
   (Dokument §12).
