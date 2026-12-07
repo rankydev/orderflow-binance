@@ -41,6 +41,11 @@ export interface SymbolInfo {
    * (dann bleibt die Ebene aus).
    */
   liqZones?: { available: boolean; oiSince: number | null; gridUnits: number };
+  /**
+   * Refills (docs/REFILL-API.md, Etappe R3, vorläufig): available = gespeicherte Tage vorhanden; fehlt bei
+   * älteren Servern, null = Tabellen nicht lesbar – dann fragt der Browser /refills nie an.
+   */
+  refills?: { available: boolean; days: number; from: number | null; to: number | null } | null;
 }
 
 export interface SymbolsResponse {

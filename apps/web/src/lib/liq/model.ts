@@ -249,14 +249,25 @@ export function fmtUsdtShort(v: number): string {
 /** Mindestabstand (CSS-px) zweier Marker derselben Position, unter dem sie gebündelt werden. */
 export const LIQ_CLUSTER_PX = 16;
 
-/** Sammel-Marker (bzw. Einzelmarker mit n = 1) einer Position. */
-export interface LiqGroup {
+/**
+ * Was die Bündelung von einem Marker braucht (auch von der Refill-Ebene genutzt): Zeit, Seite/Position,
+ * Preis (USDT) und Gewicht (Notional, USDT).
+ */
+export interface ClusterMark {
+  T: number;
   pos: 1 | 2;
-  members: LiqMark[];
+  avgPx: number;
+  notional: number;
+}
+
+/** Sammel-Marker (bzw. Einzelmarker mit n = 1) einer Position. */
+export interface LiqGroup<M extends ClusterMark = LiqMark> {
+  pos: 1 | 2;
+  members: M[];
   /** Σ Notional (USDT) */
   sum: number;
   /** größtes Einzelereignis */
-  max: LiqMark;
+  max: M;
   /** Zeit des Markers: die des größten Ereignisses (ms) */
   T: number;
   /** Preis des Markers: nach Notional gewichteter Durchschnittspreis (USDT) */
@@ -300,12 +311,12 @@ export function clusterCell(
  * Long und Short werden nie gemischt. O(n). Ergebnis nach (T, pos) sortiert; ein Bündel mit einem
  * Mitglied ist ein gewöhnlicher Marker.
  */
-export function clusterMarks(
-  marks: readonly LiqMark[],
+export function clusterMarks<M extends ClusterMark = LiqMark>(
+  marks: readonly M[],
   tfSec: number,
   cell: { kT: number; kP: number },
-): LiqGroup[] {
-  const by = new Map<string, LiqMark[]>();
+): LiqGroup<M>[] {
+  const by = new Map<string, M[]>();
   const coord = new Map<string, [number, number, 1 | 2]>();
   for (const m of marks) {
     const bar = Math.floor(m.T / 1000 / tfSec);
@@ -319,7 +330,7 @@ export function clusterMarks(
       coord.set(k, [ct, cp, m.pos]);
     }
   }
-  const base = new Map<string, LiqGroup>();
+  const base = new Map<string, LiqGroup<M>>();
   for (const [k, ms] of by) base.set(k, groupOf(ms));
   // Union-Find über Nachbarzellen mit nahen Schwerpunkten
   const parent = new Map<string, string>();
@@ -352,20 +363,20 @@ export function clusterMarks(
         }
       }
   }
-  const sets = new Map<string, LiqMark[]>();
+  const sets = new Map<string, M[]>();
   for (const [k, ms] of by) {
     const r = find(k);
     const l = sets.get(r);
     if (l) l.push(...ms);
     else sets.set(r, [...ms]);
   }
-  const out: LiqGroup[] = [];
+  const out: LiqGroup<M>[] = [];
   for (const ms of sets.values()) out.push(groupOf(ms));
   out.sort((a, b) => a.T - b.T || a.pos - b.pos || a.px - b.px);
   return out;
 }
 
-export function groupOf(ms: readonly LiqMark[]): LiqGroup {
+export function groupOf<M extends ClusterMark = LiqMark>(ms: readonly M[]): LiqGroup<M> {
   let sum = 0;
   let w = 0;
   let max = ms[0]!;
@@ -428,12 +439,12 @@ export function clusterCellHyst(
  * größten `max` kappen – Gruppen der Zusatzzellen jenseits des Rands (nur für die Bündelung) verdrängen
  * so nie sichtbare.
  */
-export function drawnGroups(
-  groups: readonly LiqGroup[],
+export function drawnGroups<G extends { T: number; sum: number }>(
+  groups: readonly G[],
   fromMs: number,
   toMs: number,
   max: number,
-): LiqGroup[] {
+): G[] {
   const vis = groups.filter((g) => g.T >= fromMs && g.T < toMs);
   return vis.length > max ? [...vis].sort((a, b) => b.sum - a.sum).slice(0, max) : vis;
 }

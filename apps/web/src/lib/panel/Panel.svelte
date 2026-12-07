@@ -39,6 +39,17 @@
   } from '../liq/model.ts';
   import { DEPTH_NOTE, type DepthParams } from '../depth/model.ts';
   import { fmtShare, glowCss, LQZ_NOTE, type LqzParams } from '../liqzone/model.ts';
+  import {
+    fmtUsdtK,
+    loadRflMin,
+    resolveRflMin,
+    RFL_ASK_COLOR,
+    RFL_BID_COLOR,
+    RFL_LABEL,
+    RFL_NOTE,
+    storeRflMin,
+    type RflParams,
+  } from '../refill/model.ts';
   import type { ColorMode, ColorScope } from '../types.ts';
   import type { PanelState, Tool } from '../panel-state.svelte.ts';
   import type { AppState } from '../app-state.svelte.ts';
@@ -319,6 +330,9 @@
     c.liqZones.onChange = () => {
       ps.lzro = c.liqZones.readout();
     };
+    c.refill.onChange = () => {
+      ps.rfro = c.refill.readout();
+    };
     // Start; ist die API (noch) nicht erreichbar, sichtbar melden und alle 10 s erneut versuchen
     const start = (): void => {
       if (ctl !== c) return;
@@ -342,6 +356,7 @@
           // URL-Schwelle gilt für das Symbol der URL; sonst die gespeicherte des Symbols
           resolveBt(ps.sym, !ps.init.symParam || ps.init.symParam === ps.sym);
           resolveLq(ps.sym, !ps.init.symParam || ps.init.symParam === ps.sym);
+          resolveRf(ps.sym, !ps.init.symParam || ps.init.symParam === ps.sym);
           applyDp();
           ps.ready = true;
           if (ps.view === 'tpo') showTpo();
@@ -369,6 +384,7 @@
       ps.bro = c.bigTrades.readout();
       ps.lro = c.liq.readout();
       ps.dro = c.depth.readout();
+      if (ps.rf.on) ps.rfro = c.refill.readout();
       if (ps.lqz.on) {
         ps.lzro = c.liqZones.readout();
         // Labels der Zonen unterhalb der Legenden-Box halten (sie liegt über dem Chart)
@@ -1164,6 +1180,27 @@
       else setFp({ stats: false });
     } else setFp({ stats: true, statsRows: [...rest, ...LIQ_STAT_ROWS] });
   }
+  // ---------------------------------------------------------------- Refill (Etappe R3, vorläufig)
+
+  /** Mindestgröße für ein Symbol: URL (nur beim Start), sonst gespeichert, sonst Standard des Symbols. */
+  function resolveRf(name: string, preferUrl: boolean): void {
+    ps.rf = {
+      ...ps.rf,
+      min: resolveRflMin(name, preferUrl ? ps.init.rf.min : null, loadRflMin(name)),
+    };
+    applyRf();
+  }
+  function applyRf(): void {
+    if (!ctl || ps.rf.min === null) return;
+    ctl.setRefill({ ...ps.rf, min: ps.rf.min });
+    ps.rfro = ctl.refill.readout();
+  }
+  function setRf(patch: Partial<RflParams>): void {
+    ps.rf = { ...ps.rf, ...patch };
+    if (patch.min !== undefined && patch.min !== null) storeRflMin(ps.sym, patch.min);
+    applyRf();
+    onurl();
+  }
   function applyDp(): void {
     if (!ctl) return;
     ctl.setDepth(ps.dp.on, ps.dp.w, ps.dp.scale);
@@ -1228,6 +1265,7 @@
       refreshLists();
       resolveBt(v, false);
       resolveLq(v, false);
+      resolveRf(v, false);
       seriesChanged();
       onurl();
     },
@@ -1319,6 +1357,10 @@
       onurl();
     },
     setLqz,
+    toggleRf() {
+      setRf({ on: !ps.rf.on });
+    },
+    setRf,
     toggleDp() {
       setDp({ on: !ps.dp.on });
     },
@@ -1638,7 +1680,7 @@
         {/if}
       </div>
     {/if}
-    {#if ps.view === 'chart' && (ps.lqOn || ps.dp.on || ps.lqz.on) && (ps.lro || ps.dro || ps.lzro)}
+    {#if ps.view === 'chart' && (ps.lqOn || ps.dp.on || ps.lqz.on || ps.rf.on) && (ps.lro || ps.dro || ps.lzro || ps.rfro)}
       <!-- Legende Liquidationen / Tiefe (Etappe B): Zustand und dauerhaft der Hinweis auf die Grenzen -->
       <div class="lq-legend" class:below={ps.btOn} data-testid="lq-legend">
         {#if ps.lqOn && ps.lro}
@@ -1708,6 +1750,37 @@
               {#if z.error}<span class="err">· {z.error}</span>{/if}
             {/if}
             {#if !short}<span class="warn">· {LQZ_NOTE}</span>{/if}
+          </span>
+        {/if}
+        {#if ps.rf.on && ps.rfro}
+          {@const r = ps.rfro}
+          <!-- Refill (R3): Zustand, Zahl im sichtbaren Bereich und dauerhaft der Hinweis „Schätzung, vorläufig" -->
+          <span class="rf-info" data-testid="rf-legend" title={RFL_NOTE}>
+            <b>
+              <span style:color={RFL_BID_COLOR}>◆</span><span style:color={RFL_ASK_COLOR}>◆</span>
+              {RFL_LABEL}
+            </b>
+            {#if !r.available}
+              · für {ps.sym} keine berechneten Tage{ps.symInfo && ps.symInfo.refills === undefined
+                ? ' (Server ohne Refill-Ebene)'
+                : ''}
+            {:else}
+              · G ≥ {fmtUsdtK(r.minUsdt)} USDT · N ≥ {r.params.nPct} % · hält {r.params.xBp} Bp{r
+                .params.pre
+                ? ''
+                : ' · auch ohne V0'}{r.params.loc === 'levels' ? ' · nur an Levels' : ''}
+              · <span data-testid="rf-count">{r.markers}</span>{r.visibleTotal > r.markers
+                ? ` von ${r.visibleTotal}`
+                : ''} sichtbar ({r.bid} Bid / {r.ask} Ask){r.drawn < r.markers
+                ? ` · ${r.drawn} Marker (gebündelt)`
+                : ''}{r.omitted > 0 ? ' · nur die größten je Bar' : ''}
+              {#if r.loading > 0}<span class="muted">· lädt …</span>{/if}
+              {#if r.coverageNote}<span class="cov" data-testid="rf-coverage">
+                  · {r.coverageNote}
+                </span>{/if}
+              {#if r.error}<span class="err">· {r.error}</span>{/if}
+            {/if}
+            <span class="warn" data-testid="rf-note">· {RFL_NOTE}</span>
           </span>
         {/if}
         {#if ps.dp.on && ps.dro}
@@ -1945,6 +2018,7 @@
     top: 34px;
   }
   .lq-legend .lq-info,
+  .lq-legend .rf-info,
   .lq-legend .dp-info {
     pointer-events: auto;
     cursor: help;

@@ -8,6 +8,7 @@ import type { ZoneSetting } from '../time-format.ts';
 import type { ColorMode, ColorScope } from '../types.ts';
 import type { DepthParams } from '../depth/model.ts';
 import type { LqzParams } from '../liqzone/model.ts';
+import type { RflParams } from '../refill/model.ts';
 
 export interface PanelActions {
   chooseSym(v: string): void;
@@ -35,6 +36,9 @@ export interface PanelActions {
   toggleLqCluster(): void;
   /** Geschätzte Liquidationszonen (Etappe B2c): Einstellungen ändern (URL, Controller) */
   setLqz(patch: Partial<LqzParams>): void;
+  /** Refill (Etappe R3, vorläufig): an/aus und Regler (Mindestgröße je Symbol gemerkt) */
+  toggleRf(): void;
+  setRf(patch: Partial<RflParams>): void;
   /** Tiefenleiste (Etappe B) */
   toggleDp(): void;
   setDp(patch: Partial<DepthParams>): void;

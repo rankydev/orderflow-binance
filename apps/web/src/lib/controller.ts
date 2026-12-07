@@ -72,6 +72,8 @@ import { BigTradesLayer } from './bigtrades/layer.ts';
 import { DepthLayer } from './depth/layer.ts';
 import { LiqLayer } from './liq/layer.ts';
 import { LiqZoneLayer } from './liqzone/layer.ts';
+import { RefillLayer } from './refill/layer.ts';
+import type { RflParams } from './refill/model.ts';
 import type { LqzParams } from './liqzone/model.ts';
 import { bookUiState, type BookUiState } from './live.ts';
 import { DrawingAxisLabels, DrawingLayer, type LayerView } from './drawings/layer.ts';
@@ -254,6 +256,8 @@ export class ChartController {
   readonly liq: LiqLayer;
   /** Geschätzte Liquidationszonen (Etappe B2c): Heatmap ganz unten, Labels am rechten Rand. */
   readonly liqZones: LiqZoneLayer;
+  /** Refill (Etappe R3, vorläufig): Rauten am Preis der Stufe, Bänder ohne Daten. */
+  readonly refill: RefillLayer;
   /** Blockgröße der Zonen-Eingaben (limits.liqzones.blockDays) */
   private lqzBlockDays = 7;
   /** Tiefenleiste (Etappe B): aktueller L2-Stand am rechten Rand der Hauptpane. */
@@ -581,6 +585,27 @@ export class ChartController {
       this.queueFetch((p) => p === 0),
     );
     this.chart.panes()[0]!.attachPrimitive(this.liq);
+    this.refill = new RefillLayer(
+      {
+        chart: this.chart,
+        apiBase: api.base,
+        sym: () => this.sym ?? null,
+        tf: () => this.tf,
+        tfSec: () => this.tfSec,
+        items: () => this.items,
+        visibleTimeRange: () => this.visibleTimeRange(),
+        priceToY: (price) =>
+          (this.mode === 'footprint' ? this.fp : this.candle).priceToCoordinate(price),
+        gestureActive: () => this.gestureActive,
+        busy: () => {
+          const f = this.fpQueue.stats;
+          const b = this.barQueue.stats;
+          return f.inFlight + f.queued + b.inFlight + b.queued > 0;
+        },
+      },
+      this.queueFetch((p) => p === 0),
+    );
+    this.chart.panes()[0]!.attachPrimitive(this.refill);
     this.depth = new DepthLayer({
       sym: () => this.sym ?? null,
       priceToY: (price) =>
@@ -753,9 +778,20 @@ export class ChartController {
     if (hp && this.liqZones.hitsLabel(hp.x, hp.y)) return this.liqZones.hoverText(hp.x, hp.y, null);
     const t = this.hoverTextInner();
     const p = this.hoverParam;
-    if (!p || t.startsWith('Big Trade ') || t.startsWith('Liquidation') || t.startsWith('Tiefe'))
+    if (
+      !p ||
+      t.startsWith('Big Trade ') ||
+      t.startsWith('Liquidation') ||
+      t.startsWith('Tiefe') ||
+      t.startsWith('Refill')
+    )
       return t;
-    const notes = [this.bigTrades.barNote(p.t), this.liq.barNote(p.t), this.liqZones.barNote(p.t)]
+    const notes = [
+      this.bigTrades.barNote(p.t),
+      this.liq.barNote(p.t),
+      this.refill.barNote(p.t),
+      this.liqZones.barNote(p.t),
+    ]
       .filter(Boolean)
       .join(' · ');
     // geschätzte Zone unter dem Zeiger (nur Hauptpane): als Zusatz hinter den Zellwerten
@@ -805,6 +841,9 @@ export class ChartController {
     // über einem Liquidations-Marker: dessen Werte
     const lq = p.pane === 0 ? this.liq.hoverText(p.x, p.y) : '';
     if (lq) return lq;
+    // über einer Refill-Raute: deren Werte (Schätzung)
+    const rf = p.pane === 0 ? this.refill.hoverText(p.x, p.y) : '';
+    if (rf) return rf;
     // über einem Big-Trade-Marker (Hauptpane): dessen Werte (exakt)
     const big = p.pane === 0 ? this.bigTrades.hoverText(p.x, p.y) : '';
     if (big) return big;
@@ -1006,6 +1045,7 @@ export class ChartController {
     this.profile.destroy();
     this.bigTrades.destroy();
     this.liq.destroy();
+    this.refill.destroy();
     this.liqZones.destroy();
     for (const f of this.listeners) f();
     this.gesture.dispose();
@@ -1185,6 +1225,8 @@ export class ChartController {
     this.bigTrades.frame();
     this.liq.suspended = true;
     this.liq.frame();
+    this.refill.suspended = true;
+    this.refill.frame();
     this.liqZones.suspended = true;
     // Etappe 6: die Live-Verbindung freigeben, solange das Panel TPO zeigt (spart eine Verbindung zum
     // Host und einen Platz im Begrenzer); das Symbol bleibt vorgemerkt
@@ -1199,6 +1241,7 @@ export class ChartController {
     this.profile.suspended = false;
     this.bigTrades.suspended = false;
     this.liq.suspended = false;
+    this.refill.suspended = false;
     this.liqZones.suspended = false;
     this.liqZones.redraw();
     const p = this.pending;
@@ -1472,6 +1515,7 @@ export class ChartController {
     this.profile.redraw();
     this.bigTrades.redraw();
     this.liq.redraw();
+    this.refill.redraw();
     this.liqZones.redraw();
   }
 
@@ -1581,6 +1625,7 @@ export class ChartController {
       this.profile.resetForSymbol();
       this.bigTrades.resetForSymbol();
       this.liq.resetForSymbol();
+      this.refill.resetForSymbol();
       this.liqZones.resetForSymbol();
     }
     this.rc.store = this.fpStore;
@@ -2206,6 +2251,7 @@ export class ChartController {
       this.profile.frame();
       this.bigTrades.frame();
       this.liq.frame();
+      this.refill.frame();
     }
     if (this.mode === 'footprint') this.updateFootprintWants(vis);
     else if (this.wantedFp.size > 0) {
@@ -2624,6 +2670,13 @@ export class ChartController {
     this.liq.cluster = cluster;
     this.liq.changed();
     this.updateLiveChannels();
+  }
+
+  /** Ebene „Refill" (Etappe R3, vorläufig): an/aus und Regelparameter (Mindestgröße aufgelöst). */
+  setRefill(p: RflParams & { min: number }): void {
+    this.refill.enabled = p.on;
+    this.refill.params = { ...p };
+    this.refill.changed();
   }
 
   /** Ebene „Liq-Zonen (geschätzt)" (Etappe B2c): an/aus und Einstellungen. */

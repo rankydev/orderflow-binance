@@ -20,6 +20,7 @@ import {
 import { parseTpoParams, tpoParamsQuery, type TpoOptions } from './tpo/model.ts';
 import { liqParamsQuery, parseLiqParams, type LiqParams } from './liq/model.ts';
 import { lqzParamsQuery, parseLqzParams, type LqzParams } from './liqzone/model.ts';
+import { parseRflParams, rflParamsQuery, type RflParams } from './refill/model.ts';
 import { depthParamsQuery, parseDepthParams, type DepthParams } from './depth/model.ts';
 import { parseZoneSetting, zoneSettingQuery, type ZoneSetting } from './time-format.ts';
 
@@ -48,6 +49,8 @@ export interface PanelUrl {
   lqz: LqzParams;
   /** Tiefenleiste (Etappe B): dp, dpw, dps */
   dp: DepthParams;
+  /** Refill (Etappe R3, vorläufig): rf, rfmin, rfn, rfx, rfpre, rfloc */
+  rf: RflParams;
   view: PanelViewKind;
   tpo: TpoOptions;
   /** Zielzeit (s) aus at=… oder null; wird nur gelesen, nie geschrieben */
@@ -67,6 +70,7 @@ export interface PanelUrlOut {
   lq?: LiqParams;
   lqz?: LqzParams;
   dp?: DepthParams;
+  rf?: RflParams;
   view: PanelViewKind;
   tpo: TpoOptions;
 }
@@ -115,6 +119,7 @@ export function parsePanelUrl(q: URLSearchParams, prefix = ''): PanelUrl {
     lq: parseLiqParams(p),
     lqz: parseLqzParams(p),
     dp: parseDepthParams(p),
+    rf: parseRflParams(p),
     view: tpo.view,
     tpo: tpo.tpo,
     at,
@@ -144,6 +149,7 @@ export function panelQuery(s: PanelUrlOut, prefix = ''): string {
     (s.lq ? liqParamsQuery(s.lq) : '') +
     (s.lqz ? lqzParamsQuery(s.lqz) : '') +
     (s.dp ? depthParamsQuery(s.dp) : '') +
+    (s.rf ? rflParamsQuery(s.rf) : '') +
     tpoParamsQuery(s.view, s.tpo);
   return prefixQuery(q, prefix);
 }

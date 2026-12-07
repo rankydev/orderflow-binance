@@ -25,6 +25,16 @@
   import { fmtUsdtShort, LIQ_INCOMPLETE_NOTE, LIQ_STEPS, liqStepAfter } from '../liq/model.ts';
   import { DEPTH_NOTE, DEPTH_WIDTHS } from '../depth/model.ts';
   import {
+    fmtUsdtK,
+    RFL_ASK_COLOR,
+    RFL_BID_COLOR,
+    RFL_MIN_STEPS,
+    RFL_N_STEPS,
+    RFL_NOTE,
+    RFL_X_STEPS,
+    rflStepAfter,
+  } from '../refill/model.ts';
+  import {
     glowCss,
     LQZ_DEFAULT_LEV,
     LQZ_LEV_STEPS,
@@ -330,6 +340,20 @@
   const withStep = (steps: readonly number[], v: number) =>
     steps.includes(v) ? steps : [...steps, v].sort((a, b) => a - b);
   const GLOW = glowCss();
+  // Etappe R3: Refill nur mit Ankündigung des Servers (/symbols refills.available; älterer Server: Feld fehlt)
+  const rfUnavailable = $derived(ps.symInfo !== null && ps.symInfo.refills?.available !== true);
+  const rfText = $derived(
+    ps.symInfo === null
+      ? ''
+      : ps.symInfo.refills === undefined
+        ? 'Der Server kündigt die Refill-Ebene nicht an (älterer Server).'
+        : !ps.symInfo.refills?.available
+          ? `Für ${ps.sym} gibt es noch keine berechneten Tage.`
+          : '',
+  );
+  const rfMinSteps = $derived(withStep(RFL_MIN_STEPS, ps.rf.min ?? RFL_MIN_STEPS[0]!));
+  const rfNSteps = $derived(withStep(RFL_N_STEPS, ps.rf.nPct));
+  const rfXSteps = $derived(withStep(RFL_X_STEPS, ps.rf.xBp));
   const lqSteps = $derived(
     ps.lqMin !== null && !LIQ_STEPS.includes(ps.lqMin)
       ? [...LIQ_STEPS, ps.lqMin].sort((a, b) => a - b)
@@ -674,7 +698,7 @@
     {#if layersCollapsed}
       <Popover
         label="Ebenen"
-        title="Ebenen: Imbalance, Profil, Big Trades, Liquidationen, Tiefe, Stats"
+        title="Ebenen: Imbalance, Profil, Big Trades, Liquidationen, Refill, Tiefe, Stats"
         testid="layers-menu"
       >
         {#snippet trigger()}Ebenen ({[
@@ -682,6 +706,7 @@
             ps.profileOn,
             ps.btOn,
             ps.lqOn || ps.lqz.on,
+            ps.rf.on,
             ps.dp.on,
             fpo.stats,
           ].filter(Boolean).length}) ▾{/snippet}
@@ -1392,6 +1417,113 @@
       </span>
     {/if}
     <span class="hint-small">{LIQ_INCOMPLETE_NOTE}.</span>
+  </SplitButton>
+  <SplitButton
+    label="Refill"
+    on={ps.rf.on}
+    {inline}
+    testid="rf-toggle"
+    disabled={!ps.rf.on && rfUnavailable}
+    title={rfUnavailable
+      ? rfText || `Refill für ${ps.sym} nicht verfügbar`
+      : `Refill (Schätzung, vorläufig): an einer Preisstufe wurde gehandelt, der Preis hielt und das sichtbare Buch lud nach. ◆ blau = Bid-Stufe (Käufer laden nach), ◆ orange = Ask-Stufe (Verkäufer laden nach); Größe nach gehandeltem Volumen. ${RFL_NOTE}.`}
+    settingsTitle="Refill: vorläufige Regel"
+    ontoggle={() => act.toggleRf()}
+    align="end"
+  >
+    <span class="sec">Refill (Schätzung, vorläufig)</span>
+    <span class="sub">
+      <span style:color={RFL_BID_COLOR}>◆</span> Bid-Stufe – Käufer laden nach ·
+      <span style:color={RFL_ASK_COLOR}>◆</span> Ask-Stufe – Verkäufer laden nach
+    </span>
+    {#if rfText}
+      <span class="hint-small" data-testid="rf-unavailable">{rfText}</span>
+    {/if}
+    {#if ps.rf.min !== null}
+      <span class="sub">Mindestgröße: gehandelt G an der Stufe (je Symbol gemerkt)</span>
+      <div class="row">
+        <button
+          title="Mindestgröße eine Stufe niedriger"
+          aria-label="Mindestgröße niedriger"
+          data-testid="rf-down"
+          disabled={ps.rf.min <= rfMinSteps[0]!}
+          onclick={() => act.setRf({ min: rflStepAfter(rfMinSteps, ps.rf.min!, -1) })}
+        >
+          −
+        </button>
+        <select
+          aria-label="Refill-Mindestgröße"
+          data-testid="rf-min"
+          title="nur Stufen, an denen mindestens so viel gehandelt wurde (G · Preis, USDT)"
+          value={String(ps.rf.min)}
+          onchange={(e) => act.setRf({ min: Number(e.currentTarget.value) })}
+        >
+          {#each rfMinSteps as v (v)}<option value={String(v)}>G ≥ {fmtUsdtK(v)}</option>{/each}
+        </select>
+        <button
+          title="Mindestgröße eine Stufe höher"
+          aria-label="Mindestgröße höher"
+          data-testid="rf-up"
+          disabled={ps.rf.min >= rfMinSteps[rfMinSteps.length - 1]!}
+          onclick={() => act.setRf({ min: rflStepAfter(rfMinSteps, ps.rf.min!, 1) })}
+        >
+          +
+        </button>
+      </div>
+    {/if}
+    <span class="sub">Mindest-Nachschub N (Anteil von G)</span>
+    <div class="row">
+      <select
+        aria-label="Refill-Mindest-Nachschub"
+        data-testid="rf-n"
+        title="Nachschub N = gehandelt − (sichtbar vorher − sichtbar 1 s danach), eine Untergrenze; 0 % = nur N > 0"
+        value={String(ps.rf.nPct)}
+        onchange={(e) => act.setRf({ nPct: Number(e.currentTarget.value) })}
+      >
+        {#each rfNSteps as v (v)}<option value={String(v)}>
+            {v === 0 ? 'N > 0' : `N ≥ ${v} % von G`}
+          </option>{/each}
+      </select>
+    </div>
+    <span class="sub">Preis hält: Durchbruch ab</span>
+    <div class="row">
+      <select
+        aria-label="Refill-Durchbruchsgrenze"
+        data-testid="rf-x"
+        title="Kein Durchbruch: in den 10 s nach dem Ende höchstens so weit (Basispunkte des Preises) jenseits der Stufe gehandelt; die Stufe ist 1 s danach noch sichtbar"
+        value={String(ps.rf.xBp)}
+        onchange={(e) => act.setRf({ xBp: Number(e.currentTarget.value) })}
+      >
+        {#each rfXSteps as v (v)}<option value={String(v)}>{v} Bp in 10 s</option>{/each}
+      </select>
+    </div>
+    <label
+      class="chk"
+      title="Nur Stufen, an denen vor dem ersten Trade schon Volumen sichtbar war (V0 > 0). Aus: auch Stufen, die erst im selben 100-ms-Takt erschienen – dort ist „nachgeladen“ nicht von „neu gestellt“ zu unterscheiden."
+    >
+      <input
+        type="checkbox"
+        data-testid="rf-pre"
+        checked={ps.rf.pre}
+        onchange={() => act.setRf({ pre: !ps.rf.pre })}
+      />
+      Stufe vorher sichtbar (V0 &gt; 0)
+    </label>
+    <label
+      class="chk"
+      title="Ortsfilter: nur Stufen nahe (± 5 Bp) Vortageshoch/-tief und VAH/VAL des Vortags (UTC) oder am 4-h-Extrem der vorigen 4 Stunden"
+    >
+      <input
+        type="checkbox"
+        data-testid="rf-loc"
+        checked={ps.rf.loc === 'levels'}
+        onchange={() => act.setRf({ loc: ps.rf.loc === 'levels' ? 'all' : 'levels' })}
+      />
+      nur an Levels (pdh/pdl, VAH/VAL, 4-h-Extrem)
+    </label>
+    <span class="hint-small" data-testid="rf-hint">
+      {RFL_NOTE}. Nie „versteckte Order“: N ist eine Untergrenze aus dem sichtbaren Buch.
+    </span>
   </SplitButton>
   <SplitButton
     label="Tiefe"

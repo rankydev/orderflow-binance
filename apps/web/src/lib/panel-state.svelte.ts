@@ -19,6 +19,8 @@ import type { DepthReadout } from './depth/layer.ts';
 import type { DepthParams } from './depth/model.ts';
 import type { LqzParams } from './liqzone/model.ts';
 import type { LqzReadout } from './liqzone/layer.ts';
+import type { RflParams } from './refill/model.ts';
+import type { RflReadout } from './refill/layer.ts';
 import { MAX_MIN_USDT } from './bigtrades/model.ts';
 import type { TpoReadout } from './tpo/view.ts';
 import { loadProfileLastMode, storeProfileLastMode, type DataStand } from './ui-state.ts';
@@ -57,6 +59,8 @@ export class PanelState {
   lqz = $state<LqzParams>() as LqzParams;
   /** Tiefenleiste (Etappe B) */
   dp = $state<DepthParams>() as DepthParams;
+  /** Refill (Etappe R3, vorläufig): an, Mindestgröße (je Symbol gemerkt; null bis aufgelöst), Regelparameter */
+  rf = $state<RflParams>() as RflParams;
   /** Färbung der Footprint-Zellen (nicht in der URL, wie bisher) */
   colorMode = $state<ColorMode>('gradient');
   colorScope = $state<ColorScope>('visible');
@@ -89,6 +93,7 @@ export class PanelState {
   lro = $state.raw<LiqReadout | null>(null);
   dro = $state.raw<DepthReadout | null>(null);
   lzro = $state.raw<LqzReadout | null>(null);
+  rfro = $state.raw<RflReadout | null>(null);
   summary = $state.raw<RangeSummary | null>(null);
   stand = $state.raw<DataStand | null>(null);
   atLiveEdge = $state(true);
@@ -122,6 +127,7 @@ export class PanelState {
     this.lqMin = url.lq.min;
     this.lqCluster = url.lq.cluster;
     this.dp = { ...url.dp };
+    this.rf = { ...url.rf };
     this.lqz = { ...url.lqz, lev: [...url.lqz.lev] };
     // gemerkter Modus des Hauptklicks: aus der URL, sonst je Gerät (überlebt einen Reload)
     if (url.prof.mode !== 'off') this.lastProfileMode = url.prof.mode;
@@ -273,6 +279,7 @@ export class PanelState {
         lq: { on: this.lqOn, min: this.lqMin, cluster: this.lqCluster },
         lqz: this.lqz,
         dp: this.dp,
+        rf: this.rf,
         view: this.view,
         tpo: this.tpo,
       },
