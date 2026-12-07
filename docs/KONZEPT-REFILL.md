@@ -300,6 +300,10 @@ R0 Messung → R1 Kern, Tabellen, Batch, Backfill ab 11-30 (dieses Dokument) →
 Eingangsgrößen, Placebo, Vorab-Fragen) → R3 Chart (API RFL1, Ebene) → R4 Live (Container `refill-detector`, Timer,
 Live-vs-final) → R5 Labor.
 
+**R2 vorbereitet (2026-12-07):** vorab festgelegte Auswertung in `docs/REFILL-KALIBRIERUNG.md` (Ereignis, Zielgröße,
+Kontrollen, 24 Zellen, Einstell-/Prüftage, Entscheidungsregel), Kern `packages/core/src/refill/calib.ts`, Werkzeug
+`apps/refill` Unterbefehl `calib`, Export `deploy/refill-export.sh` (nur lesend). Noch keine Schwellen festgelegt.
+
 **Reihenfolge geändert (Nutzerwunsch 2026-12-07):** eine **vorläufige** R3 (§10) kommt vor R2, damit Menge und
 Verteilung im Chart sichtbar sind, bevor kalibriert wird. Die Kalibrierung in R2 ersetzt die vorläufige Regel
 (neue `rule`-Kennung, gleiche Ebene).

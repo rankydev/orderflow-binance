@@ -10,6 +10,11 @@
 //   wird nie geschrieben.
 //   main.ts measure  --symbol S[,S] --date D[,D] [--out DATEI]            Messlauf R0, schreibt NICHTS in die DB
 //   main.ts decide   DATEI…                                                Entscheidungsregel F aus Messergebnissen
+//   main.ts calib    --episodes DIR --phase tech|tune|test|followup [--cell ID] [--out DIR] [--data DIR] [--work DIR]
+//                    [--download] [--symbol S[,S]] [--reps N]
+//                                                     Kalibrierung R2 (docs/REFILL-KALIBRIERUNG.md) auf exportierten
+//                                                     Dateien (deploy/refill-export.sh) und Vision-aggTrades, OHNE DB;
+//                                                     tech = Blindlauf (nur Anzahlen/Laufzeit, keine Zielgröße)
 //   main.ts status   [--days 20]                                           Status, Größen, Lücken (nur lesend)
 //   main.ts cand     [--from D] [--to D] [--symbol S[,S]] [--all] [--force]  Tagestabelle der Kandidaten (R3b) aus
 //                                                     den gespeicherten Episoden nachfüllen (ohne Rohdaten): je fehlendem,
@@ -34,6 +39,7 @@ import {
 import { connect, type Sql } from '@orderflow/db';
 import { inQuiet, parseRefillConfig, type RefillAppConfig } from './config.ts';
 import { backfillCand } from './cand.ts';
+import { runCalib, type CalibPhase } from './calib.ts';
 import { cleanWork } from './work.ts';
 import {
   dayBounds,
@@ -235,8 +241,42 @@ async function main(argv: string[]): Promise<number> {
       force: { type: 'boolean' },
       all: { type: 'boolean' },
       'row-bytes': { type: 'string' },
+      episodes: { type: 'string' },
+      phase: { type: 'string' },
+      cell: { type: 'string' },
+      data: { type: 'string' },
+      work: { type: 'string' },
+      download: { type: 'boolean' },
+      reps: { type: 'string' },
     },
   });
+  if (cmd === 'calib') {
+    // nur Dateien, keine DB (kein Passwort nötig)
+    const phase = v.phase as CalibPhase | undefined;
+    if (!phase || !['tech', 'tune', 'test', 'followup'].includes(phase))
+      throw new Error('--phase tech|tune|test|followup fehlt');
+    if (!v.episodes) throw new Error('--episodes DIR fehlt (Export von deploy/refill-export.sh)');
+    const reps = v.reps === undefined ? undefined : Number(v.reps);
+    if (reps !== undefined && !(Number.isInteger(reps) && reps >= 100 && reps <= 100_000))
+      throw new Error('--reps in 100 … 100 000');
+    const r = await runCalib({
+      episodesDir: v.episodes,
+      outDir: v.out ?? `refill-calib-${phase}`,
+      phase,
+      cellId: v.cell,
+      symbols: v.symbol?.split(',').map((x) => x.trim()),
+      reps,
+      trades: {
+        dataDir: v.data ?? process.env.OF_DATA_DIR?.trim() ?? 'data',
+        workDir: v.work ?? process.env.OF_REFILL_WORK_DIR?.trim() ?? 'data/refill-work',
+        download: !!v.download,
+        log,
+      },
+      log,
+    });
+    log(`calib ${phase}: ${r.summary}`);
+    return r.code;
+  }
   if (cmd === 'decide') {
     const res = positionals.flatMap((f) => {
       const j = JSON.parse(readFileSync(f, 'utf8')) as MeasureResult | MeasureResult[];
@@ -352,7 +392,7 @@ async function main(argv: string[]): Promise<number> {
       return rc;
     }
     console.error(
-      'Verwendung: main.ts day|backfill|cand|measure|decide|status … (siehe Kopf der Datei)',
+      'Verwendung: main.ts day|backfill|cand|measure|decide|calib|status … (siehe Kopf der Datei)',
     );
     return 2;
   } finally {
