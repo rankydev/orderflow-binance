@@ -76,7 +76,12 @@ class Capture implements BookSink {
   }
 }
 
-function newBook(sink: BookSink, req: (r: string) => void, diffEnabled = true) {
+function newBook(
+  sink: BookSink,
+  req: (r: string) => void,
+  diffEnabled = true,
+  over: { windowBp?: number; stepBp?: number; keepBp?: number } = {},
+) {
   return new SymbolBook(
     {
       spec: BTC,
@@ -87,6 +92,7 @@ function newBook(sink: BookSink, req: (r: string) => void, diffEnabled = true) {
       blockMs: 10_000,
       snapshotMs: 60_000,
       diffEnabled,
+      ...over,
     },
     sink,
     req,
@@ -140,7 +146,13 @@ function drive(
   }
 }
 
-function setup(seed: number, sink: Capture, diffEnabled = true, mkt?: Market): Driver {
+function setup(
+  seed: number,
+  sink: Capture,
+  diffEnabled = true,
+  mkt?: Market,
+  over: Parameters<typeof newBook>[3] = {},
+): Driver {
   const d: Driver = {
     mkt: mkt ?? new Market(seed),
     book: null as unknown as SymbolBook,
@@ -155,6 +167,7 @@ function setup(seed: number, sink: Capture, diffEnabled = true, mkt?: Market): D
       d.pendingSnap = { at: d.n + 3, s: d.mkt.snapshot(300) };
     },
     diffEnabled,
+    over,
   );
   return d;
 }
@@ -174,6 +187,42 @@ function compareMinutes(
   }
   return compared;
 }
+
+describe('Speicherband in einer Dauer-Randphase (Rand-Prüfungen alle 25 s)', () => {
+  it('check-Schnappschüsse verdrängen periodic: der Prune läuft trotzdem alle 60 s, die Daten bleiben exakt', () => {
+    const cap = new Capture();
+    // kleines Fenster/Speicherband, damit der Prune im synthetischen Markt (±2 000 Ticks) greift
+    const d = setup(5, cap, true, undefined, { windowBp: 10, stepBp: 2, keepBp: 20 });
+    d.book.start(null);
+    d.book.sync.connected();
+    drive(d, 6000, { checkEvery: 250, driftEvery: 53 }); // 10 min, Prüfung alle 25 s, Preis wandert
+    d.book.stop('stop');
+    const kinds = cap.snaps.map((s) => s.kind);
+    const checks = kinds.filter((k) => k === 'check').length;
+    const periodic = kinds.filter((k) => k === 'periodic').length;
+    expect(checks).toBeGreaterThanOrEqual(15); // Dauer-Randphase: fast jede Prüfung erweitert den Bereich
+    expect(periodic).toBeLessThanOrEqual(3); // … und verdrängt die periodischen Schnappschüsse
+    // früher: Prune nur bei periodic (≤ 3×); jetzt alle 60 s vor dem nächsten Schnappschuss
+    expect(d.book.stats.prunes).toBeGreaterThanOrEqual(8);
+    expect(d.book.sync.stats.prunedLevels).toBeGreaterThan(0);
+    // Bereich höchstens Speicherband ± eine Prüfung: nie unbegrenzt gewachsen
+    const mid = d.book.emitter.center;
+    const half = Math.floor((mid * 20) / 10_000);
+    const c = d.book.sync.coverage;
+    expect(c.askHi - c.bidLo).toBeLessThanOrEqual(4 * half);
+    // gespeicherte Daten exakt: jeder Schnappschuss und jede REST-Probe aus den Rohdaten rekonstruierbar,
+    // book_1m gleich, keine unentdeckte Lücke, kein Fensterstrom-Fehler
+    const ours = new Map<number, MinuteRow[]>();
+    const r = replay(cap.snaps, cap.blocks, cap.gaps, 100, (ts, rows) => ours.set(ts, rows));
+    expect(r.undetectedGaps).toEqual([]);
+    expect(r.snapshotMismatches).toEqual([]);
+    expect(r.restMismatches).toEqual([]);
+    expect(r.restChecked).toBeGreaterThanOrEqual(15);
+    expect(d.book.stats.viewErrors).toBe(0);
+    expect(d.book.sync.stats.checksFailed).toBe(0);
+    expect(compareMinutes(cap, ours)).toBeGreaterThan(5);
+  });
+});
 
 describe('Kette Synchronisation → Rohdaten → Minuten; Nachrechnen aus den Rohdaten', () => {
   it('book_1m exakt nachrechenbar; Schnappschuss-Probe; Selbstprüfungen bestehen; Lücke wird vermerkt und neu synchronisiert', () => {

@@ -87,6 +87,8 @@ export interface SymbolBookStats {
   diffs: number;
   /** REST-Prüfstände in book_snap (Art 'rest') */
   restSnapshots: number;
+  /** Speicherband-Kappungen des vollen Buchs (alle snapshotMs, vor einem periodic- oder check-Schnappschuss) */
+  prunes: number;
   /**
    * Fensterstrom-Fehler: das gespeicherte Fenster wich vom vollen Buch ab (periodische Invariante)
    * bzw. eine Selbstprüfung änderte Fensterstufen, die sie nicht neu gelernt hat. Nie normal.
@@ -106,6 +108,8 @@ export class SymbolBook {
   private block: BookMsg[] = [];
   private blockStart = 0;
   private lastSnapAt = 0;
+  /** letzte Speicherband-Kappung (eigene Zeitmarke: häufige check-Schnappschüsse verdrängen periodic) */
+  private lastPruneAt = 0;
   /** Diff-Speicherung angehalten (Notbremse/Rückstau): Beginn der offenen diff-Lücke. */
   private diffGapFrom: number | null = null;
   private diffPaused = false;
@@ -128,6 +132,7 @@ export class SymbolBook {
     entries: 0,
     diffs: 0,
     restSnapshots: 0,
+    prunes: 0,
     viewErrors: 0,
     lastViewError: null,
   };
@@ -288,8 +293,12 @@ export class SymbolBook {
     this.pendingSnap = null;
     // Invariante vor jedem Schnappschuss: gefenstertes Buch = volles Buch ∩ Fenster
     this.syncView(new Set(), 'periodic_invariant');
-    if (kind === 'periodic') {
-      // Speicherband: weit entfernte Stufen verwerfen (nie innerhalb des Fensters)
+    if (t - this.lastPruneAt >= this.cfg.snapshotMs) {
+      // Speicherband: weit entfernte Stufen verwerfen (nie innerhalb des Fensters). Eigene Zeitmarke statt der
+      // Art 'periodic': Rand-Prüfungen im 30-s-Takt schreiben check-Schnappschüsse, nach denen kein periodic fällig
+      // wird – der Prune darf dann trotzdem nicht aussetzen. Vor dem Schnappschuss, damit dessen Coverage stimmt.
+      this.lastPruneAt = t;
+      this.stats.prunes++;
       const mid = this.emitter.center;
       const half = Math.floor((mid * this.cfg.keepBp) / 10_000);
       const before = this.sync.coverage;
