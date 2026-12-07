@@ -8,10 +8,11 @@ import { CLS, CLS_NAMES, INVALID_MASK, RULE, type EndedInfo, type EpisodeRow } f
 export const F_CANDIDATES_USDT = [1_000, 2_000, 5_000, 10_000, 20_000, 50_000, 100_000] as const;
 
 /**
- * Größenannahmen bis zur Messung im Columnstore: Bytes je Zeile roh bzw. komprimiert (Festlegung §3: roh
- * 250–300 B, Columnstore 50–80 B). Im Messbericht als Annahme ausgewiesen; nach dem Ladetest ersetzen.
+ * Bytes je Zeile roh bzw. im Columnstore, gemessen 2026-12-07 an BTC+ETH 2026-12-03 (2,55 Mio. Episoden bei
+ * F = 1 000 USDT, Wegwerf-DB, TimescaleDB 2.31.2): roh 426 B, komprimiert 84 B (Stichprobe: 104 B). Festlegung
+ * hatte 250–300 B bzw. 50–80 B angenommen.
  */
-export const DEFAULT_ROW_BYTES = { raw: 280, compressed: 70 };
+export const DEFAULT_ROW_BYTES = { raw: 426, compressed: 84 };
 /** Budget der Festlegung (Entscheidung 1): ≤ 30 MB je Tag komprimiert, alle Symbole zusammen. */
 export const BUDGET_BYTES_PER_DAY = 30 * 1024 * 1024;
 /** Stichprobe: 8 640 Zeilen je Symbol und Tag, gleiche Spaltenzahl wie Episoden (Schätzung). */

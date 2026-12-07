@@ -20,8 +20,8 @@ export interface RefillAppConfig {
   quiet: [number, number];
 }
 
-/** Vorschlag der Festlegung, bis R0 gemessen ist (Entscheidung 1). */
-export const DEFAULT_MIN_USDT: Record<string, number> = { BTCUSDT: 10_000, ETHUSDT: 5_000 };
+/** Ergebnis der Entscheidungsregel R0 (Bericht R1); festgeschrieben vom Nutzer (Entscheidung 1). */
+export const DEFAULT_MIN_USDT: Record<string, number> = { BTCUSDT: 100_000, ETHUSDT: 50_000 };
 
 function hhmm(s: string, what: string): number {
   const m = /^(\d{2}):(\d{2})$/.exec(s);

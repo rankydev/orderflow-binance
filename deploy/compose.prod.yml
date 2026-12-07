@@ -278,8 +278,10 @@ services:
       OF_REFILL_DB_USER: of_refill
       OF_DATA_DIR: /data
       OF_REFILL_WORK_DIR: /work
-      # Mindestgröße F je Symbol (eingebrannt; Vorschlag der Festlegung bis zur Entscheidung nach R0)
-      OF_REFILL_MIN_USDT: BTCUSDT:10000,ETHUSDT:5000
+      # Mindestgröße F je Symbol in USDT (eingebrannt). Wert aus der Entscheidungsregel R0 (≤ 30 MB/Tag komprimiert,
+      # gemessen 84 B/Zeile, aktivster Tag 2026-12-03): BTC 100 000, ETH 50 000 – NUTZERENTSCHEIDUNG vor dem Build
+      # (Festlegung schlug 10 000 / 5 000 vor ≈ 106 MB/Tag am 03.12.; Bericht R1)
+      OF_REFILL_MIN_USDT: BTCUSDT:100000,ETHUSDT:50000
       OF_REFILL_DOWNLOAD: '1'
       # Leselast: Pause zwischen den Stundenabfragen auf book_diff; kein Start im Finalisierungsfenster
       OF_REFILL_PAUSE_MS: '500'
@@ -287,8 +289,9 @@ services:
       OF_REFILL_QUIET_TO: '09:30'
       OF_LOG_LEVEL: info
       # Heap: Zustand begrenzt durch das Zeitfenster (offene Episoden, ≈ 125 s Buchhistorie), unabhängig von der
-      # Tagesgröße; Grenze unter dem Containerlimit (Messwert: RUNBOOK „Refill R1")
-      NODE_OPTIONS: --max-old-space-size=256
+      # Tagesgröße. Gemessen BTC 2026-12-03 (10,2 Mio. aggTrades, 869 000 Buchnachrichten), schlimmster Fall F = 1 000
+      # USDT: Heap ≤ 162 MB; im amd64-Image unter Emulation anon ≤ 506 MB bei 192 MB Heap (RUNBOOK „Refill R1")
+      NODE_OPTIONS: --max-old-space-size=192
     volumes:
       - /var/lib/orderflow-binance/data/raw:/data/raw:ro
       - /var/lib/orderflow-binance/refill:/work
@@ -299,10 +302,12 @@ services:
     cap_drop: [ALL]
     security_opt: ['no-new-privileges:true']
     init: true
-    # 384 MB hart (Festlegung §6), bei globalem Speichermangel zuerst dieser Lauf (idempotent wiederholbar)
-    mem_limit: 384m
-    memswap_limit: 384m
-    cpus: 0.5
+    # 768 MB hart statt 384 MB (Festlegung §6): gemessen anon ≤ 506 MB am Extremtag im schlimmsten Fall (s. o.);
+    # Server seit 2026-12-07 mit 16 GB. Bei globalem Speichermangel zuerst dieser Lauf (idempotent wiederholbar).
+    # 1 CPU von 4: Extremtag BTC ≈ 8 min (Emulation), die DB behält ihre 1,5 CPU
+    mem_limit: 768m
+    memswap_limit: 768m
+    cpus: 1.0
     pids_limit: 32
     oom_score_adj: 1000
     command: ['node', 'apps/refill/src/main.ts', 'status']

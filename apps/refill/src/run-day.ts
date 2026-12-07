@@ -217,6 +217,9 @@ export async function runDay(o: RunDayOptions): Promise<RunDayResult> {
       }
       if (++k % 200_000 === 0) sample();
     }
+    // vorzeitig beendete Quellen schließen (offener book_diff-Cursor blockiert sonst die Verbindung)
+    await bookIt.return?.(undefined);
+    await tradeIt.return?.(undefined);
     const endT = dataEnd();
     const res = eng.finish(endT);
     sample();
