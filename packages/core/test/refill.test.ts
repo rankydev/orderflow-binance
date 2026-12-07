@@ -11,6 +11,7 @@ import {
   mergeEpisodes,
   probeSlot,
   RefillMeasure,
+  sampledBelowF,
   RULE,
   type EpisodeRow,
   type MeasureResult,
@@ -63,7 +64,8 @@ describe('Klassen (Standardwerte s = 1 s, W = 10 s, X = 10 Ticks)', () => {
     expect(e!.xmax[RULE.X_STD]).toBe(0);
     expect(e!.cls).toBe(CLS.HOLD);
     // Stufe liegt seit dem Startschnappschuss (60 s vor t0) – Alter zensiert, sonst keine Kennzeichen
-    expect(e!.flags).toBe(FLAG.AGE_CENSORED);
+    // Trades erst seit t0 im Strom: Rückblick g_small_between kürzer als 31 min (LOOKBACK_SHORT)
+    expect(e!.flags).toBe(FLAG.AGE_CENSORED | FLAG.LOOKBACK_SHORT);
     expect(e!.ageMs).toBe(60_000);
     expect(e!.nTrades).toBe(2);
     expect(e!.tLast - e!.t0).toBe(200);
@@ -480,6 +482,7 @@ describe('Messlauf R0', () => {
   it('zählt je Kandidat und schlägt das kleinste F im Budget vor', () => {
     const ev = randomScript(7, 60_000);
     const m = new RefillMeasure({
+      symId: 1,
       symbol: 'BTCUSDT',
       day: '2026-12-03',
       notionalPerUsdt: 1e5,
@@ -531,7 +534,10 @@ describe('Wächter der Regelversion', () => {
     const r = run(ev, cfg({ minNotional: 5e7, probes: true, dayEnd: D0 + 120_000 }), D0 + 400_000);
     const h = createHash('sha256').update(JSON.stringify(r)).digest('hex').slice(0, 16);
     expect(REFILL_RULE_VERSION).toBe(1);
-    expect(h).toBe('979992a9cfdb22a8');
+    // Neu eingefroren 2026-12-07 (Review-Korrekturen vor jedem Rollout, rv bleibt 1, da noch nichts gespeichert
+    // ist): neue Felder v_first/cov_*, Kennzeichen *_PARTIAL/SAMPLED_BELOW_F/LOOKBACK_SHORT, Stichprobe unter F,
+    // Band/Zeile mit früheren Trades gleichen T, V0 = V1 = 0 → nicht klassifizierbar
+    expect(h).toBe('3cc9e2cbcf066408');
   });
 });
 
@@ -549,5 +555,125 @@ describe('LogHist (Messlauf mit konstantem Speicher)', () => {
       else expect(Math.abs(a[k]! / b[k]! - 1)).toBeLessThan(0.012);
     }
     expect(a.n).toBe(20_000);
+  });
+});
+
+describe('Korrekturen nach Review (H1–H3, L1, L3, L4)', () => {
+  it('H1: Coverage bei t0/t1 als Ticks zu P; Tiefe, Band, Zeile über die bekannte Grenze → Kennzeichen', async () => {
+    const { WindowedBook } = await import('../src/book/index.ts');
+    void WindowedBook;
+    // Angebote nur bis BA + 3 Ticks vollständig bekannt: P = BA liegt drin, Band (BA … BA + 2) auch,
+    // Zeile und ±10 Bp (≈ 900 Ticks) nicht
+    const cov = { bidLo: 0, askHi: BA + 3 * TICK };
+    const s = new Script().reset(D0, baseLevels(50), false, cov).pulse(D0 + 50, T0 + 40_000);
+    s.buy(T0, BA, 5);
+    const [e] = at(one(s, { minNotional: 0 }).episodes, BA);
+    expect([e!.covLo0, e!.covHi0, e!.covLo1, e!.covHi1]).toEqual([
+      -((BA - 8_910_000) / TICK),
+      3,
+      -((BA - 8_910_000) / TICK),
+      3,
+    ]);
+    expect(e!.flags & FLAG.COVERAGE_OUT).toBe(0);
+    expect(e!.flags & FLAG.BAND_PARTIAL).toBe(0);
+    expect(e!.flags & (FLAG.ROW_PARTIAL | FLAG.DEPTH0_PARTIAL | FLAG.DEPTH1_PARTIAL)).toBe(
+      FLAG.ROW_PARTIAL | FLAG.DEPTH0_PARTIAL | FLAG.DEPTH1_PARTIAL,
+    );
+    // Band reicht über die Grenze: P = BA + 2 → Band bis BA + 4
+    const s2 = new Script().reset(D0, baseLevels(50), false, cov).pulse(D0 + 50, T0 + 40_000);
+    s2.buy(T0, BA + 2 * TICK, 5);
+    const [e2] = at(one(s2, { minNotional: 0 }).episodes, BA + 2 * TICK);
+    expect(e2!.flags & FLAG.BAND_PARTIAL).toBe(FLAG.BAND_PARTIAL);
+    expect(e2!.covHi0).toBe(1);
+    // voll bekannt: keine Teil-Kennzeichen
+    const s3 = new Script().reset(D0, baseLevels(50)).pulse(D0 + 50, T0 + 40_000);
+    s3.buy(T0, BA, 5);
+    const [e3] = at(one(s3, { minNotional: 0 }).episodes, BA);
+    expect(e3!.flags & (FLAG.BAND_PARTIAL | FLAG.ROW_PARTIAL)).toBe(0);
+  });
+
+  it('H2: v_first = Stand nach der ersten Nachricht ab t0 (N′ ableitbar)', () => {
+    const s = new Script().reset(D0, lv(50)).pulse(D0 + 50, T0 + 40_000);
+    // Neuanlage 10 im Takt des Trades, Käufer nehmen 6, danach 54
+    s.msg(T0, [ask(BA, 60)])
+      .buy(T0, BA, 6)
+      .msg(T0 + 100, [ask(BA, 54)]);
+    const [e] = at(one(s, { minNotional: 0 }).episodes, BA);
+    expect([e!.v0, e!.vFirst, e!.v1[RULE.V1_STD]]).toEqual([50, 60, 54]);
+    // N = G − (V0 − V1) = 6 − (−4) = 10; N′ = G − (max(V0, v_first) − V1) = 6 − 6 = 0
+    expect(derive(e!.g, e!.v0!, 54).n).toBe(10);
+    expect(Math.max(0, e!.g - (Math.max(e!.v0!, e!.vFirst!) - 54))).toBe(0);
+  });
+
+  it('H3: Stichprobe unter F reproduzierbar, gekennzeichnet, in den Stundenzählern getrennt', () => {
+    const ev = randomScript(5, 120_000);
+    const a = run(ev, cfg({ minNotional: 5e8 }), D0 + 400_000);
+    const sampled = a.episodes.filter((e) => e.flags & FLAG.SAMPLED_BELOW_F);
+    const stored = a.episodes.filter((e) => !(e.flags & FLAG.SAMPLED_BELOW_F));
+    expect(sampled.length).toBeGreaterThan(0);
+    for (const e of sampled) {
+      expect(e.g * e.px).toBeLessThan(5e8);
+      expect(sampledBelowF(1, e.t0, e.side, e.px)).toBe(true);
+      expect(e.v0).not.toBeNull();
+    }
+    for (const e of stored) expect(e.g * e.px).toBeGreaterThanOrEqual(5e8);
+    const hs = a.res.hours;
+    expect(hs.reduce((x, h) => x + h.nSampled, 0)).toBe(sampled.length);
+    expect(hs.reduce((x, h) => x + h.nStored, 0)).toBe(stored.length);
+    // Anteil ≈ 1/32 der Episoden unter F (kleine Stichprobe: weite Grenzen; Gleichverteilung des Hashs gesondert)
+    const below = hs.reduce((x, h) => x + h.nAll - h.nStored, 0);
+    expect(sampled.length / below).toBeGreaterThan(1 / 100);
+    expect(sampled.length / below).toBeLessThan(1 / 10);
+    let k = 0;
+    for (let i = 0; i < 64_000; i++)
+      if (sampledBelowF(1, D0 + i * 137, 1 + (i % 2), BA + (i % 7) * TICK)) k++;
+    expect(Math.abs(k / 2_000 - 1)).toBeLessThan(0.06);
+    // gleiche Auswahl bei anderer Stückelung
+    const b = run(ev, cfg({ minNotional: 5e8 }), D0 + 400_000, mulberry(9));
+    expect(JSON.stringify(b.episodes)).toBe(JSON.stringify(a.episodes));
+  });
+
+  it('L1: Band/Zeile enthalten Trades gleichen T, die vor dem Entstehen der Episode kamen', () => {
+    const s = new Script().reset(D0, lv(50)).pulse(D0 + 50, T0 + 40_000);
+    // Fegen nach unten in der Reihenfolge der aggIds: erst BA + 1, dann BA (Episode bei BA entsteht später)
+    s.buy(T0, BA + TICK, 20).buy(T0, BA, 50);
+    const [e] = at(one(s, { minNotional: 0 }).episodes, BA);
+    expect([e!.g, e!.gBand, e!.gRow]).toEqual([50, 70, 70]);
+  });
+
+  it('L3: V0 = V1 = 0 ist nicht „Wand hält", sondern nicht klassifizierbar', () => {
+    const b = { px: 100, v1: [null, null, 0, null, null], xmax: [0, 0, 0, 0] };
+    expect(classify({ ...b, g: 5, v0: 0 }, 0)).toBe(CLS.NONE);
+  });
+
+  it('Unabhängigkeit vom Startpunkt: Tag D gleich, ob ab D − 35 min oder ab Datenbeginn gerechnet', async () => {
+    const { WindowedBook } = await import('../src/book/index.ts');
+    const ev = randomScript(17, 3 * 3_600_000);
+    const day = { dayStart: D0 + 2 * 3_600_000, dayEnd: D0 + 3 * 3_600_000, probes: true };
+    const full = run(ev, cfg({ minNotional: 5e7, ...day }), D0 + 3 * 3_600_000 + 200_000);
+    // Stand bei S aus den Nachrichten nachbauen, dann nur ab S einspeisen
+    const S = day.dayStart - 35 * 60_000;
+    const wb = new WindowedBook();
+    let lastT = 0;
+    let lastU = 0;
+    const tail: typeof ev = [];
+    for (const x of ev) {
+      if ('b' in x && x.b.k === 'reset') wb.load(x.b.snap);
+      else if ('b' in x && x.b.k === 'msg' && x.b.m.T < S) {
+        wb.apply(x.b.m);
+        lastT = x.b.m.T;
+        lastU = x.b.m.u;
+      } else if (('b' in x && x.b.k === 'msg') || ('t' in x && x.t.T >= S)) tail.push(x);
+    }
+    const snap = wb.snapshot(lastT, lastU, { bidLo: 0, askHi: Number.MAX_SAFE_INTEGER });
+    const late = run(
+      [{ b: { k: 'reset', snap, gap: false } }, ...tail],
+      cfg({ minNotional: 5e7, ...day }),
+      D0 + 3 * 3_600_000 + 200_000,
+    );
+    expect(full.episodes.length).toBeGreaterThan(100);
+    expect(JSON.stringify(late.episodes)).toBe(JSON.stringify(full.episodes));
+    expect(JSON.stringify(late.probes)).toBe(JSON.stringify(full.probes));
+    expect(JSON.stringify(late.res.hours)).toBe(JSON.stringify(full.res.hours));
   });
 });

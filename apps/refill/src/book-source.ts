@@ -36,6 +36,12 @@ export interface BookSourceStats {
   firstT: number | null;
   lastT: number | null;
   examples: unknown[];
+  /**
+   * Zeiträume, in denen die eigene Rekonstruktion falsch gewesen sein kann: von der letzten bestandenen Probe bzw.
+   * dem letzten Neuaufsetzen bis zu einer abweichenden Schnappschuss- oder REST-Probe. Episoden darin werden
+   * gekennzeichnet (auch nachträglich, run-day writeDay).
+   */
+  badRanges: { from: number; to: number; reason: string }[];
 }
 
 export function newBookStats(): BookSourceStats {
@@ -60,6 +66,7 @@ export function newBookStats(): BookSourceStats {
     firstT: null,
     lastT: null,
     examples: [],
+    badRanges: [],
   };
 }
 
@@ -225,6 +232,13 @@ export async function* bookEvents(
   let skipToU = -1;
   let first = true;
   const out: RefillBookEvent[] = [];
+  /** Zeitpunkt der letzten bestandenen Probe bzw. des letzten Neuaufsetzens (Buch bis dahin bestätigt) */
+  let lastGood = -Infinity;
+  const bad = (T: number, reason: string) => {
+    const from = Number.isFinite(lastGood) ? lastGood : T;
+    stats.badRanges.push({ from, to: T, reason });
+    out.push({ k: 'gap', from, to: T, reason, book: true });
+  };
 
   const doReset = (s: SnapIn, gap: boolean) => {
     ver.load(s.snap);
@@ -233,6 +247,7 @@ export async function* bookEvents(
     skipToU = s.snap.u;
     stats.resets++;
     stats.firstT ??= s.snap.T;
+    lastGood = s.snap.T;
     out.push({ k: 'reset', snap: s.snap, gap });
   };
   if (start) {
@@ -270,7 +285,13 @@ export async function* bookEvents(
         stats.restMismatches++;
         if (stats.examples.length < 10)
           stats.examples.push({ rest: s.snap.u, T: s.snap.T, diff: r.n });
-      }
+        // unabhängiger Börsenstand weicht ab: Buch seit der letzten guten Probe zweifelhaft, ab hier ungültig bis
+        // zum nächsten Schnappschuss (der dann neu aufsetzt)
+        bad(s.snap.T, 'rest_mismatch');
+        valid = false;
+        stats.invalidations++;
+        out.push({ k: 'invalid', T: s.snap.T, reason: 'rest_mismatch' });
+      } else lastGood = s.snap.T;
       return;
     }
     if (k === 'start' || k === 'sync' || k === 'resume' || !valid) {
@@ -286,11 +307,14 @@ export async function* bookEvents(
       stats.snapshotMismatches++;
       if (stats.examples.length < 10)
         stats.examples.push({ snap: s.snap.u, kind: k, T: s.snap.T, diff: r.n, winOk });
-      // eigene Rekonstruktion weicht ab: Buch ab hier aus dem Schnappschuss (Lücke für die Engine)
+      // eigene Rekonstruktion weicht ab: Zeitraum seit der letzten guten Probe kennzeichnen, Buch ab hier aus dem
+      // Schnappschuss
+      bad(s.snap.T, 'snapshot_mismatch');
       out.push({ k: 'invalid', T: s.snap.T, reason: 'snapshot_mismatch' });
       doReset(s, true);
       return;
     }
+    lastGood = s.snap.T;
     out.push({ k: 'coverage', T: s.snap.T, coverage: s.snap.coverage });
   };
 

@@ -2,6 +2,7 @@
 // festzulegen. Nutzt nur Eingangsgrößen (G, V0, N, C, Dauer, Anzahl) – keine Ergebnisspalten (Xmax) außer der
 // Klassenverteilung als Häufigkeit. Rein.
 import { derive } from './classify.ts';
+import { sampledBelowF } from './probe.ts';
 import { CLS, CLS_NAMES, INVALID_MASK, RULE, type EndedInfo, type EpisodeRow } from './types.ts';
 
 /** Kandidaten für F in USDT (Notional). */
@@ -37,6 +38,8 @@ export interface MeasureOptions {
   day: string;
   /** price_unit·qty_unit je USDT (10^(priceDecimals + qtyDecimals)) */
   notionalPerUsdt: number;
+  /** für die Auswahl der Stichprobe unter F */
+  symId: number;
   /** Lots je ganzer Einheit (10^qtyDecimals) */
   lotsPerUnit: number;
   rowBytes?: { raw: number; compressed: number };
@@ -90,6 +93,8 @@ export class LogHist {
 
 interface PerF {
   rows: number;
+  /** Stichprobe unter diesem F (1 von RULE.SAMPLE_BELOW_F) */
+  sampled: number;
   invalid: number;
   nPos: number;
   cls: number[];
@@ -106,6 +111,7 @@ export class RefillMeasure {
   private readonly allG = new LogHist();
   private readonly per: PerF[] = F_CANDIDATES_USDT.map(() => ({
     rows: 0,
+    sampled: 0,
     invalid: 0,
     nPos: 0,
     cls: [0, 0, 0, 0, 0],
@@ -122,7 +128,13 @@ export class RefillMeasure {
   }
 
   ended(e: EndedInfo): void {
-    if (e.inDay) this.allG.add((e.g * e.px) / this.opt.notionalPerUsdt);
+    if (!e.inDay) return;
+    const g = (e.g * e.px) / this.opt.notionalPerUsdt;
+    this.allG.add(g);
+    if (sampledBelowF(this.opt.symId, e.t0, e.side, e.px))
+      F_CANDIDATES_USDT.forEach((f, i) => {
+        if (g < f) this.per[i]!.sampled++;
+      });
   }
 
   episode(r: EpisodeRow): void {
@@ -160,9 +172,13 @@ export class RefillMeasure {
       return {
         fUsdt: f,
         rows: p.rows,
+        sampledRows: p.sampled,
+        probeRows: this.probes,
         invalidShare: p.rows ? round(p.invalid / p.rows, 4) : 0,
         estRawMb: round((p.rows * rb.raw) / 1048576, 1),
         estCompressedMb: round((p.rows * rb.compressed) / 1048576, 2),
+        /** Episoden + Stichprobe unter F + Nicht-Ereignis-Stichprobe */
+        estTotalMb: round(((p.rows + p.sampled + this.probes) * rb.compressed) / 1048576, 2),
         classes: cls,
         gUsdt: p.g.quantiles(),
         v0Units: p.v0.quantiles(),
@@ -192,7 +208,13 @@ export interface MeasureResult {
   episodesAll: number;
   gAllUsdt: Record<string, number> | null;
   probes: number;
-  perF: { fUsdt: number; rows: number; estCompressedMb: number; [k: string]: unknown }[];
+  perF: {
+    fUsdt: number;
+    rows: number;
+    sampledRows?: number;
+    estCompressedMb: number;
+    [k: string]: unknown;
+  }[];
   [k: string]: unknown;
 }
 
@@ -227,7 +249,8 @@ export function decideMinNotional(
       let worst = rs[0]!;
       let rows = -1;
       for (const r of rs) {
-        const n = r.perF.find((x) => x.fUsdt === f)?.rows ?? 0;
+        const pf = r.perF.find((x) => x.fUsdt === f);
+        const n = (pf?.rows ?? 0) + (pf?.sampledRows ?? 0);
         if (n > rows) {
           rows = n;
           worst = r;

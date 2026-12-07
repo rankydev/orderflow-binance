@@ -24,7 +24,7 @@ import {
 } from '@orderflow/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { putVisionFile, tmpDir } from '../../importer/test/helpers.ts';
-import { runDay } from '../src/run-day.ts';
+import { markRun, runDay, type RunDayOptions } from '../src/run-day.ts';
 
 const base = parseConfig(process.env).db;
 const cfg: DbConfig = { ...base, database: `${base.database}_test_refill` };
@@ -88,6 +88,7 @@ async function seed(db: Sql): Promise<void> {
   };
   let flip = 1;
   let resynced = false;
+  let corrupted = false;
   let nextSnap = start + 3_600_000;
   for (const T of times) {
     if (T >= gapFrom && T < gapFrom + 20_000) continue; // Lücke: keine Nachrichten
@@ -107,7 +108,15 @@ async function seed(db: Sql): Promise<void> {
     if (block.length >= 100 || T - block[0]!.T >= 10_000) await flush();
     if (T >= nextSnap) {
       await flush();
-      await snapAt(T, u, 'periodic');
+      if (T >= D + 5 * 3_600_000 && !corrupted) {
+        // falscher periodic-Schnappschuss (Bid-Stufe weicht ab): Probe schlägt fehl → Zeitraum seit der letzten
+        // guten Probe nachträglich gekennzeichnet (M1); danach setzt der Strom aus dem Schnappschuss neu auf
+        corrupted = true;
+        const keep = book.get('1|8999810');
+        book.set('1|8999810', 999);
+        await snapAt(T, u, 'periodic');
+        book.set('1|8999810', keep!);
+      } else await snapAt(T, u, 'periodic');
       nextSnap += 3_600_000;
     }
   }
@@ -120,10 +129,11 @@ async function seed(db: Sql): Promise<void> {
     csvLine(2, BA, 60, ep, false),
     csvLine(3, BA, 60, ep + 200, false),
     csvLine(4, BB, 1, ep + 60_000, true),
-    csvLine(5, BA, 200, gapFrom + 10_000, false),
-    csvLine(6, BA, 3, D + DAY - 1_000, false),
+    csvLine(5, BA, 150, D + 4.5 * 3_600_000, false),
+    csvLine(6, BA, 200, gapFrom + 10_000, false),
+    csvLine(7, BA, 3, D + DAY - 1_000, false),
   ];
-  const next = [csvLine(7, BA, 1, D + DAY + 500_000, false)];
+  const next = [csvLine(8, BA, 1, D + DAY + 500_000, false)];
   const head =
     'agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker';
   for (const [d, rows] of [
@@ -138,7 +148,7 @@ async function seed(db: Sql): Promise<void> {
     );
 }
 
-const opts = (measure = false) => ({
+const opts = (measure = false, more: Partial<RunDayOptions> = {}) => ({
   sql,
   sqlRead,
   spec: BTC,
@@ -149,6 +159,8 @@ const opts = (measure = false) => ({
   workDir,
   pauseMs: 0,
   log: () => {},
+  rawFrom: D - 3_600_000,
+  ...more,
 });
 
 const tableHash = async (t: string) =>
@@ -186,7 +198,6 @@ describe('Nachrechnung eines Symbol-Tags', () => {
     const r = await runDay(opts());
     expect(r.state).toBe('ok');
     expect(r.book.snapshotsChecked).toBeGreaterThan(20);
-    expect(r.book.snapshotMismatches).toBe(0);
     expect(r.book.undetectedGaps).toBe(0);
     const eps = await admin`SELECT * FROM refill_episode ORDER BY t0`;
     // gespeichert: 120 Lots und 200 Lots bei BA (≥ 10 000 USDT); 3 und 1 Lot nur in den Zählern
@@ -199,11 +210,23 @@ describe('Nachrechnung eines Symbol-Tags', () => {
       ]),
     ).toEqual([
       [120, 500, 380, CLS.HOLD],
+      // zwischen guter Probe (D + 4 h) und abweichender (D + 5 h): Werte gerechnet, aber nachträglich GAP_BOOK
+      [150, 380, 380, CLS.HOLD],
       // in der Lücke: kein V0 (Buch ungültig), V1 nach dem Neuaufsetzen bekannt, Klasse nicht bestimmbar
       [200, null, 380, CLS.NONE],
     ]);
     expect(eps[0]!.flags & FLAG.GAP_BOOK).toBe(0);
-    expect(eps[1]!.flags & (FLAG.GAP_BOOK | FLAG.NO_BOOK)).toBe(FLAG.GAP_BOOK | FLAG.NO_BOOK);
+    expect(eps[1]!.flags & (FLAG.GAP_BOOK | FLAG.NO_BOOK)).toBe(FLAG.GAP_BOOK);
+    expect(eps[2]!.flags & (FLAG.GAP_BOOK | FLAG.NO_BOOK)).toBe(FLAG.GAP_BOOK | FLAG.NO_BOOK);
+    expect(r.book.snapshotMismatches).toBe(1);
+    expect(r.book.badRanges).toHaveLength(1);
+    // neue Spalten: v_first, bekannter Bereich in Ticks (Fenster ±1 % ≈ 9 000 Ticks, Coverage unbegrenzt)
+    expect(Number(eps[0]!.v_first)).toBe(500);
+    expect([eps[0]!.cov_lo0, eps[0]!.cov_hi0]).toEqual([
+      (8_910_000 - BA) / 10,
+      (9_090_000 - BA) / 10,
+    ]);
+    expect(eps[0]!.cov_hi1).toBe((9_090_000 - BA) / 10);
     const [p] =
       await admin`SELECT count(*)::int AS n, count(*) FILTER (WHERE v0 IS NULL)::int AS nobook FROM refill_probe`;
     expect(p!.n).toBe(8640);
@@ -213,13 +236,17 @@ describe('Nachrechnung eines Symbol-Tags', () => {
                                 FROM refill_hour GROUP BY side ORDER BY side`;
     expect(hours).toEqual([
       { side: 1, n: 1, g: 1, q: 1 },
-      { side: 2, n: 3, g: 323, q: 323 },
+      { side: 2, n: 4, g: 473, q: 473 },
     ]);
     const gaps = await admin`SELECT reason, from_ts, to_ts FROM refill_gap ORDER BY from_ts`;
-    expect(gaps.map((g) => g.reason)).toEqual(['book_invalid']);
+    expect(gaps.map((g) => g.reason)).toEqual([
+      'snapshot_mismatch',
+      'book_invalid',
+      'book_invalid',
+    ]);
     const [st] =
-      await admin`SELECT state, n_episodes, n_probes, f_usdt::int AS f FROM refill_status`;
-    expect(st).toEqual({ state: 'ok', n_episodes: 2, n_probes: 8640, f: 10000 });
+      await admin`SELECT state, n_episodes, n_probes, f_usdt::int AS f, run_state FROM refill_status`;
+    expect(st).toEqual({ state: 'ok', n_episodes: 3, n_probes: 8640, f: 10000, run_state: 'done' });
   });
 
   it('Wiederholung ersetzt den Tag bitgleich, auch wenn er schon komprimiert ist', async () => {
@@ -241,8 +268,8 @@ describe('Nachrechnung eines Symbol-Tags', () => {
     const before = await tableHash('refill_status');
     const r = await runDay(opts(true));
     expect(r.state).toBe('measured');
-    expect(r.measure!.perF.find((x) => x.fUsdt === 10_000)!.rows).toBe(2);
-    expect(r.measure!.episodesAll).toBe(4);
+    expect(r.measure!.perF.find((x) => x.fUsdt === 10_000)!.rows).toBe(3);
+    expect(r.measure!.episodesAll).toBe(5);
     expect(await tableHash('refill_status')).toEqual(before);
   });
 
@@ -261,13 +288,47 @@ describe('Nachrechnung eines Symbol-Tags', () => {
           '\n',
       );
     }
-    const r = await runDay({ ...opts(), trades: { dataDir: dir2, workDir, download: false } });
+    const t2 = { dataDir: dir2, workDir, download: false };
+    // ok liegt vor: tail_pending wäre schlechter → verweigert, Daten unverändert
+    const h0 = await tableHash('refill_episode');
+    const refused = await runDay({ ...opts(), trades: t2 });
+    expect(refused.state).toBe('refused');
+    expect(await tableHash('refill_episode')).toEqual(h0);
+    const r = await runDay({ ...opts(), trades: t2, allowDegrade: true });
     expect(r.state).toBe('tail_pending');
     const [e] = await admin`SELECT flags FROM refill_episode`;
     expect(e!.flags & FLAG.TAIL_OPEN).toBe(FLAG.TAIL_OPEN);
     const [st] = await admin`SELECT state FROM refill_status`;
     expect(st!.state).toBe('tail_pending');
-    await runDay(opts());
+    // Besserung (Folgetag da) ist erlaubt
+    expect((await runDay(opts())).state).toBe('ok');
+  });
+
+  it('H4: fehlende Tagesdatei → failed, nichts geschrieben; Rohdaten später als der Vorlauf → refused', async () => {
+    const h0 = await tableHash('refill_episode');
+    const s0 = await tableHash('refill_status');
+    const empty = tmpDir('refill-none-');
+    const f = await runDay({ ...opts(), trades: { dataDir: empty, workDir, download: false } });
+    expect(f.state).toBe('failed');
+    expect(await tableHash('refill_episode')).toEqual(h0);
+    expect(await tableHash('refill_status')).toEqual(s0);
+    // book_diff beginnt erst nach Tagesbeginn (Aufbewahrung abgelaufen): guter Tag bleibt
+    const late = await runDay(opts(false, { rawFrom: D + 60_000 }));
+    expect(late.state).toBe('refused');
+    expect(late.note).toMatch(/Rohdaten/);
+    expect(await tableHash('refill_episode')).toEqual(h0);
+  });
+
+  it('M4: Laufzustand getrennt – failed/running überschreiben den gespeicherten Zustand nicht', async () => {
+    await markRun(sql, BTC.symId, DAYS, 'running', null);
+    await markRun(sql, BTC.symId, DAYS, 'failed', 'Test');
+    const [st] = await admin`SELECT state, n_episodes, run_state, run_note FROM refill_status`;
+    expect(st).toEqual({ state: 'ok', n_episodes: 3, run_state: 'failed', run_note: 'Test' });
+    // ein neuer Tag ohne Daten: state none
+    await markRun(sql, BTC.symId, '2026-11-11', 'running', null);
+    const [n] = await admin`SELECT state FROM refill_status WHERE day = '2026-11-11'`;
+    expect(n!.state).toBe('none');
+    await admin`DELETE FROM refill_status WHERE day = '2026-11-11'`;
   });
 });
 
@@ -282,6 +343,17 @@ describe('Rolle of_refill', () => {
       sql`INSERT INTO book_gap VALUES (1, 'book', now(), now(), 'x', NULL)`,
     ).rejects.toThrow(/permission denied/);
     await expect(sql`UPDATE refill_episode SET g = g`).rejects.toThrow(/permission denied/);
+    await sql`UPDATE refill_episode SET flags = flags WHERE false`; // nur flags (nachträgliche Kennzeichnung)
+    // fremde SECURITY-DEFINER-Funktionen anderer Rollen: kein EXECUTE
+    for (const fn of [
+      'of_book_set_retention(14)',
+      "of_recompress_chunk('refill_episode'::regclass)",
+    ])
+      await expect(sql.unsafe(`SELECT ${fn}`)).rejects.toThrow(/permission denied/);
+    const [d] = await admin`
+      SELECT count(*)::int AS n FROM pg_proc p JOIN pg_namespace ns ON ns.oid = p.pronamespace
+       WHERE ns.nspname = 'public' AND p.prosecdef AND has_function_privilege('of_refill', p.oid, 'EXECUTE')`;
+    expect(d!.n).toBe(1); // nur of_refill_open_day
     await expect(sql`CREATE TABLE x (a int)`).rejects.toThrow(/permission denied/);
     const [r] =
       await admin`SELECT rolsuper, rolconnlimit, (SELECT setconfig FROM pg_db_role_setting s WHERE s.setrole = r.oid AND s.setdatabase = 0) AS cfg

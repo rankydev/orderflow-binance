@@ -33,6 +33,8 @@ export function classify(e: ClassInput, minNotional: number): number {
   const x10 = e.xmax[RULE.X_STD];
   if (e.v0 === null || v1 === null || v1 === undefined || x10 === null || x10 === undefined)
     return CLS.NONE;
+  // vorher und nachher nichts sichtbar: weder Wand noch Nachschub messbar (nicht „Wand hält")
+  if (e.v0 === 0 && v1 === 0) return CLS.NONE;
   const { n, c } = derive(e.g, e.v0, v1);
   if (x10 >= X_TICKS || (v1 === 0 && 2 * c < e.v0)) return CLS.BREAK;
   if (2 * c >= e.v0 && c * e.px >= minNotional) return CLS.PULL;

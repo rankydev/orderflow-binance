@@ -1,16 +1,20 @@
 // Refill R1 – Nachrechnung und Messlauf (docs/KONZEPT-REFILL.md, RUNBOOK „Refill R1").
-// Auf dem Server im Compose-Dienst refill-batch (Profil ops, Rolle of_refill, 384 MB), vom Mac über
+// Auf dem Server im Compose-Dienst refill-batch (Profil ops, Rolle of_refill, 768 MB), vom Mac über
 // deploy/book.sh refill-…; lokal gegen eine Test-DB (OF_DB_*, OF_REFILL_DB_*).
 //
-//   main.ts day      --symbol BTCUSDT --date 2026-12-03 [--force]          einen Symbol-Tag ersetzen
-//   main.ts backfill --from 2026-11-30 --to 2026-12-10 [--symbol S[,S]] [--redo] [--force]
+//   main.ts day      --symbol BTCUSDT --date 2026-12-03 [--force] [--allow-degrade]   einen Symbol-Tag ersetzen
+//   main.ts backfill --from 2026-11-30 --to 2026-12-10 [--symbol S[,S]] [--redo] [--force] [--allow-degrade]
 //                                                     Tage aufsteigend, je Tag alle Symbole; ok-Tage nur mit --redo
+//   Ein vorhandener ok/tail_pending-Tag wird nie durch schlechtere Daten ersetzt (Rohdaten teilweise abgelaufen,
+//   weniger Buchnachrichten, schlechterer Zustand) – nur mit --allow-degrade. Fehlt die Vision-Datei des Tages,
+//   wird nie geschrieben.
 //   main.ts measure  --symbol S[,S] --date D[,D] [--out DATEI]            Messlauf R0, schreibt NICHTS in die DB
 //   main.ts decide   DATEI…                                                Entscheidungsregel F aus Messergebnissen
 //   main.ts status   [--days 20]                                           Status, Größen, Lücken (nur lesend)
 //
-// Schutz des laufenden Betriebs: kein Start im Ruhefenster (OF_REFILL_QUIET_*, Standard 07:45–09:30 UTC) und nicht,
-// solange Importer/Finalisierung die Sperre 7042025 halten (beides mit --force übergehbar); höchstens ein Lauf
+// Schutz des laufenden Betriebs: kein Symbol-Tag beginnt im Ruhefenster (OF_REFILL_QUIET_*, Standard 07:45–09:30
+// UTC) oder solange Importer/Finalisierung die Sperre 7042025 halten (geprüft vor JEDEM Symbol-Tag; ein Backfill
+// hält dann mit Exit 3 an; beides mit --force übergehbar); höchstens ein Lauf
 // (Sperre 7042029); book_diff stundenweise mit Pause; Rolle mit statement_timeout.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
@@ -23,10 +27,11 @@ import {
 } from '@orderflow/core/refill';
 import { connect, type Sql } from '@orderflow/db';
 import { inQuiet, parseRefillConfig, type RefillAppConfig } from './config.ts';
+import { cleanWork } from './work.ts';
 import {
   dayBounds,
   IMPORTER_LOCK,
-  markStatus,
+  markRun,
   REFILL_LOCK_KEY,
   runDay,
   type RunDayResult,
@@ -55,19 +60,22 @@ function summary(r: RunDayResult): string {
   );
 }
 
-async function guards(sql: Sql, cfg: RefillAppConfig, force: boolean): Promise<void> {
+async function takeLock(sql: Sql): Promise<void> {
   const [l] = await sql`SELECT pg_try_advisory_lock(${REFILL_LOCK_KEY}) AS ok`;
   if (!l?.ok) throw new Error('ein anderer Refill-Lauf hält die Sperre 7042029 – abgebrochen');
-  if (force) return;
+}
+
+/** Ruhefenster und Importer-Sperre – vor jedem Symbol-Tag; liefert den Grund oder null. */
+async function blocked(sql: Sql, cfg: RefillAppConfig, force: boolean): Promise<string | null> {
+  if (force) return null;
   if (inQuiet(Date.now(), cfg.quiet))
-    throw new Error(
-      'Ruhefenster (Finalisierung, OF_REFILL_QUIET_FROM/TO) – später starten oder --force',
-    );
+    return 'Ruhefenster (Finalisierung, OF_REFILL_QUIET_FROM/TO) – später fortsetzen oder --force';
   const [i] = await sql`
     SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND classid = 0
                     AND objid = ${IMPORTER_LOCK} AND objsubid = 1 AND granted) AS held`;
   if (i?.held)
-    throw new Error('Importer/Finalisierung hält die Sperre 7042025 – später starten oder --force');
+    return 'Importer/Finalisierung hält die Sperre 7042025 – später fortsetzen oder --force';
+  return null;
 }
 
 async function oneDay(
@@ -77,15 +85,15 @@ async function oneDay(
   symbol: string,
   day: string,
   measure: boolean,
+  allowDegrade = false,
 ): Promise<RunDayResult> {
   const spec = getSymbol(symbol);
   const minUsdt = cfg.minUsdt[symbol];
   if (!minUsdt) throw new Error(`keine Mindestgröße für ${symbol} (OF_REFILL_MIN_USDT)`);
-  const minNotional = Math.round(minUsdt * 10 ** (spec.priceDecimals + spec.qtyDecimals));
   // Rohdaten vollständig? (Vorlauf vor Tagesbeginn, Aufbewahrung 14 Tage)
   const { dayStart } = dayBounds(day);
   const [cov] = await sql`
-    SELECT min(ts) AS a, max(t_last) AS b FROM book_diff
+    SELECT min(ts) AS a FROM book_diff
      WHERE sym_id = ${spec.symId} AND ts >= ${new Date(dayStart - WARMUP_MS - 3_600_000)}
        AND ts < ${new Date(dayStart + DAY + 3_600_000)}`;
   const a = cov?.a ? (cov.a as Date).getTime() : null;
@@ -95,9 +103,19 @@ async function oneDay(
     log(
       `${symbol} ${day}: Rohdaten erst ab ${new Date(a).toISOString()} – Episoden davor ohne Buch (Kennzeichen)`,
     );
-  if (!measure) await markStatus(sql, spec.symId, day, 'running', minUsdt, minNotional, null);
+  // Schutz: Rohdaten unvollständig und ein guter Tag liegt vor → ohne --allow-degrade gar nicht erst rechnen
+  if (!measure && a > dayStart - WARMUP_MS && !allowDegrade) {
+    const [old] = await sql`
+      SELECT state FROM refill_status WHERE sym_id = ${spec.symId} AND day = ${day}::date AND rv = ${REFILL_RULE_VERSION}`;
+    if (old && (old.state === 'ok' || old.state === 'tail_pending')) {
+      const note = `Rohdaten erst ab ${new Date(a).toISOString()}, gespeichert ist ${old.state as string} – nichts gerechnet (--allow-degrade)`;
+      await markRun(sql, spec.symId, day, 'refused', note);
+      throw new Error(note);
+    }
+  }
+  if (!measure) await markRun(sql, spec.symId, day, 'running', null);
   try {
-    return await runDay({
+    const r = await runDay({
       sql,
       sqlRead,
       spec,
@@ -108,20 +126,25 @@ async function oneDay(
       workDir: cfg.workDir,
       pauseMs: cfg.pauseMs,
       log,
+      rawFrom: a,
+      allowDegrade,
     });
+    if (!measure && (r.state === 'failed' || r.state === 'refused'))
+      await markRun(sql, spec.symId, day, r.state, r.note ?? null);
+    return r;
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    if (!measure)
-      await markStatus(sql, spec.symId, day, 'failed', minUsdt, minNotional, msg.slice(0, 500));
+    if (!measure) await markRun(sql, spec.symId, day, 'failed', msg.slice(0, 500));
     throw e;
   }
 }
 
 async function status(sql: Sql, nDays: number): Promise<void> {
   const rows = await sql`
-    SELECT s.name, r.day::text AS day, r.rv, r.state, r.n_episodes, r.n_probes, r.f_usdt::text AS f, r.written_to,
-           r.started_at, r.finished_at, (r.stats->>'runtimeMs')::int AS ms, (r.stats->>'rssPeakMb')::int AS rss,
-           r.stats->'checks' AS checks, left(coalesce(r.note, ''), 160) AS note
+    SELECT s.name, r.day::text AS day, r.rv, r.state, r.n_episodes, r.n_sampled, r.n_probes, r.f_usdt::text AS f,
+           r.written_to, r.started_at, r.finished_at, (r.stats->>'runtimeMs')::int AS ms,
+           (r.stats->>'rssPeakMb')::int AS rss, r.stats->'checks' AS checks, r.run_state, r.run_started,
+           left(coalesce(r.run_note, ''), 160) AS note
       FROM refill_status r JOIN symbol s USING (sym_id)
      WHERE r.day > current_date - ${nDays}::int ORDER BY r.day, s.name`;
   for (const r of rows)
@@ -133,11 +156,13 @@ async function status(sql: Sql, nDays: number): Promise<void> {
         `rv${r.rv}`,
         r.state,
         `ep=${r.n_episodes ?? '-'}`,
+        `sampled=${r.n_sampled ?? '-'}`,
         `probes=${r.n_probes ?? '-'}`,
         `F=${r.f}`,
         `s=${r.ms === null ? '-' : (r.ms / 1000).toFixed(0)}`,
         `rss=${r.rss ?? '-'}`,
         `checks=${JSON.stringify(r.checks ?? {})}`,
+        `run=${r.run_state}@${(r.run_started as Date).toISOString()}`,
         r.note,
       ].join('|'),
     );
@@ -171,6 +196,7 @@ async function main(argv: string[]): Promise<number> {
       days: { type: 'string' },
       out: { type: 'string' },
       redo: { type: 'boolean' },
+      'allow-degrade': { type: 'boolean' },
       force: { type: 'boolean' },
       'row-bytes': { type: 'string' },
     },
@@ -198,12 +224,18 @@ async function main(argv: string[]): Promise<number> {
     const syms = (v.symbol ?? 'BTCUSDT,ETHUSDT').split(',').map((s) => s.trim());
     for (const s of syms) getSymbol(s);
     await sqlRead`SET default_transaction_read_only = on`;
+    if (cmd === 'measure' || cmd === 'day' || cmd === 'backfill') {
+      await takeLock(sql);
+      const n = cleanWork(cfg.workDir);
+      if (n) log(`Arbeitsverzeichnis: ${n} alte Dateien entfernt`);
+    }
     if (cmd === 'measure') {
       if (!v.date) throw new Error('--date fehlt');
-      await guards(sql, cfg, !!v.force);
       const out: MeasureResult[] = [];
       for (const d of v.date.split(','))
         for (const s of syms) {
+          const why = await blocked(sql, cfg, !!v.force);
+          if (why) throw new Error(why);
           const r = await oneDay(sql, sqlRead, cfg, s, d.trim(), true);
           log(summary(r));
           out.push(r.measure!);
@@ -220,21 +252,26 @@ async function main(argv: string[]): Promise<number> {
       const yesterday = new Date(Math.floor(Date.now() / DAY) * DAY - DAY)
         .toISOString()
         .slice(0, 10);
-      await guards(sql, cfg, !!v.force);
       let rc = 0;
       for (const d of list) {
         if (d > yesterday) throw new Error(`${d}: höchstens gestern (${yesterday})`);
         for (const s of syms) {
+          const why = await blocked(sql, cfg, !!v.force);
+          if (why) {
+            log(`angehalten vor ${s} ${d}: ${why}`);
+            return 3;
+          }
           if (cmd === 'backfill' && !v.redo) {
             const [st] = await sql`
-              SELECT state, rv FROM refill_status WHERE sym_id = ${getSymbol(s).symId} AND day = ${d}::date`;
-            if (st?.state === 'ok' && st.rv === REFILL_RULE_VERSION) {
+              SELECT state FROM refill_status
+               WHERE sym_id = ${getSymbol(s).symId} AND day = ${d}::date AND rv = ${REFILL_RULE_VERSION}`;
+            if (st?.state === 'ok') {
               log(`${s} ${d}: schon ok – übersprungen (--redo zum Wiederholen)`);
               continue;
             }
           }
           try {
-            const r = await oneDay(sql, sqlRead, cfg, s, d, false);
+            const r = await oneDay(sql, sqlRead, cfg, s, d, false, !!v['allow-degrade']);
             log(summary(r));
             console.log(
               JSON.stringify({
@@ -242,10 +279,15 @@ async function main(argv: string[]): Promise<number> {
                 day: d,
                 state: r.state,
                 episodes: r.episodes,
+                sampled: r.sampled,
+                note: r.note,
                 checks: r.checks,
               }),
             );
-            if (r.state === 'failed') rc = 1;
+            if (r.state === 'failed' || r.state === 'refused') {
+              log(`${s} ${d}: ${r.note ?? r.state}`);
+              rc = 1;
+            }
           } catch (e) {
             log(`${s} ${d}: FEHLER ${e instanceof Error ? e.message : String(e)}`);
             rc = 1;

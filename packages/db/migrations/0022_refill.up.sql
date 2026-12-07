@@ -51,14 +51,23 @@ CREATE TABLE refill_episode (
   depth_ask0  bigint,
   depth_bid1  bigint,
   depth_ask1  bigint,
-  x2          smallint,
-  x5          smallint,
-  x10         smallint,
-  x30         smallint,
-  xc2         smallint,
-  xc5         smallint,
-  xc10        smallint,
-  xc30        smallint,
+  -- Stand nach der ersten Buchnachricht ab t0 (N′ = G − (max(V0, v_first) − V1))
+  v_first     bigint,
+  -- vollständig bekannter Bereich (Fenster ∩ Coverage) der Seite relativ zu P in Ticks, bei t0 und T_m(1 s):
+  -- Gebote ab P + cov_lo, Angebote bis P + cov_hi vollständig; damit ist jede Summe (Tiefe, Band, Zeile) später
+  -- auf Vollständigkeit prüfbar (Kennzeichen DEPTH0/DEPTH1/BAND/ROW_PARTIAL)
+  cov_lo0     integer,
+  cov_hi0     integer,
+  cov_lo1     integer,
+  cov_hi1     integer,
+  x2          integer,
+  x5          integer,
+  x10         integer,
+  x30         integer,
+  xc2         integer,
+  xc5         integer,
+  xc10        integer,
+  xc30        integer,
   pred_dt_ms  integer,
   pred_dpx    smallint,
   g_small_between bigint  NOT NULL DEFAULT 0,
@@ -118,14 +127,23 @@ CREATE TABLE refill_probe (
   depth_ask0  bigint,
   depth_bid1  bigint,
   depth_ask1  bigint,
-  x2          smallint,
-  x5          smallint,
-  x10         smallint,
-  x30         smallint,
-  xc2         smallint,
-  xc5         smallint,
-  xc10        smallint,
-  xc30        smallint,
+  -- Stand nach der ersten Buchnachricht ab t0 (N′ = G − (max(V0, v_first) − V1))
+  v_first     bigint,
+  -- vollständig bekannter Bereich (Fenster ∩ Coverage) der Seite relativ zu P in Ticks, bei t0 und T_m(1 s):
+  -- Gebote ab P + cov_lo, Angebote bis P + cov_hi vollständig; damit ist jede Summe (Tiefe, Band, Zeile) später
+  -- auf Vollständigkeit prüfbar (Kennzeichen DEPTH0/DEPTH1/BAND/ROW_PARTIAL)
+  cov_lo0     integer,
+  cov_hi0     integer,
+  cov_lo1     integer,
+  cov_hi1     integer,
+  x2          integer,
+  x5          integer,
+  x10         integer,
+  x30         integer,
+  xc2         integer,
+  xc5         integer,
+  xc10        integer,
+  xc30        integer,
   flags       integer     NOT NULL,
   PRIMARY KEY (sym_id, ts, rv)
 );
@@ -165,6 +183,7 @@ CREATE TABLE refill_hour (
   n_stored    integer     NOT NULL,
   g_stored    bigint      NOT NULL,
   n_stored_invalid integer NOT NULL,
+  n_sampled   integer     NOT NULL,   -- Stichprobe unter F (1 von 32), in n_all/g_all enthalten
   n_trades    integer     NOT NULL,
   q_trades    bigint      NOT NULL,
   PRIMARY KEY (sym_id, day, hour, side, rv)
@@ -188,21 +207,26 @@ CREATE TABLE refill_status (
   sym_id       smallint    NOT NULL,
   day          date        NOT NULL,
   rv           smallint    NOT NULL,
-  -- running = in Arbeit (abgebrochen, wenn alt); ok = vollständig; tail_pending = Folgetag fehlte (Episoden
-  -- am Tagesende mit tail_open, Wiederholung nach Eintreffen der Datei); failed = Fehler (note)
-  state        text        NOT NULL CHECK (state IN ('running', 'ok', 'tail_pending', 'failed')),
+  -- Stand der GESPEICHERTEN Daten (nur beim Schreiben eines Tages gesetzt): none = noch nichts geschrieben;
+  -- ok = vollständig; tail_pending = Folgetag fehlte (Episoden am Tagesende tail_open, Wiederholung ersetzt ihn)
+  state        text        NOT NULL CHECK (state IN ('none', 'ok', 'tail_pending')),
   src          smallint    NOT NULL DEFAULT 1 CHECK (src IN (1, 2)),
-  min_notional bigint      NOT NULL,          -- F in price_unit·qty_unit
-  f_usdt       numeric     NOT NULL,          -- F in USDT
+  min_notional bigint,                        -- F in price_unit·qty_unit der gespeicherten Daten
+  f_usdt       numeric,                       -- F in USDT
   written_to   timestamptz,                   -- Wasserstand: Daten bis hier geschrieben (Tagesende bei ok)
   n_episodes   integer,
+  n_sampled    integer,
   n_probes     integer,
-  started_at   timestamptz NOT NULL DEFAULT now(),
+  started_at   timestamptz,                   -- Beginn des Laufs, der die gespeicherten Daten schrieb
   finished_at  timestamptz,
   params       jsonb,
   stats        jsonb,
-  note         text,
-  PRIMARY KEY (sym_id, day)
+  -- letzter Lauf, unabhängig von den Daten: running, done (geschrieben), failed (Fehler, Daten unverändert),
+  -- refused (Schutz gegen Verschlechterung, Daten unverändert)
+  run_state    text        NOT NULL DEFAULT 'running' CHECK (run_state IN ('running', 'done', 'failed', 'refused')),
+  run_started  timestamptz NOT NULL DEFAULT now(),
+  run_note     text,
+  PRIMARY KEY (sym_id, day, rv)
 );
 
 -- Schon komprimierte Chunks eines Tages entpacken, damit die Nachrechnung ihn ersetzen kann (nie in
@@ -216,6 +240,7 @@ DECLARE
   c regclass;
   n integer := 0;
   a timestamptz := p_day::timestamp AT TIME ZONE 'UTC';
+  old_lt text := current_setting('lock_timeout');
 BEGIN
   IF p_day IS NULL THEN
     RAISE EXCEPTION 'of_refill_open_day: Tag fehlt' USING ERRCODE = '22023';
@@ -231,6 +256,8 @@ BEGIN
     PERFORM public.decompress_chunk(c, if_compressed => true);
     n := n + 1;
   END LOOP;
+  -- Sperrfrist nur für das Entpacken; danach gilt wieder die der Sitzung bzw. Rolle
+  PERFORM set_config('lock_timeout', old_lt, true);
   RETURN n;
 END
 $$;
@@ -258,9 +285,11 @@ END
 $$;
 GRANT USAGE ON SCHEMA public TO of_refill;
 REVOKE CREATE ON SCHEMA public FROM of_refill;
-GRANT SELECT ON symbol, book_diff, book_snap, book_gap, book_status TO of_refill;
+GRANT SELECT ON symbol, book_diff, book_snap, book_gap TO of_refill;
 GRANT SELECT, INSERT, DELETE ON refill_episode, refill_probe, refill_hour, refill_gap TO of_refill;
-GRANT SELECT, INSERT, UPDATE, DELETE ON refill_status TO of_refill;
+-- Kennzeichen nachträglich in derselben Schreibtransaktion setzen (Probe-Abweichung erst später erkannt)
+GRANT UPDATE (flags) ON refill_episode, refill_probe TO of_refill;
+GRANT SELECT, INSERT, UPDATE ON refill_status TO of_refill;
 GRANT EXECUTE ON FUNCTION of_refill_open_day(date) TO of_refill;
 
 -- API (R3) liest die neuen Tabellen

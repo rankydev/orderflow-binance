@@ -46,6 +46,12 @@ export const RULE = {
   PROBE_G_MS: 1_000,
   /** g_small_between: nicht gespeicherte Episoden bei P höchstens so weit zurück. */
   SMALL_LOOKBACK_MS: 1_800_000,
+  /**
+   * Stichprobe der Episoden unter F: jede 32. (Auswahl per Hash aus Symbol, t0, Seite, P – reproduzierbar,
+   * unabhängig von Stückelung und Startpunkt) wird mit allen Feldern gespeichert, Kennzeichen SAMPLED_BELOW_F.
+   * Hochrechnung: Gewicht 32.
+   */
+  SAMPLE_BELOW_F: 32,
 } as const;
 
 /** Spätester Messpunkt nach t_last (Xmax 30 s) – danach ist eine Episode vollständig. */
@@ -85,6 +91,18 @@ export const FLAG = {
   TAIL_OPEN: 512,
   /** Symbol trägt RPI-Liquidität (unsichtbar im Depth-Stream); in R1 nicht gesetzt */
   RPI: 1024,
+  /** Tiefe ±10 Bp bei t0 reicht über den vollständig bekannten Bereich bzw. das Fenster (Summe evtl. zu klein) */
+  DEPTH0_PARTIAL: 2048,
+  /** dasselbe für die Tiefe bei T_m(1 s) */
+  DEPTH1_PARTIAL: 4096,
+  /** Band (P … P ± 2 Ticks) bei t0 oder T_m(1 s) nicht vollständig bekannt */
+  BAND_PARTIAL: 8192,
+  /** Zeile (10 Ticks) bei t0 oder T_m(1 s) nicht vollständig bekannt */
+  ROW_PARTIAL: 16384,
+  /** Episode unter F, gespeichert als Stichprobe (1 von RULE.SAMPLE_BELOW_F) */
+  SAMPLED_BELOW_F: 32768,
+  /** Trades liegen weniger als 31 min vor t0 vor: g_small_between/prev_stored_dt_ms evtl. zu klein */
+  LOOKBACK_SHORT: 65536,
 } as const;
 
 /** Episoden mit einem dieser Kennzeichen sind in der Standardansicht keine Ereignisse. */
@@ -128,6 +146,7 @@ export interface EndedInfo {
   g: number;
   n: number;
   stored: boolean;
+  sampled: boolean;
   inDay: boolean;
 }
 
@@ -176,6 +195,16 @@ export interface BookFields {
   depthAsk0: number | null;
   depthBid1: number | null;
   depthAsk1: number | null;
+  /** Stand bei P nach allen Nachrichten mit T = erstes Nachrichten-T ≥ t0 (für N′ = G − (max(V0, v_first) − V1)) */
+  vFirst: number | null;
+  /**
+   * Vollständig bekannter Bereich der Seite der Stufe relativ zu P in Ticks (Fenster ∩ Coverage): Gebote sind ab
+   * P + lo, Angebote bis P + hi vollständig bekannt; das Fenster begrenzt beide Seiten. Bei t0 und T_m(1 s).
+   */
+  covLo0: number | null;
+  covHi0: number | null;
+  covLo1: number | null;
+  covHi1: number | null;
 }
 
 export interface EpisodeRow extends BookFields {
@@ -229,6 +258,8 @@ export interface HourRow {
   gStored: number;
   /** davon mit Kennzeichen aus INVALID_MASK */
   nStoredInvalid: number;
+  /** als Stichprobe unter F gespeichert (in nAll/gAll enthalten, nicht in nStored) */
+  nSampled: number;
   /** aggTrades der angreifenden Seite mit T in der Stunde (Plausibilität: Σ gAll ≈ Σ qTrades) */
   nTrades: number;
   qTrades: number;
@@ -253,6 +284,8 @@ export interface RefillStats {
   invalidations: number;
   episodesAll: number;
   episodesStored: number;
+  /** Stichprobe unter F (zusätzlich zu episodesStored) */
+  episodesSampled: number;
   probes: number;
   tailOpen: number;
   maxActive: number;

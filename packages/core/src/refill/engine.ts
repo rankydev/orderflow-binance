@@ -13,7 +13,7 @@ import { WindowedBook } from '../book/window.ts';
 import { ASK, BID, type BookMsg, type Coverage, type Side } from '../book/records.ts';
 import { BookHistory, levelKey, MonoStack, TimerHeap, type BookSummary } from './history.ts';
 import { classify } from './classify.ts';
-import { probeSlot } from './probe.ts';
+import { probeSlot, sampledBelowF } from './probe.ts';
 import {
   FLAG,
   HISTORY_MS,
@@ -58,6 +58,8 @@ interface Ep {
   /** bei gespeicherten Episoden: g_small_between und Abstand zur vorigen gespeicherten */
   gs: number;
   prevDt: number | null;
+  /** Stichprobe unter F */
+  sampled: boolean;
 }
 
 // Art der Zeitgeber, zugleich Reihenfolge bei gleichem Zeitpunkt (keine enums: Node-Type-Stripping)
@@ -109,6 +111,10 @@ export class RefillEngine {
   private now = -Infinity;
   private lastA = -1;
   private lastTradeT: number | null = null;
+  private firstTradeT: number | null = null;
+  /** Trades mit dem laufenden T (für Band/Zeile einer Episode, die erst bei einer späteren aggId desselben T beginnt) */
+  private sameT: TradeIn[] = [];
+  private sameTT = -Infinity;
   private curSummary: BookSummary | null = null;
   private lastPrune = -Infinity;
   private lastMapPrune = -Infinity;
@@ -125,6 +131,7 @@ export class RefillEngine {
     invalidations: 0,
     episodesAll: 0,
     episodesStored: 0,
+    episodesSampled: 0,
     probes: 0,
     tailOpen: 0,
     maxActive: 0,
@@ -320,6 +327,11 @@ export class RefillEngine {
       this.addInterval(this.lastTradeT, T, FLAG.GAP_TRADES, 'trades_gap');
     this.lastA = t.a;
     this.lastTradeT = T;
+    this.firstTradeT ??= T;
+    if (T !== this.sameTT) {
+      this.sameT = [];
+      this.sameTT = T;
+    }
     this.hi.push(T, t.px);
     this.lo.push(T, t.px);
     const side: Side = t.m ? BID : ASK;
@@ -340,6 +352,14 @@ export class RefillEngine {
       e = this.newEpisode(side, t.px, T, t.a, splitPrev);
       this.active.set(key, e);
       this.stats.maxActive = Math.max(this.stats.maxActive, this.active.size);
+      // Band/Zeile: Trades derselben Seite mit gleichem T, die vor dieser Episode kamen (Fegen über mehrere Preise)
+      const row0e = Math.floor(t.px / this.rowPx) * this.rowPx;
+      for (const o of this.sameT) {
+        if (o.m !== t.m) continue;
+        const d = (o.px - t.px) * (side === ASK ? 1 : -1);
+        if (d >= 0 && d <= RULE.BAND_TICKS * this.cfg.tickPx) e.bandAcc += o.q;
+        if (Math.floor(o.px / this.rowPx) * this.rowPx === row0e) e.rowAcc += o.q;
+      }
     }
     e.tLast = T;
     e.aLast = t.a;
@@ -370,6 +390,7 @@ export class RefillEngine {
         p.g += t.q;
         p.n++;
       }
+    this.sameT.push(t);
   }
 
   private newEpisode(side: Side, px: number, T: number, a: number, splitPrev: Ep | null): Ep {
@@ -396,6 +417,7 @@ export class RefillEngine {
       slot: -1,
       gs: 0,
       prevDt: null,
+      sampled: false,
     };
     // Vorgänger: gleiche Seite, |ΔP| ≤ 2 Ticks, Pause ≤ 30 s; der mit dem spätesten t_last, dann kleinster
     // Abstand, dann niedrigerer Preis
@@ -429,6 +451,7 @@ export class RefillEngine {
     if (this.active.get(key) === e) this.active.delete(key);
     this.stats.episodesAll++;
     const stored = e.g * e.px! >= this.cfg.minNotional;
+    const sampled = !stored && sampledBelowF(this.cfg.symId, e.t0, e.side, e.px!);
     const inDay = e.t0 >= this.cfg.dayStart && e.t0 < this.cfg.dayEnd;
     this.cfg.onEnded?.({
       side: e.side,
@@ -438,6 +461,7 @@ export class RefillEngine {
       g: e.g,
       n: e.n,
       stored,
+      sampled,
       inDay,
     });
     let st = this.smallAt.get(key);
@@ -456,6 +480,13 @@ export class RefillEngine {
         h.nAll++;
         h.gAll += e.g;
       }
+      if (!sampled) return;
+      // Stichprobe unter F: volle Messung, aber für g_small_between eine nicht gespeicherte Episode
+      e.sampled = true;
+      e.flags |= FLAG.SAMPLED_BELOW_F;
+      this.pending++;
+      this.stats.maxPending = Math.max(this.stats.maxPending, this.pending);
+      RULE.X_W_MS.forEach((w, i) => this.timers.push(e.tLast + w, TM_CP, { k: TM_CP, e, w: i }));
       return;
     }
     // g_small_between: nicht gespeicherte Episoden bei P seit der vorigen gespeicherten, ≤ 30 min zurück
@@ -518,6 +549,11 @@ export class RefillEngine {
       depthAsk0: null,
       depthBid1: null,
       depthAsk1: null,
+      vFirst: null,
+      covLo0: null,
+      covHi0: null,
+      covLo1: null,
+      covHi1: null,
     };
     if (!this.bookValid || P === null) return f;
     const H = this.hist;
@@ -534,6 +570,8 @@ export class RefillEngine {
       f.depthAsk0 = sum0.depthAsk;
     }
     f.u0 = H.uAt(t0, true);
+    const tf = H.firstT(t0);
+    if (tf !== null) f.vFirst = val(P, tf, false);
     if (f.v0 !== null) {
       const d = H.during(levelKey(side, P), t0, tLast + RULE.V1_OFFSET_MS);
       f.vmax = Math.max(f.v0, d.vmax);
@@ -567,6 +605,24 @@ export class RefillEngine {
     };
     f.bandV0 = sumAt(bandPx, t0, true);
     f.rowV0 = sumAt(rowPxs, t0, true);
+    // Vollständigkeit: bekannter Bereich je Zeitpunkt, Tiefe/Band/Zeile darin? (Kennzeichen in flagsFor)
+    let part = 0;
+    const cover = (sm: BookSummary | null, depthBit: number): [number | null, number | null] => {
+      if (!sm) return [null, null];
+      const kb = Math.max(sm.coverage.bidLo, sm.winLo);
+      const ka = Math.min(sm.coverage.askHi, sm.winHi);
+      const known = (px: number) =>
+        side === BID ? px >= kb && px <= sm.winHi : px <= ka && px >= sm.winLo;
+      if (!bandPx.every(known)) part |= FLAG.BAND_PARTIAL;
+      if (!rowPxs.every(known)) part |= FLAG.ROW_PARTIAL;
+      if (sm.mid === null) part |= depthBit;
+      else {
+        const half = Math.floor((sm.mid * RULE.DEPTH_BP) / 10_000);
+        if (sm.mid - half < kb || sm.mid + half > ka) part |= depthBit;
+      }
+      return [clampTicks((kb - P) / tick), clampTicks((ka - P) / tick)];
+    };
+    [f.covLo0, f.covHi0] = cover(sum0, FLAG.DEPTH0_PARTIAL);
     RULE.V1_S_MS.forEach((s, i) => {
       const Tm1 = H.firstT(tLast + RULE.V1_OFFSET_MS + s);
       if (Tm1 === null) return;
@@ -580,8 +636,10 @@ export class RefillEngine {
           f.depthBid1 = s1.depthBid;
           f.depthAsk1 = s1.depthAsk;
         }
+        [f.covLo1, f.covHi1] = cover(s1, FLAG.DEPTH1_PARTIAL);
       }
     });
+    (f as BookFields & { part?: number }).part = part;
     return f;
   }
 
@@ -596,6 +654,14 @@ export class RefillEngine {
     else if (f.v0 === 0) fl |= FLAG.V0_NULL;
     if ((f as BookFields & { cens?: boolean }).cens) fl |= FLAG.AGE_CENSORED;
     delete (f as BookFields & { cens?: boolean }).cens;
+    fl |= (f as BookFields & { part?: number }).part ?? 0;
+    delete (f as BookFields & { part?: number }).part;
+    if (
+      P !== null &&
+      (this.firstTradeT === null ||
+        t0 - this.firstTradeT < RULE.SMALL_LOOKBACK_MS + RULE.MAX_DUR_MS)
+    )
+      fl |= FLAG.LOOKBACK_SHORT;
     if (P !== null && f.v0 !== null) {
       const s = this.hist.summaryAt(t0, true, () => this.summary());
       if (!s || s.mid === null) fl |= FLAG.COVERAGE_OUT;
@@ -618,6 +684,7 @@ export class RefillEngine {
     let flags = e.flags | this.flagsFor(e.side, e.px, e.t0, e.tLast, f);
     if (tail) flags |= FLAG.TAIL_OPEN;
     if (e.probe) {
+      flags &= ~FLAG.LOOKBACK_SHORT; // ohne Bedeutung für die Stichprobe (kein g_small_between)
       this.probesOpen.splice(this.probesOpen.indexOf(e), 1);
       if (e.t0 >= this.cfg.dayStart && e.t0 < this.cfg.dayEnd) {
         this.stats.probes++;
@@ -646,7 +713,8 @@ export class RefillEngine {
       this.stats.tailOpen++;
       this.minTailT0 = Math.min(this.minTailT0, e.t0);
     }
-    this.stats.episodesStored++;
+    if (e.sampled) this.stats.episodesSampled++;
+    else this.stats.episodesStored++;
     const row: EpisodeRow = {
       symId: this.cfg.symId,
       t0: e.t0,
@@ -672,11 +740,14 @@ export class RefillEngine {
     };
     row.cls = classify(row, this.cfg.minNotional);
     const h = this.hour(e.t0, e.side);
-    h.nAll++;
-    h.gAll += e.g;
-    h.nStored++;
-    h.gStored += e.g;
-    if (flags & INVALID_MASK) h.nStoredInvalid++;
+    if (e.sampled) h.nSampled++;
+    else {
+      h.nAll++;
+      h.gAll += e.g;
+      h.nStored++;
+      h.gStored += e.g;
+      if (flags & INVALID_MASK) h.nStoredInvalid++;
+    }
     this.sink.episode(row);
   }
 
@@ -724,6 +795,7 @@ export class RefillEngine {
       slot,
       gs: 0,
       prevDt: null,
+      sampled: false,
     };
     this.probesOpen.push(e);
     RULE.X_W_MS.forEach((w, i) => this.timers.push(tau + w, TM_CP, { k: TM_CP, e, w: i }));
@@ -746,6 +818,7 @@ export class RefillEngine {
         nStored: 0,
         gStored: 0,
         nStoredInvalid: 0,
+        nSampled: 0,
         nTrades: 0,
         qTrades: 0,
       };
@@ -820,11 +893,15 @@ export class RefillEngine {
         slot: k,
         gs: 0,
         prevDt: null,
+        sampled: false,
       };
       this.probesOpen.push(e);
     }
   }
 }
+
+const clampTicks = (x: number): number =>
+  Math.max(-2_147_483_647, Math.min(2_147_483_647, Math.round(x)));
 
 function mergeGaps(g: GapRow[]): GapRow[] {
   const s = [...g].sort(

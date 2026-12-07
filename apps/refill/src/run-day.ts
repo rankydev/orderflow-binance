@@ -6,22 +6,21 @@ import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import type { SymbolSpec } from '@orderflow/core';
 import {
-  bookEventT,
   RefillEngine,
   RefillMeasure,
   REFILL_RULE_VERSION,
+  FLAG,
   RULE,
   TAIL_MS,
   WARMUP_MS,
   type EpisodeRow,
   type MeasureResult,
   type ProbeRow,
-  type RefillBookEvent,
   type RefillDayResult,
-  type TradeIn,
 } from '@orderflow/core/refill';
 import type { Sql } from '@orderflow/db';
 import { bookEvents, dbBookStore, newBookStats, type BookSourceStats } from './book-source.ts';
+import { feed } from './merge-loop.ts';
 import {
   EPISODE_COLS,
   episodeText,
@@ -59,13 +58,21 @@ export interface RunDayOptions {
   workDir: string;
   pauseMs: number;
   log: (s: string) => void;
+  /** Beginn der book_diff-Daten im Abfragefenster (für den Schutz gegen Verschlechterung) */
+  rawFrom?: number | null;
+  /** einen vorhandenen ok/tail_pending-Tag auch durch schlechtere Daten ersetzen */
+  allowDegrade?: boolean;
 }
 
 export interface RunDayResult {
   symbol: string;
   day: string;
-  state: 'ok' | 'tail_pending' | 'failed' | 'measured';
+  state: 'ok' | 'tail_pending' | 'failed' | 'refused' | 'measured';
+  note?: string;
   episodes: number;
+  sampled: number;
+  rawFrom: number | null;
+  rawLate: boolean;
   probes: number;
   runtimeMs: number;
   rssPeakMb: number;
@@ -121,6 +128,7 @@ export async function runDay(o: RunDayOptions): Promise<RunDayResult> {
   const minNotional = Math.round(o.minUsdt * notionalPerUsdt);
   const measure = o.measure
     ? new RefillMeasure({
+        symId: spec.symId,
         symbol: spec.name,
         day,
         notionalPerUsdt,
@@ -166,61 +174,12 @@ export async function runDay(o: RunDayOptions): Promise<RunDayResult> {
       o.pauseMs,
     )[Symbol.asyncIterator]();
     const tradeIt = tradeEvents(spec, from, to, o.trades, tstats)[Symbol.asyncIterator]();
-    let b = await bookIt.next();
-    let t = await tradeIt.next();
-    let bc = -Infinity;
-    let tc = -Infinity;
-    let k = 0;
-    let missingSeen = 0;
-    const dataEnd = () => {
-      let e = to;
-      for (const m of tstats.missing)
-        if (m.to > dayStart) e = Math.min(e, Math.max(m.from, dayStart));
-      return e;
-    };
-    const pendingGaps: RefillBookEvent[] = [];
-    for (;;) {
-      // fehlende Tradedateien als Lücke (Kennzeichen GAP_DETECTOR), eingeordnet bei ihrem Beginn
-      while (missingSeen < tstats.missing.length) {
-        const m = tstats.missing[missingSeen++]!;
-        pendingGaps.push({
-          k: 'gap',
-          from: m.from,
-          to: m.to,
-          reason: 'trades_missing',
-          book: false,
-        });
-      }
-      const bt = b.done ? Infinity : Math.max(bookEventT(b.value), bc);
-      const tt = t.done ? Infinity : Math.max((t.value as TradeIn).T, tc);
-      const nt = Math.min(bt, tt);
-      while (
-        pendingGaps.length &&
-        bookEventT(pendingGaps[0]!) <= nt &&
-        bookEventT(pendingGaps[0]!) < to
-      ) {
-        const g = pendingGaps.shift()!;
-        eng.book(g);
-        bc = Math.max(bc, bookEventT(g));
-      }
-      // Datenende: ab dem ersten fehlenden Tradetag nach Tagesbeginn nichts mehr verarbeiten (auch kein Buch),
-      // damit offene Messpunkte als tail_open enden statt mit fehlenden Trades gerechnet zu werden
-      if (Math.min(bt, tt) >= dataEnd()) break;
-      if (bt <= tt) {
-        eng.book(b.value as RefillBookEvent);
-        bc = bt;
-        b = await bookIt.next();
-      } else {
-        eng.trade(t.value as TradeIn);
-        tc = tt;
-        t = await tradeIt.next();
-      }
-      if (++k % 200_000 === 0) sample();
-    }
-    // vorzeitig beendete Quellen schließen (offener book_diff-Cursor blockiert sonst die Verbindung)
-    await bookIt.return?.(undefined);
-    await tradeIt.return?.(undefined);
-    const endT = dataEnd();
+    const endT = await feed(eng, bookIt, tradeIt, {
+      to,
+      dayStart,
+      missing: tstats.missing,
+      onTick: sample,
+    });
     const res = eng.finish(endT);
     sample();
     epSpool?.close();
@@ -234,6 +193,8 @@ export async function runDay(o: RunDayOptions): Promise<RunDayResult> {
       sums[`qTrades_${s}`] = (sums[`qTrades_${s}`] ?? 0) + h.qTrades;
     }
     const dayMissing = tstats.missing.some((m) => m.day === day);
+    const rawLate =
+      o.rawFrom === undefined || o.rawFrom === null || o.rawFrom > dayStart - WARMUP_MS;
     const state: RunDayResult['state'] = measure
       ? 'measured'
       : dayMissing
@@ -246,6 +207,9 @@ export async function runDay(o: RunDayOptions): Promise<RunDayResult> {
       day,
       state,
       episodes: res.stats.episodesStored,
+      sampled: res.stats.episodesSampled,
+      rawFrom: o.rawFrom ?? null,
+      rawLate,
       probes: res.stats.probes,
       runtimeMs: Date.now() - t0,
       rssPeakMb: Math.round(rssPeak / 1048576),
@@ -258,6 +222,7 @@ export async function runDay(o: RunDayOptions): Promise<RunDayResult> {
         snapshotMismatches: bstats.snapshotMismatches,
         restMismatches: bstats.restMismatches,
         undetectedGaps: bstats.undetectedGaps,
+        badRanges: bstats.badRanges.length,
         gaps: res.gaps.length,
       },
     };
@@ -272,7 +237,18 @@ export async function runDay(o: RunDayOptions): Promise<RunDayResult> {
       });
       return result;
     }
-    await writeDay(o.sql, spec.symId, day, res, epSpool!, prSpool!, {
+    // Nie bei fehlender Tradedatei schreiben; gute Tage nie still durch schlechtere ersetzen (Rohdaten abgelaufen)
+    if (state === 'failed') {
+      result.note = `Vision-Datei ${day} fehlt – nichts geschrieben`;
+      return result;
+    }
+    const why = await degradeReason(o.sql, spec.symId, day, result, state);
+    if (why && !o.allowDegrade) {
+      result.state = 'refused';
+      result.note = `schlechter als der gespeicherte Tag (${why}) – nichts geschrieben; übergehen mit --allow-degrade`;
+      return result;
+    }
+    await writeDay(o.sql, spec.symId, day, res, epSpool!, prSpool!, bstats.badRanges, {
       state,
       minNotional,
       minUsdt: o.minUsdt,
@@ -295,6 +271,7 @@ async function writeDay(
   res: RefillDayResult,
   ep: Spool,
   pr: Spool,
+  bad: readonly { from: number; to: number }[],
   m: { state: string; minNotional: number; minUsdt: number; endT: number; result: RunDayResult },
 ): Promise<void> {
   const { dayStart, dayEnd } = dayBounds(day);
@@ -337,35 +314,70 @@ async function writeDay(
       res.hours.map((h) => hourText(symId, day, rv, h)).join(''),
     );
     await copyText('refill_gap', GAP_COLS, res.gaps.map((g) => gapText(symId, rv, g)).join(''));
+    // Probe-Abweichung erst nach dem Abschluss früherer Episoden erkannt: Zeitraum seit der letzten guten Probe
+    // nachträglich kennzeichnen (±30 s wie jede Buchlücke)
+    for (const r of bad) {
+      const lo = new Date(r.from - RULE.GAP_GUARD_MS);
+      const hi = new Date(r.to + RULE.GAP_GUARD_MS);
+      await tx`UPDATE refill_episode SET flags = flags | ${FLAG.GAP_BOOK}
+                WHERE sym_id = ${symId} AND rv = ${rv} AND t0 >= ${a} AND t0 < ${b} AND t0 <= ${hi} AND t_last >= ${lo}`;
+      await tx`UPDATE refill_probe SET flags = flags | ${FLAG.GAP_BOOK}
+                WHERE sym_id = ${symId} AND rv = ${rv} AND ts >= ${a} AND ts < ${b} AND ts BETWEEN ${lo} AND ${hi}`;
+    }
     await tx`
       INSERT INTO refill_status (sym_id, day, rv, state, src, min_notional, f_usdt, written_to, n_episodes,
-                                 n_probes, started_at, finished_at, params, stats, note)
+                                 n_sampled, n_probes, started_at, finished_at, params, stats, run_state,
+                                 run_started, run_note)
       VALUES (${symId}, ${day}::date, ${rv}, ${m.state}, 1, ${m.minNotional}, ${m.minUsdt},
-              ${new Date(Math.min(m.endT, dayEnd))}, ${ep.rows}, ${pr.rows},
+              ${new Date(Math.min(m.endT, dayEnd))}, ${m.result.episodes}, ${m.result.sampled}, ${pr.rows},
               now() - make_interval(secs => ${m.result.runtimeMs / 1000}), now(),
-              ${tx.json(params as never)}, ${tx.json(JSON.parse(JSON.stringify(stats)) as never)}, NULL)
-      ON CONFLICT (sym_id, day) DO UPDATE SET
-        rv = EXCLUDED.rv, state = EXCLUDED.state, src = EXCLUDED.src, min_notional = EXCLUDED.min_notional,
+              ${tx.json(params as never)}, ${tx.json(JSON.parse(JSON.stringify(stats)) as never)}, 'done',
+              now() - make_interval(secs => ${m.result.runtimeMs / 1000}), NULL)
+      ON CONFLICT (sym_id, day, rv) DO UPDATE SET
+        state = EXCLUDED.state, src = EXCLUDED.src, min_notional = EXCLUDED.min_notional,
         f_usdt = EXCLUDED.f_usdt, written_to = EXCLUDED.written_to, n_episodes = EXCLUDED.n_episodes,
-        n_probes = EXCLUDED.n_probes, started_at = EXCLUDED.started_at, finished_at = EXCLUDED.finished_at,
-        params = EXCLUDED.params, stats = EXCLUDED.stats, note = NULL`;
+        n_sampled = EXCLUDED.n_sampled, n_probes = EXCLUDED.n_probes, started_at = EXCLUDED.started_at,
+        finished_at = EXCLUDED.finished_at, params = EXCLUDED.params, stats = EXCLUDED.stats,
+        run_state = 'done', run_note = NULL`;
   });
 }
 
-/** Status „running" (sichtbar während des Laufs) bzw. „failed" mit Grund. */
-export async function markStatus(
+/**
+ * Laufzustand (running/failed/refused) – getrennt von den gespeicherten Daten: state, Zähler und Statistik eines
+ * geschriebenen Tages bleiben unverändert, bis ein Lauf ihn tatsächlich ersetzt.
+ */
+export async function markRun(
   sql: Sql,
   symId: number,
   day: string,
-  state: 'running' | 'failed',
-  minUsdt: number,
-  minNotional: number,
+  run: 'running' | 'failed' | 'refused',
   note: string | null,
 ): Promise<void> {
   await sql`
-    INSERT INTO refill_status (sym_id, day, rv, state, src, min_notional, f_usdt, started_at, note)
-    VALUES (${symId}, ${day}::date, ${REFILL_RULE_VERSION}, ${state}, 1, ${minNotional}, ${minUsdt}, now(), ${note})
-    ON CONFLICT (sym_id, day) DO UPDATE SET state = EXCLUDED.state, note = EXCLUDED.note,
-      started_at = CASE WHEN EXCLUDED.state = 'running' THEN now() ELSE refill_status.started_at END,
-      finished_at = CASE WHEN EXCLUDED.state = 'failed' THEN now() ELSE NULL END`;
+    INSERT INTO refill_status (sym_id, day, rv, state, src, run_state, run_started, run_note)
+    VALUES (${symId}, ${day}::date, ${REFILL_RULE_VERSION}, 'none', 1, ${run}, now(), ${note})
+    ON CONFLICT (sym_id, day, rv) DO UPDATE SET run_state = EXCLUDED.run_state, run_note = EXCLUDED.run_note,
+      run_started = CASE WHEN EXCLUDED.run_state = 'running' THEN now() ELSE refill_status.run_started END`;
+}
+
+/** Ist der neue Lauf schlechter als der gespeicherte Tag? (null = nicht schlechter bzw. nichts gespeichert) */
+export async function degradeReason(
+  sql: Sql,
+  symId: number,
+  day: string,
+  r: RunDayResult,
+  state: string,
+): Promise<string | null> {
+  const [old] = await sql`
+    SELECT state, (stats->'book'->>'msgs')::bigint AS msgs, (stats->>'rawLate')::boolean AS raw_late
+      FROM refill_status WHERE sym_id = ${symId} AND day = ${day}::date AND rv = ${REFILL_RULE_VERSION}`;
+  if (!old || (old.state !== 'ok' && old.state !== 'tail_pending')) return null;
+  const rank = (s: string) => (s === 'ok' ? 2 : s === 'tail_pending' ? 1 : 0);
+  if (rank(state) < rank(old.state as string))
+    return `Zustand ${state} statt ${old.state as string}`;
+  if (r.rawLate && old.raw_late === false)
+    return 'Rohdaten beginnen nach dem Vorlauf (Aufbewahrung abgelaufen?)';
+  if (old.msgs !== null && r.book.msgs < Number(old.msgs))
+    return `weniger Buchnachrichten (${r.book.msgs} < ${Number(old.msgs)})`;
+  return null;
 }
