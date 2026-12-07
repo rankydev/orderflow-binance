@@ -4,21 +4,28 @@
 #
 #   deploy/db.sh [root@host] show                         [liest]    Soll/Ist der db-Konfiguration, Limits, Einstellungen
 #   deploy/db.sh [root@host] check [--ignore-window]      [liest]    dazu die Vorbedingungen für apply
-#   deploy/db.sh [root@host] apply [--ignore-window]      [schreibt] DB geordnet neu erstellen (≈ 1–2 min Ausfall)
+#   deploy/db.sh [root@host] apply [--ignore-window]      [schreibt] DB geordnet neu erstellen (≈ 1–2 min Ausfall) bzw.
+#                                                                    Endzustand nachprüfen; läuft am Server abgekoppelt
+#   deploy/db.sh [root@host] log                          [liest]    Ergebnis und Log des letzten apply
 #
-# compose.prod.yml und bin/db-ctl.sh überträgt nur deploy/install-server.sh (erstellt eine laufende DB nicht neu).
+# Exit 255 = SSH-Verbindung verloren: apply läuft am Server weiter → deploy/db.sh log bzw. erneut deploy/db.sh apply
+# (verfolgt einen laufenden Lauf oder prüft den Endzustand nach). compose.prod.yml und bin/db-ctl.sh überträgt nur
+# deploy/install-server.sh (erstellt eine laufende DB nicht neu).
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 resolve_host "${1:-}"
 [ "$SHIFTED" = 1 ] && shift
-sub=${1:?Unterbefehl fehlt (show|check|apply)}
+sub=${1:?Unterbefehl fehlt (show|check|apply|log)}
 shift
 case "$sub" in
-  show | check) ;;
-  apply) confirm "DB-Container auf dem Server neu erstellen (Ausfall der DB ≈ 1–2 min)?" ;;
-  *) die "unbekannter Unterbefehl: $sub (show|check|apply)" ;;
+  show | check | log) ;;
+  apply) confirm "DB-Container auf dem Server neu erstellen bzw. nachprüfen (Ausfall der DB ≈ 1–2 min, falls die Konfiguration abweicht)?" ;;
+  *) die "unbekannter Unterbefehl: $sub (show|check|apply|log)" ;;
 esac
-remote "$sub" "$@" <<'EOF'
+rc=0
+remote "$sub" "$@" <<'EOF' || rc=$?
 set -euo pipefail
 /opt/orderflow-binance/bin/db-ctl.sh "$@"
 EOF
+[ "$rc" != 255 ] || warn "SSH-Verbindung verloren – ein apply läuft am Server weiter: deploy/db.sh log, danach ggf. deploy/db.sh apply (prüft nach)"
+exit "$rc"

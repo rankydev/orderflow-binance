@@ -80,8 +80,12 @@
 #   Alle verlangen refill.env und Migration 0022; nicht im Finalisierungsfenster 07:45–09:30 UTC und nicht, solange
 #   Importer/Finalisierung ihre Sperre halten (--force übergeht beides); schreibende brechen unter 15 GB freiem Platz ab.
 #
+# verify, oi-import und funding-import (compose `run` ohne --no-deps) prüfen vorher `db-ctl.sh guard`: Abbruch, solange
+# die db-Konfiguration abweicht (sonst erstellte `run` die DB ungeprüft neu). Alle übrigen Compose-Aufrufe hier laufen
+# mit --no-deps.
+#
 # Pfade/Namen für lokale Tests überschreibbar: OF_ROOT, OF_COMPOSE, OF_DB_CONTAINER, OF_DB_NAME,
-# OF_BOOK_CONTAINER, OF_OI_CONTAINER, OF_FUNDING_CONTAINER, OF_COMPOSE_PROJECT.
+# OF_BOOK_CONTAINER, OF_OI_CONTAINER, OF_FUNDING_CONTAINER, OF_COMPOSE_PROJECT, OF_DB_CTL.
 set -euo pipefail
 R=${OF_ROOT:-/opt/orderflow-binance}
 C=${OF_COMPOSE:-docker compose -p orderflow-binance -f $R/compose.prod.yml --env-file $R/.env}
@@ -96,6 +100,14 @@ say() { printf '[book-ctl %s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 psql_admin() { docker exec -i "$DBC" psql -X -At -v ON_ERROR_STOP=1 -U of_admin -d "$DBN" "$@"; }
 book_health() {
   docker exec "$BKC" node -e "fetch('http://127.0.0.1:7702/health').then(async r=>{const j=await r.json();const s={};for(const[k,v]of Object.entries(j.symbols||{}))s[k]={state:v.state,lastEventAgeMs:v.lastEventAgeMs,eventLagMs:v.eventLagMs,gapOpenSince:v.bookGapOpenSince,resyncs:v.sync.resyncs,gaps:v.sync.gaps,checksPassed:v.sync.checksPassed,checksFailed:v.sync.checksFailed,lastCheck:v.out&&v.out.lastCheck&&v.out.lastCheck.status,windowLevels:v.windowLevels,bookLevels:v.bookLevels,liq:v.liq&&v.liq.count,edge:v.edge??null,prunes:v.out&&v.out.prunes!==undefined?v.out.prunes:null};console.log(JSON.stringify({status:r.status,healthy:j.healthy,reasons:j.reasons,diffEnabled:j.diffEnabled,rssMb:j.rssMb,heapUsedMb:j.heapUsedMb,diskFreeGb:j.diskFreeGb,brake:j.brake,depthWs:j.depthWs,liqWs:j.liqWs,rest:j.rest,writer:{queued:j.writer.queued,queueBytes:j.writer.queueBytes,oldestQueuedAgeMs:j.writer.oldestQueuedAgeMs,errors:j.writer.errors,lastError:j.writer.lastError,dropped:j.writer.dropped},symbols:s}))},e=>{console.log(JSON.stringify({status:0,error:String(e)}));process.exit(1)})" </dev/null
+}
+# Abbruch, solange die db-Konfiguration der compose.prod.yml von der laufenden DB abweicht (bin/db-ctl.sh guard;
+# Notweg OF_ALLOW_DB_RECREATE=1, laut gewarnt)
+db_guard() {
+  local g=${OF_DB_CTL:-$R/bin/db-ctl.sh} rc=0
+  [ -x "$g" ] || { say "$g fehlt – zuerst deploy/install-server.sh"; exit 1; }
+  "$g" guard || rc=$?
+  [ "$rc" = 0 ] || exit "$rc"
 }
 migrated() { [ "$(psql_admin -c "SELECT count(*) FROM schema_migrations WHERE version = '${1:-0018}'" </dev/null)" = 1 ]; }
 oi_health() {
@@ -185,6 +197,7 @@ SQL
     ;;
   verify)
     from=${1:?verify FROM TO [SYM]} to=${2:?verify FROM TO [SYM]}
+    db_guard
     rc=0
     for sym in ${3:-BTCUSDT ETHUSDT}; do
       $C run --rm -T ops node apps/book-recorder/src/cli/book-check.ts verify --symbol "$sym" --from "$from" --to "$to" </dev/null || rc=1
@@ -258,6 +271,7 @@ SQL
   oi-import)
     from=${1:?oi-import FROM TO [SYM]} to=${2:?oi-import FROM TO [SYM]}
     migrated 0020 || { say "Migration 0020 fehlt"; exit 1; }
+    db_guard
     rc=0
     for sym in ${3:-BTCUSDT ETHUSDT}; do
       $C run --rm -T importer node apps/importer/src/main.ts oi --symbol "$sym" --from "$from" --to "$to" --db --quiet </dev/null || rc=$?
@@ -317,6 +331,7 @@ SQL
   funding-import)
     from=${1:?funding-import FROM TO [SYM]} to=${2:?funding-import FROM TO [SYM]}
     migrated 0021 || { say "Migration 0021 fehlt"; exit 1; }
+    db_guard
     rc=0
     for sym in ${3:-BTCUSDT ETHUSDT}; do
       $C run --rm -T importer node apps/importer/src/main.ts funding --symbol "$sym" --from "$from" --to "$to" --db --quiet </dev/null || rc=$?

@@ -127,7 +127,7 @@ zusammen mit `--migrate`).
 | `release.sh <id>` erneut | wie oben (gleiche ID)                                                                                                                                                                             | API und laufender Recorder werden **nur** neu erstellt, wenn sich seitdem die Server-`compose.prod.yml` (z. B. durch `install-server.sh`) oder eine env-Datei geändert hat – dann beide (Rückfrage nur, wenn dabei die Finalisierung fällig ist, siehe unten)                                                                                                                                                                                      |
 | `release.sh --rollback`  | nichts                                                                                                                                                                                            | wie `release.sh` mit der vorigen ID (API und laufender Recorder auf das vorige Image); `compose.prod.yml` bleibt die aktuelle Server-Fassung                                                                                                                                                                                                                                                                                                       |
 | `recorder.sh stop`       | nichts                                                                                                                                                                                            | `stop recorder` (Container bleibt) + Haltemarke                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `recorder.sh start`      | nichts                                                                                                                                                                                            | `--profile recorder up -d recorder`: neu erstellt, wenn Image (`OF_RELEASE` in `.env`) oder Konfiguration abweichen, sonst wird der vorhandene Container nur gestartet; wartet bis „healthy"                                                                                                                                                                                                                                                       |
+| `recorder.sh start`      | nichts                                                                                                                                                                                            | `--profile recorder up -d recorder`: neu erstellt, wenn Image (`OF_RELEASE` in `.env`) oder Konfiguration abweichen, sonst wird der vorhandene Container nur gestartet; wartet bis „healthy". Vorher (wie jeder Importer-Aufruf und `book.sh verify/oi-import/funding-import`) `db-ctl.sh guard`: Abbruch, solange die db-Konfiguration abweicht                                                                                                   |
 
 Folgen:
 
@@ -1378,76 +1378,153 @@ systemctl reset-failed orderflow-refill.service`. Die Refill-Daten bleiben unver
 
 ## DB-Limits anheben (6 GiB, 2 CPU, `shared_buffers` 1,5 GB) – vorbereitet, nicht ausgeführt
 
-**Was:** Dienst `db` in `compose.prod.yml`: `mem_limit`/`memswap_limit` 2g → 6g, `cpus` 1.5 → 2,
-`shared_buffers` 512MB → 1536MB, `effective_cache_size` 1280MB → 4GB, `stop_grace_period` 60s → 120s (mehr
-schmutzige Puffer im Abschluss-Checkpoint). Alles andere bleibt (`work_mem`, `maintenance_work_mem`,
-`max_connections`, parallele Worker, `random_page_cost`, `timescaledb.max_background_workers`, `shm_size` 256 MB).
-`NO_TS_TUNE` bleibt gesetzt; `timescaledb-tune` läuft ohnehin nur bei der Erstinitialisierung, und `-c` auf der
-Befehlszeile hat Vorrang vor `postgresql.conf`/`ALTER SYSTEM` – `db.sh apply` prüft das (`source = command line`).
-Summe der Limits: README „Datenbank".
+**Was:** Dienst `db` in `compose.prod.yml`:
 
-**Wie es wirksam wird:** nur durch Neuerstellen des Containers. `install-server.sh` überträgt die Datei, lässt eine
-vorhandene DB aber laufen (`--no-recreate`); `release.sh` bricht danach ab, bis die DB neu erstellt ist (sonst täte
-es `up -d api` nebenbei und ungeprüft). Der einzige vorgesehene Weg ist `deploy/db.sh apply` (`bin/db-ctl.sh`):
-Vorbedingungen → `CHECKPOINT` → `up -d --no-deps --wait db` → Nachprüfung (Exit-Codes siehe Kopf von
-`bin/db-ctl.sh`). API und Recorder werden **nicht** neu gestartet, sie verbinden sich selbst neu.
+- `mem_limit`/`memswap_limit` 2g → 6g, `cpus` 1.5 → 2
+- `shared_buffers` 512MB → 1536MB, `effective_cache_size` 1280MB → 4GB
+- `stop_grace_period` 60s → 120s (mehr schmutzige Puffer im Abschluss-Checkpoint)
+- `shm_size` 256mb → 512mb (Parallel Hash: bis 128 MB je Hash-Knoten; zwei Knoten erreichten 256 MB)
+
+Alles andere bleibt (`work_mem`, `maintenance_work_mem`, `max_connections`, parallele Worker, `random_page_cost`,
+`timescaledb.max_background_workers`). `NO_TS_TUNE` bleibt gesetzt; `timescaledb-tune` läuft ohnehin nur bei der
+Erstinitialisierung, und `-c` auf der Befehlszeile hat Vorrang vor `postgresql.conf`/`ALTER SYSTEM` – `db.sh apply`
+prüft das (`source = command line`). Summe der Limits: README „Datenbank".
+
+**Wie es wirksam wird:** nur durch Neuerstellen des Containers.
+
+- `install-server.sh` überträgt die Datei, lässt eine vorhandene DB aber laufen (`--no-recreate`, Zeitlimit 120 s).
+- Danach sperren `release.sh` und jeder Compose-Aufruf ohne `--no-deps` in `recorder-ctl.sh` (`start`, `catchup*`,
+  `repair*`, `require-zero`) und `book-ctl.sh` (`verify`, `oi-import`, `funding-import`): Abbruch mit Verweis auf
+  `db.sh apply` (gemeinsame Prüfung `bin/db-ctl.sh guard`). Ohne die Sperre würde jeder dieser Befehle die DB
+  nebenbei ungeprüft neu erstellen. Die Refill-Wege und der Timer laufen mit `--no-deps` und sind nicht betroffen.
+- Der einzige vorgesehene Weg ist `deploy/db.sh apply` (`bin/db-ctl.sh`):
+  1. Vorbedingungen prüfen.
+  2. `CHECKPOINT`.
+  3. `up -d --no-deps --wait -t 120 db`.
+  4. Nachprüfung (Exit-Codes siehe Kopf von `bin/db-ctl.sh`).
+- API und Recorder werden **nicht** neu gestartet, sie verbinden sich selbst neu.
+- `apply` läuft am Server **abgekoppelt** (setsid/nohup, Log `/var/lib/orderflow-binance/db-apply.log`); der Aufruf
+  am Mac verfolgt nur das Log.
+  - Reißt die SSH-Verbindung ab (Exit 255) oder wird Strg-C gedrückt, läuft der Lauf am Server zu Ende →
+    `deploy/db.sh log`.
+  - Ein erneuter `deploy/db.sh apply` verfolgt einen noch laufenden Lauf. Sonst prüft er den Endzustand nach und
+    startet eine gestoppte DB, statt „nichts zu tun" zu melden.
+
+**Sperre fälschlich aktiv?** Der Hash (`docker compose … config --hash db` gegen das Label
+`com.docker.compose.config-hash` des Containers) ändert sich außer durch `compose.prod.yml` auch durch eine
+geänderte `/etc/orderflow-binance/db.env` und durch ein Compose-Update, das anders rechnet (unattended-upgrades). In
+beiden Fällen würde Compose die DB beim nächsten `up` ebenfalls neu erstellen – die Sperre ist also treu, aber
+überraschend. Ausweg: `deploy/db.sh check` + `apply` im Zeitfenster.
+
+**Notweg:** `OF_ALLOW_DB_RECREATE=1` vor `deploy/release.sh` (laute Warnung + Rückfrage), `deploy/recorder.sh`,
+`deploy/book.sh` (Warnung im Log). Dann kann der Befehl die DB ohne Vorbedingungen, CHECKPOINT und Nachprüfung neu
+erstellen. Nur für den Notfall (z. B. Rollback der API bei abweichender DB-Konfiguration im Zeitfenster
+05:30–09:30). Danach `deploy/db.sh apply` für die Nachprüfung. Die sauberere Alternative ist, die alte
+`compose.prod.yml` per `install-server.sh` zurückzuspielen; dann ist der Hash wieder gleich.
 
 **Was während des Ausfalls (erwartet ≈ 15–60 s, Stopp ≤ 120 s) mit den Daten passiert:**
 
-- **Trades:** keine Lücke. Der Recorder bleibt mit Binance verbunden und spoolt weiter auf die Platte; die Minuten
-  bleiben in seiner Schreib-Warteschlange und werden alle 2 s erneut versucht (Verbindungsfehler gelten als
-  vorübergehend). Nach dem Neustart schreibt er sie in Reihenfolge nach; `db.sh apply` wartet, bis
-  `ingest_status.unwritten_minutes` ≤ 1 ist. Stürzt der Recorder wider Erwarten ab, holt der Neustart Spool + REST
-  ab der letzten ID nach (wie bei jedem Release). Sichtbar ist nur, dass Chart/API die letzte Minute 1–2 min
-  später zeigen.
-- **Orderbuch:** der Book-Recorder bleibt synchron, Diff-Blöcke, Minuten und Liquidationen bleiben in seiner
-  Warteschlange (Grenze 48 MB, normal < 1 MB; Wiederholung mit Backoff 1–30 s, nach dem Neustart also bis ≈ 30 s
-  Verzug). Eine Lücke in `book_gap` entsteht nur, wenn die Warteschlange 48 MB übersteigt (dann verwirft er zuerst
-  die ältesten Rohdaten und vermerkt sie als Lücke) oder der Prozess neu startet. `db.sh apply` listet jede
-  `book_gap`-Zeile ab 2 min vor dem Stopp; erwartet ist „keine neue Lücke".
-- **API:** Anfragen, die die DB brauchen, scheitern während des Ausfalls (Fehlerantwort); zwischengespeicherte
-  Antworten und der Live-Strom (ohne DB) laufen weiter. Der Katalog aktualisiert sich danach selbst.
-- **Monitor:** prüft alle 5 min mit einer Nachprüfung nach 60 s; fällt der Lauf genau in den Ausfall, ist eine
-  Unit-Ausführung „failed" möglich, der nächste Lauf wieder `healthy`.
+- **Trades:** keine Lücke im Normalfall.
+  - Der Recorder bleibt mit Binance verbunden und spoolt weiter auf die Platte.
+  - Die Minuten bleiben in seiner Schreib-Warteschlange und werden alle 2 s erneut versucht; Verbindungsfehler und
+    `ENOTFOUND` gelten als vorübergehend.
+  - Nach dem Neustart schreibt er sie in Reihenfolge nach; `db.sh apply` wartet, bis `unwritten_minutes` ≤ 1 ist.
+  - Sichtbar ist nur, dass Chart/API die letzte Minute 1–2 min später zeigen.
+- **Ist die DB länger als ≈ 10 s weg** (Notweg, abgebrochener Lauf, DB kommt nicht hoch): Solange der Container
+  fehlt oder steht, löst der Name `db` im Docker-Netz nicht auf.
+  - Liefert Node dabei `EAI_AGAIN` statt `ENOTFOUND` (abhängig vom Upstream-DNS, nicht geprüft), zählt der Recorder
+    das als **dauerhaften** Fehler.
+  - Nach 5 Versuchen (≈ 10 s) friert er den laufenden Tag ein (`data_day.live_frozen`). Ab dann schreibt er keine
+    Live-Minuten mehr bis zur Finalisierung am Folgetag; die Rohdaten bleiben in der Spool, verloren geht nichts
+    endgültig.
+  - `db.sh apply` meldet einen neu eingefrorenen Tag (`frozen|…`, Exit 2).
+  - Folgepunkt (eigene Änderung, nicht Teil dieses Schritts): `EAI_*` in `isTransientDbError`
+    (`apps/recorder/src/recorder.ts`) aufnehmen.
+  - Im normalen `apply` liegen zwischen Stopp und Start nur Sekunden.
+- **Orderbuch:** Der Book-Recorder bleibt synchron.
+  - Diff-Blöcke, Minuten und Liquidationen bleiben in seiner Warteschlange: Grenze 48 MB, normal < 1 MB.
+  - Wiederholung mit Backoff 1–30 s, nach dem Neustart also bis ≈ 30 s Verzug.
+  - Eine Lücke in `book_gap` entsteht nur, wenn die Warteschlange 48 MB übersteigt oder der Prozess neu startet.
+  - `db.sh apply` listet die `book_gap`-Zeilen um den Neustart.
+- **API:** Anfragen, die die DB brauchen, scheitern während des Ausfalls (503); zwischengespeicherte Antworten und
+  der Live-Strom laufen weiter. Der Katalog (Pool `orderflow-api-catalog`, jede Sekunde) aktualisiert sich danach
+  selbst.
+- **TimescaleDB-Hintergrundjobs** (Kompression, Aufbewahrung) bricht der Fast Shutdown ab. Das ist transaktional;
+  der Scheduler wiederholt sie. Danach `deploy/recorder.sh hot` (keine offenen komprimierten Chunks erwartet).
+- **Monitor:** prüft alle 5 min mit einer Nachprüfung nach 60 s. Fällt der Lauf genau in den Ausfall, ist eine
+  „failed"-Ausführung möglich; der nächste Lauf ist wieder `healthy`.
 - **Refill-Timer:** `db.sh` verweigert 15 min vor bis 5 min nach einem Timer-Zeitpunkt und während eines Laufs.
 
 **Zeitfenster:** nicht 05:30–09:30 UTC (Finalisierung, Refill-Ruhefenster), nicht während eines Refill-Laufs
-(10:00, dann alle 2 h bis 22:00 UTC, je bis ≈ 35 min). Gut: z. B. 10:45–11:45 oder 12:45–13:45 UTC, wenn
-`refill-check` keinen Lauf zeigt.
+(10:00, dann alle 2 h bis 22:00 UTC, je bis ≈ 35 min). Gut sind z. B. 10:45–11:40 oder 12:45–13:40 UTC, wenn
+`refill-check` keinen Lauf zeigt. Schritte 11–13 ohne Pause hintereinander: Zwischen 11 und 13 sind Release und
+die ctl-Befehle gesperrt.
 
-| #   | Art     | Befehl                                                                                                              | Erwartung / Abbruch                                                                                                                                                                                                                                                                                                                                |
-| --- | ------- | ------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | lesend  | Vorbedingung wie „Refill-Tageslauf", Schritt 0 (`F` samt `bin/db-ctl.sh`)                                           | Unterschiede nur `compose.prod.yml` und `bin/db-ctl.sh` (fehlt am Server) bzw. die Dateien des mit ausgerollten Commits                                                                                                                                                                                                                            |
-| 2   | lesend  | `BASE=$(deploy/preflight.sh \| tail -1)`                                                                            | „Preflight bestanden"                                                                                                                                                                                                                                                                                                                              |
-| 3   | lesend  | `deploy/book.sh refill-check`; `deploy/recorder.sh health`                                                          | `unit\|active=inactive`, `container\|keiner`, `lock\|7042029\|frei`; Recorder healthy, keine Finalisierung offen (gestern final)                                                                                                                                                                                                                   |
-| 4   | ändernd | `deploy/install-server.sh`                                                                                          | Dateien installiert, Zeile `!!! db-Konfiguration in compose.prod.yml geändert, laufende DB unverändert …`; DB läuft weiter                                                                                                                                                                                                                         |
-| 5   | lesend  | `deploy/db.sh check`                                                                                                | `hash\|…\|abweichend`, `container\|healthy\|mem=2147483648…`, `setting\|shared_buffers\|512MB\|command line`, keine `problem\|`-Zeile, `status\|apply jetzt erlaubt` (Exit 0). Exit 3: Hindernis beheben bzw. später; Exit 4: nichts zu tun                                                                                                        |
-| 6   | ändernd | `deploy/db.sh apply` (fragt nach; `OF_YES=1` überspringt)                                                           | `CHECKPOINT`, `DB healthy nach N s`, `jetzt: mem=6442450944\|memswap=6442450944\|nanocpus=2000000000\|shm=268435456\|stop_timeout=120`, alle `setting\|…\|command line\|true` (bzw. `-`), `show\|shared_buffers\|1536MB`, `show\|effective_cache_size\|4GB`, „API/Recorder/Book-Recorder wieder verbunden", `book_gap\|keine neue Lücke …`, Exit 0 |
-| 7   | lesend  | `deploy/db.sh show`; `deploy/book.sh health`                                                                        | `hash\|…\|aktuell`; Book `writer.dropped` alle 0, `queueBytes` klein, `errors` nicht weiter steigend                                                                                                                                                                                                                                               |
-| 8   | lesend  | `deploy/postcheck.sh "$BASE"`                                                                                       | Exit 0 (Nachbarn unverändert)                                                                                                                                                                                                                                                                                                                      |
-| 9   | lesend  | nach 10 min `ssh <host> 'journalctl -u orderflow-monitor.service -n 3 --no-pager'`; am Folgetag `deploy/db.sh show` | Monitor `healthy`; `usage\|orderflow-db\|…/ 6GiB` (wächst mit dem Cache, bleibt unter dem Limit)                                                                                                                                                                                                                                                   |
+| #   | Art     | Befehl                                                                                                                                                                                                                                                                 | Erwartung / Abbruch                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| --- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | lesend  | `git status --short`; `git log --oneline -5`                                                                                                                                                                                                                           | leer; der Commit „Raise production DB limits …" und die Korrektur sind enthalten                                                                                                                                                                                                                                                                                                                                                                                 |
+| 2   | lesend  | Vorbedingung wie „Refill-Tageslauf", Schritt 0 (`F` samt `bin/db-ctl.sh`)                                                                                                                                                                                              | Unterschiede nur `compose.prod.yml`, `bin/db-ctl.sh` (fehlt am Server), `bin/recorder-ctl.sh`, `bin/book-ctl.sh` bzw. die Dateien des mitgelieferten Commits                                                                                                                                                                                                                                                                                                     |
+| 3   | lesend  | `git diff <SRV> HEAD -- deploy/compose.prod.yml`                                                                                                                                                                                                                       | nur der db-Block und Kommentare; ändert sich ein anderer Dienst: klären (er würde beim nächsten Release neu erstellt)                                                                                                                                                                                                                                                                                                                                            |
+| 4   | lesend  | `ssh <host> 'cd /opt/orderflow-binance && docker compose version --short && docker compose -p orderflow-binance -f compose.prod.yml --env-file .env config --hash db && docker inspect -f "{{index .Config.Labels \"com.docker.compose.config-hash\"}}" orderflow-db'` | Compose-Version (notieren), `db <H>`, `<H>` – **beide Hashes gleich** (noch alte Datei). Ungleich → **Abbruch**: Server-Datei, `db.env` oder Compose-Version weichen schon jetzt vom laufenden Container ab; die Sperre griffe dauerhaft und `apply` meldete danach „Hash ≠ Soll" – erst klären                                                                                                                                                                  |
+| 5   | lesend  | `BASE=$(deploy/preflight.sh \| tail -1)`                                                                                                                                                                                                                               | „Preflight bestanden"                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| 6   | lesend  | `ssh <host> 'free -m; docker stats --no-stream --format "{{.Name}} {{.MemUsage}}"; ps -eo rss=,comm= --sort=-rss \| head -8'`                                                                                                                                          | `free -m` Spalte `available` **≥ 6144** (Zuwachs 4096 + 2048 Reserve), sonst **Abbruch**. Größte Prozesse notieren (mongod, genius, node/pm2); mongod nimmt ohne `cacheSizeGB` bis ≈ 50 % von (RAM − 1 GB) – ist es > 4 GB, Reserve neu bewerten                                                                                                                                                                                                                 |
+| 7   | lesend  | `date -u +%H:%M`; `deploy/book.sh refill-check`                                                                                                                                                                                                                        | im Fenster; `unit\|active=inactive`, `container\|keiner`, `lock\|7042029\|frei`, `sessions\|0`                                                                                                                                                                                                                                                                                                                                                                   |
+| 8   | lesend  | `deploy/recorder.sh health`; `deploy/book.sh health`; `deploy/book.sh oi-health`; `deploy/book.sh funding-health`                                                                                                                                                      | alle healthy; Recorder: gestern final, `dbWriteErrors` stabil, keine `frozenDays`; Book `dropped` 0                                                                                                                                                                                                                                                                                                                                                              |
+| 9   | ändernd | `deploy/install-server.sh`                                                                                                                                                                                                                                             | Dateien installiert; Zeile `!!! db-Konfiguration in compose.prod.yml geändert, laufende DB unverändert …`; `db ok: …`. DB läuft weiter                                                                                                                                                                                                                                                                                                                           |
+| 10  | lesend  | `deploy/postcheck.sh "$BASE"`                                                                                                                                                                                                                                          | Exit 0                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| 11  | lesend  | `deploy/db.sh check`                                                                                                                                                                                                                                                   | `hash\|…\|abweichend`, `container\|healthy\|mem=2147483648\|…\|nanocpus=1500000000\|shm=268435456\|stop_timeout=60`, `limit_soll\|mem=6442450944`, `setting\|shared_buffers\|512MB\|command line`, keine `problem\|`-Zeile, `status\|apply jetzt erlaubt`, Exit 0. Exit 3: Zeilen lesen – nur `fremde DB-Sitzung … psql …` (Monitor, alle 5 min für Sekunden): 1 min warten, wiederholen; sonst Hindernis beheben/später                                         |
+| 12  | ändernd | `deploy/db.sh apply` (Rückfrage `y`; `OF_YES=1` überspringt)                                                                                                                                                                                                           | `apply gestartet …`, `CHECKPOINT`, `DB neu erstellen …`, `DB healthy nach N s`, `jetzt: DB healthy, mem=6442450944\|memswap=6442450944\|nanocpus=2000000000\|shm=536870912\|stop_timeout=120`, alle `setting\|…\|command line\|true` bzw. `-`, `show\|shared_buffers\|1536MB`, `show\|effective_cache_size\|4GB`, „API/Recorder/Book-Recorder wieder verbunden", „oi-/funding-recorder healthy", `frozen\|keiner`, `book_gap\|keine Lücke …`, `fertig …`, Exit 0 |
+| 13  | lesend  | `deploy/db.sh show`                                                                                                                                                                                                                                                    | `hash\|…\|aktuell`; `usage\|orderflow-db\|… / 6GiB`                                                                                                                                                                                                                                                                                                                                                                                                              |
+| 14  | lesend  | `deploy/recorder.sh health`; `deploy/recorder.sh hot`; `deploy/book.sh health`; `deploy/book.sh oi-health`; `deploy/book.sh funding-health`                                                                                                                            | alle healthy; keine `frozenDays`, `dbWriteErrors` steigt nicht mehr; keine offenen komprimierten Chunks; Book `dropped` 0                                                                                                                                                                                                                                                                                                                                        |
+| 15  | lesend  | `deploy/postcheck.sh "$BASE"`                                                                                                                                                                                                                                          | Exit 0 (Nachbarn unverändert)                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| 16  | lesend  | nach ≥ 10 min `ssh <host> 'journalctl -u orderflow-monitor.service -n 3 --no-pager'`; nach dem nächsten Refill-Zeitpunkt `deploy/book.sh refill-check`; am Folgetag `deploy/db.sh show`, `deploy/recorder.sh health`                                                   | Monitor `healthy` (ein „failed"-Lauf während 12 möglich); Refill normal; Finalisierung ok; `usage` < 6 GiB, `mem_available_mb` > 500                                                                                                                                                                                                                                                                                                                             |
 
-Exit 2 in Schritt 6 heißt: DB mit neuen Werten aktiv, aber ein Client war nach 300 s nicht wieder da →
-`deploy/recorder.sh health`, `deploy/book.sh health`, `ssh <host> 'docker logs --since 10m orderflow-recorder'`;
-im Zweifel `deploy/recorder.sh stop` + `start` bzw. `deploy/book.sh stop` + `start` (Neustart = Spool/REST bzw.
-eine `book_gap`-Zeile). Exit 1: Ausgabe lesen; wurde die DB nicht healthy, siehe Notweg.
+**Wenn Schritt 12 nicht mit Exit 0 endet:**
 
-**Rückweg auf die alten Werte** (2g / 1.5 / 512MB / 1280MB / 60s), Werkzeug bleibt: im Arbeitsbaum des gemergten main
+- **Exit 3:** nichts geändert; Hindernis beheben, wiederholen.
+- **Exit 255** (SSH weg) oder Strg-C: `deploy/db.sh log` (`status|läuft` → später erneut; `status|beendet, Exit N`).
+  Danach `deploy/db.sh apply`: Es verfolgt einen laufenden Lauf, prüft sonst nach und startet ggf. die DB.
+- **Exit 2** (DB mit neuen Werten healthy, ein Client nach 300 s nicht wieder da, oder ein Recorder-Tag neu
+  eingefroren):
+  - Nachsehen: `deploy/recorder.sh health`, `deploy/book.sh health`/`oi-health`/`funding-health`,
+    `ssh <host> 'docker logs --since 10m orderflow-recorder'`.
+  - Im Zweifel den Dienst neu starten: `deploy/recorder.sh stop` + `start` bzw. `deploy/book.sh stop` + `start`.
+    Folge: Spool/REST bzw. eine `book_gap`-Zeile.
+  - Ein eingefrorener Tag wird erst mit der Finalisierung am Folgetag vollständig.
+  - Danach `deploy/db.sh apply` (prüft nur nach).
+- **Exit 1:** Ausgabe lesen.
+  - DB healthy, aber Einstellung nicht wirksam → Rückweg.
+  - DB nicht healthy → zuerst `deploy/db.sh apply` erneut (Wiederanlauf), sonst Notweg unten.
+
+**Rückweg auf die alten Werte** (2g / 1.5 / 512MB / 1280MB / 60s / 256mb); das Werkzeug bleibt. Im Arbeitsbaum des
+gemergten main:
 
 ```bash
-git revert --no-commit <commit „DB-Limits">        # nimmt auch db-ctl.sh usw. zurück …
-git checkout HEAD -- deploy/bin/db-ctl.sh deploy/db.sh deploy/install-server.sh deploy/release.sh apps/api/test/deploy-db-ctl.test.ts
-git diff --cached --stat                            # … nur compose.prod.yml + Doku zurück
+git revert --no-commit <commit>      # Merge-Commit: git revert -m 1 --no-commit <merge>
+git checkout HEAD -- deploy/bin/db-ctl.sh deploy/bin/recorder-ctl.sh deploy/bin/book-ctl.sh deploy/db.sh \
+  deploy/recorder.sh deploy/book.sh deploy/install-server.sh deploy/release.sh apps/api/test/deploy-db-ctl*.test.ts
+git diff --cached --stat             # nur compose.prod.yml + Doku/preflight zurück
 git commit -m "Revert DB limits to 2 GiB"
-deploy/install-server.sh && deploy/db.sh check && deploy/db.sh apply
+deploy/install-server.sh             # Hinweis „db-Konfiguration … geändert"
+deploy/db.sh check                   # Senkung: verlangt nur 1 GiB frei
+deploy/db.sh apply
+deploy/postcheck.sh "$BASE"
 ```
 
-Bei der Senkung verlangt `db.sh` nur 1 GiB freien Speicher. **Notweg**, falls die DB nach `apply` nicht mehr
-healthy wird (dann lehnt `db.sh` jeden weiteren Schritt ab): alte Datei wie oben mit `deploy/install-server.sh`
-übertragen (es bricht beim Warten auf die DB ab, die Dateien sind dann schon installiert), danach
-`ssh <host> 'docker compose -p orderflow-binance -f /opt/orderflow-binance/compose.prod.yml --env-file /opt/orderflow-binance/.env up -d --no-deps --wait db'`
-und `docker logs --tail 100 orderflow-db` sichern. Recorder und Book-Recorder puffern solange weiter (Trades
-lückenlos; Orderbuch bis 48 MB Warteschlange, danach Lücken in `book_gap`).
+Bei Korrektur und Ausgangs-Commit als getrennten Commits (ohne Merge) beide zurücknehmen; `git diff --cached` muss
+am Ende nur `compose.prod.yml`, README/RUNBOOK und `preflight.sh` zeigen.
+
+**Notweg, falls die DB auch nach einem zweiten `apply` nicht healthy wird:**
+
+1. Alte Datei wie oben committen und mit `deploy/install-server.sh` übertragen. Es endet nach höchstens 120 s
+   Warten auf die DB mit Fehler (sonst Strg-C); die Dateien sind dann schon installiert, Produktionsmarker und
+   `db ok` fehlen in der Ausgabe.
+2. `deploy/db.sh apply` – bei gestoppter DB startet es ohne weitere Vorbedingungen (Wiederanlauf).
+3. Hilft das nicht: `ssh <host> 'docker logs --tail 100 orderflow-db'` sichern und
+   `ssh <host> 'docker compose -p orderflow-binance -f /opt/orderflow-binance/compose.prod.yml --env-file /opt/orderflow-binance/.env up -d --no-deps --wait --wait-timeout 300 db'`.
+
+Recorder und Book-Recorder puffern solange weiter. Ab ≈ 10 s Ausfall gilt der Hinweis oben zu `EAI_AGAIN`
+(eingefrorener Tag); beim Orderbuch entstehen ab 48 MB Warteschlange Lücken in `book_gap`.
 
 ## Nach dem Rollout – wichtig
 
@@ -1510,7 +1587,7 @@ lückenlos; Orderbuch bis 48 MB Warteschlange, danach Lücken in `book_gap`).
 | 5       | `certbot certonly --account <id aus renewal/*.conf> --webroot -w /var/www/orderflow-acme -d orderflow.rankyhub.com --cert-name orderflow.rankyhub.com --non-interactive --keep-until-expiring --deploy-hook 'nginx -t && systemctl reload nginx'` (legt `/etc/letsencrypt/{live,archive,renewal}/orderflow.rankyhub.com*` an)                                                                                                                                                                                                                                                                                                                        |
 | 6       | `systemctl enable --now orderflow-monitor.timer`; `systemctl start orderflow-monitor.service`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | RT      | `install-server.sh --enable-refill`: wie 2, zusätzlich `systemctl enable --now orderflow-refill.timer`; danach startet der Timer täglich 10–22 UTC `book-ctl.sh refill-backfill TAG TAG SYM` (schreibt `refill_*`)                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| DB      | `db.sh apply`: `psql` als of_admin `CHECKPOINT`; `docker compose -p orderflow-binance … up -d --no-deps --wait --wait-timeout 300 db` (stoppt `orderflow-db` per Fast Shutdown, ≤ 120 s, und erstellt ihn mit der Server-`compose.prod.yml` neu; Volume bleibt). Sonst nur lesend (`pg_settings`, `pg_stat_activity`, `pg_locks`, `ingest_status`, `book_status`, `book_gap`)                                                                                                                                                                                                                                                                        |
+| DB      | `db.sh apply`: abgekoppelter Lauf (`setsid nohup … db-ctl.sh __run-apply`, Log/PID/Ergebnis `/var/lib/orderflow-binance/db-apply.{log,pid,rc}`); `psql` als of_admin `CHECKPOINT`; `docker compose -p orderflow-binance … up -d --no-deps --wait --wait-timeout 300 -t 120 db` (stoppt `orderflow-db` per Fast Shutdown, ≤ 120 s, und erstellt ihn mit der Server-`compose.prod.yml` neu bzw. startet eine gestoppte DB; Volume bleibt). Sonst nur lesend (`pg_settings`, `pg_stat_activity`, `pg_locks`, `ingest_status`, `book_status`, `book_gap`, `data_day`)                                                                                    |
 | BT      | `transfer-bigtrades.sh` (nicht mit `--dry-run`/`--verify`, die nur lesen und nur Sitzungs-temporäre Tabellen/Funktionen anlegen): `mkdir` + `rsync` `/var/lib/orderflow-binance/transfer/bigtrades-<zeit>/`, `chmod` 0700/0600 dort; `psql` als of_admin: `pg_advisory_lock(7042025)` (Importer-Lock), je Tag `LOCK` der Chunks des Tages, `DELETE`/`INSERT` `big_order` des Tages und `UPDATE data_day SET orders_n, orders_notional, big_floor_n, digest, digest_version = 2, version + 1`; `of_recompress_chunk(…)` für teilweise komprimierte bzw. neu angelegte kalte Chunks; `rm -rf` des Transferverzeichnisses                               |
 | BT-R    | `transfer-bigtrades.sh --revert <result-apply.txt>`: wie BT, je Tag der Liste (nur bei unverändertem übertragenem Stand) `DELETE` `big_order` des Tages und `UPDATE data_day SET orders_n = NULL, orders_notional = NULL, big_floor_n = NULL, digest = day_digest_all_v(…, 1), digest_version = 1, version + 1`; `of_recompress_chunk(…)`                                                                                                                                                                                                                                                                                                            |
 

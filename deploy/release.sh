@@ -82,7 +82,8 @@ fi
 #     ohne data_day-Zeile, und 05:30 UTC des Folgetags vorbei – 30 min Marge vor 06:00) bzw. das nicht
 #     prüfbar ist → Warnung + Bestätigung (OF_YES=1 überspringt sie). Ein Neustart mitten in der
 #     Finalisierung bricht diese ab.
-#  3. Weicht die db-Konfiguration der Server-compose.prod.yml von der laufenden DB ab (Hash), bricht es ab – auch
+#  3. Weicht die db-Konfiguration der Server-compose.prod.yml von der laufenden DB ab (Hash) oder ist der Soll-Hash
+#     nicht ermittelbar, bricht es ab (Notweg OF_ALLOW_DB_RECREATE=1: laute Warnung + Bestätigung) – auch
 #     beim Rollback: `up -d api` würde die DB sonst ungeprüft mit neu erstellen. Anwenden: deploy/db.sh apply.
 PRE_FILES=compose.prod.yml
 for f in "$DEPLOY_DIR"/sql/*.sql; do PRE_FILES="$PRE_FILES sql/${f##*/}"; done
@@ -107,6 +108,7 @@ fi
 # (API, Recorder, ops) die DB ungeprüft mit neu erstellen
 printf 'db|want|%s\n' "$($C config --hash db 2>/dev/null </dev/null | awk '$1 == "db" {print $2}')"
 printf 'db|have|%s\n' "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' orderflow-db 2>/dev/null)"
+printf 'db|exists|%s\n' "$(docker inspect orderflow-db >/dev/null 2>&1 && echo yes || echo no)"
 bk=$(docker inspect -f '{{.State.Running}}' orderflow-book-recorder 2>/dev/null || echo false)
 printf 'bk|running|%s\n' "$bk"
 oi=$(docker inspect -f '{{.State.Running}}' orderflow-oi-recorder 2>/dev/null || echo false)
@@ -192,8 +194,19 @@ if [ "$srv" != "$loc" ]; then
   fi
 fi
 dbw=$(pre 'db|want') dbh=$(pre 'db|have')
-if [ -n "$dbw" ] && [ -n "$dbh" ] && [ "$dbw" != "$dbh" ]; then
-  die "db-Konfiguration auf dem Server (compose.prod.yml, $(short "$dbw")…) ≠ laufende DB ($(short "$dbh")…): das Release würde die DB ungeprüft neu erstellen. Zuerst deploy/db.sh check, dann deploy/db.sh apply (RUNBOOK „DB-Limits anheben\"), dann dieses Release"
+if [ "$(pre 'db|exists')" = yes ] && { [ -z "$dbw" ] || [ "$dbw" != "$dbh" ]; }; then
+  if [ -z "$dbw" ]; then
+    msg="Soll-Hash der db-Konfiguration auf dem Server nicht ermittelbar (docker compose … config --hash db)"
+  else
+    msg="db-Konfiguration auf dem Server (compose.prod.yml, $(short "$dbw")…) ≠ laufende DB ($(short "$dbh")…): das Release würde die DB ungeprüft neu erstellen. Zuerst deploy/db.sh check, dann deploy/db.sh apply (RUNBOOK „DB-Limits anheben\"), dann dieses Release"
+  fi
+  if [ "${OF_ALLOW_DB_RECREATE:-0}" = 1 ]; then
+    warn "$msg"
+    warn "!!! OF_ALLOW_DB_RECREATE=1: fortgesetzt – das Release kann die DB OHNE Vorbedingungen, CHECKPOINT und Nachprüfung neu erstellen (Notweg, RUNBOOK „DB-Limits anheben\")"
+    confirm "Trotzdem ausrollen?"
+  else
+    die "$msg. Notweg: OF_ALLOW_DB_RECREATE=1 (RUNBOOK „DB-Limits anheben\")"
+  fi
 fi
 other=
 for f in $PRE_FILES; do

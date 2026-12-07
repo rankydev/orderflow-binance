@@ -70,7 +70,7 @@ dafür umgebaut werden.
   Restore setzt identische Postgres- und Timescale-Versionen voraus.
 - Port nur `127.0.0.1:54320` (für Werkzeuge auf dem Host und SSH-Tunnel vom Mac); die API spricht
   die DB über das interne Netz an. Daten im benannten Volume.
-- Speicher: `mem_limit 6g` (= `memswap_limit`, kein Swap; Page-Cache zählt mit), `shm_size 256mb`, `cpus 2`,
+- Speicher: `mem_limit 6g` (= `memswap_limit`, kein Swap; Page-Cache zählt mit), `shm_size 512mb`, `cpus 2`,
   `oom_score_adj 300` (bei globalem Speichermangel ohne Swap trifft der OOM-Killer zuerst uns, nicht
   genius/mongod), `stop_grace_period 120s` (Fast Shutdown schreibt die schmutzigen `shared_buffers` im
   Abschluss-Checkpoint). Stand seit der Anhebung (RUNBOOK „DB-Limits anheben"; vorher 2 GiB / 1,5 CPU /
@@ -80,16 +80,18 @@ dafür umgebaut werden.
   zusätzlich Importer (1200) und ops (512) von Hand laufen 12 168 (11,9 GiB ≈ 12,8 GB) – das ist die
   Obergrenze, die nie dauerhaft belegt ist (Limits sind Deckel, keine Reservierung; der Page-Cache der DB
   ist zurückholbar, `shared_buffers` nicht). CPU-Limits sind Quoten, keine Reservierung (Summe 6,7 auf 4
-  Kernen; die DB allein höchstens 2). `shm_size` bleibt 256 MB: `/dev/shm` nutzt Postgres nur für den
-  dynamischen Shared Memory paralleler Abfragen (höchstens 2 parallele Worker), `shared_buffers` liegt in
-  mmap-Speicher und braucht dort keinen Platz.
+  Kernen; die DB allein höchstens 2). `shm_size` 512 MB (vorher 256): `/dev/shm` nutzt Postgres nur für den
+  dynamischen Shared Memory paralleler Abfragen (`shared_buffers` liegt in mmap-Speicher); Parallel Hash darf je
+  Hash-Knoten `work_mem` × 2 × (Worker + 1) = 128 MB belegen, zwei Knoten erreichten 256 MB. tmpfs belegt nur
+  Genutztes.
   Seit 2026-12-05 (Vorfall 2026-12-04) steht der Recorder vorübergehend auf 2048 MB, für den Abbau
   des Rückstaus großer Tage; Begründung und Rückkehr auf 1536 MB in `compose.prod.yml`.
 - Änderungen am Dienst `db` (Limits, `command`, Image) wirken erst nach dem Neuerstellen des Containers.
   `install-server.sh` überträgt `compose.prod.yml`, erstellt eine **vorhandene** DB aber nie neu
   (`up --no-recreate`, Hinweis „db-Konfiguration … geändert"); `release.sh` bricht ab, solange die
   db-Konfiguration der Server-Datei von der laufenden DB abweicht (jedes `up`/`run` ohne `--no-deps` würde
-  sie sonst ungeprüft mit neu erstellen). Angewendet wird nur mit `deploy/db.sh check` / `deploy/db.sh apply`
+  sie sonst ungeprüft mit neu erstellen); ebenso `recorder-ctl.sh` und `book-ctl.sh` vor jedem solchen Aufruf
+  (`db-ctl.sh guard`; Notweg `OF_ALLOW_DB_RECREATE=1`). Angewendet wird nur mit `deploy/db.sh check` / `deploy/db.sh apply`
   (`bin/db-ctl.sh`): Vorbedingungen (Zeitfenster, kein Refill-/Importer-Lauf, keine Sperren, keine fremden
   Sitzungen, Speicher), `CHECKPOINT`, `up -d --no-deps --wait db`, Nachprüfung (Hash, jede `-c`-Einstellung
   aus der Befehlszeile, Wiederverbindung von API/Recorder/Book-Recorder, neue `book_gap`-Zeilen).

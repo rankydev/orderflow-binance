@@ -22,8 +22,11 @@
 #   health         [liest]    Health des Recorders (Auszug)
 #   stop           [schreibt] Recorder anhalten (Rücknahme; Container und Daten bleiben)
 #
+# Jeder Importer-Aufruf (repair*, require-zero, catchup*, start) und start selbst prüfen vorher `db-ctl.sh guard`
+# (Abbruch, solange die db-Konfiguration abweicht – sonst erstellte `run`/`up` die DB ungeprüft neu).
+#
 # Pfade/Namen für lokale Tests überschreibbar: OF_ROOT, OF_DATA, OF_COMPOSE, OF_DB_CONTAINER,
-# OF_REC_CONTAINER.
+# OF_REC_CONTAINER, OF_DB_CTL.
 set -euo pipefail
 R=${OF_ROOT:-/opt/orderflow-binance}
 DATA=${OF_DATA:-/var/lib/orderflow-binance/data}
@@ -48,7 +51,18 @@ guard_no_snapshot_readers() {
                          AND state <> 'idle'" </dev/null)
   [ "$n" = 0 ] || { say "$n laufende Admin-/psql-/Dump-Sitzung(en) auf orderflow – Reparatur verweigert (nie parallel zu Transfer/Prüfbericht)"; exit 1; }
 }
-importer() { $C run --rm -T importer node apps/importer/src/main.ts "$@" </dev/null; }
+# Abbruch, solange die db-Konfiguration der compose.prod.yml von der laufenden DB abweicht: `run`/`up` ohne --no-deps
+# würden die DB sonst ungeprüft neu erstellen (bin/db-ctl.sh guard; Notweg OF_ALLOW_DB_RECREATE=1, laut gewarnt)
+db_guard() {
+  local g=${OF_DB_CTL:-$R/bin/db-ctl.sh} rc=0
+  [ -x "$g" ] || { say "$g fehlt – zuerst deploy/install-server.sh"; exit 1; }
+  "$g" guard || rc=$?
+  [ "$rc" = 0 ] || exit "$rc"
+}
+importer() {
+  db_guard
+  $C run --rm -T importer node apps/importer/src/main.ts "$@" </dev/null
+}
 # Keine offenen komprimierten Chunks: Probelauf der Reparatur meldet 0 und hot-chunks --require-zero
 require_zero() {
   local out
@@ -101,6 +115,7 @@ case "$cmd" in
     grep -qE '^[0-9]+$' <<<"$wait_min" && [ "$wait_min" -ge 1 ] || { say "start [MIN]: MIN muss eine ganze Zahl ≥ 1 sein"; exit 2; }
     say "Vorbedingung: keine offenen komprimierten Chunks"
     require_zero
+    db_guard
     rm -f "$R/recorder.stopped"
     $C --profile recorder up -d recorder </dev/null
     for _ in $(seq 1 $(( wait_min * 6 ))); do

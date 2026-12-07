@@ -104,10 +104,14 @@ $C pull -q db </dev/null
 # bin/db-ctl.sh apply an (deploy/db.sh apply: Vorbedingungen, CHECKPOINT, Nachprüfung). Bis dahin läuft die DB mit
 # der alten Konfiguration weiter; release.sh bricht in dieser Lage ab.
 if docker inspect orderflow-db >/dev/null 2>&1; then
-  $C up -d --no-recreate --wait db </dev/null
+  # Zeitlimit: kommt eine (z. B. nach einem abgebrochenen apply) gestoppte DB nicht hoch, endet das Skript hier mit
+  # Fehler – die Dateien oben sind dann schon installiert (Notweg im RUNBOOK „DB-Limits anheben")
+  $C up -d --no-recreate --wait --wait-timeout 120 db </dev/null
   want=$($C config --hash db </dev/null | awk '$1 == "db" { print $2 }')
   have=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' orderflow-db)
-  if [ "$want" != "$have" ]; then
+  if [ -z "$want" ]; then
+    echo "!!! Soll-Hash der db-Konfiguration nicht ermittelbar (config --hash db) – release.sh und die ctl-Skripte verweigern, bis das geklärt ist" >&2
+  elif [ "$want" != "$have" ]; then
     echo "!!! db-Konfiguration in compose.prod.yml geändert, laufende DB unverändert – anwenden mit: deploy/db.sh check, dann deploy/db.sh apply (RUNBOOK „DB-Limits anheben\")" >&2
   fi
 else

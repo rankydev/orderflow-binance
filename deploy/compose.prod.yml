@@ -46,9 +46,11 @@ services:
     mem_limit: 6g
     memswap_limit: 6g
     cpus: 2
-    # /dev/shm nur für dynamischen Shared Memory paralleler Abfragen (shared_buffers liegt in mmap, nicht
-    # hier): höchstens 2 parallele Worker (max_parallel_workers) × Hash-Speicher – unabhängig von shared_buffers
-    shm_size: 256mb
+    # /dev/shm nur für dynamischen Shared Memory paralleler Abfragen (shared_buffers liegt in mmap, nicht hier).
+    # Parallel Hash darf je Hash-Knoten work_mem × hash_mem_multiplier (2) × (Worker + 1) = 128 MB belegen; zwei
+    # solche Knoten erreichten 256 MB („could not resize shared memory segment") → 512 MB. tmpfs belegt nur
+    # Genutztes (zählt dann zum Container-Limit)
+    shm_size: 512mb
     pids_limit: 200
     # Bei globalem Speichermangel (kein Swap!) zuerst unsere Container statt der Nachbardienste
     oom_score_adj: 300

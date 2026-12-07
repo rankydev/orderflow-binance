@@ -30,7 +30,10 @@ EOF
   grep -E '^(status|gap_open|size|retention|mem)\|' "$out" >&2 || true
   exit 0
 fi
-remote "$sub" "$@" <<'EOF'
+# OF_ALLOW_DB_RECREATE=1 (Notweg der DB-Sperre, db-ctl.sh guard) wird an den Server durchgereicht
+remote "${OF_ALLOW_DB_RECREATE:-0}" "$sub" "$@" <<'EOF'
 set -euo pipefail
-/opt/orderflow-binance/bin/book-ctl.sh "$@"
+allow=$1
+shift
+OF_ALLOW_DB_RECREATE=$allow /opt/orderflow-binance/bin/book-ctl.sh "$@"
 EOF
