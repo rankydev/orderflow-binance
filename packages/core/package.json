@@ -8,7 +8,8 @@
     ".": "./src/index.ts",
     "./browser": "./src/browser.ts",
     "./lab": "./src/lab/index.ts",
-    "./lab-api": "./src/lab-api.ts"
+    "./lab-api": "./src/lab-api.ts",
+    "./refill": "./src/refill/index.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json"
