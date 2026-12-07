@@ -342,6 +342,12 @@ function validateHeader(h: RflHeader, strict: boolean): void {
   if (!isInt(h.nPct) || h.nPct < 0) fail('nPct ungültig');
   if (!isInt(h.xBp) || h.xBp < 1) fail('xBp ungültig');
   if (typeof h.pre !== 'boolean') fail('pre ungültig');
+  // ältere Antworten (vor der Korrektur nach dem Review, z. B. noch im Browser-Cache) kennen diese Felder nicht:
+  // der Decoder setzt 0 (= damals ohne diese Bedingung bzw. ohne Meldung)
+  if (!strict) {
+    h.v0MinUsdt ??= 0;
+    h.locMissingDays ??= 0;
+  }
   if (!isInt(h.v0MinUsdt) || h.v0MinUsdt < 0) fail('v0MinUsdt ungültig');
   if (!isInt(h.locMissingDays) || h.locMissingDays < 0) fail('locMissingDays ungültig');
   if (strict ? h.loc !== 'all' && h.loc !== 'levels' : typeof h.loc !== 'string')

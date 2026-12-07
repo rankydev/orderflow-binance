@@ -245,6 +245,29 @@ describe('Format RFL1', () => {
     expect(decodeRfl(out).meta.provisional).toBe(false);
   });
 
+  it('Decoder liest ältere Antworten ohne v0MinUsdt/locMissingDays (Browser-Cache)', () => {
+    const u8 = encodeRfl(data());
+    const dv = new DataView(u8.buffer, u8.byteOffset);
+    const hlen = dv.getUint32(4, true);
+    const h = JSON.parse(new TextDecoder().decode(u8.subarray(8, 8 + hlen))) as Record<
+      string,
+      unknown
+    >;
+    delete h.v0MinUsdt;
+    delete h.locMissingDays;
+    let json = JSON.stringify(h);
+    json += ' '.repeat((8 - ((8 + json.length) % 8)) % 8);
+    const hdr = new TextEncoder().encode(json);
+    const out = new Uint8Array(8 + hdr.length + (u8.length - 8 - hlen));
+    out.set(u8.subarray(0, 8));
+    new DataView(out.buffer).setUint32(4, hdr.length, true);
+    out.set(hdr, 8);
+    out.set(u8.subarray(8 + hlen), 8 + hdr.length);
+    const d = decodeRfl(out);
+    expect(d.meta.v0MinUsdt).toBe(0);
+    expect(d.meta.locMissingDays).toBe(0);
+  });
+
   it('sichtbar vorher ≥ wird geprüft', () => {
     // zweites Ereignis: V0 0,1 BTC · 55 100 = 5 510 USDT
     expect(() => encodeRfl(data({ v0MinUsdt: 5_511 }))).toThrow(/V0 unter v0MinUsdt/);
