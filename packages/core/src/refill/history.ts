@@ -99,7 +99,7 @@ export class BookHistory {
   prune(cutoff: number): void {
     let n = 0;
     while (n < this.cT.length && this.cT[n]! < cutoff) n++;
-    if (n > 4096 && n * 2 > this.cT.length) {
+    if (n > 8192) {
       for (let i = 0; i < n; i++) {
         const k = this.cKey[i]!;
         if (this.last.get(k) === this.cBase + i) this.last.delete(k);

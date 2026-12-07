@@ -444,6 +444,13 @@ export class RefillEngine {
     if (!stored) {
       if (!st) this.smallAt.set(key, (st = { small: [], storedT0: null, storedTLast: null }));
       st.small.push(e.t0, e.g);
+      // nur der Rückblick zählt: ältere Einträge entfernen (Speicher unabhängig von der Tagesgröße)
+      const lim = e.t0 - RULE.SMALL_LOOKBACK_MS;
+      if (st.small[0]! < lim) {
+        let i = 0;
+        while (i < st.small.length && st.small[i]! < lim) i += 2;
+        st.small.splice(0, i);
+      }
       if (inDay) {
         const h = this.hour(e.t0, e.side);
         h.nAll++;

@@ -534,3 +534,20 @@ describe('Wächter der Regelversion', () => {
     expect(h).toBe('979992a9cfdb22a8');
   });
 });
+
+describe('LogHist (Messlauf mit konstantem Speicher)', () => {
+  it('Quantile innerhalb 1,1 % der exakten, Nullen exakt', async () => {
+    const { LogHist, quantiles } = await import('../src/refill/index.ts');
+    const rnd = mulberry(3);
+    const xs = Array.from({ length: 20_000 }, () => (rnd() < 0.2 ? 0 : Math.exp(rnd() * 12)));
+    const h = new LogHist();
+    for (const x of xs) h.add(x);
+    const a = h.quantiles()!;
+    const b = quantiles(xs)!;
+    for (const k of ['p10', 'p25', 'p50', 'p75', 'p90', 'p95', 'p99']) {
+      if (b[k] === 0) expect(a[k]).toBe(0);
+      else expect(Math.abs(a[k]! / b[k]! - 1)).toBeLessThan(0.012);
+    }
+    expect(a.n).toBe(20_000);
+  });
+});

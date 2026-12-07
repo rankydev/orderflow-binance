@@ -65,7 +65,26 @@ export function newBookStats(): BookSourceStats {
 
 export interface SnapIn {
   kind: string;
-  snap: BookSnapshot;
+  u: number;
+  /** dekodiert erst bei Bedarf (eine Stunde Schnappschüsse dekodiert ≈ 100 MB) */
+  readonly snap: BookSnapshot;
+}
+
+/** Schnappschuss, gepackt gehalten bis zum ersten Zugriff. */
+export function lazySnap(kind: string, u: number, data: Uint8Array): SnapIn {
+  let raw: Uint8Array | null = data;
+  let dec: BookSnapshot | null = null;
+  return {
+    kind,
+    u,
+    get snap() {
+      if (!dec) {
+        dec = decodeBookSnapshot(unpackBook(raw!));
+        raw = null;
+      }
+      return dec;
+    },
+  };
 }
 
 export interface GapIn {
@@ -100,22 +119,17 @@ export function dbBookStore(
     async snapBefore(t) {
       stats.queries++;
       const [r] = await sql`
-        SELECT kind, data FROM book_snap WHERE sym_id = ${symId} AND ts <= ${d(t)} AND ts > ${d(t - 6 * HOUR)}
+        SELECT kind, u, data FROM book_snap WHERE sym_id = ${symId} AND ts <= ${d(t)} AND ts > ${d(t - 6 * HOUR)}
            AND kind <> 'rest'
          ORDER BY ts DESC, u DESC LIMIT 1`;
-      return r
-        ? { kind: r.kind as string, snap: decodeBookSnapshot(unpackBook(bytes(r.data))) }
-        : null;
+      return r ? lazySnap(r.kind as string, Number(r.u), bytes(r.data)) : null;
     },
     async snaps(from, to) {
       stats.queries++;
       const rows = await sql`
-        SELECT kind, data FROM book_snap WHERE sym_id = ${symId} AND ts >= ${d(from)} AND ts < ${d(to)}
+        SELECT kind, u, data FROM book_snap WHERE sym_id = ${symId} AND ts >= ${d(from)} AND ts < ${d(to)}
          ORDER BY u, ts`;
-      return rows.map((r) => ({
-        kind: r.kind as string,
-        snap: decodeBookSnapshot(unpackBook(bytes(r.data))),
-      }));
+      return rows.map((r) => lazySnap(r.kind as string, Number(r.u), bytes(r.data)));
     },
     async *blocks(from, to) {
       stats.queries++;
@@ -200,7 +214,7 @@ export async function* bookEvents(
     while (snapTo <= t && snapTo < to) {
       const b = Math.min(to, snapTo + HOUR);
       for (const s of await store.snaps(snapTo, b))
-        if (s.snap.u > baseU) snapQ.push({ u: s.snap.u, o: 0, seq: seq++, s });
+        if (s.u > baseU) snapQ.push({ u: s.u, o: 0, seq: seq++, s });
       snapQ.sort((x, y) => x.u - y.u || x.seq - y.seq);
       snapTo = b;
     }

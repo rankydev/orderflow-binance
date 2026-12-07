@@ -40,21 +40,79 @@ export interface MeasureOptions {
   rowBytes?: { raw: number; compressed: number };
 }
 
-interface StoredLite {
-  gUsdt: number;
-  v0: number | null;
-  n: number | null;
-  c: number | null;
-  durMs: number;
-  invalid: boolean;
-  cls: number;
+/**
+ * Histogramm mit logarithmischen Klassen (64 je Verdopplung, relativer Fehler < 1,1 %) und exakter Null: konstanter
+ * Speicher, unabhängig von der Tagesgröße (ein Messlauf über 7 Mio. Episoden darf nicht alle Werte halten).
+ */
+export class LogHist {
+  private zeros = 0;
+  private readonly b = new Map<number, number>();
+  n = 0;
+  max = 0;
+
+  add(x: number): void {
+    this.n++;
+    if (x > this.max) this.max = x;
+    if (!(x > 0)) {
+      this.zeros++;
+      return;
+    }
+    const k = Math.floor(Math.log2(x) * 64);
+    this.b.set(k, (this.b.get(k) ?? 0) + 1);
+  }
+
+  quantiles(): Record<string, number> | null {
+    if (!this.n) return null;
+    const keys = [...this.b.keys()].sort((x, y) => x - y);
+    const o: Record<string, number> = {};
+    for (const q of QS) {
+      const want = Math.min(this.n - 1, Math.floor(q * this.n));
+      let acc = this.zeros;
+      let v = 0;
+      if (want >= acc) {
+        for (const k of keys) {
+          acc += this.b.get(k)!;
+          if (acc > want) {
+            v = 2 ** ((k + 1) / 64);
+            break;
+          }
+        }
+      }
+      o[`p${Math.round(q * 100)}`] = Math.round(Math.min(v, this.max) * 1000) / 1000;
+    }
+    o.max = this.max;
+    o.n = this.n;
+    return o;
+  }
 }
 
-/** Sammelt die Verteilungen eines Symbol-Tags (Engine mit minNotional = kleinster Kandidat). */
+interface PerF {
+  rows: number;
+  invalid: number;
+  nPos: number;
+  cls: number[];
+  g: LogHist;
+  v0: LogHist;
+  n: LogHist;
+  c: LogHist;
+  dur: LogHist;
+}
+
+/** Sammelt die Verteilungen eines Symbol-Tags (Engine mit minNotional = kleinster Kandidat); Speicher konstant. */
 export class RefillMeasure {
   readonly opt: MeasureOptions;
-  private readonly allG: number[] = [];
-  private readonly stored: StoredLite[] = [];
+  private readonly allG = new LogHist();
+  private readonly per: PerF[] = F_CANDIDATES_USDT.map(() => ({
+    rows: 0,
+    invalid: 0,
+    nPos: 0,
+    cls: [0, 0, 0, 0, 0],
+    g: new LogHist(),
+    v0: new LogHist(),
+    n: new LogHist(),
+    c: new LogHist(),
+    dur: new LogHist(),
+  }));
   private probes = 0;
 
   constructor(opt: MeasureOptions) {
@@ -62,20 +120,28 @@ export class RefillMeasure {
   }
 
   ended(e: EndedInfo): void {
-    if (e.inDay) this.allG.push((e.g * e.px) / this.opt.notionalPerUsdt);
+    if (e.inDay) this.allG.add((e.g * e.px) / this.opt.notionalPerUsdt);
   }
 
   episode(r: EpisodeRow): void {
     const v1 = r.v1[RULE.V1_STD] ?? null;
     const d = r.v0 !== null && v1 !== null ? derive(r.g, r.v0, v1) : null;
-    this.stored.push({
-      gUsdt: (r.g * r.px) / this.opt.notionalPerUsdt,
-      v0: r.v0,
-      n: d ? d.n : null,
-      c: d ? d.c : null,
-      durMs: r.tLast - r.t0,
-      invalid: (r.flags & INVALID_MASK) !== 0,
-      cls: r.cls,
+    const g = (r.g * r.px) / this.opt.notionalPerUsdt;
+    const lots = this.opt.lotsPerUnit;
+    F_CANDIDATES_USDT.forEach((f, i) => {
+      if (g < f) return;
+      const p = this.per[i]!;
+      p.rows++;
+      if (r.flags & INVALID_MASK) p.invalid++;
+      p.cls[r.cls]!++;
+      p.g.add(g);
+      p.dur.add(r.tLast - r.t0);
+      if (r.v0 !== null) p.v0.add(r.v0 / lots);
+      if (d) {
+        p.n.add(d.n / lots);
+        p.c.add(d.c / lots);
+        if (d.n > 0) p.nPos++;
+      }
     });
   }
 
@@ -85,33 +151,31 @@ export class RefillMeasure {
 
   result(extra: Record<string, unknown> = {}): MeasureResult {
     const rb = this.opt.rowBytes ?? DEFAULT_ROW_BYTES;
-    const lots = (x: number) => x / this.opt.lotsPerUnit;
-    const perF = F_CANDIDATES_USDT.map((f) => {
-      const s = this.stored.filter((x) => x.gUsdt >= f);
+    const perF = F_CANDIDATES_USDT.map((f, i) => {
+      const p = this.per[i]!;
       const cls: Record<string, number> = {};
-      for (const k of Object.values(CLS)) cls[CLS_NAMES[k]!] = 0;
-      for (const x of s) cls[CLS_NAMES[x.cls]!]!++;
+      for (const k of Object.values(CLS)) cls[CLS_NAMES[k]!] = p.cls[k]!;
       return {
         fUsdt: f,
-        rows: s.length,
-        invalidShare: s.length ? round(s.filter((x) => x.invalid).length / s.length, 4) : 0,
-        estRawMb: round((s.length * rb.raw) / 1048576, 1),
-        estCompressedMb: round((s.length * rb.compressed) / 1048576, 2),
+        rows: p.rows,
+        invalidShare: p.rows ? round(p.invalid / p.rows, 4) : 0,
+        estRawMb: round((p.rows * rb.raw) / 1048576, 1),
+        estCompressedMb: round((p.rows * rb.compressed) / 1048576, 2),
         classes: cls,
-        gUsdt: quantiles(s.map((x) => round(x.gUsdt, 0))),
-        v0Units: quantiles(s.filter((x) => x.v0 !== null).map((x) => lots(x.v0!))),
-        nUnits: quantiles(s.filter((x) => x.n !== null).map((x) => lots(x.n!))),
-        nPositiveShare: s.length ? round(s.filter((x) => (x.n ?? 0) > 0).length / s.length, 4) : 0,
-        cUnits: quantiles(s.filter((x) => x.c !== null).map((x) => lots(x.c!))),
-        durMs: quantiles(s.map((x) => x.durMs)),
+        gUsdt: p.g.quantiles(),
+        v0Units: p.v0.quantiles(),
+        nUnits: p.n.quantiles(),
+        nPositiveShare: p.rows ? round(p.nPos / p.rows, 4) : 0,
+        cUnits: p.c.quantiles(),
+        durMs: p.dur.quantiles(),
       };
     });
     return {
       symbol: this.opt.symbol,
       day: this.opt.day,
       rowBytesAssumed: rb,
-      episodesAll: this.allG.length,
-      gAllUsdt: quantiles(this.allG.map((x) => round(x, 0))),
+      episodesAll: this.allG.n,
+      gAllUsdt: this.allG.quantiles(),
       probes: this.probes,
       perF,
       ...extra,

@@ -11,7 +11,9 @@ const [dataDir, sym, day] = process.argv.slice(2);
 const spec = getSymbol(sym!);
 const D = Date.parse(`${day}T00:00:00Z`);
 const from = D - WARMUP_MS;
-const to = D + 86_400_000 + TAIL_MS;
+const to = process.env.PERF_HOURS
+  ? D + Number(process.env.PERF_HOURS) * 3_600_000
+  : D + 86_400_000 + TAIL_MS;
 const tick = spec.tickRefUnits;
 let eps = 0;
 let probes = 0;
@@ -31,6 +33,8 @@ const r = () => (rnd = (rnd * 1103515245 + 12345) % 2147483648) / 2147483648;
 let u = 1;
 let nextMsg = from;
 let started = false;
+let center = 0;
+let cur = { lo: 0, hi: 0 };
 let last = 0;
 let rss = 0;
 let heap = 0;
@@ -41,13 +45,14 @@ for await (const t of tradeEvents(
   spec,
   from,
   to,
-  { dataDir, workDir: '/tmp', download: false },
+  { dataDir: dataDir!, workDir: '/tmp', download: false },
   ts,
 )) {
   if (!started) {
+    center = Math.floor(t.px / tick) * tick;
     const win = {
-      lo: Math.floor((t.px * 0.7) / tick) * tick,
-      hi: Math.floor((t.px * 1.3) / tick) * tick,
+      lo: center - Math.floor(center / 100),
+      hi: center + Math.floor(center / 100),
     };
     const levels = [];
     for (let i = 1; i <= 300; i++) {
@@ -80,9 +85,17 @@ for await (const t of tradeEvents(
       seen.add(px * 2 + side);
       diffs.push({ side: side as 1 | 2, px, q: r() < 0.1 ? 0 : 1 + Math.floor(r() * 500) });
     }
+    // Fenster ±1 % um den Preis wie beim Recorder (wandert ab 0,1 % Abweichung)
+    let window: { lo: number; hi: number } | null = null;
+    if (Math.abs(base - center) * 1000 > center) {
+      center = base;
+      window = { lo: center - Math.floor(center / 100), hi: center + Math.floor(center / 100) };
+    }
+    const keep = diffs.filter((d) => d.px >= cur.lo && d.px <= cur.hi);
+    if (window) cur = window;
     eng.book({
       k: 'msg',
-      m: { T: nextMsg, u: u + 1, pu: u, diffs, window: null, entries: [], aux: false },
+      m: { T: nextMsg, u: u + 1, pu: u, diffs: keep, window, entries: [], aux: false },
     });
     u++;
     nextMsg += 100;
@@ -90,6 +103,7 @@ for await (const t of tradeEvents(
   eng.trade(t);
   last = t.px;
   if (++n % 500_000 === 0) {
+    (globalThis as { gc?: () => void }).gc?.();
     const m = process.memoryUsage();
     rss = Math.max(rss, m.rss);
     heap = Math.max(heap, m.heapUsed);
