@@ -6,3 +6,4 @@ export * from './merge.ts';
 export * from './classify.ts';
 export * from './probe.ts';
 export * from './measure.ts';
+export * from './chart.ts';

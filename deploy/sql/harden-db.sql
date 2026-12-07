@@ -50,3 +50,12 @@ SELECT 'public_connect|' || has_database_privilege('public', current_database(),
        || '|public_temp|' || has_database_privilege('public', current_database(), 'TEMPORARY')
        || '|api_connect|' || has_database_privilege('of_api', current_database(), 'CONNECT')
        || '|api_temp|' || has_database_privilege('of_api', current_database(), 'TEMPORARY');
+-- Kontrolle (ab Migration 0023, Refill R3): Leserechte von of_api auf die Refill-Tabellen – Episoden, Stunden,
+-- Lücken und Status lesbar, die Stichprobe refill_probe nicht; 'none' vor 0022 (Tabellen fehlen).
+SELECT 'apirefill|' || coalesce(
+         'episode=' || has_table_privilege('of_api', to_regclass('public.refill_episode'), 'SELECT')
+         || '|hour=' || has_table_privilege('of_api', to_regclass('public.refill_hour'), 'SELECT')
+         || '|gap=' || has_table_privilege('of_api', to_regclass('public.refill_gap'), 'SELECT')
+         || '|status=' || has_table_privilege('of_api', to_regclass('public.refill_status'), 'SELECT')
+         || '|probe=' || has_table_privilege('of_api', to_regclass('public.refill_probe'), 'SELECT'),
+         'none');

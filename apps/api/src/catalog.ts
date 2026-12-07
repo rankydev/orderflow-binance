@@ -33,6 +33,7 @@ import { DAY_MS, SYMBOL_RE } from './params.ts';
 import { minuteCount } from './minutes.ts';
 import { BIG_LADDER_USDT } from './bigtrades-plan.ts';
 import { LZ_NX_SEC } from './liqzone-plan.ts';
+import { REFILL_RV, type RefillInfo } from './refill-plan.ts';
 
 /** Größte angebotene Zeilengröße einer Footprint-Kachel in Ticks (wie die Fixtures). */
 export const TILE_MAX_R = 10_000;
@@ -184,6 +185,49 @@ export interface SymbolState {
   dataFromDay: number;
   /** Open Interest (Etappe B2a/B2b); null = Schema ohne oi_5m. */
   oi: OiInfo | null;
+  /** Refill (Migration 0022, Etappe R3); null = Tabellen fehlen oder für die Rolle nicht lesbar. */
+  refill: RefillInfo | null;
+}
+
+/**
+ * Refill-Tabellen vorhanden und für die eigene Rolle lesbar (Schema ab 0022; die Ebene fehlt sonst still,
+ * /symbols kündigt sie dann nicht an).
+ */
+const REFILL_READABLE_SQL = `coalesce((SELECT bool_and(to_regclass(t) IS NOT NULL
+                  AND has_table_privilege(current_user, to_regclass(t), 'SELECT'))
+             FROM unnest(ARRAY['public.refill_episode', 'public.refill_hour', 'public.refill_gap',
+                               'public.refill_status']) t), false)`;
+
+/**
+ * Zustand je Symbol-Tag und Lücken der Refill-Nachrechnung in EINER Abfrage (klein: eine Zeile je Symbol-Tag
+ * bzw. Lücke).
+ */
+async function loadRefill(tx: ReadTx, byId: Map<number, SymbolState>): Promise<void> {
+  const ms = (c: string) => `(extract(epoch FROM ${c}) * 1000)::int8`;
+  for (const s of byId.values()) s.refill = { days: new Map(), gaps: [] };
+  for (const r of await tx.rows(
+    `SELECT 's'::text, sym_id::int8, (day - DATE '1970-01-01')::int8, NULL::int8, state, f_usdt::float8,
+            coalesce(n_episodes, 0)::int8 + coalesce(n_sampled, 0)::int8,
+            state || '|' || coalesce(${ms('finished_at')}::text, '') || '|' ||
+              coalesce(n_episodes::text, '') || '|' || coalesce(n_sampled::text, '') || '|' ||
+              coalesce(${ms('written_to')}::text, '')
+       FROM refill_status WHERE rv = ${REFILL_RV}
+     UNION ALL
+     SELECT 'g'::text, sym_id::int8, ${ms('from_ts')}, ${ms('to_ts')}, reason, NULL::float8, NULL::int8, NULL::text
+       FROM refill_gap WHERE rv = ${REFILL_RV}
+     ORDER BY 1, 2, 3, 5`,
+  )) {
+    const x = byId.get(int(r[1]))?.refill;
+    if (!x) continue;
+    if (r[0] === 's')
+      x.days.set(int(r[2]), {
+        state: String(r[4]),
+        fUsdt: r[5] === null ? null : Number(r[5]),
+        rows: int(r[6]),
+        fp: String(r[7]),
+      });
+    else x.gaps.push({ from: int(r[2]), to: int(r[3]), reason: String(r[4]) });
+  }
 }
 
 export interface CatalogOptions {
@@ -425,7 +469,8 @@ export class Catalog extends EventEmitter {
               s.big_floor_n::text,
               s.price_unit * s.qty_unit * power(10::numeric, s.price_decimals + s.qty_decimals) = 1,
               (s.data_from - DATE '1970-01-01')::int,
-              to_regclass('public.oi_5m') IS NOT NULL AND to_regclass('public.oi_day') IS NOT NULL
+              to_regclass('public.oi_5m') IS NOT NULL AND to_regclass('public.oi_day') IS NOT NULL,
+              ${REFILL_READABLE_SQL}
          FROM symbol s WHERE s.active ORDER BY s.sym_id`,
     );
     const dayRows = await tx.rows(
@@ -460,6 +505,7 @@ export class Catalog extends EventEmitter {
         book: null,
         dataFromDay: int(r[8]),
         oi: null,
+        refill: null,
       };
       out.set(name, s);
       byId.set(s.symId, s);
@@ -510,6 +556,14 @@ export class Catalog extends EventEmitter {
       s.book.liqGaps.push({ from: int(r[1]), to: r[2] === null ? null : int(r[2]) });
     }
     if (symRows[0]?.[9] === true) await this.loadOi(tx, out, used);
+    if (symRows[0]?.[10] === true) {
+      await loadRefill(tx, byId);
+      // Notional G · P in USDT = g · px / 10^(Preis- + Mengenstellen): nur mit passenden Einheiten
+      for (const r of symRows) {
+        const s = byId.get(int(r[0]));
+        if (s && r[7] !== true) s.refill = null;
+      }
+    }
     return out;
   }
 

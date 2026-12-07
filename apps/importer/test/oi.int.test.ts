@@ -440,13 +440,23 @@ describe('OiStore (oi-recorder, Rolle of_oi)', () => {
 
 describe('Migration 0020', () => {
   it('down entfernt Tabellen und Rechte von of_oi, up stellt sie wieder her', async () => {
-    // 0021 (Funding) baut auf 0020 auf (Rechte von of_oi) und wird mit zurückgerollt, 0022 (Refill) liegt darüber
-    expect(await migrateDown(sql, 3)).toEqual(['0022_refill', '0021_funding', '0020_oi']);
+    // 0021 (Funding) baut auf 0020 auf (Rechte von of_oi) und wird mit zurückgerollt, 0022/0023 (Refill) liegen darüber
+    expect(await migrateDown(sql, 4)).toEqual([
+      '0023_refill_api',
+      '0022_refill',
+      '0021_funding',
+      '0020_oi',
+    ]);
     const [g] = await sql`
       SELECT to_regclass('oi_5m') AS a, to_regclass('oi_day') AS b,
              has_table_privilege('of_oi', 'symbol', 'SELECT') AS s`;
     expect(g).toEqual({ a: null, b: null, s: false });
-    expect(await migrateUp(sql)).toEqual(['0020_oi', '0021_funding', '0022_refill']);
+    expect(await migrateUp(sql)).toEqual([
+      '0020_oi',
+      '0021_funding',
+      '0022_refill',
+      '0023_refill_api',
+    ]);
     const [h] = await sql`
       SELECT has_table_privilege('of_oi', 'oi_5m', 'INSERT') AS i, has_table_privilege('of_api', 'oi_5m', 'SELECT') AS a,
              (SELECT count(*)::int FROM timescaledb_information.hypertables WHERE hypertable_name LIKE 'oi_%') AS ht`;

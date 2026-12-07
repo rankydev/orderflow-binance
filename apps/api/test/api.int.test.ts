@@ -119,11 +119,10 @@ const API_READABLE = [
   // Funding (0021, Setup-Labor LAB-1): Lesen für spätere Etappen (Tagesplan); die API nutzt sie noch nicht
   'funding_rate',
   'funding_month',
-  // Refill (0022, R1): für die Chart-Etappe R3, nur lesend
+  // Refill (0022/0023): Chart-Ebene R3, nur lesend; refill_probe (Stichprobe, nur Auswertung) nicht (0023)
   'refill_episode',
   'refill_gap',
   'refill_hour',
-  'refill_probe',
   'refill_status',
 ];
 
@@ -352,9 +351,10 @@ describe('Katalogstart: Budget unabhängig von der Zahl der Tage, nie ein Footpr
       // symbol + data_day + book_status + book_gap (Etappe B, je eine kleine Abfrage) + Open Interest
       // (B2b: erster/jüngster Punkt und oi_day in einer Abfrage; Punkte je Tag nur bei OI-Zeilen, hier
       // keine), je Symbol: LOCK der Bar-Chunks, Tagesstände, 2 Statistik-Abfragen – bis
-      // STATS_RUN_DAYS zusammenhängende Tage je Lauf, also unabhängig von der Zahl der Tage
+      // STATS_RUN_DAYS zusammenhängende Tage je Lauf, also unabhängig von der Zahl der Tage; dazu Refill
+      // (R3: refill_status und refill_gap in einer Abfrage)
       expect(STATS_RUN_DAYS).toBeGreaterThanOrEqual(366);
-      expect(texts.length).toBe(5 + 4 * syms.length);
+      expect(texts.length).toBe(6 + 4 * syms.length);
       // alle Anweisungen des Pools: dieselben plus je Lauf die Chunk-Liste (autocommit) und je
       // Transaktion BEGIN/COMMIT – und keine liest eine Footprint-Tabelle (≈ 2,7 GB je Symbol bei
       // 167 Tagen, der alte Start); die Chunk-Liste fragt nur Bar-Hypertables ab
@@ -369,8 +369,8 @@ describe('Katalogstart: Budget unabhängig von der Zahl der Tage, nie ein Footpr
       texts.length = 0;
       all.length = 0;
       await cat.refresh();
-      expect(texts.length).toBe(5);
-      expect(all.filter((t) => !ctl(t))).toHaveLength(5);
+      expect(texts.length).toBe(6);
+      expect(all.filter((t) => !ctl(t))).toHaveLength(6);
       // Zeilen: Bars exakt, Footprint als obere Schranke; Minutenmaske = gespeicherte Minuten
       const s = syms[0]!;
       for (const [d, st] of s.stats) {

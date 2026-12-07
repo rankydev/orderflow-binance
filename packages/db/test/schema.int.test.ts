@@ -190,6 +190,7 @@ describe('Migrationen', () => {
     const all = loadMigrations(MIGRATIONS_DIR);
     const i17 = all.findIndex((m) => m.version === '0017');
     expect(await migrateDown(sql, all.length - i17)).toEqual([
+      '0023_refill_api',
       '0022_refill',
       '0021_funding',
       '0020_oi',
@@ -276,7 +277,8 @@ describe('Migrationen', () => {
     } else {
       await sql`SELECT of_recompress_chunk(${ch!.c as string}::regclass)`;
     }
-    expect(await migrateDown(sql, 6)).toEqual([
+    expect(await migrateDown(sql, 7)).toEqual([
+      '0023_refill_api',
       '0022_refill',
       '0021_funding',
       '0020_oi',

@@ -175,6 +175,23 @@ suite('release.sh harden_check: Release mit Migration 0020 (neue Rolle of_oi)', 
     await sql`GRANT CONNECT ON DATABASE orderflow TO of_oi`;
   });
 
+  it('0023: of_api liest refill_episode/hour/gap/status, nicht refill_probe – Abweichung → Abbruch mit Grund', async () => {
+    const ok = harden('nach den Migrationen');
+    expect(ok.out).toContain('apirefill|episode=true|hour=true|gap=true|status=true|probe=false');
+    expect(ok.out).toContain('HARDEN_OK');
+    await sql`REVOKE SELECT ON refill_status FROM of_api`;
+    const r = harden('nach den Migrationen');
+    expect(r.status).toBe(1);
+    expect(r.out).toMatch(
+      /of_api-Leserechte auf refill_\* nicht wie nach Migration 0023 \(apirefill\|.*status=false/,
+    );
+    await sql`GRANT SELECT ON refill_status TO of_api`;
+    await sql`GRANT SELECT ON refill_probe TO of_api`;
+    expect(harden('nach den Migrationen').status).toBe(1);
+    await sql`REVOKE SELECT ON refill_probe FROM of_api`;
+    expect(harden('nach den Migrationen').out).toContain('HARDEN_OK');
+  });
+
   it('dbq-Fehler und unerwartete Antworten brechen ausdrücklich ab', () => {
     const src = readFileSync(join(REPO, 'deploy/release.sh'), 'utf8');
     // dbq-Aufrufe der Funktion auf scheiternde bzw. unsinnig antwortende Varianten umlenken

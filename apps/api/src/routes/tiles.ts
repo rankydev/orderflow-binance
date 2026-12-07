@@ -48,6 +48,7 @@ import {
 } from './liquidations.ts';
 import { versionOf } from '../versions.ts';
 import { liqZonesInfo, liqZonesLimits } from './liqzones.ts';
+import { refillLimits, refillsInfo } from './refills.ts';
 
 export const SYMBOLS_SCHEMA = 2;
 export { MAX_BARS_PER_REQUEST };
@@ -88,6 +89,7 @@ export function apiLimits(cfg: Deps['cfg']) {
       maxMinUsdt: LIQ_MAX_MIN_USDT,
     },
     liqzones: liqZonesLimits(),
+    refills: refillLimits(),
   };
 }
 
@@ -133,6 +135,9 @@ export function symbolsBody(
       },
       // Eingaben der geschätzten Liquidationszonen (docs/LIQZONES-API.md)
       liqZones: liqZonesInfo(s),
+      // Refills (Etappe R3, vorläufig, docs/REFILL-API.md): fehlt bei älteren Servern; null = Tabellen nicht
+      // lesbar bzw. Einheiten unpassend. Ein Browser fragt /refills nur an, wenn available = true.
+      refills: refillsInfo(s),
     })),
   });
 }

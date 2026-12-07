@@ -380,14 +380,22 @@ describe('Rolle of_refill', () => {
   it('Migration 0022 down entfernt Tabellen und Rechte, up stellt sie wieder her', async () => {
     await sql.end();
     await sqlRead.end();
-    expect(await migrateDown(admin, 1)).toEqual(['0022_refill']);
+    // 0023 (Rechte der API, R3) liegt darüber und wird mit zurückgerollt
+    expect(await migrateDown(admin, 2)).toEqual(['0023_refill_api', '0022_refill']);
     const [g] =
       await admin`SELECT to_regclass('refill_episode') AS a, has_table_privilege('of_refill', 'book_diff', 'SELECT') AS s`;
     expect(g).toEqual({ a: null, s: false });
-    expect(await migrateUp(admin)).toEqual(['0022_refill']);
+    expect(await migrateUp(admin)).toEqual(['0022_refill', '0023_refill_api']);
     const [h] =
       await admin`SELECT has_table_privilege('of_refill', 'refill_episode', 'INSERT') AS i,
-                                   has_table_privilege('of_api', 'refill_episode', 'SELECT') AS a`;
-    expect(h).toEqual({ i: true, a: true });
+                                   has_table_privilege('of_api', 'refill_episode', 'SELECT') AS a,
+                                   has_table_privilege('of_api', 'refill_probe', 'SELECT') AS p`;
+    expect(h).toEqual({ i: true, a: true, p: false });
+    // 0023 down: Stand nach 0022 (refill_probe wieder lesbar), up entzieht es wieder
+    expect(await migrateDown(admin, 1)).toEqual(['0023_refill_api']);
+    const [d] = await admin`SELECT has_table_privilege('of_api', 'refill_probe', 'SELECT') AS p,
+                                   has_table_privilege('of_api', 'refill_status', 'SELECT') AS s`;
+    expect(d).toEqual({ p: true, s: true });
+    expect(await migrateUp(admin)).toEqual(['0023_refill_api']);
   });
 });

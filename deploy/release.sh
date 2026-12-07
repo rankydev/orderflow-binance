@@ -313,6 +313,17 @@ harden_check() { # $1 = Bezeichnung (vor/nach den Migrationen)
       bad="$bad; $role (Migration $ver: $applied, Rolle: $exists) ohne genau CONNECT auf orderflow"
     fi
   done
+  # Leserechte der API auf die Refill-Tabellen (ab 0023, Ebene „Refill" R3): genau Episoden, Stunden, Lücken,
+  # Status; die Stichprobe refill_probe nicht
+  applied=$(dbq "SELECT count(*) FROM schema_migrations WHERE version = '0023'") \
+    || { say "Härtung ($1): Abfrage schema_migrations (0023) fehlgeschlagen – Abbruch"; exit 1; }
+  [[ $applied =~ ^[0-9]+$ ]] \
+    || { say "Härtung ($1): unerwartete Antwort für 0023: '$applied' – Abbruch"; exit 1; }
+  if [ "$applied" != 0 ] \
+    && ! grep -qx 'apirefill|episode=true|hour=true|gap=true|status=true|probe=false' <<<"$h"; then
+    line=$(grep -E '^apirefill[|]' <<<"$h" || true)
+    bad="$bad; of_api-Leserechte auf refill_* nicht wie nach Migration 0023 (${line:-keine apirefill-Zeile})"
+  fi
   [ -z "$bad" ] || { say "Härtung ($1) nicht wie erwartet:${bad#;} – Abbruch, API bleibt auf dem bisherigen Release"; exit 1; }
 }
 cd "$R/releases"

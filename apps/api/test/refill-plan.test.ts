@@ -1,0 +1,143 @@
+// Abdeckung, Unveränderlichkeit, Ausdünnung und Vorschlag der Refill-Antwort (rein, refill-plan.ts) sowie der
+// SQL-Aufbau (nur geprüfte Literale, Ortsfilter nur auf Wunsch).
+import { describe, expect, it } from 'vitest';
+import {
+  refillPlan,
+  refillSuggestTo,
+  refillThinK,
+  type RefillDay,
+  type RefillInfo,
+} from '../src/refill-plan.ts';
+import { refillSql } from '../src/routes/refills.ts';
+
+const H = 3_600_000;
+const DAY = 86_400_000;
+const D = 20_700 * DAY;
+const NOW = D + 10 * DAY;
+
+const day = (state: string, f: number | null = 10_000, fp = state): RefillDay => ({
+  state,
+  fUsdt: f,
+  rows: 1,
+  fp,
+});
+
+function info(days: [number, RefillDay][], gaps: RefillInfo['gaps'] = []): RefillInfo {
+  return { days: new Map(days.map(([d, x]) => [Math.floor(d / DAY), x])), gaps };
+}
+
+describe('refillPlan', () => {
+  it('ok-Tage, Lücke, nicht gerechneter Tag, laufender Tag', () => {
+    const i = info(
+      [
+        [D, day('ok')],
+        [D + DAY, day('tail_pending', 20_000)],
+        [D + 2 * DAY, day('none', null)],
+      ],
+      [{ from: D + H, to: D + 2 * H, reason: 'book_invalid' }],
+    );
+    const p = refillPlan(D, D + 4 * DAY, i, D + 3 * DAY + H);
+    expect(p.spans).toEqual([
+      { from: D, to: D + H, status: 'ok', reason: null },
+      { from: D + H, to: D + 2 * H, status: 'none', reason: 'gap' },
+      { from: D + 2 * H, to: D + 2 * DAY, status: 'ok', reason: null },
+      { from: D + 2 * DAY, to: D + 3 * DAY, status: 'none', reason: 'not_computed' },
+      { from: D + 3 * DAY, to: D + 4 * DAY, status: 'none', reason: 'pending' },
+    ]);
+    expect(p.final).toBe(false);
+    expect(p.storedMinUsdt).toBe(20_000);
+    expect(p.storedDays).toEqual([D / DAY, D / DAY + 1]);
+  });
+
+  it('final nur, wenn alle berührten Tage ok und abgeschlossen sind', () => {
+    const i = info([
+      [D, day('ok')],
+      [D + DAY, day('ok')],
+    ]);
+    expect(refillPlan(D, D + 2 * DAY, i, NOW).final).toBe(true);
+    expect(refillPlan(D + H, D + 2 * H, i, NOW).final).toBe(true);
+    expect(refillPlan(D, D + 3 * DAY, i, NOW).final).toBe(false);
+    expect(refillPlan(D, D + DAY, null, NOW).final).toBe(false);
+    expect(refillPlan(D, D + DAY, null, NOW).spans).toEqual([
+      { from: D, to: D + DAY, status: 'none', reason: 'not_computed' },
+    ]);
+  });
+
+  it('Fingerabdruck ändert sich mit einer Wiederholung (anderes Ende des Laufs) und mit Lücken', () => {
+    const a = refillPlan(D, D + DAY, info([[D, day('ok', 10_000, 'ok|1')]]), NOW);
+    const b = refillPlan(D, D + DAY, info([[D, day('ok', 10_000, 'ok|2')]]), NOW);
+    const c = refillPlan(
+      D,
+      D + DAY,
+      info([[D, day('ok', 10_000, 'ok|1')]], [{ from: D, to: D, reason: 'trades_gap' }]),
+      NOW,
+    );
+    expect(a.fingerprint).not.toBe(b.fingerprint);
+    expect(a.fingerprint).not.toBe(c.fingerprint);
+    // eine Lücke [t, t] zählt als [t, t + 1)
+    expect(c.spans[0]).toEqual({ from: D, to: D + 1, status: 'none', reason: 'gap' });
+  });
+});
+
+describe('refillThinK', () => {
+  it('null, wenn alles passt; sonst größtes k mit Σ min(c, k) ≤ max', () => {
+    expect(refillThinK([3, 4], 7)).toBeNull();
+    expect(refillThinK([6000, 6000], 10_000)).toBe(5000);
+    expect(refillThinK([1, 1, 100], 10)).toBe(8);
+    for (const counts of [[5, 9, 2, 40], [1000], [3, 3, 3, 3, 3]]) {
+      const k = refillThinK(counts, 10)!;
+      const s = (m: number) => counts.reduce((a, c) => a + Math.min(c, m), 0);
+      expect(s(k)).toBeLessThanOrEqual(10);
+      expect(s(k + 1)).toBeGreaterThan(10);
+    }
+  });
+});
+
+describe('refillSuggestTo', () => {
+  const hours: [number, number][] = [
+    [D, 4],
+    [D + H, 4],
+    [D + 2 * H, 4],
+    [D + 3 * H, 4],
+  ];
+  it('größtes ausgerichtetes Ende in der Grenze', () => {
+    expect(refillSuggestTo(hours, D, 60_000, 8)).toBe(D + 2 * H);
+    expect(refillSuggestTo(hours, D, 4 * H, 8)).toBeNull(); // auf 4 h abgerundet = from
+    expect(refillSuggestTo(hours, D, 60_000, 3)).toBeNull();
+  });
+});
+
+describe('refillSql', () => {
+  const q = {
+    symId: 1,
+    from: D,
+    to: D + DAY,
+    tfSec: 60,
+    tickUnits: 10,
+    unitsPerUsdt: 100_000,
+    minUsdt: 100_000,
+    nPct: 50,
+    xBp: 2,
+    pre: true,
+    maxRows: 10_000,
+    levels: null,
+  };
+  it('Regel als ganzzahlige Bedingungen, Ortsfilter nur auf Wunsch', () => {
+    const { text, params } = refillSql(q);
+    expect(params).toEqual([1]);
+    expect(text).toContain('e.g * e.px::int8 >= 10000000000');
+    expect(text).toContain('e.x10::int8 * 100000 < 2 * e.px::int8');
+    expect(text).toContain('(e.g - (e.v0 - e.v1_1)) * 100 >= 50 * e.g');
+    expect(text).toContain('AND e.v0 > 0');
+    expect(text).toContain('(e.flags & 33551) = 0');
+    expect(text).not.toContain('bar_1m');
+    expect(refillSql({ ...q, pre: false }).text).not.toContain('e.v0 > 0');
+    const l = refillSql({ ...q, levels: { day: [20_701], px: [5_600_000] } });
+    expect(l.text).toContain('bar_1m');
+    expect(l.params).toEqual([1, '{20701}', '{5600000}']);
+  });
+  it('wirft bei nicht ganzzahligen Werten (kein SQL aus Zeichenketten)', () => {
+    expect(() => refillSql({ ...q, nPct: 1.5 })).toThrow();
+    expect(() => refillSql({ ...q, levels: { day: [1], px: [Number.NaN] } })).toThrow();
+  });
+});

@@ -10,6 +10,7 @@ import { registerLiquidationRoutes } from './routes/liquidations.ts';
 import { registerLiqZoneRoutes } from './routes/liqzones.ts';
 import { registerLiveRoutes } from './routes/live.ts';
 import { registerProfileRoutes } from './routes/profile.ts';
+import { registerRefillRoutes } from './routes/refills.ts';
 import { healthDetail, registerStatusRoutes } from './routes/status.ts';
 import { registerTileRoutes } from './routes/tiles.ts';
 
@@ -141,6 +142,7 @@ export function buildApp(deps: Deps, opt: AppOptions = {}): FastifyInstance {
   registerBigTradesRoutes(app, deps);
   registerLiquidationRoutes(app, deps);
   registerLiqZoneRoutes(app, deps);
+  registerRefillRoutes(app, deps);
   registerStatusRoutes(app, deps);
   registerLiveRoutes(app, deps);
   registerLabRoutes(app, deps);

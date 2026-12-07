@@ -1,0 +1,443 @@
+// Integrationstests von GET /api/v1/refills (Etappe R3, vorläufig) gegen "<OF_DB_NAME>_test_api_rfl" (eigene
+// Testdatenbank, Rolle als Spiegel von of_api nach 0023). Beweist:
+//  - of_api genügt (refill_episode, refill_hour, refill_gap, refill_status; refill_probe wird nicht gebraucht);
+//  - die SQL-Regel ist dieselbe wie die Referenz isRefillCandidate (zufällige Episoden, auch im Columnstore);
+//  - Stichprobe unter F und ungültige Episoden erscheinen nie; Seiten- und Mengenbedeutung;
+//  - Ausdünnung je (Bar, Seite) auf die k größten (k wie refillThinK), Bar-Summen über alle Kandidaten;
+//  - Abdeckung (not_computed, gap, pending), final/ETag/304, F der gespeicherten Tage als Untergrenze;
+//  - Grenzen: Bars, Parameter, 422 mit suggestTo bei zu vielen gespeicherten Zeilen;
+//  - Ortsfilter levels (Vortageshoch/-tief, 4-h-Extrem);
+//  - /symbols kündigt die Ebene an (refills, limits.refills).
+import {
+  decodeRfl,
+  isRefillCandidate,
+  parseConfig,
+  RFL_RULE,
+  type DbConfig,
+  type DecodedRfl,
+} from '@orderflow/core';
+import { connect, dropAndCreateDatabase, migrateUp, type Sql } from '@orderflow/db';
+import { randomBytes } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { parseApiConfig, type ApiConfig } from '../src/config.ts';
+import { startApi, type RunningApi } from '../src/main.ts';
+import { refillThinK } from '../src/refill-plan.ts';
+import { REFILL_MAX_ROWS, REFILL_MAX_SOURCE_ROWS } from '../src/routes/refills.ts';
+import { mirrorApiRole } from './api-role.ts';
+
+const base = parseConfig(process.env).db;
+const testDb = `${base.database}_test_api_rfl`;
+const adminCfg: DbConfig = { ...base, database: testDb };
+const TEST_ROLE = 'of_api_test_rfl';
+const apiPassword = randomBytes(18).toString('hex');
+
+const H = 3_600_000;
+const DAY = 86_400_000;
+// gerechnete Tage: D0 (ok, Columnstore), D1 (ok), D3 (ok, viele Zeilen laut refill_hour); D2 nicht gerechnet
+const D0 = 20_700 * DAY;
+const D1 = D0 + DAY;
+const D3 = D0 + 3 * DAY;
+// BTC wie in Produktion: price_unit 0,01 (2 Stellen), Tick 10 Einheiten, qty_unit 0,001 → 1 USDT = 10^5
+const U = 100_000;
+const TICK = 10;
+
+let admin: Sql;
+let api: RunningApi;
+
+function apiCfg(over: Partial<ApiConfig> = {}): ApiConfig {
+  const c = parseApiConfig({
+    ...process.env,
+    OF_DB_NAME: testDb,
+    OF_API_DB_USER: TEST_ROLE,
+    OF_API_DB_PASSWORD: apiPassword,
+  });
+  return { ...c, port: 0, pollMs: 100, adminPort: 0, diagHeaders: true, ...over };
+}
+
+async function get(path: string, init: RequestInit = {}) {
+  const res = await fetch(api.url + path, init);
+  const buf = new Uint8Array(await res.arrayBuffer());
+  return {
+    res,
+    buf,
+    json: () => JSON.parse(new TextDecoder().decode(buf)) as Record<string, unknown>,
+    decode: (): DecodedRfl => decodeRfl(buf),
+  };
+}
+
+const url = (from: number, to: number, q = 'min=10000', tf = '1h', sym = 'BTCUSDT') =>
+  `/api/v1/refills?sym=${sym}&tf=${tf}&from=${from}&to=${to}&${q}`;
+
+interface Ep {
+  t: number;
+  side: 1 | 2;
+  px: number;
+  g: number;
+  v0: number | null;
+  v1: number | null;
+  x10: number | null;
+  flags: number;
+  dur?: number;
+}
+
+async function insertEpisodes(eps: Ep[], symId = 1): Promise<void> {
+  const cols = eps.map((e, i) => ({
+    sym_id: symId,
+    t0: new Date(e.t),
+    side: e.side,
+    px: e.px,
+    rv: 1,
+    t_last: new Date(e.t + (e.dur ?? 300)),
+    n_trades: 1 + (i % 5),
+    a_first: i,
+    a_last: i,
+    g: e.g,
+    g_band: e.g,
+    g_row: e.g,
+    v0: e.v0,
+    v1_1: e.v1,
+    x10: e.x10,
+    flags: e.flags,
+    cls: 0,
+  }));
+  for (let i = 0; i < cols.length; i += 2000)
+    await admin`INSERT INTO refill_episode ${admin(cols.slice(i, i + 2000))}`;
+}
+
+/** Deterministischer Zufall (Mulberry32). */
+function rng(seed: number) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Zufällige Episoden über D0 (Columnstore) und D1: alle Regelzweige (Kennzeichen, NULL, V0 = 0, x10 um die
+// Schwelle, N um den Anteil, G um die Schwelle)
+const RANDOM: Ep[] = [];
+{
+  const r = rng(7);
+  const flagsPool = [0, 0, 0, 0, 16, 32, 2048, 8192, 1, 2, 4, 8, 256, 512, 32768, 16 | 2048];
+  const seen = new Set<string>();
+  for (let i = 0; i < 3000; i++) {
+    const day = i % 2 === 0 ? D0 : D1;
+    const t = day + Math.floor(r() * (12 * H - 60_000)); // D1: nur vor 12 Uhr (danach Handfälle)
+    const side = (r() < 0.5 ? 1 : 2) as 1 | 2;
+    const px = 5_000_000 + Math.floor(r() * 100_000) * TICK; // 50 000 … 60 000 USDT
+    const k = `${t}|${side}|${px}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    const g = 1 + Math.floor(r() ** 2 * 40_000); // bis 40 BTC
+    const v0 = r() < 0.05 ? null : r() < 0.3 ? 0 : Math.floor(r() * 30_000);
+    const v1 = r() < 0.05 ? null : r() < 0.3 ? 0 : Math.floor(r() * 30_000);
+    const x10 = r() < 0.05 ? null : Math.floor(r() * 400);
+    RANDOM.push({
+      t,
+      side,
+      px,
+      g,
+      v0,
+      v1,
+      x10,
+      flags: flagsPool[Math.floor(r() * flagsPool.length)]!,
+    });
+  }
+}
+
+// Handverlesene Episoden in D1, Stunde 12 (Seite, Mengen, Kennzeichen eindeutig)
+const T12 = D1 + 12 * H;
+const HAND: Ep[] = [
+  // Bid-Stufe 55 000: G 3 BTC (165 000 USDT), V0 2, V1 4 → N = 3 − (2 − 4) = 5 BTC, x10 = 5 Ticks (≈ 0,09 Bp)
+  { t: T12 + 1000, side: 1, px: 5_500_000, g: 3000, v0: 2000, v1: 4000, x10: 5, flags: 0 },
+  // Ask-Stufe: N = 2 − (5 − 4) = 1 BTC = 50 % von G → mit npct=50 dabei, mit 51 nicht
+  { t: T12 + 2000, side: 2, px: 5_500_100, g: 2000, v0: 5000, v1: 4000, x10: 0, flags: 2048 },
+  // Stichprobe unter F mit sonst passenden Werten: nie
+  { t: T12 + 3000, side: 1, px: 5_500_000, g: 3000, v0: 2000, v1: 4000, x10: 0, flags: 32768 },
+  // Lücke (GAP_BOOK): nie
+  { t: T12 + 4000, side: 1, px: 5_500_000, g: 3000, v0: 2000, v1: 4000, x10: 0, flags: 1 },
+  // Durchbruch: x10 = 120 Ticks = 12 USDT ≈ 2,18 Bp ≥ 2 Bp → nicht bei xbp=2, aber bei xbp=3
+  { t: T12 + 5000, side: 2, px: 5_500_000, g: 3000, v0: 2000, v1: 4000, x10: 120, flags: 0 },
+  // V1 = 0 (Stufe weg): nie
+  { t: T12 + 6000, side: 1, px: 5_500_000, g: 3000, v0: 2000, v1: 0, x10: 0, flags: 0 },
+  // V0 = 0 (Stufe vorher nicht sichtbar): nur mit pre=0
+  { t: T12 + 7000, side: 1, px: 5_500_000, g: 3000, v0: 0, v1: 1000, x10: 0, flags: 16 },
+];
+
+beforeAll(async () => {
+  await dropAndCreateDatabase(adminCfg);
+  admin = connect(adminCfg);
+  await migrateUp(admin);
+  await mirrorApiRole(admin, TEST_ROLE, apiPassword);
+  await admin`INSERT INTO symbol (sym_id, name, price_unit, price_decimals, tick_ref_units, qty_unit,
+                                  qty_decimals, data_from)
+              VALUES (1, 'BTCUSDT', 0.01, 2, 10, 0.001, 3, '2026-01-01'),
+                     (2, 'ETHUSDT', 0.001, 3, 10, 0.001, 3, '2026-01-01')`;
+  const st = (d: number, state: string, f: number | null) => ({
+    sym_id: 1,
+    day: new Date(d).toISOString().slice(0, 10),
+    rv: 1,
+    state,
+    f_usdt: f,
+    min_notional: f === null ? null : f * U,
+    written_to: state === 'none' ? null : new Date(d + DAY),
+    n_episodes: 1,
+    n_sampled: 0,
+    finished_at: new Date(d + DAY + H),
+    run_state: 'done',
+  });
+  await admin`INSERT INTO refill_status ${admin([st(D0, 'ok', 10_000), st(D1, 'ok', 10_000), st(D0 + 2 * DAY, 'none', null), st(D3, 'ok', 20_000)])}`;
+  await admin`INSERT INTO refill_gap (sym_id, from_ts, to_ts, reason, rv)
+              VALUES (1, ${new Date(D1 + 3 * H)}, ${new Date(D1 + 3 * H + 30_000)}, 'book_invalid', 1)`;
+  await insertEpisodes([...RANDOM, ...HAND]);
+  // Ausdünnung: Bar D1 + 20 h, je Seite 6 000 Kandidaten (G steigend) → 12 000 > REFILL_MAX_ROWS
+  const thin: Ep[] = [];
+  for (let i = 0; i < 6000; i++)
+    for (const side of [1, 2] as const)
+      thin.push({
+        t: D1 + 20 * H + i * 500,
+        side,
+        px: 5_400_000 + side * TICK,
+        g: 2000 + i,
+        v0: 1000,
+        v1: 1000,
+        x10: 0,
+        flags: 0,
+      });
+  await insertEpisodes(thin);
+  // refill_hour: gespeicherte Zeilen je Stunde (Grenze); D3 mit zu vielen Zeilen (synthetisch)
+  const hours: Record<string, unknown>[] = [];
+  for (const d of [D0, D1, D3])
+    for (let h = 0; h < 24; h++)
+      for (const side of [1, 2])
+        hours.push({
+          sym_id: 1,
+          day: new Date(d).toISOString().slice(0, 10),
+          hour: h,
+          side,
+          rv: 1,
+          n_all: 0,
+          g_all: 0,
+          n_stored: d === D3 ? 600_000 : d === D1 && h === 20 ? 6000 : 100,
+          g_stored: 0,
+          n_stored_invalid: 0,
+          n_sampled: 0,
+          n_trades: 0,
+          q_trades: 0,
+        });
+  await admin`INSERT INTO refill_hour ${admin(hours)}`;
+  // Ortsfilter: 1-min-Bars für D0 (Vortag von D1: Hoch 56 000, Tief 54 000) und D1 bis Stunde 12
+  const bars: Record<string, unknown>[] = [];
+  for (let m = 0; m < 24 * 60 + 12 * 60 + 30; m++) {
+    const t = D0 + m * 60_000;
+    const hi = m === 100 ? 5_600_000 : m === 200 ? 5_400_000 + 1000 : 5_500_000 + 20_000;
+    const lo = m === 200 ? 5_400_000 : 5_500_000 - 20_000;
+    bars.push({
+      sym_id: 1,
+      ts: new Date(t),
+      open_px: 5_500_000,
+      high_px: hi,
+      low_px: lo,
+      close_px: 5_500_000,
+      buy_q: 1,
+      sell_q: 1,
+      buy_a: 1,
+      sell_a: 1,
+      notional: 1,
+      first_agg_id: m,
+      last_agg_id: m,
+      first_trade_ms: t,
+      last_trade_ms: t,
+      run_max: 0,
+      run_min: 0,
+      d_from_low: 0,
+      d_from_high: 0,
+      source: 1,
+      check_state: 0,
+    });
+  }
+  for (let i = 0; i < bars.length; i += 1000)
+    await admin`INSERT INTO bar_1m ${admin(bars.slice(i, i + 1000))}`;
+  // Columnstore für D0 (wie nach 4 Tagen im Betrieb)
+  const chunks = await admin<{ c: string; s: Date }[]>`
+    SELECT format('%I.%I', chunk_schema, chunk_name) AS c, range_start AS s FROM timescaledb_information.chunks
+     WHERE hypertable_name = 'refill_episode'`;
+  for (const { c, s } of chunks)
+    if (s.getTime() === D0) await admin.unsafe(`CALL convert_to_columnstore('${c}'::regclass)`);
+  api = await startApi(apiCfg(), { logger: false });
+}, 180_000);
+
+afterAll(async () => {
+  try {
+    await api?.close();
+    await admin?.unsafe(`DROP OWNED BY ${TEST_ROLE}`);
+    await admin?.unsafe(`DROP ROLE IF EXISTS ${TEST_ROLE}`);
+  } finally {
+    await admin?.end();
+  }
+});
+
+const key = (t: number, side: number, px: number) => `${t}|${side}|${px}`;
+const keysOf = (d: DecodedRfl) =>
+  [...d.events.ts].map((t, i) => key(t, d.events.side[i]!, d.events.px[i]!)).sort();
+
+describe('GET /api/v1/refills', () => {
+  it('SQL-Regel = Referenz isRefillCandidate (zufällige Episoden, Columnstore und Zeilenspeicher)', async () => {
+    for (const q of [
+      { minUsdt: 10_000, nPct: 50, xBp: 2, pre: true },
+      { minUsdt: 50_000, nPct: 0, xBp: 5, pre: false },
+      { minUsdt: 10_000, nPct: 100, xBp: 1, pre: true },
+      { minUsdt: 200_000, nPct: 25, xBp: 50, pre: false },
+    ]) {
+      const r = await get(
+        url(D0, D1 + 12 * H, `min=${q.minUsdt}&npct=${q.nPct}&xbp=${q.xBp}&pre=${q.pre ? 1 : 0}`),
+      );
+      expect(r.res.status).toBe(200);
+      const d = r.decode();
+      const want = RANDOM.filter(
+        (e) => e.t < D1 + 12 * H && isRefillCandidate({ ...e }, q, TICK, U),
+      ).map((e) => key(e.t, e.side, e.px));
+      expect(want.length).toBeGreaterThan(20);
+      expect(keysOf(d)).toEqual(want.sort());
+      expect(d.meta.total).toBe(want.length);
+      expect(d.meta.k).toBeNull();
+      expect(d.meta.rule).toBe(RFL_RULE);
+      expect(d.meta.provisional).toBe(true);
+      expect(d.meta.pre).toBe(q.pre);
+    }
+  });
+
+  it('Seite, Mengen, Nachschub; Stichprobe unter F, Lücke, V1 = 0 nie; Parameter wirken', async () => {
+    const at = (q: string) => get(url(T12, T12 + H, q));
+    const d = (await at('min=10000')).decode();
+    expect([...d.events.ts]).toEqual([T12 + 1000, T12 + 2000]);
+    expect(d.header.side).toEqual({ '1': 'bid', '2': 'ask' });
+    expect([...d.events.side]).toEqual([1, 2]);
+    expect([...d.events.g]).toEqual([3000, 2000]);
+    expect([...d.events.v0]).toEqual([2000, 5000]);
+    expect([...d.events.v1]).toEqual([4000, 4000]);
+    expect([...d.events.nq]).toEqual([5000, 1000]);
+    expect(d.events.usdt[0]).toBeCloseTo(165_000, 6);
+    expect([...d.events.flags]).toEqual([0, 2048]);
+    expect([...d.events.dur]).toEqual([300, 300]);
+    expect([...d.events.x10]).toEqual([5, 0]);
+    // Anteil 51 %: die Ask-Stufe (N = 50 % von G) fällt heraus
+    expect([...(await at('min=10000&npct=51')).decode().events.ts]).toEqual([T12 + 1000]);
+    // Durchbruchsgrenze 3 Bp: die Episode mit x10 ≈ 2,18 Bp kommt hinzu
+    expect([...(await at('min=10000&xbp=3')).decode().events.ts]).toEqual([
+      T12 + 1000,
+      T12 + 2000,
+      T12 + 5000,
+    ]);
+    // ohne „vorher sichtbar": V0 = 0 dazu (Kennzeichen V0_NULL bleibt erhalten)
+    const p = (await at('min=10000&pre=0')).decode();
+    expect([...p.events.ts]).toEqual([T12 + 1000, T12 + 2000, T12 + 7000]);
+    expect(p.events.flags[2]).toBe(16);
+    // Schwelle 120 000 USDT: nur die 165 000-USDT-Episode
+    expect([...(await at('min=120000')).decode().events.ts]).toEqual([T12 + 1000]);
+  });
+
+  it('Ausdünnung je (Bar, Seite) auf die k größten, Bar-Summen über alle Kandidaten', async () => {
+    const d = (await get(url(D1 + 20 * H, D1 + 21 * H))).decode();
+    const k = refillThinK([6000, 6000], REFILL_MAX_ROWS);
+    expect(k).toBe(5000);
+    expect(d.meta.k).toBe(k);
+    expect(d.meta.total).toBe(12_000);
+    expect(d.events.ts.length).toBe(10_000);
+    expect(d.meta.omitted).toBe(2000);
+    // die größten bleiben: G ≥ 2000 + 1000
+    expect(Math.min(...d.events.g)).toBe(3000);
+    expect(d.bars.bar.length).toBe(1);
+    expect(d.bars.bidC[0]).toBe(6000);
+    expect(d.bars.askC[0]).toBe(6000);
+    // Σ G · P (USDT) der Bid-Seite über alle 6 000: Σ (2000 + i) · 5 400 010 / 10^5
+    const sumG = (6000 * 2000 + (5999 * 6000) / 2) * 5_400_010;
+    expect(d.bars.bidG[0]).toBeCloseTo(sumG / U, 3);
+    // N = G (V0 = V1): ΣN = ΣG
+    expect(d.bars.bidN[0]).toBeCloseTo(sumG / U, 3);
+  });
+
+  it('Abdeckung: not_computed, gap, pending; final nur aus ok-Tagen; 304', async () => {
+    const d = (await get(url(D1, D0 + 3 * DAY))).decode();
+    expect(d.meta.coverage).toEqual([
+      { from: D1, to: D1 + 3 * H, status: 'ok', reason: null },
+      { from: D1 + 3 * H, to: D1 + 3 * H + 30_000, status: 'none', reason: 'gap' },
+      { from: D1 + 3 * H + 30_000, to: D0 + 2 * DAY, status: 'ok', reason: null },
+      { from: D0 + 2 * DAY, to: D0 + 3 * DAY, status: 'none', reason: 'not_computed' },
+    ]);
+    expect(d.meta.final).toBe(false);
+    const f = await get(url(D0, D1));
+    expect(f.decode().meta.final).toBe(true);
+    expect(f.res.headers.get('cache-control')).toBe('public, max-age=604800');
+    const etag = f.res.headers.get('etag')!;
+    expect((await get(url(D0, D1), { headers: { 'if-none-match': etag } })).res.status).toBe(304);
+    // laufender Tag: pending, nie final
+    const now = Date.now();
+    const h0 = now - (now % H);
+    const p = (await get(url(h0 - H, h0 + H))).decode();
+    expect(p.meta.coverage.some((c) => c.reason === 'pending')).toBe(true);
+    expect(p.meta.final).toBe(false);
+  });
+
+  it('F der gespeicherten Tage ist die Untergrenze der Schwelle (darunter nichts gespeichert)', async () => {
+    const d = (await get(url(D3, D3 + H, 'min=10000'))).decode();
+    expect(d.meta.storedMinUsdt).toBe(20_000);
+    expect(d.meta.minUsdt).toBe(20_000);
+  });
+
+  it('zu viele gespeicherte Zeilen → 422 mit suggestTo (an tf ausgerichtet)', async () => {
+    const r = await get(url(D3, D3 + DAY, 'min=10000', '1h'));
+    expect(r.res.status).toBe(422);
+    const j = r.json();
+    expect(j.reason).toBe('source_rows_exceeded');
+    expect(j.limit).toBe(REFILL_MAX_SOURCE_ROWS);
+    // 1,2 Mio. je Stunde (beide Seiten): 4 Stunden passen in 5 Mio.
+    expect(j.suggestTo).toBe(D3 + 4 * H);
+    expect(r.res.headers.get('cache-control')).toBe('no-store');
+  });
+
+  it('Ortsfilter levels: nur nahe Vortageshoch/-tief oder am 4-h-Extrem', async () => {
+    const t = D1 + 12 * H + 10 * 60_000;
+    await insertEpisodes([
+      // am Vortageshoch 56 000 (Ask): dabei
+      { t, side: 2, px: 5_600_000 + 100, g: 3000, v0: 2000, v1: 2000, x10: 0, flags: 0 },
+      // mitten im Bereich (55 500): nicht
+      { t: t + 1, side: 1, px: 5_550_000, g: 3000, v0: 2000, v1: 2000, x10: 0, flags: 0 },
+      // Bid am 4-h-Tief der Vorminuten (54 800 = 55 000 − 200): dabei
+      { t: t + 2, side: 1, px: 5_480_000, g: 3000, v0: 2000, v1: 2000, x10: 0, flags: 0 },
+    ]);
+    const all = (await get(url(t - 60_000, t + 60_000, 'min=10000', '1m'))).decode();
+    expect(all.events.ts.length).toBe(3);
+    const lv = (await get(url(t - 60_000, t + 60_000, 'min=10000&loc=levels', '1m'))).decode();
+    expect(lv.meta.loc).toBe('levels');
+    expect([...lv.events.ts]).toEqual([t, t + 2]);
+  });
+
+  it('Parameter und Grenzen', async () => {
+    expect((await get(url(D0, D1, 'min=9999'))).res.status).toBe(400);
+    expect((await get(url(D0, D1, 'min=10000&npct=501'))).res.status).toBe(400);
+    expect((await get(url(D0, D1, 'min=10000&xbp=0'))).res.status).toBe(400);
+    expect((await get(url(D0, D1, 'min=10000&loc=pdh'))).res.status).toBe(400);
+    expect((await get(url(D0, D1, 'min=10000&x=1'))).res.status).toBe(400);
+    expect((await get(url(D0, D0 + 3000 * 60_000, 'min=10000', '1m'))).res.status).toBe(400);
+    expect((await get(url(D0 + 1, D1))).res.status).toBe(400);
+    expect((await get(url(D0, D1, 'min=10000', '1h', 'XRPUSDT'))).res.status).toBe(404);
+  });
+
+  it('/symbols kündigt die Ebene an', async () => {
+    const j = (await get('/api/v1/symbols')).json() as {
+      limits: { refills: { maxRows: number; rule: string; provisional: boolean } };
+      symbols: { name: string; refills: { available: boolean; days: number } | null }[];
+    };
+    expect(j.limits.refills.maxRows).toBe(REFILL_MAX_ROWS);
+    expect(j.limits.refills.rule).toBe(RFL_RULE);
+    expect(j.limits.refills.provisional).toBe(true);
+    const btc = j.symbols.find((s) => s.name === 'BTCUSDT')!;
+    expect(btc.refills).toEqual({ available: true, days: 3, from: D0, to: D3 + DAY });
+    const eth = j.symbols.find((s) => s.name === 'ETHUSDT')!;
+    expect(eth.refills).toEqual({ available: false, days: 0, from: null, to: null });
+  });
+});
