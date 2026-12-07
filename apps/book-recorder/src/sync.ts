@@ -47,6 +47,29 @@ export interface CheckResult {
   region?: Coverage;
 }
 
+/**
+ * Reichweite eines REST-Schnappschusses in Bp: Abstand seiner Mitte (bestes Gebot/Angebot) zur näheren äußersten
+ * Stufe. null ohne Gebote oder Angebote.
+ */
+export function snapshotReachBp(s: DepthSnapshot): number | null {
+  let bb = -Infinity;
+  let lo = Infinity;
+  let ba = Infinity;
+  let hi = -Infinity;
+  for (const l of s.bids) {
+    if (l.px > bb) bb = l.px;
+    if (l.px < lo) lo = l.px;
+  }
+  for (const l of s.asks) {
+    if (l.px < ba) ba = l.px;
+    if (l.px > hi) hi = l.px;
+  }
+  if (!Number.isFinite(bb) || !Number.isFinite(ba)) return null;
+  const mid = (bb + ba) / 2;
+  if (!(mid > 0)) return null;
+  return (Math.min(mid - lo, hi - mid) * 10_000) / mid;
+}
+
 /** Schlüssel einer Stufe (Seite, Preis) – wie in den Prüfungen. */
 export const levelKey = (side: number, px: number): number => px * 2 + side - 1;
 
@@ -110,6 +133,12 @@ export class BookSync {
   lastT = 0;
   lastE = 0;
   coverage: Coverage = { ...NO_COVERAGE };
+  /**
+   * Reichweite des zuletzt übernommenen REST-Schnappschusses (Synchronisation oder bestandene Prüfung): Abstand
+   * seiner Mitte zur näheren äußersten Stufe in Bp – so weit kann eine Prüfung den Bereich höchstens tragen.
+   * null = unbekannt.
+   */
+  snapReachBp: number | null = null;
   readonly stats: SyncStats = {
     events: 0,
     applied: 0,
@@ -248,6 +277,7 @@ export class BookSync {
       bidLo: this.bids.min() ?? NO_COVERAGE.bidLo,
       askHi: this.asks.max() ?? NO_COVERAGE.askHi,
     };
+    this.snapReachBp = snapshotReachBp(s);
     this.pending = null;
     this.undo.length = 0;
     this.lastU = L;
@@ -497,6 +527,7 @@ export class BookSync {
       bidLo: Math.min(before.bidLo, snapBidLo),
       askHi: Math.max(before.askHi, snapAskHi),
     };
+    this.snapReachBp = snapshotReachBp(s);
     this.stats.checksPassed++;
     this.stats.learnedLevels += learned;
     this.hooks.onCheck?.({

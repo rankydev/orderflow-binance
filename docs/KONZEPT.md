@@ -1136,15 +1136,28 @@ Struktur:
 - Jenseits davon kennt das Buch nur Stufen, die sich seit der Synchronisation geändert haben.
 - Ruhende große Orders weit außen fehlen, bis sie sich ändern.
 - Jede Selbstprüfung erweitert den vollständigen Bereich um ihren Schnappschuss (bei gleichem Stand), wenn sich der Preis bewegt.
-- **Rand-Prüfung** (`OF_BOOK_EDGE_BP`, Standard 15, 0 = aus; 2026-12-07): Liegt die Mitte näher als 15 Bp am Rand
-  des vollständig bekannten Bereichs, startet der Recorder sofort eine zusätzliche Selbstprüfung (derselbe Weg, derselbe
-  Schnappschuss mit Gewicht 20); die bestandene Prüfung erweitert den Bereich um ±≈ 25 Bp (BTC) bzw. ±≈ 70 Bp (ETH)
-  um den aktuellen Preis. Grenzen: höchstens alle 30 s je Symbol (`OF_BOOK_EDGE_MIN_MS`), Verdopplung des Abstands bis
-  5 min, solange eine Prüfung den Abstand nicht über 15 Bp hebt; nur ohne Warten auf das Budget und mit 40 Gewicht
-  Reserve für zwei Synchronisationen; jede Prüfung startet den 5-min-Takt neu. Grund: Ohne sie folgte der Bereich dem
-  Preis nur alle 5 min; am 2026-12-03 (BTC −11 %) lagen 9,8 % der BTC-Refill-Episoden mit P außerhalb des
-  bekannten Bereichs (KONZEPT-REFILL §7.10). Ein Fehler in der Rand-Prüfung heißt nur „keine Rand-Prüfung"; Zähler
-  in Health `symbols.<S>.edge`.
+- **Rand-Prüfung** (`OF_BOOK_EDGE_BP`, Standard 15, 0 = aus; 2026-12-07): Liegt die Mitte näher als die wirksame
+  Schwelle am Rand des vollständig bekannten Bereichs, startet der Recorder sofort eine zusätzliche Selbstprüfung
+  (derselbe Weg, derselbe Schnappschuss mit Gewicht 20); die bestandene Prüfung erweitert den Bereich um die Reichweite
+  des Schnappschusses um den aktuellen Preis (±≈ 20–30 Bp BTC, ±≈ 70–85 Bp ETH).
+  - Wirksame Schwelle = min(15 Bp, Reichweite des letzten Schnappschusses − 10 Bp, `OF_BOOK_EDGE_GAIN_BP`): geprüft
+    wird nur, wenn die Prüfung den Abstand um mindestens 10 Bp vergrößern kann. Sonst liefe BTC bei dichtem Buch
+    (Reichweite knapp über 15 Bp) im ruhigen Markt dauernd im 30-s-Takt.
+  - Höchstens alle 30 s je Symbol (`OF_BOOK_EDGE_MIN_MS`); nach jeder wirkungslosen Prüfung (bestanden, Abstand um
+    < 5 Bp gewachsen) verdoppelt sich der Abstand bis 5 min. Abweichungen, übersprungene Prüfungen und REST-Fehler
+    verlängern ihn nicht (im Crash wäre das falsch; REST-Sperren regelt das Budget).
+  - Budget (eigenes Minutenbudget 120): Rand-Prüfungen nur, solange danach höchstens 60 verbraucht sind;
+    Takt-Prüfungen nur bis 80 (sonst im nächsten Sekunden-Takt erneut). Damit bleiben 40 für zwei Synchronisationen
+    immer frei; Prüfungen insgesamt ≤ 80/min, Rand allein ≤ 60/min (3 je Minute über alle Symbole). Nie Warten auf
+    das Budget; während einer 429/418-Sperre keine Prüfung.
+  - Jede Prüfung startet den 5-min-Takt neu. Der Prune (±5 %) hat eine eigene Zeitmarke (alle 60 s vor dem nächsten
+    `periodic`- oder `check`-Schnappschuss), damit häufige `check`-Schnappschüsse ihn nicht verdrängen.
+  - Grund: Ohne sie folgte der Bereich dem Preis nur alle 5 min; am 2026-12-03 (BTC −11 %) lagen 9,8 % der
+    BTC-Refill-Episoden mit P außerhalb des bekannten Bereichs (KONZEPT-REFILL §7.10).
+  - Ein Fehler in der Rand-Prüfung heißt nur „keine Rand-Prüfung". Health `symbols.<S>.edge`: `checks`, `passed`,
+    `failed`, `skipped`, `ineffective`, `restErrors`, `streak`, `budgetBlocked` (je Phase), `timerDeferred`,
+    `errors`, `marginBp` (null = nicht synchron), `sideMissing`, `reachBp` (Reichweite des letzten Schnappschusses),
+    `thresholdBp`.
 - Im Probelauf waren nach 24 min 41 % der BTC- und 77 % der ETH-Minutenzeilen im ±1-%-Fenster „vollständig" (`complete`).
 - Beides steht in `book_snap` (`bid_lo`, `ask_hi`) und je Zeile in `book_1m.complete`.
 
@@ -1386,7 +1399,7 @@ Compose-Netz):
   eine Seite unbekannt, bis die nächste Selbstprüfung den Bereich erweitert. Die Leiste
   zeigt dann die andere Seite und schraffiert den Rest. Gemessen: nach einem Rückgang um ≈ 0,4 % in
   einer Minute waren alle Gebote unbekannt. Seit 2026-12-07 holt die Rand-Prüfung (§13.2,
-  `OF_BOOK_EDGE_BP`) den Schnappschuss schon, wenn der Kurs sich dem Rand auf 15 Bp nähert (≥ 30 s Abstand).
+  `OF_BOOK_EDGE_BP`) den Schnappschuss schon, wenn der Kurs sich dem Rand nähert (≤ 15 Bp, ≥ 30 s Abstand).
 
 **Weg zum Browser** – keine zusätzliche Verbindung:
 

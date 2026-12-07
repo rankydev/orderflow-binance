@@ -40,6 +40,7 @@ const BTC = getSymbol('BTCUSDT');
 
 function rawDepth(ev: ReturnType<Market['next']>, sym = 'BTCUSDT') {
   const f = (v: number, d: number) => (v / 10 ** d).toFixed(d);
+  const pd = getSymbol(sym).priceDecimals;
   return {
     e: 'depthUpdate',
     E: ev.E,
@@ -48,17 +49,17 @@ function rawDepth(ev: ReturnType<Market['next']>, sym = 'BTCUSDT') {
     U: ev.U,
     u: ev.u,
     pu: ev.pu,
-    b: ev.levels.filter((l) => l.side === 1).map((l) => [f(l.px, 2), f(l.q, 3)]),
-    a: ev.levels.filter((l) => l.side === 2).map((l) => [f(l.px, 2), f(l.q, 3)]),
+    b: ev.levels.filter((l) => l.side === 1).map((l) => [f(l.px, pd), f(l.q, 3)]),
+    a: ev.levels.filter((l) => l.side === 2).map((l) => [f(l.px, pd), f(l.q, 3)]),
   };
 }
-function rawSnap(s: ReturnType<Market['snapshot']>): RawDepthSnapshot {
+function rawSnap(s: ReturnType<Market['snapshot']>, pd = 2): RawDepthSnapshot {
   const f = (v: number, d: number) => (v / 10 ** d).toFixed(d);
   return {
     lastUpdateId: s.lastUpdateId,
     T: s.T,
-    bids: s.bids.map((l) => [f(l.px, 2), f(l.q, 3)] as [string, string]),
-    asks: s.asks.map((l) => [f(l.px, 2), f(l.q, 3)] as [string, string]),
+    bids: s.bids.map((l) => [f(l.px, pd), f(l.q, 3)] as [string, string]),
+    asks: s.asks.map((l) => [f(l.px, pd), f(l.q, 3)] as [string, string]),
   };
 }
 const liqMsg = (T: number, q = '0.010') => ({
@@ -91,7 +92,11 @@ function setup(
   const cfg = bookConfig(env(extra));
   const socks: FakeSocket[] = [];
   const mkt = new Market(21);
+  const mkts: Record<string, Market> = { BTCUSDT: mkt, ETHUSDT: new Market(22) };
   let restCalls = 0;
+  const calls: string[] = [];
+  /** Schnappschuss vor dem Senden verändern (z. B. Abweichung erzwingen) */
+  const hook: { snap: ((s: ReturnType<Market['snapshot']>) => void) | null } = { snap: null };
   const writer = new BookWriter(
     { host: 'x', port: 1, user: 'u', password: 'p', database: 'd' },
     {
@@ -100,9 +105,13 @@ function setup(
       rowPx: () => 100,
     },
   );
-  const fetchFn = (async () => {
+  const fetchFn = (async (url: string) => {
     restCalls++;
-    return new Response(JSON.stringify(rawSnap(mkt.snapshot(300))), {
+    const sym = /symbol=([A-Z]+)/.exec(String(url))![1]!;
+    calls.push(sym);
+    const snap = mkts[sym]!.snapshot(300);
+    hook.snap?.(snap);
+    return new Response(JSON.stringify(rawSnap(snap, getSymbol(sym).priceDecimals)), {
       status: 200,
       headers: { 'x-mbx-used-weight-1m': '42' },
     });
@@ -126,7 +135,7 @@ function setup(
     freeBytes: free,
     now,
   });
-  return { cfg, rec, socks, mkt, writer, rest, restCalls: () => restCalls };
+  return { cfg, rec, socks, mkt, mkts, writer, rest, hook, calls, restCalls: () => restCalls };
 }
 const tickAsync = () => new Promise((r) => setTimeout(r, 5));
 
@@ -361,6 +370,7 @@ describe('Konfiguration', () => {
       blockMs: 10_000,
       checkMs: 300_000,
       edgeBp: 15,
+      edgeGainBp: 10,
       edgeMinMs: 30_000,
       weightPerMin: 120,
       ipWeightMax: 1200,
@@ -395,34 +405,50 @@ describe('Konfiguration', () => {
 });
 
 describe('Rand-Prüfung (OF_BOOK_EDGE_BP)', () => {
-  // Markt: Mitte 60 000,00, Tick 0,10, REST-Schnappschuss 300 Stufen je Seite (≈ ±7 Bp bekannt)
+  // Markt: Mitte 60 000,00, Tick 0,10, REST-Schnappschuss 300 Stufen je Seite (Reichweite ≈ 7 Bp).
+  // Standard im Test: Schwelle 5 Bp, Mindestgewinn 2 Bp → wirksame Schwelle min(5, 7 − 2) ≈ 5 Bp.
   function edgeSetup(extra: Record<string, string> = {}) {
     let t = 1_795_000_000_000;
     const h = setup(
-      { OF_BOOK_CHECK_MS: '300000', OF_BOOK_EDGE_BP: '5', ...extra },
+      {
+        OF_BOOK_CHECK_MS: '300000',
+        OF_BOOK_EDGE_BP: '5',
+        OF_BOOK_EDGE_GAIN_BP: '2',
+        ...extra,
+      },
       () => 100 * 1024 ** 3,
       () => t,
     );
     h.rec.depth.start();
     const depth = h.socks[0]!;
-    const send = (drift = 0) => depth.send('btcusdt@depth@100ms', rawDepth(h.mkt.next(100, drift)));
+    const sendSym = (sym: string, drift = 0) =>
+      depth.send(`${sym.toLowerCase()}@depth@100ms`, rawDepth(h.mkts[sym]!.next(100, drift), sym));
+    const send = (drift = 0) => sendSym('BTCUSDT', drift);
     const st = h.rec.sym.get('BTCUSDT')!;
     const tick = () => (h.rec as unknown as { tick(): void }).tick();
     return {
       ...h,
       st,
       send,
+      sendSym,
       tick,
       advance: (ms: number) => (t += ms),
       now: () => t,
     };
   }
-  async function synced(h: ReturnType<typeof edgeSetup>) {
-    for (let i = 0; i < 3; i++) h.send();
-    await tickAsync(); // Synchronisations-Schnappschuss
-    h.send();
-    expect(h.st.book.sync.state).toBe('synced');
-    h.tick(); // plant die 5-min-Prüfung (frühestens in 150 s)
+  async function synced(h: ReturnType<typeof edgeSetup>, syms = ['BTCUSDT']) {
+    for (let i = 0; i < 3; i++) for (const s of syms) h.sendSym(s);
+    await tickAsync(); // Synchronisations-Schnappschüsse
+    for (const s of syms) h.sendSym(s);
+    for (const s of syms) expect(h.rec.sym.get(s)!.book.sync.state).toBe('synced');
+    h.tick(); // misst und plant die 5-min-Prüfung (frühestens in 150 s)
+  }
+  /** Rand-Prüfung auswerten lassen: Antwort abwarten, ein Ereignis (Prüfung bei u ≥ L), ein Takt. */
+  async function settle(h: ReturnType<typeof edgeSetup>, syms = ['BTCUSDT']) {
+    await tickAsync();
+    for (const s of syms) h.sendSym(s);
+    h.advance(1000);
+    h.tick();
   }
 
   it('Kurs nähert sich dem Rand: zusätzliche Prüfung, Bereich folgt dem Preis, keine Neusynchronisation', async () => {
@@ -430,43 +456,58 @@ describe('Rand-Prüfung (OF_BOOK_EDGE_BP)', () => {
     await synced(h);
     const calls0 = h.restCalls();
     const before = { ...h.st.book.sync.coverage };
-    expect(h.st.book.sync.coverageMarginBp()!).toBeGreaterThan(5);
+    expect(h.st.edge.reachBp!).toBeGreaterThan(6);
+    expect(h.st.edge.thresholdBp!).toBeCloseTo(Math.min(5, h.st.edge.reachBp! - 2), 0);
+    expect(h.st.edge.marginBp!).toBeGreaterThan(h.st.edge.thresholdBp!);
     h.tick();
     expect(h.restCalls()).toBe(calls0); // weit vom Rand: nichts
     // 600 Ticks (≈ 10 Bp) nach unten: Gebote nahe der Mitte jenseits des bekannten Bereichs
     h.advance(31_000);
     h.send(-600);
-    expect(h.st.book.sync.coverageMarginBp()!).toBeLessThan(5);
     h.tick();
     expect(h.restCalls()).toBe(calls0 + 1);
-    expect(h.st.edge).toMatchObject({ checks: 1, streak: 1, errors: 0 });
-    h.tick(); // Prüfung läuft noch / Mindestabstand: keine zweite
-    await tickAsync();
-    h.send(); // Prüfung wird nach dem nächsten Ereignis ausgewertet
+    expect(h.st.edge).toMatchObject({ checks: 1, passed: 0, errors: 0 });
+    h.tick(); // Prüfung läuft: keine zweite
+    expect(h.restCalls()).toBe(calls0 + 1);
+    await settle(h);
     const sy = h.st.book.sync;
     expect(sy.stats.checksPassed).toBe(1);
     expect(sy.stats.resyncs).toBe(0);
     expect(sy.coverage.bidLo).toBeLessThan(before.bidLo);
-    expect(sy.coverageMarginBp()!).toBeGreaterThan(5);
-    h.advance(1000);
-    h.tick();
-    expect(h.st.edge.streak).toBe(0); // Abstand wieder ≥ edgeBp
-    expect(h.restCalls()).toBe(calls0 + 1);
+    expect(h.st.edge).toMatchObject({ checks: 1, passed: 1, ineffective: 0, streak: 0 });
+    expect(h.st.edge.marginBp!).toBeGreaterThan(h.st.edge.thresholdBp!);
     // der 5-min-Takt beginnt mit der Rand-Prüfung neu
     expect(h.st.nextCheck).toBeGreaterThan(h.now() + 250_000);
-    expect(h.rec.health().symbols.BTCUSDT!.edge.checks).toBe(1);
+    const he = h.rec.health().symbols.BTCUSDT!.edge;
+    expect(he).toMatchObject({ checks: 1, passed: 1, failed: 0, sideMissing: false });
+    expect(he.reachBp).toBeGreaterThan(6);
     h.rec.depth.stop();
   });
 
-  it('Mindestabstand, Backoff wenn die Prüfung den Abstand nicht hebt, Budget-Reserve, Abschalter', async () => {
-    // edgeBp 50 > Reichweite des Schnappschusses: der Abstand bleibt immer zu klein
-    const h = edgeSetup({ OF_BOOK_EDGE_BP: '50' });
+  it('ruhiger Markt, Schwelle über der Reichweite des Schnappschusses: kein Dauertakt (wirksame Schwelle)', async () => {
+    // edgeBp 15 > Reichweite ≈ 7 Bp: nach der alten Regel (Schwelle = edgeBp) wäre der Abstand immer < 15 und
+    // jede Prüfung „knapp darüber" – Rand-Prüfung alle 30 s. Jetzt: Schwelle = Reichweite − 10 < 0.
+    const h = edgeSetup({ OF_BOOK_EDGE_BP: '15', OF_BOOK_EDGE_GAIN_BP: '10' });
     await synced(h);
-    // die erste Rand-Prüfung startet schon beim Takt nach der Synchronisation
-    expect(h.st.edge.checks).toBe(1);
-    await tickAsync();
-    h.send();
-    const at: number[] = [h.now()];
+    expect(h.st.edge.thresholdBp!).toBeLessThan(0);
+    for (let i = 0; i < 1800; i++) {
+      h.advance(1000);
+      h.send();
+      h.tick();
+      if (i % 50 === 0) await settle(h); // Takt-Prüfungen auswerten
+    }
+    expect(h.st.edge.checks).toBe(0);
+    // nur der 5-min-Takt: 30 min → höchstens 7 Prüfungen
+    expect(h.st.book.sync.stats.checksPassed).toBeLessThanOrEqual(7);
+    expect(h.st.book.sync.stats.resyncs).toBe(0);
+    h.rec.depth.stop();
+  });
+
+  it('Backoff nur bei wirkungslosen Prüfungen (bestanden, Abstand nicht gewachsen): danach 60, 120, 240 s', async () => {
+    const h = edgeSetup();
+    await synced(h);
+    h.st.book.sync.coverageMarginBp = () => 0; // Abstand scheinbar immer zu klein, Markt ruhig
+    const at: number[] = [];
     let calls = h.restCalls();
     for (let i = 0; i < 1000; i++) {
       h.advance(1000);
@@ -479,24 +520,142 @@ describe('Rand-Prüfung (OF_BOOK_EDGE_BP)', () => {
       }
     }
     const gaps = at.slice(1).map((x, i) => x - at[i]!);
-    // 30 s, 60 s, 120 s, 240 s … (gedeckelt durch den 5-min-Takt)
-    expect(gaps.slice(0, 4)).toEqual([30_000, 60_000, 120_000, 240_000]);
+    // Mindestabstand 30 s · 2^(wirkungslose in Folge); danach übernimmt der 5-min-Takt
+    expect(gaps.slice(0, 3)).toEqual([60_000, 120_000, 240_000]);
+    expect(h.st.edge.ineffective).toBeGreaterThanOrEqual(3);
+    expect(h.st.edge.streak).toBeGreaterThanOrEqual(3);
     expect(h.st.book.sync.stats.resyncs).toBe(0);
     h.rec.depth.stop();
+  });
 
-    // Budget: Platz für zwei Synchronisationen bleibt frei – keine Rand-Prüfung, kein Warten
+  it('Budget: Rand nur bis 60, Takt bis 80 von 120 verbraucht; Sperre nach 429; je Phase einmal gezählt', async () => {
+    // genau an der Grenze: 40 verbraucht → Rand-Prüfung (danach 60)
+    const a = edgeSetup();
+    await synced(a);
+    a.advance(61_000); // Synchronisation aus dem Minutenfenster
+    a.rest.budget.take(40);
+    a.send(-600);
+    const c0 = a.restCalls();
+    a.tick();
+    expect(a.restCalls()).toBe(c0 + 1);
+    expect(a.rest.budget.used()).toBe(60);
+    a.rec.depth.stop();
+
+    // 60 verbraucht → keine Rand-Prüfung, kein Warten; über mehrere Takte nur EINE gezählte Phase
     const b = edgeSetup();
     await synced(b);
-    const c0 = b.restCalls();
-    b.advance(31_000);
-    b.rest.budget.take(80 - b.rest.budget.used()); // 80 von 120 verbraucht
+    b.advance(61_000);
+    b.rest.budget.take(60);
     b.send(-600);
+    const c1 = b.restCalls();
+    for (let i = 0; i < 5; i++) {
+      b.advance(1000);
+      b.tick();
+    }
+    expect(b.restCalls()).toBe(c1);
+    expect(b.st.edge.budgetBlocked).toBe(1);
+    // Takt-Prüfung fällig bei 70 verbraucht: verschoben (nur noch 40 frei nach ihr wären 30), danach nachgeholt
+    b.rest.budget.take(10);
+    b.st.nextCheck = b.now();
     b.tick();
-    expect(b.restCalls()).toBe(c0);
-    expect(b.st.edge.budgetSkips).toBe(1);
+    expect(b.restCalls()).toBe(c1);
+    expect(b.st.edge.timerDeferred).toBe(1);
+    b.advance(61_000); // Minutenfenster leer
+    b.tick();
+    expect(b.restCalls()).toBe(c1 + 1);
     b.rec.depth.stop();
 
-    // Abschalter
+    // Sperre nach 429/418: weder Rand- noch Takt-Prüfung
+    const c = edgeSetup();
+    await synced(c);
+    c.advance(61_000);
+    c.rest.budget.block(120_000);
+    c.send(-600);
+    const c2 = c.restCalls();
+    c.tick();
+    c.st.nextCheck = c.now();
+    c.advance(1000);
+    c.tick();
+    expect(c.restCalls()).toBe(c2);
+    expect(c.st.edge.budgetBlocked).toBe(1);
+    expect(c.st.edge.timerDeferred).toBe(1);
+    c.rec.depth.stop();
+  });
+
+  it('zwei Symbole gleichzeitig am Rand gegen das gemeinsame Budget', async () => {
+    const h = edgeSetup({ OF_BOOK_SYMBOLS: 'BTCUSDT,ETHUSDT' });
+    await synced(h, ['BTCUSDT', 'ETHUSDT']);
+    h.advance(61_000);
+    h.rest.budget.take(20); // danach passt genau eine Rand-Prüfung (20 + 20 + 60 = 100, 40 + 20 + 60 = 120 …)
+    h.rest.budget.take(20);
+    h.sendSym('BTCUSDT', -600);
+    h.sendSym('ETHUSDT', -600);
+    h.calls.length = 0;
+    h.tick();
+    expect(h.calls).toEqual(['BTCUSDT']); // 40 → 60 verbraucht, ETH wartet
+    const eth = h.rec.sym.get('ETHUSDT')!;
+    expect(eth.edge.budgetBlocked).toBe(1);
+    await settle(h, ['BTCUSDT', 'ETHUSDT']);
+    h.advance(61_000);
+    h.tick();
+    expect(h.calls).toEqual(['BTCUSDT', 'ETHUSDT']);
+    await settle(h, ['BTCUSDT', 'ETHUSDT']);
+    expect(h.st.edge.passed).toBe(1);
+    expect(eth.edge.passed).toBe(1);
+    expect(h.rest.budget.used()).toBeLessThanOrEqual(120);
+    h.rec.depth.stop();
+  });
+
+  it('Rand-Prüfung mit Abweichung: Neusynchronisation wie bei der Takt-Prüfung, gezählt als failed, kein Backoff', async () => {
+    const h = edgeSetup();
+    await synced(h);
+    h.advance(31_000);
+    h.send(-600);
+    // Börsenstand weicht im bekannten Bereich ab (eine Stufe nahe der neuen Mitte)
+    h.hook.snap = (s) => {
+      s.asks[5]!.q += 1;
+    };
+    h.tick();
+    expect(h.st.edge.checks).toBe(1);
+    h.hook.snap = null;
+    await settle(h);
+    const sy = h.st.book.sync;
+    expect(sy.stats.checksFailed).toBe(1);
+    expect(sy.stats.resyncs).toBe(1);
+    expect(h.st.edge).toMatchObject({ failed: 1, passed: 0, streak: 0 });
+    // die Neusynchronisation läuft normal weiter (Schnappschuss-Backoff 1 s, echte Zeit)
+    h.send();
+    await new Promise((r) => setTimeout(r, 1100));
+    for (let i = 0; i < 3; i++) h.send();
+    await tickAsync();
+    h.send();
+    expect(sy.state).toBe('synced');
+    h.rec.depth.stop();
+  });
+
+  it('Antwort nach Verbindungsabbruch/Neusynchronisation: übersprungen, kein Backoff, kein Fehler', async () => {
+    const h = edgeSetup();
+    await synced(h);
+    h.advance(31_000);
+    h.send(-600);
+    h.tick();
+    expect(h.st.edge.checks).toBe(1);
+    h.st.book.sync.disconnected('test'); // Antwort kommt erst danach
+    await tickAsync();
+    h.advance(1000);
+    h.tick();
+    expect(h.st.edge).toMatchObject({
+      skipped: 1,
+      failed: 0,
+      passed: 0,
+      streak: 0,
+      marginBp: null,
+    });
+    expect(h.st.parseErrors).toBe(0);
+    h.rec.depth.stop();
+  });
+
+  it('Abschalter: OF_BOOK_EDGE_BP=0 – nur der 5-min-Takt', async () => {
     const off = edgeSetup({ OF_BOOK_EDGE_BP: '0' });
     await synced(off);
     const c1 = off.restCalls();
@@ -505,6 +664,9 @@ describe('Rand-Prüfung (OF_BOOK_EDGE_BP)', () => {
     off.tick();
     expect(off.restCalls()).toBe(c1);
     expect(off.st.edge.checks).toBe(0);
+    off.st.nextCheck = off.now();
+    off.tick();
+    expect(off.restCalls()).toBe(c1 + 1);
     off.rec.depth.stop();
   });
 

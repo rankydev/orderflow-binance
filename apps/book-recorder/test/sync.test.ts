@@ -3,7 +3,13 @@
 // Duplikate, Überlappung, Selbstprüfung (bestanden/abweichend/übersprungen, Ergänzung), Band.
 import { ASK, BID, type Level } from '@orderflow/core';
 import { describe, expect, it } from 'vitest';
-import { BookSync, type CheckResult, type DepthEvent, type DepthSnapshot } from '../src/sync.ts';
+import {
+  BookSync,
+  snapshotReachBp,
+  type CheckResult,
+  type DepthEvent,
+  type DepthSnapshot,
+} from '../src/sync.ts';
 
 const L = (side: 1 | 2, px: number, q: number): Level => ({ side, px, q });
 function ev(U: number, u: number, pu: number, levels: Level[] = [], T = u): DepthEvent {
@@ -380,6 +386,9 @@ describe('Abstand zum Rand des vollständig bekannten Bereichs (Rand-Prüfung)',
     );
     expect(h.s.state).toBe('synced');
     expect(h.s.coverageMarginBp()).toBeCloseTo(10, 6);
+    // Reichweite des Schnappschusses: Mitte 10 000 → tiefstes Gebot 9 990 (10 Bp), höchstes Angebot 10 040 (40 Bp)
+    expect(h.s.snapReachBp).toBeCloseTo(10, 6);
+    expect(snapshotReachBp(snap(1, [], [[5, 1]]))).toBeNull();
     // Kurs fällt unter den bekannten Bereich: negativ
     h.s.event(
       ev(11, 12, 10, [L(BID, 9_999, 0), L(BID, 9_990, 0), L(BID, 9_980, 2), L(ASK, 9_981, 1)]),

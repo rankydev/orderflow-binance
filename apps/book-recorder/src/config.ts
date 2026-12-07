@@ -15,9 +15,13 @@
 //   OF_BOOK_CHECK_MS             Selbstprüfung gegen REST je Symbol (Standard 300 000, 0 = aus)
 //   OF_BOOK_EDGE_BP              Rand-Prüfung: zusätzliche Selbstprüfung, sobald die Mitte näher als so viele
 //                                Basispunkte am Rand des vollständig bekannten Bereichs liegt (Standard 15,
-//                                0 = aus; nur mit OF_BOOK_CHECK_MS > 0). Läuft nur mit Budget-Reserve für zwei
-//                                Synchronisationen und wartet nie auf das Budget
+//                                0 = aus; nur mit OF_BOOK_CHECK_MS > 0). Wirksame Schwelle höchstens
+//                                Reichweite des letzten REST-Schnappschusses − OF_BOOK_EDGE_GAIN_BP
+//   OF_BOOK_EDGE_GAIN_BP         Mindestgewinn einer Rand-Prüfung in Bp (Standard 10): geprüft wird erst, wenn
+//                                der neue Schnappschuss den Abstand um mindestens so viel vergrößern kann
 //   OF_BOOK_EDGE_MIN_MS          Mindestabstand zur vorigen Prüfung desselben Symbols (Standard 30 000)
+//                                Budget: Rand-Prüfungen nur bis 60, Takt-Prüfungen bis 80 von OF_BOOK_WEIGHT_PER_MIN
+//                                (120) – 40 bleiben immer für zwei Synchronisationen frei
 //   OF_BOOK_WEIGHT_PER_MIN       eigenes REST-Budget (Standard 120 = 5 % von 2 400)
 //   OF_BOOK_IP_WEIGHT_MAX        warten, solange die IP (beide Prozesse) mehr als das verbraucht hat
 //                                (Standard 1 200 = 50 %)
@@ -55,6 +59,7 @@ export interface BookConfig {
   snapshotMs: number;
   checkMs: number;
   edgeBp: number;
+  edgeGainBp: number;
   edgeMinMs: number;
   weightPerMin: number;
   ipWeightMax: number;
@@ -143,6 +148,7 @@ export function bookConfig(env: Env): BookConfig {
     snapshotMs: num('OF_BOOK_SNAPSHOT_MS', 60_000, 10_000, 3_600_000),
     checkMs: num('OF_BOOK_CHECK_MS', 300_000, 0, 86_400_000),
     edgeBp: num('OF_BOOK_EDGE_BP', 15, 0, 200),
+    edgeGainBp: num('OF_BOOK_EDGE_GAIN_BP', 10, 1, 100),
     edgeMinMs: num('OF_BOOK_EDGE_MIN_MS', 30_000, 10_000, 3_600_000),
     weightPerMin,
     ipWeightMax: num('OF_BOOK_IP_WEIGHT_MAX', 1200, 100, 2000),

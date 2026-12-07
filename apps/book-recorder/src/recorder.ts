@@ -45,6 +45,10 @@ interface SymState {
   /** Beginn der letzten Selbstprüfung (Takt oder Rand) */
   lastCheckAt: number;
   edge: EdgeStats;
+  edgePending: EdgePending | null;
+  /** fällige Rand-Prüfung scheitert gerade am Budget (für budgetBlocked je Phase) */
+  edgeBlocked: boolean;
+  timerDeferred: boolean;
   liqCount: number;
   liqDup: number;
   liqLastAt: number;
@@ -52,22 +56,75 @@ interface SymState {
   parseErrors: number;
 }
 
-/** Rand-Prüfungen je Symbol (Health). */
+/** Rand-Prüfungen je Symbol (Health `symbols.<S>.edge`). */
 export interface EdgeStats {
+  /** gestartete Rand-Prüfungen (REST-Abrufe) */
   checks: number;
-  /** Rand-Prüfungen in Folge, ohne dass der Abstand zwischendurch ≥ edgeBp war (Backoff) */
+  /** davon ausgewertet: bestanden (Bereich erweitert bzw. nicht), abweichend (→ Neusynchronisation), übersprungen */
+  passed: number;
+  failed: number;
+  skipped: number;
+  /** bestanden, aber der Abstand wuchs um weniger als edgeGainBp/2 (zählt für den Backoff) */
+  ineffective: number;
+  /** REST-Abruf der Rand-Prüfung fehlgeschlagen (zählt nicht für den Backoff) */
+  restErrors: number;
+  /** wirkungslose Rand-Prüfungen in Folge: Mindestabstand edgeMinMs · 2^(streak) bis checkMs */
   streak: number;
-  /** Sekunden-Takte, in denen eine fällige Rand-Prüfung wegen des Budgets unterblieb */
-  budgetSkips: number;
+  /** Phasen, in denen eine fällige Rand-Prüfung am Budget scheiterte (je Phase einmal gezählt) */
+  budgetBlocked: number;
+  /** Takt-Prüfungen, die wegen der Budget-Reserve für Synchronisationen verschoben wurden (je Verschiebung einmal) */
+  timerDeferred: number;
+  /** Fehler in der Entscheidung selbst (abgefangen; dann keine Rand-Prüfung) */
   errors: number;
   lastAt: number | null;
-  /** zuletzt gemessener Abstand der Mitte zum Rand des bekannten Bereichs (Bp; null = Seite fehlt) */
-  lastMarginBp: number | null;
+  /** Abstand der Mitte zum Rand des bekannten Bereichs (Bp, jeden Takt); null = nicht synchron oder nie gemessen */
+  marginBp: number | null;
+  /** eine Seite des Buchs fehlt ganz (Bereich sicher verlassen; marginBp dann null) */
+  sideMissing: boolean;
+  /** Reichweite des zuletzt übernommenen REST-Schnappschusses (Bp); null = unbekannt */
+  reachBp: number | null;
+  /** wirksame Schwelle min(edgeBp, reachBp − edgeGainBp) (Bp) */
+  thresholdBp: number | null;
+}
+
+/** Laufende Rand-Prüfung: Stand beim Auslösen, für die Auswertung (Backoff). */
+interface EdgePending {
+  at: number;
+  /** Abstand beim Auslösen (Bp; −∞ = Seite fehlte) */
+  margin: number;
+}
+
+export function newEdgeStats(): EdgeStats {
+  return {
+    checks: 0,
+    passed: 0,
+    failed: 0,
+    skipped: 0,
+    ineffective: 0,
+    restErrors: 0,
+    streak: 0,
+    budgetBlocked: 0,
+    timerDeferred: 0,
+    errors: 0,
+    lastAt: null,
+    marginBp: null,
+    sideMissing: false,
+    reachBp: null,
+    thresholdBp: null,
+  };
+}
+
+/**
+ * Budget-Reserven (eigenes Minutenbudget, Standard 120): Takt-Prüfungen nur, solange danach noch Platz für zwei
+ * Synchronisationen bleibt; Rand-Prüfungen nur, solange danach zusätzlich noch eine Takt-Prüfung passt. Damit
+ * verbrauchen Prüfungen höchstens perMinute − 40 (Rand allein höchstens perMinute − 60) je Minute.
+ */
+export function checkReserves(perMinute: number): { timer: number; edge: number } {
+  const timer = Math.min(2 * DEPTH_WEIGHT, Math.max(0, perMinute - DEPTH_WEIGHT));
+  return { timer, edge: timer + DEPTH_WEIGHT };
 }
 
 const GB = 1024 ** 3;
-/** Rand-Prüfungen lassen im eigenen Minutenbudget Platz für zwei Synchronisationen. */
-const EDGE_RESERVE = 2 * DEPTH_WEIGHT;
 
 /** Wartezeit vor dem n-ten REST-Schnappschuss einer Neusynchronisationsfolge (0, 1, 2, 4 … 60 s). */
 export function snapshotDelayMs(attempts: number): number {
@@ -146,14 +203,10 @@ export class BookRecorder {
         checkInFlight: false,
         nextCheck: 0,
         lastCheckAt: 0,
-        edge: {
-          checks: 0,
-          streak: 0,
-          budgetSkips: 0,
-          errors: 0,
-          lastAt: null,
-          lastMarginBp: null,
-        },
+        edge: newEdgeStats(),
+        edgePending: null,
+        edgeBlocked: false,
+        timerDeferred: false,
         liqCount: 0,
         liqDup: 0,
         liqLastAt: 0,
@@ -423,20 +476,33 @@ export class BookRecorder {
     const t = this.now();
     if (this.cfg.checkMs <= 0) return;
     for (const s of this.sym.values()) {
+      this.edgeSettle(s);
       if (s.book.sync.state !== 'synced') {
         s.nextCheck = 0;
+        s.edge.marginBp = null;
+        s.edge.sideMissing = false;
         continue;
       }
+      if (this.cfg.edgeBp > 0) this.edgeObserve(s);
       if (s.nextCheck === 0) s.nextCheck = t + this.cfg.checkMs * (0.5 + Math.random() * 0.5);
       if (s.checkInFlight) continue;
-      const edge = t < s.nextCheck && this.edgeDue(s, t);
-      if (t < s.nextCheck && !edge) continue;
+      let edge = false;
+      if (t >= s.nextCheck) {
+        // Takt-Prüfung: nur mit Platz für zwei Synchronisationen, sonst im nächsten Takt erneut
+        if (!this.budgetFits(checkReserves(this.rest.budget.perMinute).timer)) {
+          if (!s.timerDeferred) s.edge.timerDeferred++;
+          s.timerDeferred = true;
+          continue;
+        }
+        s.timerDeferred = false;
+      } else if (this.edgeDue(s, t)) edge = true;
+      else continue;
       s.checkInFlight = true;
       s.lastCheckAt = t;
       if (edge) {
         s.edge.checks++;
-        s.edge.streak++;
         s.edge.lastAt = t;
+        s.edgePending = { at: t, margin: s.book.sync.coverageMarginBp() ?? -Infinity };
       }
       // jede Prüfung (auch die am Rand) startet den 5-min-Takt neu: spart Gewicht in Bewegungen
       s.nextCheck = t + this.cfg.checkMs * (0.9 + Math.random() * 0.2);
@@ -448,6 +514,10 @@ export class BookRecorder {
         },
         (e: unknown) => {
           s.checkInFlight = false;
+          if (edge && s.edgePending) {
+            s.edgePending = null;
+            s.edge.restErrors++;
+          }
           this.log('self-check snapshot failed', {
             symbol: s.spec.name,
             trigger: edge ? 'edge' : 'timer',
@@ -458,38 +528,108 @@ export class BookRecorder {
     }
   }
 
+  /** Passt eine Prüfung (Gewicht 20) jetzt ohne Warten ins Budget und bleibt danach `reserve` frei? */
+  private budgetFits(reserve: number): boolean {
+    const b = this.rest.budget;
+    return b.waitFor(DEPTH_WEIGHT) === 0 && b.used() + DEPTH_WEIGHT + reserve <= b.perMinute;
+  }
+
   /**
-   * Rand-Prüfung (OF_BOOK_EDGE_BP): zusätzliche Selbstprüfung, sobald die Mitte näher als edgeBp am Rand des
-   * vollständig bekannten Bereichs liegt. Die bestandene Prüfung erweitert den Bereich um den REST-Schnappschuss
-   * (BookSync.runCheck) – derselbe Weg wie die 5-min-Prüfung, kein neuer Schreib- oder Synchronisationspfad.
-   * Grenzen: Mindestabstand edgeMinMs je Symbol, verdoppelt (bis checkMs), solange eine Rand-Prüfung den Abstand
-   * nicht über edgeBp hebt (Buch dichter als die 1 000 REST-Stufen); nur ohne Warten auf das Budget und mit Reserve
-   * für zwei Synchronisationen. Ein Fehler hier heißt nur „keine Rand-Prüfung", nie Störung der Aufzeichnung.
+   * Ausgang der zuletzt gestarteten Rand-Prüfung zählen (Backoff nur bei „bestanden, Abstand kaum gewachsen").
+   * Abweichung (→ Neusynchronisation), übersprungene Prüfung (nicht synchron, verdrängt) und REST-Fehler
+   * eskalieren den Backoff nicht: im Crash wäre ein längerer Abstand genau falsch, und REST-Sperren regelt das Budget.
+   */
+  private edgeSettle(s: SymState): void {
+    const p = s.edgePending;
+    if (!p || s.checkInFlight) return;
+    const e = s.edge;
+    try {
+      const last = s.book.stats.lastCheck;
+      if (last && last.at >= p.at) {
+        s.edgePending = null;
+        if (last.status === 'pass') {
+          e.passed++;
+          // wirksam: der Abstand wuchs um mindestens den halben Mindestgewinn (auch wenn der Preis im Crash
+          // schon weitergelaufen ist und der Abstand noch unter der Schwelle liegt)
+          const m = s.book.sync.coverageMarginBp() ?? -Infinity;
+          const gained =
+            p.margin === -Infinity ? m > -Infinity : m - p.margin >= this.cfg.edgeGainBp / 2;
+          if (gained) e.streak = 0;
+          else {
+            e.ineffective++;
+            e.streak++;
+          }
+        } else if (last.status === 'fail') e.failed++;
+        else e.skipped++;
+      } else if (s.book.sync.state !== 'synced') {
+        // Antwort da, aber das Buch wurde vorher neu synchronisiert: die Prüfung ist hinfällig
+        s.edgePending = null;
+        e.skipped++;
+      }
+    } catch (err) {
+      s.edgePending = null;
+      if (e.errors++ === 0)
+        this.log('edge check error (ignored)', { symbol: s.spec.name, error: String(err) });
+    }
+  }
+
+  /**
+   * Rand-Prüfung, Messung je Takt (auch während einer Prüfung): Abstand, Reichweite, wirksame Schwelle. Ein Fehler
+   * heißt nur „keine Rand-Prüfung".
+   */
+  private edgeObserve(s: SymState): void {
+    const e = s.edge;
+    try {
+      const sy = s.book.sync;
+      const m = sy.coverageMarginBp();
+      e.sideMissing = m === -Infinity;
+      e.marginBp = m !== null && Number.isFinite(m) ? Math.round(m * 10) / 10 : null;
+      e.reachBp = sy.snapReachBp === null ? null : Math.round(sy.snapReachBp * 10) / 10;
+      const thr =
+        sy.snapReachBp === null
+          ? this.cfg.edgeBp
+          : Math.min(this.cfg.edgeBp, sy.snapReachBp - this.cfg.edgeGainBp);
+      e.thresholdBp = Math.round(thr * 10) / 10;
+      // deutlich vom Rand entfernt: Backoff vergessen
+      if (m !== null && m >= thr + this.cfg.edgeGainBp) e.streak = 0;
+      if (m === null || m >= thr) s.edgeBlocked = false;
+    } catch (err) {
+      if (e.errors++ === 0)
+        this.log('edge check error (ignored)', { symbol: s.spec.name, error: String(err) });
+    }
+  }
+
+  /**
+   * Rand-Prüfung (OF_BOOK_EDGE_BP): zusätzliche Selbstprüfung, sobald die Mitte näher als die wirksame Schwelle
+   * min(edgeBp, Reichweite des letzten REST-Schnappschusses − edgeGainBp) am Rand des vollständig bekannten Bereichs
+   * liegt – geprüft wird also nur, wenn der neue Schnappschuss den Abstand um mindestens edgeGainBp vergrößern kann.
+   * Die bestandene Prüfung erweitert den Bereich (BookSync.runCheck) – derselbe Weg wie die 5-min-Prüfung.
+   * Grenzen: Mindestabstand edgeMinMs je Symbol, verdoppelt (bis checkMs) nach jeder wirkungslosen Prüfung
+   * (bestanden, Abstand um weniger als edgeGainBp/2 gewachsen); nur ohne Warten auf das Budget und mit Reserve (checkReserves). Ein Fehler hier heißt
+   * nur „keine Rand-Prüfung", nie Störung der Aufzeichnung.
    */
   private edgeDue(s: SymState, t: number): boolean {
     if (this.cfg.edgeBp <= 0) return false;
+    const e = s.edge;
     try {
-      const m = s.book.sync.coverageMarginBp();
-      if (m === null) return false;
-      s.edge.lastMarginBp = Number.isFinite(m) ? Math.round(m * 10) / 10 : null;
-      if (m >= this.cfg.edgeBp) {
-        s.edge.streak = 0;
-        return false;
-      }
+      if (e.thresholdBp === null) return false;
+      const m = e.sideMissing ? -Infinity : e.marginBp;
+      if (m === null || m >= e.thresholdBp) return false;
       const gap = Math.min(
         Math.max(this.cfg.checkMs, this.cfg.edgeMinMs),
-        this.cfg.edgeMinMs * 2 ** Math.max(0, s.edge.streak - 1),
+        this.cfg.edgeMinMs * 2 ** e.streak,
       );
       if (t - s.lastCheckAt < gap) return false;
-      const b = this.rest.budget;
-      if (b.waitFor(DEPTH_WEIGHT) > 0 || b.used() + DEPTH_WEIGHT + EDGE_RESERVE > b.perMinute) {
-        s.edge.budgetSkips++;
+      if (!this.budgetFits(checkReserves(this.rest.budget.perMinute).edge)) {
+        if (!s.edgeBlocked) e.budgetBlocked++;
+        s.edgeBlocked = true;
         return false;
       }
+      s.edgeBlocked = false;
       return true;
-    } catch (e) {
-      if (s.edge.errors++ === 0)
-        this.log('edge check error (ignored)', { symbol: s.spec.name, error: String(e) });
+    } catch (err) {
+      if (e.errors++ === 0)
+        this.log('edge check error (ignored)', { symbol: s.spec.name, error: String(err) });
       return false;
     }
   }
