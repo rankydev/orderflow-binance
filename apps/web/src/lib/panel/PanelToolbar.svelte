@@ -30,6 +30,7 @@
     RFL_BID_COLOR,
     RFL_MIN_STEPS,
     RFL_N_STEPS,
+    RFL_V0_STEPS,
     RFL_NOTE,
     RFL_X_STEPS,
     rflStepAfter,
@@ -347,12 +348,15 @@
       ? ''
       : ps.symInfo.refills === undefined
         ? 'Der Server kündigt die Refill-Ebene nicht an (älterer Server).'
-        : !ps.symInfo.refills?.available
-          ? `Für ${ps.sym} gibt es noch keine berechneten Tage.`
-          : '',
+        : ps.symInfo.refills === null
+          ? `Refill für ${ps.sym} nicht verfügbar: der Server kann die Refill-Tabellen nicht lesen (bzw. die Einheiten des Symbols passen nicht).`
+          : !ps.symInfo.refills.available
+            ? `Für ${ps.sym} gibt es noch keine berechneten Tage.`
+            : '',
   );
   const rfMinSteps = $derived(withStep(RFL_MIN_STEPS, ps.rf.min ?? RFL_MIN_STEPS[0]!));
   const rfNSteps = $derived(withStep(RFL_N_STEPS, ps.rf.nPct));
+  const rfV0Steps = $derived(withStep(RFL_V0_STEPS, ps.rf.v0Min ?? 0));
   const rfXSteps = $derived(withStep(RFL_X_STEPS, ps.rf.xBp));
   const lqSteps = $derived(
     ps.lqMin !== null && !LIQ_STEPS.includes(ps.lqMin)
@@ -1490,11 +1494,25 @@
       <select
         aria-label="Refill-Durchbruchsgrenze"
         data-testid="rf-x"
-        title="Kein Durchbruch: in den 10 s nach dem Ende höchstens so weit (Basispunkte des Preises) jenseits der Stufe gehandelt; die Stufe ist 1 s danach noch sichtbar"
+        title="Kein Durchbruch: vom Beginn der Episode bis 10 s nach ihrem Ende höchstens so weit (Basispunkte des Preises) jenseits der Stufe gehandelt; die Stufe ist 1 s nach dem Ende noch sichtbar"
         value={String(ps.rf.xBp)}
         onchange={(e) => act.setRf({ xBp: Number(e.currentTarget.value) })}
       >
         {#each rfXSteps as v (v)}<option value={String(v)}>{v} Bp in 10 s</option>{/each}
+      </select>
+    </div>
+    <span class="sub">Sichtbar vorher mindestens (V0 · Preis, je Symbol gemerkt)</span>
+    <div class="row">
+      <select
+        aria-label="Refill sichtbar vorher mindestens"
+        data-testid="rf-v0"
+        title="Nur Stufen, an denen vor dem ersten Trade schon mindestens so viel sichtbar war: unterscheidet „eine Wand wird nachgeladen“ (hoch) von „die Wand entsteht erst nach dem ersten Treffer“ (0). Standard 0 = keine Bedingung."
+        value={String(ps.rf.v0Min ?? 0)}
+        onchange={(e) => act.setRf({ v0Min: Number(e.currentTarget.value) })}
+      >
+        {#each rfV0Steps as v (v)}<option value={String(v)}>
+            {v === 0 ? 'keine Bedingung' : `V0 ≥ ${fmtUsdtK(v)} USDT`}
+          </option>{/each}
       </select>
     </div>
     <label

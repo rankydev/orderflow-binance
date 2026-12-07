@@ -42,12 +42,15 @@
   import {
     fmtUsdtK,
     loadRflMin,
+    loadRflV0,
     resolveRflMin,
+    resolveRflV0,
     RFL_ASK_COLOR,
     RFL_BID_COLOR,
     RFL_LABEL,
     RFL_NOTE,
     storeRflMin,
+    storeRflV0,
     type RflParams,
   } from '../refill/model.ts';
   import type { ColorMode, ColorScope } from '../types.ts';
@@ -1182,22 +1185,27 @@
   }
   // ---------------------------------------------------------------- Refill (Etappe R3, vorläufig)
 
-  /** Mindestgröße für ein Symbol: URL (nur beim Start), sonst gespeichert, sonst Standard des Symbols. */
+  /**
+   * Mindestgröße und „sichtbar vorher ≥" für ein Symbol: URL (nur beim Start), sonst gespeichert, sonst Standard
+   * des Symbols bzw. 0.
+   */
   function resolveRf(name: string, preferUrl: boolean): void {
     ps.rf = {
       ...ps.rf,
       min: resolveRflMin(name, preferUrl ? ps.init.rf.min : null, loadRflMin(name)),
+      v0Min: resolveRflV0(preferUrl ? ps.init.rf.v0Min : null, loadRflV0(name)),
     };
     applyRf();
   }
   function applyRf(): void {
     if (!ctl || ps.rf.min === null) return;
-    ctl.setRefill({ ...ps.rf, min: ps.rf.min });
+    ctl.setRefill({ ...ps.rf, min: ps.rf.min, v0Min: ps.rf.v0Min ?? 0 });
     ps.rfro = ctl.refill.readout();
   }
   function setRf(patch: Partial<RflParams>): void {
     ps.rf = { ...ps.rf, ...patch };
     if (patch.min !== undefined && patch.min !== null) storeRflMin(ps.sym, patch.min);
+    if (patch.v0Min !== undefined && patch.v0Min !== null) storeRflV0(ps.sym, patch.v0Min);
     applyRf();
     onurl();
   }
@@ -1761,19 +1769,28 @@
               {RFL_LABEL}
             </b>
             {#if !r.available}
-              · für {ps.sym} keine berechneten Tage{ps.symInfo && ps.symInfo.refills === undefined
-                ? ' (Server ohne Refill-Ebene)'
-                : ''}
+              · {ps.symInfo && ps.symInfo.refills === undefined
+                ? 'Server ohne Refill-Ebene'
+                : ps.symInfo && ps.symInfo.refills === null
+                  ? `für ${ps.sym} nicht verfügbar (Refill-Tabellen nicht lesbar)`
+                  : `für ${ps.sym} keine berechneten Tage`}
             {:else}
               · G ≥ {fmtUsdtK(r.minUsdt)} USDT · N ≥ {r.params.nPct} % · hält {r.params.xBp} Bp{r
                 .params.pre
                 ? ''
-                : ' · auch ohne V0'}{r.params.loc === 'levels' ? ' · nur an Levels' : ''}
+                : ' · auch ohne V0'}{r.params.v0Min > 0
+                ? ` · V0 ≥ ${fmtUsdtK(r.params.v0Min)} USDT`
+                : ''}{r.params.loc === 'levels' ? ' · nur an Levels' : ''}
               · <span data-testid="rf-count">{r.markers}</span>{r.visibleTotal > r.markers
                 ? ` von ${r.visibleTotal}`
-                : ''} sichtbar ({r.bid} Bid / {r.ask} Ask){r.drawn < r.markers
-                ? ` · ${r.drawn} Marker (gebündelt)`
-                : ''}{r.omitted > 0 ? ' · nur die größten je Bar' : ''}
+                : ''} sichtbar ({r.bid} Bid / {r.ask} Ask){r.omitted > 0
+                ? ' · ausgedünnt: nur die größten je Bar geladen'
+                : ''}{r.clusters > 0
+                ? ` · ${r.drawn} Marker, ${r.clusters} davon gebündelt`
+                : ''}{r.capped ? ` · nur die größten ${r.drawn} gezeichnet` : ''}{r.locMissingDays >
+              0
+                ? ` · ${r.locMissingDays} Tag(e) ohne Vortageslevel (nur 4-h-Extrem)`
+                : ''}
               {#if r.loading > 0}<span class="muted">· lädt …</span>{/if}
               {#if r.coverageNote}<span class="cov" data-testid="rf-coverage">
                   · {r.coverageNote}

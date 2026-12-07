@@ -63,6 +63,29 @@ describe('refillPlan', () => {
     ]);
   });
 
+  it('Fingerabdruck ändert sich nach Mitternacht (laufender Tag wird abgeschlossen), auch ohne neue Statuszeile', () => {
+    const i = info([[D, day('ok')]]);
+    const before = refillPlan(D, D + 2 * DAY, i, D + DAY + H);
+    const after = refillPlan(D, D + 2 * DAY, i, D + 2 * DAY + H);
+    expect(before.spans.at(-1)!.reason).toBe('pending');
+    expect(after.spans.at(-1)!.reason).toBe('not_computed');
+    expect(before.fingerprint).not.toBe(after.fingerprint);
+  });
+
+  it('tail_pending: gespeichert, aber nicht final; tail_open-Lücke als gap', () => {
+    const i = info(
+      [[D, day('tail_pending')]],
+      [{ from: D + DAY - 30_000, to: D + DAY, reason: 'tail_open' }],
+    );
+    const p = refillPlan(D, D + DAY, i, NOW);
+    expect(p.final).toBe(false);
+    expect(p.storedDays).toEqual([D / DAY]);
+    expect(p.spans).toEqual([
+      { from: D, to: D + DAY - 30_000, status: 'ok', reason: null },
+      { from: D + DAY - 30_000, to: D + DAY, status: 'none', reason: 'gap' },
+    ]);
+  });
+
   it('Fingerabdruck ändert sich mit einer Wiederholung (anderes Ende des Laufs) und mit Lücken', () => {
     const a = refillPlan(D, D + DAY, info([[D, day('ok', 10_000, 'ok|1')]]), NOW);
     const b = refillPlan(D, D + DAY, info([[D, day('ok', 10_000, 'ok|2')]]), NOW);
@@ -119,6 +142,7 @@ describe('refillSql', () => {
     nPct: 50,
     xBp: 2,
     pre: true,
+    v0MinUsdt: 0,
     maxRows: 10_000,
     levels: null,
   };
@@ -132,12 +156,41 @@ describe('refillSql', () => {
     expect(text).toContain('(e.flags & 33551) = 0');
     expect(text).not.toContain('bar_1m');
     expect(refillSql({ ...q, pre: false }).text).not.toContain('e.v0 > 0');
-    const l = refillSql({ ...q, levels: { day: [20_701], px: [5_600_000] } });
+    expect(text).not.toContain('e.v0 * e.px');
+    expect(refillSql({ ...q, v0MinUsdt: 5000 }).text).toContain('e.v0 * e.px::int8 >= 500000000');
+    const lv = {
+      day: [20_701],
+      pdh: [5_600_000],
+      pdl: [5_400_000],
+      vah: [null],
+      val: [null],
+      extFrom: D - 4 * 3_600_000,
+      extTo: D + DAY,
+    };
+    const l = refillSql({ ...q, levels: lv });
     expect(l.text).toContain('bar_1m');
-    expect(l.params).toEqual([1, '{20701}', '{5600000}']);
+    // 1-min-Bars nur im übergebenen Zeitraum (gespeicherte Tage), nicht über den ganzen Abschnitt
+    expect(l.text).toContain(`ts >= '${new Date(D - 4 * 3_600_000).toISOString()}'`);
+    expect(l.text).toContain(`ts < '${new Date(D + DAY).toISOString()}'`);
+    // Tageszuordnung abgerundet (23:59:59,5 gehört zum selben Tag)
+    expect(l.text).toContain('floor(extract(epoch FROM e.t0))::int8 / 86400');
+    expect(l.params).toEqual([1, '{20701}', '{5600000}', '{5400000}', '{NULL}', '{NULL}']);
   });
   it('wirft bei nicht ganzzahligen Werten (kein SQL aus Zeichenketten)', () => {
     expect(() => refillSql({ ...q, nPct: 1.5 })).toThrow();
-    expect(() => refillSql({ ...q, levels: { day: [1], px: [Number.NaN] } })).toThrow();
+    expect(() =>
+      refillSql({
+        ...q,
+        levels: {
+          day: [1],
+          pdh: [Number.NaN],
+          pdl: [1],
+          vah: [1],
+          val: [1],
+          extFrom: D,
+          extTo: D + DAY,
+        },
+      }),
+    ).toThrow();
   });
 });

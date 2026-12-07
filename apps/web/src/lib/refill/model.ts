@@ -3,7 +3,10 @@
 //
 // Namensraum der URL: `rf…` gehört der Refill-Ebene: rf=1 (an), rfmin=<USDT> (Mindestgröße G · P), rfn=<%>
 // (Mindest-Nachschub als Anteil von G), rfx=<Bp> (Preis hält: höchstens so weit jenseits der Stufe), rfpre=0
-// (auch Stufen ohne sichtbares Volumen vorher), rfloc=levels (Ortsfilter). Standardwerte stehen nicht in der URL.
+// (auch Stufen ohne sichtbares Volumen vorher), rfv0=<USDT> (sichtbar vorher mindestens), rfloc=levels (Ortsfilter).
+// Standardwerte von rfn/rfx/rfpre/rfloc stehen nicht in der URL; rfmin und rfv0 (je Symbol gemerkt) stehen bei
+// eingeschalteter Ebene immer darin (nach dem Auflösen: URL vor gespeichert je Symbol vor Standard), damit ein
+// geteilter Link dasselbe zeigt.
 //
 // Begriff: immer „Refill"/„nachgeladen", nie „Iceberg"; alle Werte sind Schätzungen aus dem sichtbaren Buch.
 import {
@@ -16,6 +19,7 @@ import {
   RFL_N_PCT_MAX,
   RFL_X_BP_MAX,
   type DecodedRfl,
+  type RflEventColumns,
   type RflCoverageSpan,
   type RflLoc,
 } from '@orderflow/core/browser';
@@ -55,8 +59,13 @@ export interface RflParams {
   xBp: number;
   /** Stufe vorher sichtbar verlangen (Standard an) */
   pre: boolean;
+  /** sichtbar vorher mindestens V0 · P in USDT (rfv0) oder null (dann gespeichert je Symbol, sonst 0) */
+  v0Min: number | null;
   loc: RflLoc;
 }
+
+/** Aufgelöste Parameter (Mindestgrößen je Symbol bestimmt), wie sie die Ebene benutzt. */
+export type RflResolved = RflParams & { min: number; v0Min: number };
 
 export const RFL_DEFAULT_PARAMS: RflParams = {
   on: false,
@@ -64,6 +73,7 @@ export const RFL_DEFAULT_PARAMS: RflParams = {
   nPct: RFL_DEFAULT_N_PCT,
   xBp: RFL_DEFAULT_X_BP,
   pre: true,
+  v0Min: null,
   loc: 'all',
 };
 
@@ -81,6 +91,7 @@ export function parseRflParams(q: URLSearchParams): RflParams {
     nPct: intIn(q.get('rfn'), 0, RFL_N_PCT_MAX) ?? RFL_DEFAULT_N_PCT,
     xBp: intIn(q.get('rfx'), 1, RFL_X_BP_MAX) ?? RFL_DEFAULT_X_BP,
     pre: q.get('rfpre') !== '0',
+    v0Min: intIn(q.get('rfv0'), 0, RFL_MAX_MIN_USDT),
     loc: q.get('rfloc') === 'levels' ? 'levels' : 'all',
   };
 }
@@ -94,6 +105,7 @@ export function rflParamsQuery(p: RflParams): string {
     (p.nPct !== RFL_DEFAULT_N_PCT ? `&rfn=${p.nPct}` : '') +
     (p.xBp !== RFL_DEFAULT_X_BP ? `&rfx=${p.xBp}` : '') +
     (p.pre ? '' : '&rfpre=0') +
+    (p.v0Min !== null ? `&rfv0=${p.v0Min}` : '') +
     (p.loc === 'levels' ? '&rfloc=levels' : '')
   );
 }
@@ -101,6 +113,11 @@ export function rflParamsQuery(p: RflParams): string {
 // ---------------------------------------------------------------- Mindestgröße je Symbol
 
 export const rflStorageKey = (sym: string) => `ofb.refill.min.${sym}`;
+export const rflV0StorageKey = (sym: string) => `ofb.refill.v0.${sym}`;
+/** „sichtbar vorher ≥" (V0 · P, USDT): 0 = keine Bedingung (Standard). */
+export const RFL_V0_STEPS: readonly number[] = [
+  0, 1_000, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000,
+];
 type KV = Pick<Storage, 'getItem' | 'setItem'>;
 
 function store(): KV | null {
@@ -132,6 +149,27 @@ export function resolveRflMin(sym: string, url: number | null, stored: number | 
   return url ?? stored ?? defaultRflMin(sym);
 }
 
+export function loadRflV0(sym: string, kv: KV | null = store()): number | null {
+  try {
+    return intIn(kv?.getItem(rflV0StorageKey(sym)) ?? null, 0, RFL_MAX_MIN_USDT);
+  } catch {
+    return null;
+  }
+}
+
+export function storeRflV0(sym: string, v: number, kv: KV | null = store()): void {
+  try {
+    kv?.setItem(rflV0StorageKey(sym), String(v));
+  } catch {
+    /* privat/voll: nur nicht gemerkt */
+  }
+}
+
+/** „sichtbar vorher ≥": URL vor gespeichert vor 0. */
+export function resolveRflV0(url: number | null, stored: number | null): number {
+  return url ?? stored ?? 0;
+}
+
 // ---------------------------------------------------------------- Marker
 
 /** Ein Kandidat aus der Antwort; Preis als Gleitkomma nur zur Position. */
@@ -156,10 +194,29 @@ export interface RflMark extends ClusterMark {
 }
 
 export function marksOf(d: Pick<DecodedRfl, 'meta' | 'events'>): RflMark[] {
-  const e = d.events;
-  const pd = 10 ** d.meta.priceDecimals;
+  return marksIn(d.events, d.meta.priceDecimals, -Infinity, Infinity);
+}
+
+/**
+ * Marker-Objekte nur für Kandidaten mit t0 in [fromMs, toMs) (Spalten ts aufsteigend). Die Ebene hält die
+ * Antworten als Spalten (≈ 80 B je Kandidat) und bildet Objekte nur für den sichtbaren Ausschnitt.
+ */
+export function marksIn(
+  e: RflEventColumns,
+  priceDecimals: number,
+  fromMs: number,
+  toMs: number,
+): RflMark[] {
+  const pd = 10 ** priceDecimals;
   const out: RflMark[] = [];
-  for (let i = 0; i < e.ts.length; i++)
+  let lo = 0;
+  let hi = e.ts.length;
+  while (lo < hi) {
+    const m = (lo + hi) >>> 1;
+    if (e.ts[m]! < fromMs) lo = m + 1;
+    else hi = m;
+  }
+  for (let i = lo; i < e.ts.length && e.ts[i]! < toMs; i++)
     out.push({
       T: e.ts[i]!,
       pos: e.side[i] as 1 | 2,
@@ -203,6 +260,7 @@ export const RFL_SIDE_TEXT: Record<1 | 2, string> = {
 };
 
 export const RFL_REASON_TEXT: Record<string, string> = {
+  not_loaded: 'nicht geladen (zu groß oder Fehler) – keine Aussage',
   not_computed: 'nicht berechnet',
   gap: 'Lücke der Erkennung',
   pending: 'Tag noch nicht abgeschlossen',
@@ -257,7 +315,7 @@ export function rflBarSums(
 
 /** Bänder ohne Daten (nicht berechnet, Lücke, laufender Tag) aus den Abdeckungen, zusammengefasst. */
 export function rflBands(
-  coverages: readonly (readonly RflCoverageSpan[])[],
+  coverages: readonly (readonly (Omit<RflCoverageSpan, 'reason'> & { reason: string | null })[])[],
 ): { from: number; to: number; reason: string }[] {
   const out: { from: number; to: number; reason: string }[] = [];
   const all = coverages.flat().filter((c) => c.status === 'none');

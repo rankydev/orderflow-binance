@@ -1,6 +1,6 @@
 # Refill-API (Etappe R3, vorläufig)
 
-`GET /api/v1/refills?sym=<SYM>&tf=<TF>&from=<ms>&to=<ms>&min=<USDT>[&npct=<%>][&xbp=<Bp>][&pre=0|1][&loc=all|levels]`
+`GET /api/v1/refills?sym=<SYM>&tf=<TF>&from=<ms>&to=<ms>&min=<USDT>[&npct=<%>][&xbp=<Bp>][&pre=0|1][&v0min=<USDT>][&loc=all|levels]`
 
 Liefert **vorläufige Refill-Kandidaten** eines Zeitraums im Binärformat **RFL1**
 (`packages/core/src/refill/chart.ts`): Stufen, an denen gehandelt wurde, der Preis hielt und das sichtbare Buch
@@ -24,9 +24,10 @@ in SQL, Referenz `isRefillCandidate`; ein DB-Test vergleicht beide auf zufällig
 | Werte bekannt | V0, V1(1 s), x10 nicht NULL | – |
 | Größe | G · P ≥ `min` USDT (gehandelt von der angreifenden Seite an der Stufe) | `min`, je Symbol im Browser gemerkt |
 | Preis hält (1) | V1(1 s) > 0: die Stufe ist 1 s nach dem Ende noch sichtbar | – |
-| Preis hält (2) | x10 · Tick < `xbp`/10 000 · P: in den 10 s nach dem Ende höchstens `xbp` Bp jenseits von P gehandelt | `xbp`, Standard 2 |
+| Preis hält (2) | x10 · Tick < `xbp`/10 000 · P: im Fenster [t0, t_last + 10 s] (Episode selbst eingeschlossen) höchstens `xbp` Bp jenseits von P gehandelt | `xbp`, Standard 2 |
 | Nachschub | N = G − (V0 − V1(1 s)) > 0 und N ≥ `npct` % · G | `npct`, Standard 50 |
 | vorher sichtbar | V0 > 0 (abschaltbar mit `pre=0`) | `pre`, Standard 1 |
+| sichtbar vorher ≥ | V0 · P ≥ `v0min` USDT – trennt „Wand wird nachgeladen" von „Wand entsteht erst nach dem ersten Treffer" | `v0min`, Standard 0 (keine Bedingung) |
 | Ort (optional) | `loc=levels`: P innerhalb ± 5 Bp von Vortageshoch/-tief oder VAH/VAL des Vortags (UTC) oder am 4-h-Extrem (Ask-Stufe ≥ Hoch, Bid-Stufe ≤ Tief der 1-min-Bars in [Minute − 4 h, Minute), ± 5 Bp) | `loc`, Standard `all` |
 
 Begründung der Größen in KONZEPT-REFILL §10.
@@ -42,6 +43,7 @@ Begründung der Größen in KONZEPT-REFILL §10.
 | `npct` | Mindest-Nachschub in % von G, 0 … 500 (0 = nur N > 0) |
 | `xbp` | Durchbruchsgrenze in Basispunkten, 1 … 50 |
 | `pre` | 1 = V0 > 0 verlangen (Standard), 0 = auch Stufen ohne sichtbares Volumen vorher |
+| `v0min` | sichtbar vorher mindestens V0 · P in ganzen USDT, 0 … 10^8 (Standard 0) |
 | `loc` | `all` (Standard) oder `levels` (Ortsfilter, s. o.) |
 
 Unbekannte, doppelte oder leere Parameter: 400.
@@ -50,10 +52,17 @@ Unbekannte, doppelte oder leere Parameter: 400.
 |---|---|---|
 | Bars je Anfrage | 2 500 (`limits.refills.maxBars`) | 400 |
 | Zeitspanne | 1 100 Tage (`maxSpanDays`; ein Abschnitt des Browsers im Zeitrahmen 1d umfasst 1 000 Tage) | 400 |
-| gelesene Episoden (gespeicherte Zeilen laut `refill_hour`, inkl. Stichprobe) | 5 000 000 (`maxSourceRows`) | 422 `source_rows_exceeded` mit `suggestTo` (größtes an `tf` ausgerichtetes `to`, das passt) |
+| gelesene Episoden (gespeicherte Zeilen laut `refill_hour`, inkl. Stichprobe) | 2 500 000 (`maxSourceRows`) | 422 `source_rows_exceeded` mit `suggestTo` (größtes an `tf` ausgerichtetes `to`, das passt) |
+| Ortsfilter: Tage vom ersten bis zum letzten gespeicherten Tag im Bereich | 14 (`locMaxDays`) | 422 `loc_span_exceeded` mit `days`, `limit`, `suggestTo` |
 | Kandidaten je Antwort | 10 000 (`maxRows`) | Ausdünnung: je (Bar, Seite) die `k` größten nach G · P; `total`, `omitted`, `k` im Header |
 
 `maxRows ≥ 4 · maxBars`: selbst voll ausgedünnt bleiben je Bar und Seite mindestens die zwei größten Kandidaten.
+
+**Kostenobergrenze** (öffentlicher Endpunkt): die Episoden-Abfrage liest höchstens `maxSourceRows` Zeilen (vorab
+exakt gezählt); der Ortsfilter liest 1-min-Bars und Tagesprofile **nur der gespeicherten Tage** (höchstens 14 Tage +
+4 h bzw. 15 Tagesprofile), unabhängig von Zeitrahmen und Abschnittslänge. Teuerster erlaubter Fall gemessen:
+s. Messung. Der Browser teilt bei 422 nur den sichtbaren Abschnitt in höchstens 6 Stücke (je 2 gleichzeitig);
+was nicht geladen werden kann, zeigt er als Band „nicht geladen".
 Die Zeilenzahl wird vor der Abfrage exakt aus `refill_hour` bestimmt (je Stunde, ≈ 48 Zeilen je Tag und Symbol).
 
 ## Seitenbedeutung
@@ -86,12 +95,16 @@ Bars (`m` Zeilen, `bar` aufsteigend; je Bar mit mindestens einem Kandidaten, **�
 von der Ausdünnung): `b.bar` (s), `b.bidC`/`b.askC` (Anzahl), `b.bidG`/`b.askG` (Σ G · P, USDT), `b.bidN`/`b.askN`
 (Σ N · P, USDT).
 
-Header zusätzlich: `rule`, `provisional`, `minUsdt` (wirksam), `nPct`, `xBp`, `pre`, `loc`, `storedMinUsdt`,
+Header zusätzlich: `rule`, `provisional` (diese Fassung schreibt `true`; der Decoder nimmt auch `false` für eine
+künftige kalibrierte Regel an), `minUsdt` (wirksam), `nPct`, `xBp`, `pre`, `v0MinUsdt`, `loc`, `locMissingDays`
+(Ortsfilter: gespeicherte Tage ohne Vortageslevel – dort wirkt nur das 4-h-Extrem), `storedMinUsdt`,
 `maxRows`, `total`, `omitted`, `k`, `scanned` (gelesene Zeilen), `coverage`, `dataVersion`, `final`.
 
 ## Abdeckung (`coverage`)
 
-Lückenlose Zerlegung von `[from, to)` aus `refill_status` und `refill_gap` (Regelversion 1):
+Lückenlose Zerlegung von `[from, to)` aus `refill_status` und `refill_gap` (Regelversion 1). Die Version enthält
+je berührtem Tag auch, ob er noch läuft: nach Mitternacht wird aus `pending` eine neue Version (kein 304 auf die
+alte Beschriftung).
 
 | `reason` | Bedeutung |
 |---|---|
@@ -131,7 +144,15 @@ Je Symbol `refills: {available, days, from, to}` (gespeicherte Tage `ok`/`tail_p
 | BTC 1m, Ortsfilter `levels` | 0,87 Mio. | 35 | 57 / 170 ms | 5 / 2 KB |
 | BTC 1m, kleinste Schwellen | 0,87 Mio. | 9 842 von 144 998 (k = 5) | 243 / 195 ms | 794 / 293 KB |
 
-Standard = `min` 100 000, `npct` 50, `xbp` 2, `pre` 1. Der Plan liest je Chunk über den Primärschlüssel bzw. im
+**Nachtrag nach dem Review (ohne Parallelarbeiter, `max_parallel_workers_per_gather = 0`, wie auf einem
+ausgelasteten VPS):** kleinste Schwellen über beide Tage (1,39 Mio. Zeilen) 525–545 ms Zeilenspeicher / 356–378 ms
+Columnstore → ≈ 0,26–0,39 µs je Zeile, 2,5 Mio. ≈ 0,65–1,0 s. **Ortsfilter, teuerster erlaubter Fall** (Zeitrahmen 1d,
+Abschnitt 1 000 Tage, 14 gespeicherte Tage 23.11.–06.12. mit vollständigen 1-min-Bars, kleinste Schwellen,
+256 811 Kandidaten vor dem Ort): 611 ms Zeilenspeicher / 427–433 ms Columnstore (EXPLAIN ANALYZE im Bericht; davon
+≈ 180 ms Fensterfunktion 4-h-Extrem über 20 400 Minuten). Die erste Fassung (Level per Unterabfrage je Zeile, Bars
+über den ganzen Abschnitt) brauchte im selben Fall 2,65 s. Über die API (Columnstore): 1d 522 ms, 4h 477 ms.
+
+Standard = `min` 100 000, `npct` 50, `xbp` 2, `pre` 1, `v0min` 0. Der Plan liest je Chunk über den Primärschlüssel bzw. im
 Columnstore über `segmentby (sym_id, side)` mit vektorisiertem Filter (EXPLAIN: Columnar Scan, ≈ 15 Mio. Zeilen/s);
 kein zusätzlicher Index nötig. Die Antwort ist auf 10 000 Kandidaten (≈ 0,8 MB roh, ≈ 0,3 MB gzip) begrenzt.
 Auf dem VPS (2 vCPU, ohne Parallelarbeiter) grob das Doppelte zu erwarten – einmal nachmessen.

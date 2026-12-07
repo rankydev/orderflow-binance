@@ -1132,33 +1132,48 @@ für `tail_pending`-Tage des Vortags `refill-day <vorgestern>`.
 2. Alle Refill-Daten leeren (behält Schema und Rolle; **nicht wiederherstellbar**, sobald die Rohdaten abgelaufen sind):
    im ops-Container als `of_admin`
    `TRUNCATE refill_episode, refill_probe, refill_hour, refill_gap, refill_status;`.
-3. Migration zurück: `… run --rm -T ops node packages/db/src/cli.ts down 1 --yes` (entfernt 0022 samt Daten und
-   Rechten; die Rolle bleibt ohne Rechte bestehen).
+3. Migration zurück: `… run --rm -T ops node packages/db/src/cli.ts down 2 --yes` (entfernt 0023 und 0022 samt
+   Daten und Rechten; die Rolle bleibt ohne Rechte bestehen). Ist 0023 noch nicht angewendet, `down 1`. Vorher mit
+   `… cli.ts status` prüfen, welche Migration oben liegt – `down 1` nimmt immer nur die oberste zurück.
 4. Release zurück: `deploy/release.sh --rollback` – 0022 kann bleiben (das alte Image kennt die Tabellen nicht).
 
 ## Refill R3 (Ebene „Refill" im Chart, vorläufig, Migration 0023) – vorbereitet, nicht ausgeführt
 
 Voraussetzung: R1 ausgerollt (0022, `refill_*` gefüllt). Vertrag: `docs/REFILL-API.md`; Regel: `docs/KONZEPT-REFILL.md` §10.
+Vollständige Befehlsfolge mit Zustandsdatei, Abbruchkriterien und Rückweg: Rollout-Plan (Scratch `refill-rollout-r3.md`).
 
 **Was das Release mitbringt:**
 
 - **Migration 0023** (nur Rechte, `lock_timeout` 5 s, keine Daten-, Schema- oder Indexänderung): `of_api` liest
   `refill_episode`, `refill_hour`, `refill_gap`, `refill_status` (schon seit 0022 gewährt, hier idempotent);
-  `refill_probe` wird `of_api` **entzogen** (die API braucht die Stichprobe nicht). Rollout:
-  `deploy/release.sh "$ID" --migrate 0023`. `harden_check` prüft danach die Zeile
-  `apirefill|episode=true|hour=true|gap=true|status=true|probe=false` (sonst Abbruch, API bleibt auf dem alten Release).
+  `refill_probe` wird `of_api` **entzogen** (die API braucht die Stichprobe nicht).
+- **`sql/harden-db.sql`** liefert die Zeile `apirefill|…`; `harden_check` verlangt nach angewendeter 0023 genau
+  `apirefill|episode=true|hour=true|gap=true|status=true|probe=false`. **`release.sh` benutzt die Fassung auf dem
+  Server** – sie kommt nur mit `install-server.sh` dorthin. `release.sh` bricht deshalb vor allem anderen ab, wenn
+  `sql/harden-db.sql` auf dem Server vom Arbeitsbaum abweicht.
 - **API**: neuer Endpunkt `GET /api/v1/refills`, `/symbols` je Symbol `refills` und `limits.refills`. Ohne 0023
-  funktioniert die Ebene ebenfalls (0022 hat die Leserechte); nur die Härtungsprüfung kennt 0023 dann nicht.
+  funktioniert die Ebene ebenfalls (0022 hat die Leserechte).
 - **Web**: Ebene „Refill" (Standard aus). Ein alter Browser ignoriert die neuen Felder; ein neuer Browser gegen einen
   alten Server sperrt den Schalter („Server kündigt die Refill-Ebene nicht an").
-- Last: je Anfrage höchstens 5 Mio. gelesene Episoden (`refill_hour`), Antwort ≤ 10 000 Kandidaten; gemessen am Mac
-  ≈ 30–90 ms je 1 000-Bar-Abschnitt mit Standardschwellen, ≤ 0,45 s mit den kleinsten. **Nach dem Rollout einmal
-  messen** (VPS, 2 vCPU): `Server-Timing` mit `OF_API_DIAG_HEADERS=1` oder das Log-Feld `dbMs` der Zeilen
-  `/api/v1/refills`.
+- Last: je Anfrage höchstens 2,5 Mio. gelesene Episoden (`refill_hour`), Ortsfilter höchstens über 14 Tage mit
+  Refill-Daten (1-min-Bars/Tagesprofile nur dieser Tage), Antwort ≤ 10 000 Kandidaten; gemessen am Mac ohne
+  Parallelarbeiter ≤ ≈ 1 s im teuersten Fall (`docs/REFILL-API.md`). **Nach dem Rollout einmal messen**: Log-Feld
+  `dbMs` der Zeilen `/api/v1/refills`.
+
+**Ablauf (Reihenfolge wichtig):**
+
+1. `deploy/install-server.sh` – überträgt `sql/harden-db.sql` (und `compose.prod.yml`, `bin/*`); ändert die DB nicht.
+2. `deploy/release.sh "$ID" --migrate 0023` – Härtung vor der Migration (0023 offen: keine Prüfung der
+   `apirefill`-Zeile), `up 0023_refill_api`, Härtung danach mit der neuen Zeile, Passwörter, API neu.
+
+**Wiederanlauf**, falls 2. nach angewendeter 0023 abbricht (z. B. Schritt 1 ausgelassen, Härtungszeile fehlt): die API
+bleibt auf dem bisherigen Release (liest `refill_*` nicht, 0023 schadet ihr nicht). `deploy/install-server.sh`, dann
+**dasselbe Release ohne `--migrate`**: `deploy/release.sh "$ID"` (0023 ist angewendet, die ausstehende Liste leer;
+`release.sh` bricht sonst selbst ab und nennt die Liste).
 
 **Rückweg**: Release zurück (`deploy/release.sh --rollback`; 0023 kann bleiben – das alte Image liest die Tabellen
-nicht). Migration zurück: `… run --rm -T ops node packages/db/src/cli.ts down 1 --yes` (gibt `of_api` wieder
-SELECT auf `refill_probe`, Stand nach 0022).
+nicht, der Rollback prüft die Härtung nicht). Migration zurück: `… run --rm -T ops node packages/db/src/cli.ts down 1
+--yes` (nur die oberste, 0023: gibt `of_api` wieder SELECT auf `refill_probe`, Stand nach 0022).
 
 ## Nach dem Rollout – wichtig
 

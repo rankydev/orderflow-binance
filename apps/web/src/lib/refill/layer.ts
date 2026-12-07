@@ -8,7 +8,7 @@
 // (Verkäufer laden nach) orange; Größe nach G · P relativ zur Mindestgröße. Überlagernde Rauten derselben Seite
 // werden (an Daten verankert, wie Liquidations-Kaskaden) zu einer Raute mit Doppelrand und „×n" gebündelt –
 // in großen Zeitrahmen fallen so viele Kandidaten je Kerze zusammen. Nie „Iceberg".
-import { decodeRfl, type RflCoverageSpan } from '@orderflow/core/browser';
+import { decodeRfl, type RflCoverageSpan, type RflEventColumns } from '@orderflow/core/browser';
 import type {
   IChartApi,
   IPanePrimitive,
@@ -33,7 +33,7 @@ import type { BarItem, SymbolInfo } from '../types.ts';
 import {
   fmtQty,
   fmtUsdtK,
-  marksOf,
+  marksIn,
   rflBands,
   rflBarSums,
   rflMarkText,
@@ -47,7 +47,7 @@ import {
   RFL_SIDE_TEXT,
   type RflBarSum,
   type RflMark,
-  type RflParams,
+  type RflResolved,
 } from './model.ts';
 
 type Target = Parameters<IPrimitivePaneRenderer['draw']>[0];
@@ -69,11 +69,21 @@ export interface RflHost {
 export const RFL_NONFINAL_TTL_MS = 60_000;
 export const RFL_REJECT_TTL_MS = 5 * 60_000;
 export const RFL_MAX_CHUNKS = 24;
-export const RFL_MAX_PIECES = 16;
+/**
+ * Höchstzahl Stücke je Abschnitt bei 422 (zu viele gespeicherte Zeilen bzw. Ortsfilter zu weit). Geteilt wird nur
+ * ein sichtbarer Abschnitt, Nachbarabschnitte nicht – je Ansicht also höchstens ≈ 2 · RFL_MAX_PIECES Abfragen,
+ * davon höchstens 2 gleichzeitig (Warteschlange). Was danach fehlt, steht als Band „nicht geladen".
+ */
+export const RFL_MAX_PIECES = 6;
 export const RFL_CLUSTER_MARGIN = 16;
 /** Mindestabstand (CSS-px) zweier Rauten derselben Seite, unter dem sie gebündelt werden. */
 export const RFL_CLUSTER_PX = 12;
-const RFL_CACHE_ENTRIES = 48;
+/**
+ * Cache: höchstens so viele Antworten und Bytes (Spalten als Typed Arrays, ≈ 80 B je Kandidat; Marker-Objekte
+ * entstehen nur für den sichtbaren Bereich). 24 MB ≈ 300 000 Kandidaten je Panel.
+ */
+const RFL_CACHE_ENTRIES = 32;
+export const RFL_CACHE_BYTES = 24 * 1024 * 1024;
 const HOLD_MS = 150;
 const MAX_HOLD_MS = 2_000;
 /** Höchstzahl gezeichneter Marker (darüber nur die größten). */
@@ -83,7 +93,10 @@ interface Entry {
   key: string;
   from: number;
   to: number;
-  marks: RflMark[];
+  /** Kandidaten als Spalten (ts aufsteigend), Preisstellen für den Preis in USDT */
+  ev: RflEventColumns;
+  pd: number;
+  bytes: number;
   bars: {
     bar: Int32Array;
     bidC: Int32Array;
@@ -96,13 +109,14 @@ interface Entry {
   omitted: number;
   total: number;
   minUsdt: number;
+  locMissingDays: number;
   loadedAt: number;
 }
 
 export interface RflReadout {
   available: boolean;
   enabled: boolean;
-  params: RflParams & { min: number };
+  params: RflResolved;
   /** wirksame Mindestgröße (≥ F der gespeicherten Tage) */
   minUsdt: number;
   /** Kandidaten im sichtbaren Bereich (geladen), davon Bid/Ask, gezeichnet (Bündel zählen einmal) */
@@ -115,16 +129,21 @@ export interface RflReadout {
   visibleTotal: number;
   omitted: number;
   loading: number;
+  /** gezeichnete Gruppen gekappt (nur die größten RFL_MAX_DRAWN) */
+  capped: boolean;
+  /** Ortsfilter: geladene Tage ohne Vortageslevel (Antworten im Bild, größter Wert) */
+  locMissingDays: number;
   coverageNote: string;
+  /** Fehler der im Bild endgültig nicht geladenen Abschnitte (bleibt, bis sie geladen sind) */
   error: string;
 }
 
 interface State {
   key: string;
   entries: Entry[];
-  marks: RflMark[];
-  markT: Float64Array;
   bands: { from: number; to: number; reason: string }[];
+  /** Meldungen der abgelehnten Abschnitte im Bedarf */
+  errors: string[];
   sums: Map<number, RflBarSum>;
   loading: number;
   omitted: number;
@@ -140,16 +159,18 @@ interface Layout {
   r: Float64Array;
   bands: { a: number; z: number; reason: string }[];
   grid: HitGrid;
+  capped: boolean;
 }
 
 export class RefillLayer implements IPanePrimitive<Time> {
   enabled = false;
-  params: RflParams & { min: number } = {
+  params: RflResolved = {
     on: false,
     min: 100_000,
     nPct: 50,
     xBp: 2,
     pre: true,
+    v0Min: 0,
     loc: 'all',
   };
   suspended = false;
@@ -160,7 +181,8 @@ export class RefillLayer implements IPanePrimitive<Time> {
   private readonly host: RflHost;
   private readonly queue: RequestQueue;
   private readonly cache = new Map<string, Entry>();
-  private readonly rejected = new Map<string, number>();
+  /** endgültig abgelehnte Stücke: Zeitpunkt und Meldung (als Band „nicht geladen" sichtbar) */
+  private readonly rejected = new Map<string, { at: number; msg: string }>();
   private readonly plans = new Map<string, number[]>();
   private requestUpdate: (() => void) | null = null;
   private readonly views: IPanePrimitivePaneView[];
@@ -170,7 +192,6 @@ export class RefillLayer implements IPanePrimitive<Time> {
   private state: State | null = null;
   private layout: Layout | null = null;
   private hovered = -1;
-  private error = '';
   readonly counters = { collects: 0, layouts: 0, draws: 0 };
   lastDrawMs = 0;
 
@@ -218,13 +239,11 @@ export class RefillLayer implements IPanePrimitive<Time> {
 
   resetForSymbol(): void {
     this.hovered = -1;
-    this.error = '';
     this.queue.cancelAll();
     this.redraw();
   }
 
   changed(): void {
-    this.error = '';
     this.hovered = -1;
     this.frame();
     this.redraw();
@@ -237,7 +256,7 @@ export class RefillLayer implements IPanePrimitive<Time> {
 
   private paramKey(): string {
     const p = this.params;
-    return `${p.min}|${p.nPct}|${p.xBp}|${p.pre ? 1 : 0}|${p.loc}`;
+    return `${p.min}|${p.nPct}|${p.xBp}|${p.pre ? 1 : 0}|${p.v0Min}|${p.loc}`;
   }
 
   private pieceKey(sym: string, tf: string, c: number, a: number, b: number) {
@@ -271,8 +290,8 @@ export class RefillLayer implements IPanePrimitive<Time> {
     const tf = this.host.tf();
     const spanMs = chunkSpanSec(this.host.tfSec()) * 1000;
     const now = performance.now();
-    for (const [k, at] of this.rejected)
-      if (now - at > RFL_REJECT_TTL_MS) {
+    for (const [k, r] of this.rejected)
+      if (now - r.at > RFL_REJECT_TTL_MS) {
         this.rejected.delete(k);
         this.queue.forgetFailure(k);
       }
@@ -305,7 +324,7 @@ export class RefillLayer implements IPanePrimitive<Time> {
           url:
             `${this.host.apiBase}/api/v1/refills?sym=${encodeURIComponent(s.name)}&tf=${tf}` +
             `&from=${b[i]}&to=${b[i + 1]}&min=${p.min}&npct=${p.nPct}&xbp=${p.xBp}` +
-            `&pre=${p.pre ? 1 : 0}&loc=${p.loc}`,
+            `&pre=${p.pre ? 1 : 0}${p.v0Min > 0 ? `&v0min=${p.v0Min}` : ''}&loc=${p.loc}`,
           priority,
           reload: e !== undefined,
         });
@@ -345,14 +364,14 @@ export class RefillLayer implements IPanePrimitive<Time> {
 
   private parseKey(key: string) {
     const f = key.split('|');
-    // rf|sym|tf|c|min|npct|xbp|pre|loc|a|b
+    // rf|sym|tf|c|min|npct|xbp|pre|v0|loc|a|b
     return {
       sym: f[1]!,
       tf: f[2]!,
       c: Number(f[3]),
-      pk: f.slice(4, 9).join('|'),
-      a: Number(f[9]),
-      b: Number(f[10]),
+      pk: f.slice(4, 10).join('|'),
+      a: Number(f[10]),
+      b: Number(f[11]),
     };
   }
 
@@ -365,7 +384,9 @@ export class RefillLayer implements IPanePrimitive<Time> {
       key,
       from: k.a,
       to: k.b,
-      marks: marksOf(d),
+      ev: d.events,
+      pd: d.meta.priceDecimals,
+      bytes: buf.byteLength,
       bars: {
         bar: d.bars.bar,
         bidC: d.bars.bidC,
@@ -378,12 +399,23 @@ export class RefillLayer implements IPanePrimitive<Time> {
       omitted: d.meta.omitted,
       total: d.meta.total,
       minUsdt: d.meta.minUsdt,
+      locMissingDays: d.meta.locMissingDays,
       loadedAt: performance.now(),
     };
     this.cache.delete(key);
     this.cache.set(key, e);
-    while (this.cache.size > RFL_CACHE_ENTRIES) this.cache.delete(this.cache.keys().next().value!);
-    this.error = '';
+    this.rejected.delete(key);
+    let bytes = 0;
+    for (const x of this.cache.values()) bytes += x.bytes;
+    // älteste zuerst; die gerade geladene Antwort bleibt immer
+    while (
+      this.cache.size > 1 &&
+      (this.cache.size > RFL_CACHE_ENTRIES || bytes > RFL_CACHE_BYTES)
+    ) {
+      const old = this.cache.keys().next().value!;
+      bytes -= this.cache.get(old)!.bytes;
+      this.cache.delete(old);
+    }
     this.redraw();
     queueMicrotask(() => this.onChange?.());
   }
@@ -395,12 +427,15 @@ export class RefillLayer implements IPanePrimitive<Time> {
         const j = JSON.parse(body) as { reason?: string; suggestTo?: number | null };
         const pk = `${k.sym}|${k.tf}|${k.c}|${k.pk}`;
         const plan = this.plans.get(pk) ?? [k.a, k.b];
+        // geteilt wird nur ein sichtbarer Abschnitt (Nachbarn: Band „nicht geladen", bis sie ins Bild kommen)
+        const visible = this.chunks().some((x) => x.c === k.c && x.priority === 0);
         if (
-          j.reason === 'source_rows_exceeded' &&
+          (j.reason === 'source_rows_exceeded' || j.reason === 'loc_span_exceeded') &&
           j.suggestTo &&
           j.suggestTo > k.a &&
           j.suggestTo < k.b &&
-          plan.length - 1 < RFL_MAX_PIECES
+          plan.length - 1 < RFL_MAX_PIECES &&
+          visible
         ) {
           // Abschnitt an suggestTo teilen (Rest in Folgeanfragen)
           this.plans.set(
@@ -415,8 +450,11 @@ export class RefillLayer implements IPanePrimitive<Time> {
         /* kein JSON */
       }
     }
-    this.rejected.set(key, performance.now());
-    this.error = `Refill: HTTP ${status}${err instanceof Error ? ` (${err.message})` : ''}`;
+    const msg =
+      status === 422
+        ? 'Refill: Bereich zu groß – kleineren Zeitrahmen oder kürzeren Ausschnitt wählen'
+        : `Refill: HTTP ${status}${err instanceof Error ? ` (${err.message})` : ''}`;
+    this.rejected.set(key, { at: performance.now(), msg });
     this.redraw();
     queueMicrotask(() => this.onChange?.());
   }
@@ -433,9 +471,8 @@ export class RefillLayer implements IPanePrimitive<Time> {
     const st: State = {
       key,
       entries: [],
-      marks: [],
-      markT: new Float64Array(0),
       bands: [],
+      errors: [],
       sums: new Map(),
       loading: 0,
       omitted: 0,
@@ -444,26 +481,30 @@ export class RefillLayer implements IPanePrimitive<Time> {
     this.state = st;
     if (!s || !this.enabled || !this.available()) return st;
     const spanMs = chunkSpanSec(this.host.tfSec()) * 1000;
+    const failed: { from: number; to: number; status: 'none'; reason: string }[] = [];
     for (const { c, priority } of this.chunks()) {
       const b = this.bounds(s.name, tf, c, spanMs);
       for (let i = 0; i + 1 < b.length; i++) {
-        const e = this.cache.get(this.pieceKey(s.name, tf, c, b[i]!, b[i + 1]!));
-        if (!e) {
-          if (priority === 0) st.loading++;
+        const pk = this.pieceKey(s.name, tf, c, b[i]!, b[i + 1]!);
+        const e = this.cache.get(pk);
+        if (e) {
+          st.entries.push(e);
           continue;
         }
-        st.entries.push(e);
+        const rej = this.rejected.get(pk);
+        if (rej) {
+          // endgültig nicht geladen: als eigenes Band, nie wie „keine Refills"
+          failed.push({ from: b[i]!, to: b[i + 1]!, status: 'none', reason: 'not_loaded' });
+          if (priority === 0 && !st.errors.includes(rej.msg)) st.errors.push(rej.msg);
+        } else if (priority === 0) st.loading++;
       }
     }
     st.entries.sort((a, b) => a.from - b.from);
     for (const e of st.entries) {
       st.omitted += e.omitted;
       st.minUsdt = Math.max(st.minUsdt, e.minUsdt);
-      for (const m of e.marks) st.marks.push(m);
     }
-    st.bands = rflBands(st.entries.map((e) => e.coverage));
-    st.marks.sort((a, b) => a.T - b.T);
-    st.markT = Float64Array.from(st.marks, (m) => m.T);
+    st.bands = rflBands([...st.entries.map((e) => e.coverage), failed]);
     st.sums = rflBarSums(st.entries.map((e) => e.bars));
     return st;
   }
@@ -482,12 +523,13 @@ export class RefillLayer implements IPanePrimitive<Time> {
       const hit = st.bands.filter((b) => b.to > a && b.from < z);
       const reasons = [...new Set(hit.map((b) => b.reason))];
       note = reasons.map((r) => RFL_REASON_TEXT[r] ?? r).join('; ');
-      for (let i = lowerBound(st.markT, a); i < st.marks.length; i++) {
-        const m = st.marks[i]!;
-        if (m.T >= z) break;
-        markers++;
-        if (m.pos === 1) bid++;
-        else ask++;
+      for (const e of st.entries) {
+        if (e.to <= a || e.from >= z) continue;
+        for (let i = lowerBound(e.ev.ts, a); i < e.ev.ts.length && e.ev.ts[i]! < z; i++) {
+          markers++;
+          if (e.ev.side[i] === 1) bid++;
+          else ask++;
+        }
       }
       for (const [t, v] of st.sums)
         if (t * 1000 >= a && t * 1000 < z) visibleTotal += v.bidC + v.askC;
@@ -505,8 +547,10 @@ export class RefillLayer implements IPanePrimitive<Time> {
       visibleTotal,
       omitted: st.omitted,
       loading: st.loading,
+      capped: this.layout?.capped ?? false,
+      locMissingDays: st.entries.reduce((a, e) => Math.max(a, e.locMissingDays), 0),
       coverageNote: note,
-      error: this.error,
+      error: st.errors.join('; '),
     };
   }
 
@@ -555,19 +599,17 @@ export class RefillLayer implements IPanePrimitive<Time> {
     const margin = cell ? RFL_CLUSTER_MARGIN : 0;
     const fromMs = vis ? (Math.floor(vis[0] / span) - margin) * span * 1000 : -Infinity;
     const toMs = vis ? (Math.floor((vis[1] + tfSec) / span) + 1 + margin) * span * 1000 : Infinity;
+    // Marker-Objekte nur für den Ausschnitt (samt Rand der Bündelung) aus den Spalten
     const cand: RflMark[] = [];
-    for (let i = lowerBound(st.markT, fromMs); i < st.marks.length; i++) {
-      const m = st.marks[i]!;
-      if (m.T >= toMs) break;
-      cand.push(m);
-    }
+    for (const e of st.entries)
+      if (e.to > fromMs && e.from < toMs)
+        for (const m of marksIn(e.ev, e.pd, fromMs, toMs)) cand.push(m);
+    cand.sort((a, b) => a.T - b.T);
     const all = cell ? clusterMarks(cand, tfSec, cell) : cand.map((m) => groupOf([m]));
-    const groups = drawnGroups(
-      all,
-      vis ? vis[0] * 1000 : -Infinity,
-      vis ? (vis[1] + tfSec) * 1000 : Infinity,
-      RFL_MAX_DRAWN,
-    );
+    const visA = vis ? vis[0] * 1000 : -Infinity;
+    const visZ = vis ? (vis[1] + tfSec) * 1000 : Infinity;
+    const groups = drawnGroups(all, visA, visZ, RFL_MAX_DRAWN);
+    const capped = all.filter((g) => g.T >= visA && g.T < visZ).length > groups.length;
     groups.sort((x, y) => y.sum - x.sum || x.T - y.T);
     const n = groups.length;
     const L: Layout = {
@@ -579,6 +621,7 @@ export class RefillLayer implements IPanePrimitive<Time> {
       r: new Float64Array(n),
       bands,
       grid: new HitGrid(32),
+      capped,
     };
     for (const g of groups) {
       const y = this.host.priceToY(g.px);

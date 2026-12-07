@@ -191,6 +191,14 @@ for f in $PRE_FILES; do
   [ "$(pre "sha|$f")" = "$(shasum -a 256 < "$DEPLOY_DIR/$f" | cut -d' ' -f1)" ] || other="$other $f"
 done
 [ -z "$other" ] || warn "auf dem Server anders als im Arbeitsbaum:$other – release.sh überträgt sie nicht (deploy/install-server.sh) und benutzt selbst $SRV_ROOT/sql/harden-db.sql"
+# Die Härtungsprüfung läuft mit der Server-Fassung von harden-db.sql. Weicht sie ab (z. B. fehlt die Zeile apirefill|
+# ab 0023), bräche harden_check erst NACH der Migration ab – deshalb hier vorher hart (Review R3, H1). Kein Rollback:
+# das Rollback-Image prüft die Härtung nicht.
+if [ "$ROLLBACK" = 0 ]; then
+  case " $other " in
+    *" sql/harden-db.sql "*) die "sql/harden-db.sql auf dem Server veraltet – zuerst deploy/install-server.sh, dann dieses Release erneut" ;;
+  esac
+fi
 GIT=
 if [ "$ROLLBACK" = 0 ]; then
   GIT=$(kv "$SRC/RELEASE" git)

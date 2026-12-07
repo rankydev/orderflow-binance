@@ -7,7 +7,8 @@
 //               keine Stichprobe unter F (SAMPLED_BELOW_F – nie ein Ereignis); V0, V1(1 s) und x10 bekannt
 //   Größe       G · P ≥ minUsdt (gehandeltes Volumen der angreifenden Seite an der Stufe)
 //   Preis hält  V1(1 s) > 0 (die Stufe ist 1 s nach dem Ende noch sichtbar) und x10 · Tick < xBp/10 000 · P
-//               (in den 10 s nach dem Ende höchstens xBp Basispunkte jenseits von P gehandelt; die X = 10 Ticks
+//               (von t0 bis 10 s nach dem Ende, Fenster [t0, t_last + 10 s], höchstens xBp Basispunkte jenseits von
+//               P gehandelt; die X = 10 Ticks
 //               der Klassenregel rv 1 sind bei BTC 1 USDT ≈ 0,2 Bp und damit fast immer „Durchbruch")
 //   Nachschub   N = G − (V0 − V1(1 s)) > 0 und N ≥ nPct/100 · G
 //   vorher      (Standard, abschaltbar) V0 > 0: die Stufe war vor t0 sichtbar. Ohne diese Bedingung zählt auch
@@ -54,7 +55,7 @@ export const RFL_DEFAULT_MIN_USDT: Record<string, number> = { BTCUSDT: 100_000, 
 export const RFL_DEFAULT_MIN_USDT_OTHER = 100_000;
 export const RFL_N_PCT_MAX = 500;
 export const RFL_DEFAULT_N_PCT = 50;
-/** Preis hält: höchstens so viele Basispunkte jenseits von P in 10 s nach dem Ende (Standard). */
+/** Preis hält: höchstens so viele Basispunkte jenseits von P in [t0, t_last + 10 s] (Standard). */
 export const RFL_DEFAULT_X_BP = 2;
 export const RFL_X_BP_MAX = 50;
 
@@ -67,6 +68,8 @@ export interface RflRule {
   xBp: number;
   /** V0 > 0 verlangen (Stufe vorher sichtbar) */
   pre: boolean;
+  /** sichtbar vorher mindestens so viel: V0 · P ≥ v0MinUsdt (0 = keine Bedingung) */
+  v0MinUsdt: number;
 }
 
 /** Die für die Regel nötigen gespeicherten Felder einer Episode (Lots, price_unit, Ticks). */
@@ -92,6 +95,7 @@ export function isRefillCandidate(
   if ((e.flags & RFL_EXCLUDE_MASK) !== 0) return false;
   if (e.v0 === null || e.v1 === null || e.x10 === null) return false;
   if (r.pre && !(e.v0 > 0)) return false;
+  if (e.v0 * e.px < r.v0MinUsdt * unitsPerUsdt) return false;
   if (e.g * e.px < r.minUsdt * unitsPerUsdt) return false;
   if (!(e.v1 > 0)) return false;
   if (!(e.x10 * tickUnits * 10_000 < r.xBp * e.px)) return false;
@@ -128,15 +132,26 @@ export interface RflMeta {
   tickRefUnits: number;
   from: number;
   to: number;
-  /** Regelkennung (RFL_RULE) und Parameter; provisional = true: Schwellen nicht kalibriert */
+  /**
+   * Regelkennung (RFL_RULE) und Parameter; provisional = true: Schwellen nicht kalibriert. Diese Fassung schreibt
+   * nur true; der Decoder nimmt auch false an (künftige kalibrierte Regel R2), damit ein alter Browser nicht
+   * am Format scheitert.
+   */
   rule: string;
-  provisional: true;
+  provisional: boolean;
   minUsdt: number;
   nPct: number;
   xBp: number;
   /** V0 > 0 verlangt (Stufe vorher sichtbar) */
   pre: boolean;
+  /** Mindestgröße des vorher Sichtbaren V0 · P (USDT), 0 = keine */
+  v0MinUsdt: number;
   loc: RflLoc;
+  /**
+   * Ortsfilter: gespeicherte Tage im Bereich ohne Vortageslevel (keine 1-min-Bars bzw. kein Tagesprofil des
+   * Vortags) – dort wirkt nur das 4-h-Extrem; 0 ohne Ortsfilter
+   */
+  locMissingDays: number;
   /** größte Mindestgröße F (USDT) der gespeicherten Tage im Bereich (darunter nichts gespeichert) oder null */
   storedMinUsdt: number | null;
   maxRows: number;
@@ -321,11 +336,14 @@ function validateHeader(h: RflHeader, strict: boolean): void {
     fail('Zeitraum nicht ausgerichtet');
   if (typeof h.rule !== 'string' || h.rule.length === 0) fail('rule fehlt');
   // ehrliche Kennzeichnung: diese Fassung des Formats kennt nur vorläufige Regeln
-  if (h.provisional !== true) fail('provisional fehlt');
+  if (strict ? h.provisional !== true : typeof h.provisional !== 'boolean')
+    fail('provisional fehlt');
   if (!isInt(h.minUsdt) || h.minUsdt < 0) fail('minUsdt ungültig');
   if (!isInt(h.nPct) || h.nPct < 0) fail('nPct ungültig');
   if (!isInt(h.xBp) || h.xBp < 1) fail('xBp ungültig');
   if (typeof h.pre !== 'boolean') fail('pre ungültig');
+  if (!isInt(h.v0MinUsdt) || h.v0MinUsdt < 0) fail('v0MinUsdt ungültig');
+  if (!isInt(h.locMissingDays) || h.locMissingDays < 0) fail('locMissingDays ungültig');
   if (strict ? h.loc !== 'all' && h.loc !== 'levels' : typeof h.loc !== 'string')
     fail('loc ungültig');
   if (h.storedMinUsdt !== null && !isFin(h.storedMinUsdt)) fail('storedMinUsdt ungültig');
@@ -392,6 +410,8 @@ function validateRows(h: RflHeader, e: RflEventColumns, b: RflBarColumns): void 
       if (!isInt(e[k][i]) || e[k][i]! < 0) fail(`Ereignis ${i}: ${k} ungültig`);
     if (!(e.g[i]! > 0) || !(e.v1[i]! > 0) || !(e.nq[i]! > 0)) fail(`Ereignis ${i}: kein Kandidat`);
     if (h.pre && !(e.v0[i]! > 0)) fail(`Ereignis ${i}: V0 = 0 trotz pre`);
+    if ((e.v0[i]! * e.px[i]!) / 10 ** (h.priceDecimals + h.qtyDecimals) < h.v0MinUsdt * (1 - 1e-9))
+      fail(`Ereignis ${i}: V0 unter v0MinUsdt`);
     if (!isFin(e.usdt[i]) || e.usdt[i]! < h.minUsdt * (1 - 1e-9))
       fail(`Ereignis ${i}: unter minUsdt`);
     if ((e.flags[i]! & RFL_EXCLUDE_MASK) !== 0) fail(`Ereignis ${i}: ausgeschlossenes Kennzeichen`);
@@ -472,6 +492,8 @@ export function decodeRfl(input: Uint8Array | ArrayBuffer): DecodedRfl {
     nPct: h.nPct,
     xBp: h.xBp,
     pre: h.pre,
+    v0MinUsdt: h.v0MinUsdt,
+    locMissingDays: h.locMissingDays,
     loc: h.loc,
     storedMinUsdt: h.storedMinUsdt,
     maxRows: h.maxRows,

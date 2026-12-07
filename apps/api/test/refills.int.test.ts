@@ -37,6 +37,10 @@ const DAY = 86_400_000;
 const D0 = 20_700 * DAY;
 const D1 = D0 + DAY;
 const D3 = D0 + 3 * DAY;
+// D5: tail_pending mit tail_open-Lücke am Tagesende; ETH: gespeicherte Tage weit auseinander (Ortsfilter-Grenze)
+const D5 = D0 + 5 * DAY;
+const E10 = D0 + 10 * DAY;
+const E30 = D0 + 30 * DAY;
 // BTC wie in Produktion: price_unit 0,01 (2 Stellen), Tick 10 Einheiten, qty_unit 0,001 → 1 USDT = 10^5
 const U = 100_000;
 const TICK = 10;
@@ -175,7 +179,8 @@ beforeAll(async () => {
   await admin`INSERT INTO symbol (sym_id, name, price_unit, price_decimals, tick_ref_units, qty_unit,
                                   qty_decimals, data_from)
               VALUES (1, 'BTCUSDT', 0.01, 2, 10, 0.001, 3, '2026-01-01'),
-                     (2, 'ETHUSDT', 0.001, 3, 10, 0.001, 3, '2026-01-01')`;
+                     (2, 'ETHUSDT', 0.001, 3, 10, 0.001, 3, '2026-01-01'),
+                     (3, 'SOLUSDT', 0.001, 3, 10, 0.01, 2, '2026-01-01')`;
   const st = (d: number, state: string, f: number | null) => ({
     sym_id: 1,
     day: new Date(d).toISOString().slice(0, 10),
@@ -189,9 +194,22 @@ beforeAll(async () => {
     finished_at: new Date(d + DAY + H),
     run_state: 'done',
   });
-  await admin`INSERT INTO refill_status ${admin([st(D0, 'ok', 10_000), st(D1, 'ok', 10_000), st(D0 + 2 * DAY, 'none', null), st(D3, 'ok', 20_000)])}`;
+  await admin`INSERT INTO refill_status ${admin([st(D0, 'ok', 10_000), st(D1, 'ok', 10_000), st(D0 + 2 * DAY, 'none', null), st(D3, 'ok', 20_000), st(D5, 'tail_pending', 10_000), { ...st(E10, 'ok', 10_000), sym_id: 2 }, { ...st(E30, 'ok', 10_000), sym_id: 2 }])}`;
   await admin`INSERT INTO refill_gap (sym_id, from_ts, to_ts, reason, rv)
-              VALUES (1, ${new Date(D1 + 3 * H)}, ${new Date(D1 + 3 * H + 30_000)}, 'book_invalid', 1)`;
+              VALUES (1, ${new Date(D1 + 3 * H)}, ${new Date(D1 + 3 * H + 30_000)}, 'book_invalid', 1),
+                     (1, ${new Date(D5 + DAY - 30_000)}, ${new Date(D5 + DAY)}, 'tail_open', 1)`;
+  // Tagesprofil D0 (fp_1d_b100, Zeilen 100 Ticks = 10 USDT): POC 55 000–55 010 → VAH = VAL = 55 005 für D1
+  await admin`INSERT INTO fp_1d_b100 ${admin(
+    [5_499_000, 5_500_000, 5_501_000].map((px) => ({
+      sym_id: 1,
+      ts: new Date(D0),
+      px,
+      buy_q: px === 5_500_000 ? 100_000 : 10,
+      sell_q: px === 5_500_000 ? 100_000 : 10,
+      buy_a: 1,
+      sell_a: 1,
+    })),
+  )}`;
   await insertEpisodes([...RANDOM, ...HAND]);
   // Ausdünnung: Bar D1 + 20 h, je Seite 6 000 Kandidaten (G steigend) → 12 000 > REFILL_MAX_ROWS
   const thin: Ep[] = [];
@@ -228,6 +246,22 @@ beforeAll(async () => {
           n_trades: 0,
           q_trades: 0,
         });
+  for (const d of [E10, E30])
+    hours.push({
+      sym_id: 2,
+      day: new Date(d).toISOString().slice(0, 10),
+      hour: 0,
+      side: 1,
+      rv: 1,
+      n_all: 0,
+      g_all: 0,
+      n_stored: 10,
+      g_stored: 0,
+      n_stored_invalid: 0,
+      n_sampled: 0,
+      n_trades: 0,
+      q_trades: 0,
+    });
   await admin`INSERT INTO refill_hour ${admin(hours)}`;
   // Ortsfilter: 1-min-Bars für D0 (Vortag von D1: Hoch 56 000, Tief 54 000) und D1 bis Stunde 12
   const bars: Record<string, unknown>[] = [];
@@ -287,13 +321,20 @@ const keysOf = (d: DecodedRfl) =>
 describe('GET /api/v1/refills', () => {
   it('SQL-Regel = Referenz isRefillCandidate (zufällige Episoden, Columnstore und Zeilenspeicher)', async () => {
     for (const q of [
-      { minUsdt: 10_000, nPct: 50, xBp: 2, pre: true },
-      { minUsdt: 50_000, nPct: 0, xBp: 5, pre: false },
-      { minUsdt: 10_000, nPct: 100, xBp: 1, pre: true },
-      { minUsdt: 200_000, nPct: 25, xBp: 50, pre: false },
+      { minUsdt: 10_000, nPct: 50, xBp: 2, pre: true, v0MinUsdt: 0 },
+      { minUsdt: 50_000, nPct: 0, xBp: 5, pre: false, v0MinUsdt: 0 },
+      { minUsdt: 10_000, nPct: 100, xBp: 1, pre: true, v0MinUsdt: 0 },
+      { minUsdt: 200_000, nPct: 25, xBp: 50, pre: false, v0MinUsdt: 0 },
+      { minUsdt: 10_000, nPct: 0, xBp: 10, pre: false, v0MinUsdt: 50_000 },
+      { minUsdt: 10_000, nPct: 50, xBp: 5, pre: true, v0MinUsdt: 250_000 },
     ]) {
       const r = await get(
-        url(D0, D1 + 12 * H, `min=${q.minUsdt}&npct=${q.nPct}&xbp=${q.xBp}&pre=${q.pre ? 1 : 0}`),
+        url(
+          D0,
+          D1 + 12 * H,
+          `min=${q.minUsdt}&npct=${q.nPct}&xbp=${q.xBp}&pre=${q.pre ? 1 : 0}` +
+            (q.v0MinUsdt ? `&v0min=${q.v0MinUsdt}` : ''),
+        ),
       );
       expect(r.res.status).toBe(200);
       const d = r.decode();
@@ -307,7 +348,26 @@ describe('GET /api/v1/refills', () => {
       expect(d.meta.rule).toBe(RFL_RULE);
       expect(d.meta.provisional).toBe(true);
       expect(d.meta.pre).toBe(q.pre);
+      expect(d.meta.v0MinUsdt).toBe(q.v0MinUsdt);
     }
+  });
+
+  it('Zeitrahmen 5m, 4h, 1d über denselben Tag: dieselben Kandidaten, Bars richtig zugeordnet', async () => {
+    const out = [];
+    for (const tf of ['5m', '4h', '1d']) {
+      const d = (await get(url(D0, D1, 'min=10000&npct=25', tf))).decode();
+      const tfMs = d.meta.tfSec * 1000;
+      for (let i = 0; i < d.events.ts.length; i++)
+        expect(d.events.bar[i]! * 1000).toBe(d.events.ts[i]! - (d.events.ts[i]! % tfMs));
+      const sumC = [...d.bars.bidC, ...d.bars.askC].reduce((a, c) => a + c, 0);
+      expect(sumC).toBe(d.meta.total);
+      out.push({ keys: keysOf(d), n: d.bars.bar.length });
+    }
+    expect(out[0]!.keys.length).toBeGreaterThan(20);
+    expect(out[1]!.keys).toEqual(out[0]!.keys);
+    expect(out[2]!.keys).toEqual(out[0]!.keys);
+    expect(out[1]!.n).toBeLessThanOrEqual(6);
+    expect(out[2]!.n).toBe(1);
   });
 
   it('Seite, Mengen, Nachschub; Stichprobe unter F, Lücke, V1 = 0 nie; Parameter wirken', async () => {
@@ -394,8 +454,8 @@ describe('GET /api/v1/refills', () => {
     const j = r.json();
     expect(j.reason).toBe('source_rows_exceeded');
     expect(j.limit).toBe(REFILL_MAX_SOURCE_ROWS);
-    // 1,2 Mio. je Stunde (beide Seiten): 4 Stunden passen in 5 Mio.
-    expect(j.suggestTo).toBe(D3 + 4 * H);
+    // 1,2 Mio. je Stunde (beide Seiten): 2 Stunden passen in 2,5 Mio.
+    expect(j.suggestTo).toBe(D3 + 2 * H);
     expect(r.res.headers.get('cache-control')).toBe('no-store');
   });
 
@@ -413,7 +473,53 @@ describe('GET /api/v1/refills', () => {
     expect(all.events.ts.length).toBe(3);
     const lv = (await get(url(t - 60_000, t + 60_000, 'min=10000&loc=levels', '1m'))).decode();
     expect(lv.meta.loc).toBe('levels');
+    expect(lv.meta.locMissingDays).toBe(0);
     expect([...lv.events.ts]).toEqual([t, t + 2]);
+  });
+
+  it('Ortsfilter: VAH/VAL des Vortags, falsche Seite am 4-h-Extrem, UTC-Tagesgrenze, Tage ohne Vortagesdaten', async () => {
+    const t = D1 + 12 * H + 20 * 60_000;
+    const late = D1 + DAY - 400; // 23:59:59,600 gehört zu D1 (Level aus D0), nicht zu D2
+    await insertEpisodes([
+      // Bid an VAL/VAH 55 005 (Profil von D0): dabei
+      { t, side: 1, px: 5_500_500, g: 3000, v0: 2000, v1: 2000, x10: 0, flags: 0 },
+      // Bid am 4-h-HOCH 55 200 (falsche Seite – Bid zählt nur am Tief): nicht
+      { t: t + 1, side: 1, px: 5_520_000, g: 3000, v0: 2000, v1: 2000, x10: 0, flags: 0 },
+      // Ask am 4-h-TIEF 54 800 (falsche Seite): nicht
+      { t: t + 2, side: 2, px: 5_480_000, g: 3000, v0: 2000, v1: 2000, x10: 0, flags: 0 },
+      // Ask am Vortageshoch von D1 (56 000 aus D0) um 23:59:59,6: dabei
+      { t: late, side: 2, px: 5_600_100, g: 3000, v0: 2000, v1: 2000, x10: 0, flags: 0 },
+    ]);
+    const a = (await get(url(t - 60_000, t + 60_000, 'min=10000&loc=levels', '1m'))).decode();
+    expect([...a.events.ts]).toEqual([t]);
+    const b = (await get(url(late - 59_600, late + 400, 'min=10000&loc=levels', '1m'))).decode();
+    expect([...b.events.ts]).toEqual([late]);
+    // D0 hat keinen Vortag in bar_1m/fp_1d_b100: gemeldet statt still
+    const c = (await get(url(D0, D0 + H, 'min=10000&loc=levels', '1h'))).decode();
+    expect(c.meta.locMissingDays).toBe(1);
+  });
+
+  it('Ortsfilter: harte Obergrenze über die gespeicherten Tage (422 loc_span_exceeded mit suggestTo)', async () => {
+    const r = await get(url(D0, D0 + 40 * DAY, 'min=10000&loc=levels', '1d', 'ETHUSDT'));
+    expect(r.res.status).toBe(422);
+    const j = r.json();
+    expect(j.reason).toBe('loc_span_exceeded');
+    expect(j.days).toBe(21);
+    expect(j.suggestTo).toBe(E10 + 14 * DAY);
+    // ohne Ortsfilter kein Problem; mit kurzem Bereich auch nicht
+    expect((await get(url(D0, D0 + 40 * DAY, 'min=10000', '1d', 'ETHUSDT'))).res.status).toBe(200);
+    expect(
+      (await get(url(E10, E10 + 14 * DAY, 'min=10000&loc=levels', '1d', 'ETHUSDT'))).res.status,
+    ).toBe(200);
+  });
+
+  it('tail_pending mit tail_open-Lücke: gespeichert, Schwanz als Lücke, nicht final', async () => {
+    const d = (await get(url(D5, D5 + DAY, 'min=10000', '1h'))).decode();
+    expect(d.meta.coverage).toEqual([
+      { from: D5, to: D5 + DAY - 30_000, status: 'ok', reason: null },
+      { from: D5 + DAY - 30_000, to: D5 + DAY, status: 'none', reason: 'gap' },
+    ]);
+    expect(d.meta.final).toBe(false);
   });
 
   it('Parameter und Grenzen', async () => {
@@ -422,6 +528,7 @@ describe('GET /api/v1/refills', () => {
     expect((await get(url(D0, D1, 'min=10000&xbp=0'))).res.status).toBe(400);
     expect((await get(url(D0, D1, 'min=10000&loc=pdh'))).res.status).toBe(400);
     expect((await get(url(D0, D1, 'min=10000&x=1'))).res.status).toBe(400);
+    expect((await get(url(D0, D1, 'min=10000&v0min=-1'))).res.status).toBe(400);
     expect((await get(url(D0, D0 + 3000 * 60_000, 'min=10000', '1m'))).res.status).toBe(400);
     expect((await get(url(D0 + 1, D1))).res.status).toBe(400);
     expect((await get(url(D0, D1, 'min=10000', '1h', 'XRPUSDT'))).res.status).toBe(404);
@@ -436,8 +543,10 @@ describe('GET /api/v1/refills', () => {
     expect(j.limits.refills.rule).toBe(RFL_RULE);
     expect(j.limits.refills.provisional).toBe(true);
     const btc = j.symbols.find((s) => s.name === 'BTCUSDT')!;
-    expect(btc.refills).toEqual({ available: true, days: 3, from: D0, to: D3 + DAY });
+    expect(btc.refills).toEqual({ available: true, days: 4, from: D0, to: D5 + DAY });
     const eth = j.symbols.find((s) => s.name === 'ETHUSDT')!;
-    expect(eth.refills).toEqual({ available: false, days: 0, from: null, to: null });
+    expect(eth.refills).toEqual({ available: true, days: 2, from: E10, to: E30 + DAY });
+    const sol = j.symbols.find((s) => s.name === 'SOLUSDT')!;
+    expect(sol.refills).toEqual({ available: false, days: 0, from: null, to: null });
   });
 });

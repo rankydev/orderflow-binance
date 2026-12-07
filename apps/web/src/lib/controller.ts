@@ -73,7 +73,7 @@ import { DepthLayer } from './depth/layer.ts';
 import { LiqLayer } from './liq/layer.ts';
 import { LiqZoneLayer } from './liqzone/layer.ts';
 import { RefillLayer } from './refill/layer.ts';
-import type { RflParams } from './refill/model.ts';
+import type { RflResolved } from './refill/model.ts';
 import type { LqzParams } from './liqzone/model.ts';
 import { bookUiState, type BookUiState } from './live.ts';
 import { DrawingAxisLabels, DrawingLayer, type LayerView } from './drawings/layer.ts';
@@ -2673,7 +2673,7 @@ export class ChartController {
   }
 
   /** Ebene „Refill" (Etappe R3, vorläufig): an/aus und Regelparameter (Mindestgröße aufgelöst). */
-  setRefill(p: RflParams & { min: number }): void {
+  setRefill(p: RflResolved): void {
     this.refill.enabled = p.on;
     this.refill.params = { ...p };
     this.refill.changed();

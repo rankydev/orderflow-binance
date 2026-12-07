@@ -2126,7 +2126,8 @@ Chart-Ebene **Refill** (Gruppe EBENEN, Standard aus; URL `rf…` je Panel): vorl
 Refill-Kandidaten aus den gespeicherten Episoden der Nachrechnung R1 als Rauten am Preis der Stufe – blau
 Bid-Stufe (Käufer laden nach), orange Ask-Stufe (Verkäufer laden nach), Fläche nach dem gehandelten Volumen G,
 überlagernde Rauten als Bündel „×n". Regler: Mindestgröße (je Coin gemerkt), Mindest-Nachschub, Durchbruchsgrenze,
-„Stufe vorher sichtbar", Ortsfilter. Zeiträume ohne Daten als Band („nicht berechnet", „Lücke der Erkennung",
+„Stufe vorher sichtbar", „sichtbar vorher ≥" (USDT, je Coin gemerkt), Ortsfilter. Abschnitte, die nicht geladen
+werden konnten, erscheinen als Band „nicht geladen" (nie als „keine Refills"). Zeiträume ohne Daten als Band („nicht berechnet", „Lücke der Erkennung",
 „Tag noch nicht abgeschlossen"); dauerhafter Hinweis „Schätzung aus sichtbarem Buch (L2); Schwellen vorläufig; nur
 abgeschlossene Tage". Regel und Begründung: [`KONZEPT-REFILL.md`](KONZEPT-REFILL.md) §10; Vertrag, Grenzen und
 Messung: [`REFILL-API.md`](REFILL-API.md). Der Browser fragt `/api/v1/refills` nur an, wenn `/symbols` die Ebene

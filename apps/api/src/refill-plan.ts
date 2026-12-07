@@ -92,7 +92,9 @@ export function refillPlan(
   const fps: unknown[] = [];
   for (let d = d0; d <= d1; d++) {
     const x = info?.days.get(d);
-    fps.push(x ? x.fp : null);
+    // laufender Tag als eigenes Merkmal: nach Mitternacht wird „pending" zu „not_computed" bzw. „ok" – die
+    // Version ändert sich damit auch ohne neue Statuszeile (kein 304 auf die alte Abdeckung)
+    fps.push([x ? x.fp : null, (d + 1) * DAY_MS > now ? 1 : 0]);
     if (x?.state !== 'ok' || (d + 1) * DAY_MS > now) final = false;
     if (stored(x)) {
       storedDays.push(d);

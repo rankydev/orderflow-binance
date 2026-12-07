@@ -10,13 +10,17 @@ import {
   type RflData,
 } from '@orderflow/core/browser';
 import { describe, expect, it } from 'vitest';
-import { RefillLayer, type RflHost } from '../src/lib/refill/layer.ts';
+import { RefillLayer, RFL_MAX_PIECES, type RflHost } from '../src/lib/refill/layer.ts';
 import {
   defaultRflMin,
   loadRflMin,
+  loadRflV0,
+  marksIn,
   marksOf,
   parseRflParams,
   resolveRflMin,
+  resolveRflV0,
+  RFL_V0_STEPS,
   RFL_LABEL,
   RFL_MIN_STEPS,
   RFL_NOTE,
@@ -28,6 +32,7 @@ import {
   rflRadius,
   rflStepAfter,
   storeRflMin,
+  storeRflV0,
 } from '../src/lib/refill/model.ts';
 import type { SymbolInfo } from '../src/lib/types.ts';
 import { parsePanelUrl, panelQuery } from '../src/lib/url-state.ts';
@@ -46,10 +51,21 @@ function memStore() {
 describe('Refill: URL, Mindestgröße, Stufen', () => {
   it('rf…: Rundlauf, Standardwerte fehlen in der URL, ungültige Werte fallen auf den Standard', () => {
     const p = parseRflParams(
-      new URLSearchParams('rf=1&rfmin=250000&rfn=25&rfx=5&rfpre=0&rfloc=levels'),
+      new URLSearchParams('rf=1&rfmin=250000&rfn=25&rfx=5&rfpre=0&rfv0=10000&rfloc=levels'),
     );
-    expect(p).toEqual({ on: true, min: 250_000, nPct: 25, xBp: 5, pre: false, loc: 'levels' });
-    expect(rflParamsQuery(p)).toBe('&rf=1&rfmin=250000&rfn=25&rfx=5&rfpre=0&rfloc=levels');
+    expect(p).toEqual({
+      on: true,
+      min: 250_000,
+      nPct: 25,
+      xBp: 5,
+      pre: false,
+      v0Min: 10_000,
+      loc: 'levels',
+    });
+    expect(rflParamsQuery(p)).toBe(
+      '&rf=1&rfmin=250000&rfn=25&rfx=5&rfpre=0&rfv0=10000&rfloc=levels',
+    );
+    expect(rflParamsQuery({ ...p, v0Min: 0 })).toContain('&rfv0=0');
     const d = parseRflParams(new URLSearchParams('rf=1'));
     expect(d).toEqual({
       on: true,
@@ -57,17 +73,19 @@ describe('Refill: URL, Mindestgröße, Stufen', () => {
       nPct: RFL_DEFAULT_N_PCT,
       xBp: 2,
       pre: true,
+      v0Min: null,
       loc: 'all',
     });
     expect(rflParamsQuery(d)).toBe('&rf=1');
     expect(rflParamsQuery({ ...d, on: false, min: 500_000 })).toBe('');
-    const bad = parseRflParams(new URLSearchParams('rf=1&rfmin=5000&rfn=-1&rfx=0&rfloc=x'));
+    const bad = parseRflParams(new URLSearchParams('rf=1&rfmin=5000&rfn=-1&rfx=0&rfv0=-5&rfloc=x'));
     expect(bad).toEqual({
       on: true,
       min: null,
       nPct: RFL_DEFAULT_N_PCT,
       xBp: 2,
       pre: true,
+      v0Min: null,
       loc: 'all',
     });
   });
@@ -106,6 +124,28 @@ describe('Refill: URL, Mindestgröße, Stufen', () => {
     expect(resolveRflMin('ETHUSDT', null, null)).toBe(defaultRflMin('ETHUSDT'));
     kv.setItem('ofb.refill.min.SOLUSDT', '9999');
     expect(loadRflMin('SOLUSDT', kv)).toBeNull(); // unter dem Boden (F) ungültig
+  });
+
+  it('„sichtbar vorher ≥": URL vor gespeichert (je Symbol) vor 0', () => {
+    const kv = memStore();
+    expect(loadRflV0('BTCUSDT', kv)).toBeNull();
+    storeRflV0('BTCUSDT', 50_000, kv);
+    expect(loadRflV0('BTCUSDT', kv)).toBe(50_000);
+    expect(loadRflV0('ETHUSDT', kv)).toBeNull();
+    expect(resolveRflV0(0, 50_000)).toBe(0);
+    expect(resolveRflV0(null, 50_000)).toBe(50_000);
+    expect(resolveRflV0(null, null)).toBe(0);
+    expect(RFL_V0_STEPS[0]).toBe(0);
+  });
+
+  it('marksIn: Marker-Objekte nur für den Ausschnitt', () => {
+    const d = response(T0, T0 + H, [
+      ev(T0 + 1000, 1, 5_500_000, 3000, 1, 1),
+      ev(T0 + 2000, 2, 5_500_000, 3000, 1, 1),
+      ev(T0 + 3000, 1, 5_500_000, 3000, 1, 1),
+    ]);
+    expect(marksIn(d.events, 2, T0 + 1500, T0 + 3000).map((m) => m.T)).toEqual([T0 + 2000]);
+    expect(marksIn(d.events, 2, -Infinity, Infinity)).toHaveLength(3);
   });
 
   it('Stufen 1-2-5 ab 10 000, Schritt nach oben/unten', () => {
@@ -189,7 +229,9 @@ function response(
       nPct: 50,
       xBp: 2,
       pre: false,
+      v0MinUsdt: 0,
       loc: 'all',
+      locMissingDays: 0,
       storedMinUsdt: 10_000,
       maxRows: 10_000,
       total: evs.length,
@@ -315,12 +357,20 @@ describe('RefillLayer mit gefälschter API', () => {
       fetchFn as never,
     );
     layer.enabled = true;
-    layer.params = { on: true, min: 200_000, nPct: 25, xBp: 5, pre: false, loc: 'levels' };
+    layer.params = {
+      on: true,
+      min: 200_000,
+      nPct: 25,
+      xBp: 5,
+      pre: false,
+      v0Min: 25_000,
+      loc: 'levels',
+    };
     layer.frame();
     await tick();
     expect(urls.length).toBeGreaterThan(0);
     expect(urls[0]).toMatch(
-      /\/api\/v1\/refills\?sym=BTCUSDT&tf=1m&from=\d+&to=\d+&min=200000&npct=25&xbp=5&pre=0&loc=levels$/,
+      /\/api\/v1\/refills\?sym=BTCUSDT&tf=1m&from=\d+&to=\d+&min=200000&npct=25&xbp=5&pre=0&v0min=25000&loc=levels$/,
     );
     const ro = layer.readout();
     expect(ro.error).toBe('');
@@ -438,6 +488,62 @@ describe('RefillLayer mit gefälschter API', () => {
     expect(urls.some((u) => u.includes(`to=${split}`))).toBe(true);
     expect(urls.some((u) => u.includes(`from=${split}`))).toBe(true);
     expect(layer.readout().error).toBe('');
+    layer.destroy();
+  });
+
+  it('endgültig abgelehnter Abschnitt: Band „nicht geladen", Fehler bleibt trotz späterer Erfolge', async () => {
+    let ok = 0;
+    const layer = new RefillLayer(
+      host({ visibleTimeRange: () => [T0 / 1000 + 600, T0 / 1000 + 1200] }),
+      (async (u: string) => {
+        const p = new URL(u, 'http://x').searchParams;
+        const from = Number(p.get('from'));
+        const to = Number(p.get('to'));
+        // der sichtbare Abschnitt: 500 (endgültig); Nachbarn: geladen
+        if (from <= T0 + 600_000 && to > T0 + 600_000)
+          return new Response(JSON.stringify({ error: 'kaputt' }), { status: 400 });
+        ok++;
+        return new Response(encodeRfl(response(from, to, [])).slice().buffer);
+      }) as never,
+    );
+    layer.enabled = true;
+    layer.frame();
+    await tick(100);
+    expect(ok).toBeGreaterThan(0);
+    const ro = layer.readout();
+    expect(ro.error).toMatch(/^Refill: HTTP 400/);
+    expect(ro.coverageNote).toContain('nicht geladen');
+    expect(ro.markers).toBe(0);
+    expect(layer.barNote(T0 / 1000 + 600)).toMatch(/^Refill: nicht geladen/);
+    layer.destroy();
+  });
+
+  it('422 ohne mögliche Teilung (Stückgrenze erreicht): Band „nicht geladen" mit Hinweis', async () => {
+    const urls: string[] = [];
+    const layer = new RefillLayer(
+      host({ visibleTimeRange: () => [T0 / 1000 + 600, T0 / 1000 + 1200] }),
+      (async (u: string) => {
+        urls.push(u);
+        const p = new URL(u, 'http://x').searchParams;
+        const from = Number(p.get('from'));
+        const to = Number(p.get('to'));
+        // immer zu groß: halbieren bis zur Stückgrenze
+        const mid = from + Math.floor((to - from) / 2 / 60_000) * 60_000;
+        return new Response(
+          JSON.stringify({ reason: 'source_rows_exceeded', suggestTo: mid > from ? mid : null }),
+          { status: 422 },
+        );
+      }) as never,
+    );
+    layer.enabled = true;
+    layer.frame();
+    await tick(300);
+    const ro = layer.readout();
+    expect(ro.error).toContain('Bereich zu groß');
+    expect(ro.coverageNote).toContain('nicht geladen');
+    // höchstens RFL_MAX_PIECES Stücke im sichtbaren Abschnitt, Nachbarn ungeteilt (je eine Anfrage)
+    expect(urls.length).toBeGreaterThan(RFL_MAX_PIECES);
+    expect(urls.length).toBeLessThanOrEqual(2 + 2 * RFL_MAX_PIECES);
     layer.destroy();
   });
 });

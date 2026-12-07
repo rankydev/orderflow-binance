@@ -49,15 +49,23 @@ export const REFILL_MAX_SPAN_DAYS = 1_100;
 export const REFILL_MAX_ROWS = 10_000;
 /**
  * Höchstzahl gelesener Episoden je Anfrage (gespeicherte Zeilen laut refill_hour, inkl. Stichprobe unter F).
- * Gemessen (docs/REFILL-API.md, Wegwerf-DB, Mac): ein BTC-Extremtag (0,93 Mio. Zeilen) ≈ 60 ms im Columnstore,
- * ≈ 80 ms unkomprimiert (4 Parallelarbeiter); 5 Mio. ≈ 5 Extremtage bzw. ≈ 10 gewöhnliche Tage, auf dem
- * VPS (2 vCPU) geschätzt ≤ 1–2 s. Darüber 422 mit suggestTo (der Browser teilt den Abschnitt).
+ * Gemessen (docs/REFILL-API.md, Wegwerf-DB, Mac, ohne Parallelarbeiter, teuerster Fall = kleinste Schwellen):
+ * ≈ 0,3–0,45 µs je Zeile, 2,5 Mio. also ≈ 0,8–1,1 s; mit der Reserve Faktor 2–3 für den VPS bleibt das unter
+ * dem statement_timeout von 5 s. 2,5 Mio. ≈ 2,5 Extremtage bzw. ≈ 5 gewöhnliche Tage BTC. Darüber 422 mit
+ * suggestTo (der Browser teilt den Abschnitt in höchstens RFL_MAX_PIECES Stücke).
  */
-export const REFILL_MAX_SOURCE_ROWS = 5_000_000;
+export const REFILL_MAX_SOURCE_ROWS = 2_500_000;
 /** Ortsfilter: halbe Bandbreite um ein Level in Basispunkten des Preises. */
 export const REFILL_LOC_TOL_BP = 5;
 /** Ortsfilter: Fenster des 4-h-Extrems. */
 export const REFILL_LOC_EXT_MS = 4 * HOUR_MS;
+/**
+ * Ortsfilter: höchstens so viele UTC-Tage zwischen dem ersten und dem letzten gespeicherten Tag im Bereich.
+ * Gelesen werden nur diese Tage (1-min-Bars ab 4 h davor, Tagesprofile ab dem Vortag) – harte Obergrenze
+ * ≈ 14 · 1 440 + 240 Minuten und 15 Tagesprofile je Anfrage, unabhängig von Zeitrahmen und Abschnittslänge.
+ * Darüber 422 `loc_span_exceeded` mit suggestTo.
+ */
+export const REFILL_LOC_MAX_DAYS = 14;
 /** Version des Antwortaufbaus (Teil der dataVersion). */
 export const REFILL_BUILD_VERSION = 1;
 
@@ -102,6 +110,8 @@ export function refillLimits() {
     nPct: { min: 0, max: RFL_N_PCT_MAX, default: RFL_DEFAULT_N_PCT },
     xBp: { min: 1, max: RFL_X_BP_MAX, default: RFL_DEFAULT_X_BP },
     pre: { default: 1 },
+    v0MinUsdt: { min: 0, max: RFL_MAX_MIN_USDT, default: 0 },
+    locMaxDays: REFILL_LOC_MAX_DAYS,
     loc: ['all', 'levels'],
     rule: RFL_RULE,
     provisional: true,
@@ -126,10 +136,28 @@ export interface RefillQuery {
   xBp: number;
   /** V0 > 0 verlangen */
   pre: boolean;
+  /** V0 · P ≥ v0MinUsdt (0 = keine Bedingung) */
+  v0MinUsdt: number;
   maxRows: number;
-  /** Ortsfilter: Level je UTC-Tag (Tag seit der Epoche, Preis in price_unit); null = aus */
-  levels: { day: number[]; px: number[] } | null;
+  /**
+   * Ortsfilter: je UTC-Tag (Tag seit der Epoche) die Level des Vortags (price_unit, null = fehlt) und der Zeitraum
+   * der 1-min-Bars für das 4-h-Extrem [extFrom, extTo) (nur die gespeicherten Tage); null = aus
+   */
+  levels: RefillLevels | null;
 }
+
+export interface RefillLevels {
+  day: number[];
+  pdh: (number | null)[];
+  pdl: (number | null)[];
+  vah: (number | null)[];
+  val: (number | null)[];
+  extFrom: number;
+  extTo: number;
+}
+
+const arrLit = (a: readonly (number | null)[], what: string) =>
+  `{${a.map((v) => (v === null ? 'NULL' : lit(v, what))).join(',')}}`;
 
 /**
  * Kandidaten, Ausdünnung und Summen in EINER Abfrage. Zeilen: ['e', ts, dur, side, px, g, v0, v1, nq, G·P,
@@ -141,10 +169,14 @@ export function refillSql(q: RefillQuery): { text: string; params: (string | num
   const U = q.unitsPerUsdt;
   const minUnits = q.minUsdt * U;
   if (!Number.isSafeInteger(minUnits)) throw new Error('Schwelle außerhalb');
+  const v0Units = q.v0MinUsdt * U;
+  if (!Number.isSafeInteger(v0Units)) throw new Error('V0-Schwelle außerhalb');
+  // je Zeile höchstens vier Level (pdh, pdl, VAH, VAL des Vortags) als Spalten eines kleinen Tagesverbunds – keine
+  // Unterabfrage je Zeile (gemessen: die frühere EXISTS-über-unnest-Fassung kostete im teuersten Fall ≈ 2,3 s)
+  const near = (c: string) =>
+    `(${c} IS NOT NULL AND abs(e.px::int8 - ${c}) * 10000 <= ${lit(REFILL_LOC_TOL_BP, 'tol')} * e.px::int8)`;
   const loc = q.levels
-    ? `AND (EXISTS (SELECT 1 FROM unnest($2::int8[], $3::int8[]) AS l(day, lpx)
-                     WHERE l.day = (extract(epoch FROM e.t0)::int8 / 86400)
-                       AND abs(e.px::int8 - l.lpx) * 10000 <= ${lit(REFILL_LOC_TOL_BP, 'tol')} * e.px::int8)
+    ? `AND (${near('lv.pdh')} OR ${near('lv.pdl')} OR ${near('lv.vah')} OR ${near('lv.val')}
             OR (e.side = 2 AND x.hi4 IS NOT NULL
                 AND (x.hi4::int8 - e.px::int8) * 10000 <= ${lit(REFILL_LOC_TOL_BP, 'tol')} * e.px::int8)
             OR (e.side = 1 AND x.lo4 IS NOT NULL
@@ -155,10 +187,15 @@ export function refillSql(q: RefillQuery): { text: string; params: (string | num
     ? `ext AS (
          SELECT ts, max(high_px) OVER w AS hi4, min(low_px) OVER w AS lo4
            FROM bar_1m
-          WHERE sym_id = $1 AND ts >= ${tsLit(Math.max(0, q.from - REFILL_LOC_EXT_MS))} AND ts < ${tsLit(q.to)}
-         WINDOW w AS (ORDER BY ts RANGE BETWEEN '4 hours'::interval PRECEDING AND '1 minute'::interval PRECEDING)),`
+          WHERE sym_id = $1 AND ts >= ${tsLit(Math.max(0, q.levels.extFrom))} AND ts < ${tsLit(q.levels.extTo)}
+         WINDOW w AS (ORDER BY ts RANGE BETWEEN '4 hours'::interval PRECEDING AND '1 minute'::interval PRECEDING)),
+       lv AS (SELECT * FROM unnest($2::int8[], $3::int8[], $4::int8[], $5::int8[], $6::int8[])
+                AS t(day, pdh, pdl, vah, val)),`
     : '';
-  const join = q.levels ? `LEFT JOIN ext x ON x.ts = date_trunc('minute', e.t0)` : '';
+  const join = q.levels
+    ? `LEFT JOIN ext x ON x.ts = date_trunc('minute', e.t0)
+       LEFT JOIN lv ON lv.day = floor(extract(epoch FROM e.t0))::int8 / 86400`
+    : '';
   const text = `
     WITH ${ext}
     c AS MATERIALIZED (
@@ -175,7 +212,12 @@ export function refillSql(q: RefillQuery): { text: string; params: (string | num
              AND e.t0 >= ${tsLit(q.from)} AND e.t0 < ${tsLit(q.to)}
              AND (e.flags & ${lit(RFL_EXCLUDE_MASK, 'mask')}) = 0
              AND e.v0 IS NOT NULL AND e.x10 IS NOT NULL AND e.v1_1 > 0${q.pre ? ' AND e.v0 > 0' : ''}
-             AND e.g * e.px::int8 >= ${lit(minUnits, 'min')}
+             AND e.g * e.px::int8 >= ${lit(minUnits, 'min')}${
+               q.v0MinUsdt > 0
+                 ? `
+             AND e.v0 * e.px::int8 >= ${lit(v0Units, 'v0min')}`
+                 : ''
+             }
              AND e.x10::int8 * ${lit(q.tickUnits * 10_000, 'tick')} < ${lit(q.xBp, 'xbp')} * e.px::int8
              AND e.g - (e.v0 - e.v1_1) > 0
              AND (e.g - (e.v0 - e.v1_1)) * 100 >= ${lit(q.nPct, 'npct')} * e.g
@@ -197,11 +239,16 @@ export function refillSql(q: RefillQuery): { text: string; params: (string | num
     SELECT 'k', (SELECT k FROM kk), (SELECT n FROM tot), NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
            NULL, NULL`;
   const params: (string | number)[] = [q.symId];
-  if (q.levels)
+  if (q.levels) {
+    const L = q.levels;
     params.push(
-      `{${q.levels.day.map((d) => lit(d, 'day')).join(',')}}`,
-      `{${q.levels.px.map((p) => lit(p, 'px')).join(',')}}`,
+      arrLit(L.day, 'day'),
+      arrLit(L.pdh, 'pdh'),
+      arrLit(L.pdl, 'pdl'),
+      arrLit(L.vah, 'vah'),
+      arrLit(L.val, 'val'),
     );
+  }
   return { text, params };
 }
 
@@ -300,53 +347,69 @@ export async function queryRefillHours(
 }
 
 /**
- * Level des Ortsfilters je UTC-Tag D im Bereich: Hoch/Tief (pdh/pdl) und VAH/VAL (Volumenprofil fp_1d_b100,
- * VA 70 %, Zeilenmitten wie im Chart; core/lab vpLevelPrices) des Vortags D − 1. Tage ohne Vortagesdaten
- * haben keine Level (dann wirkt dort nur das 4-h-Extrem).
+ * Level des Ortsfilters je UTC-Tag D in [d0, d1] (nur gespeicherte Tage, höchstens REFILL_LOC_MAX_DAYS):
+ * Hoch/Tief (pdh/pdl) und VAH/VAL (Volumenprofil fp_1d_b100, VA 70 %, Zeilenmitten wie im Chart; core/lab
+ * vpLevelPrices) des Vortags D − 1. Tage ohne Daten des Vortags fehlen in `day` (dort wirkt nur das 4-h-Extrem;
+ * der Header meldet ihre Zahl).
  */
 export async function queryRefillLevels(
   tx: ReadTx,
   s: SymbolState,
-  from: number,
-  to: number,
-): Promise<{ day: number[]; px: number[] }> {
-  const d0 = Math.floor(from / DAY_MS);
-  const d1 = Math.floor((to - 1) / DAY_MS);
-  const day: number[] = [];
-  const px: number[] = [];
+  d0: number,
+  d1: number,
+): Promise<Omit<RefillLevels, 'extFrom' | 'extTo'>> {
+  if (d1 - d0 + 1 > REFILL_LOC_MAX_DAYS) throw new Error('Ortsfilter: zu viele Tage');
+  const by = new Map<
+    number,
+    { pdh: number | null; pdl: number | null; vah: number | null; val: number | null }
+  >();
+  const at = (d: number) => {
+    let x = by.get(d);
+    if (!x) by.set(d, (x = { pdh: null, pdl: null, vah: null, val: null }));
+    return x;
+  };
   const hl = await tx.rows(
-    `SELECT (extract(epoch FROM ts)::int8 / 86400)::int8 AS d, max(high_px)::int8, min(low_px)::int8
+    `SELECT floor(extract(epoch FROM ts))::int8 / 86400 AS d, max(high_px)::int8, min(low_px)::int8
        FROM bar_1m WHERE sym_id = $1 AND ts >= ${tsLit((d0 - 1) * DAY_MS)} AND ts < ${tsLit(d1 * DAY_MS)}
       GROUP BY 1 ORDER BY 1`,
     [s.symId],
   );
   for (const r of hl) {
-    day.push(int(r[0]) + 1, int(r[0]) + 1);
-    px.push(int(r[1]), int(r[2]));
+    const x = at(int(r[0]) + 1);
+    x.pdh = int(r[1]);
+    x.pdl = int(r[2]);
   }
   const vp = await tx.rows(
-    `SELECT (extract(epoch FROM ts)::int8 / 86400)::int8 AS d, px, buy_q::float8, sell_q::float8
+    `SELECT floor(extract(epoch FROM ts))::int8 / 86400 AS d, px, buy_q::float8, sell_q::float8
        FROM fp_1d_b100 WHERE sym_id = $1 AND ts >= ${tsLit((d0 - 1) * DAY_MS)} AND ts < ${tsLit(d1 * DAY_MS)}
       ORDER BY 1, 2`,
     [s.symId],
   );
   const rowPx = 100 * s.tickRefUnits;
-  const byDay = new Map<number, { px: number[]; buy: number[]; sell: number[] }>();
+  const prof = new Map<number, { px: number[]; buy: number[]; sell: number[] }>();
   for (const r of vp) {
     const d = int(r[0]);
-    let x = byDay.get(d);
-    if (!x) byDay.set(d, (x = { px: [], buy: [], sell: [] }));
+    let x = prof.get(d);
+    if (!x) prof.set(d, (x = { px: [], buy: [], sell: [] }));
     x.px.push(int(r[1]));
     x.buy.push(Number(r[2]));
     x.sell.push(Number(r[3]));
   }
-  for (const [d, x] of byDay) {
+  for (const [d, x] of prof) {
     const lv = vpLevelPrices({ rowPx, px: x.px, buy: x.buy, sell: x.sell });
     if (!lv) continue;
-    day.push(d + 1, d + 1);
-    px.push(Math.round(lv.vah), Math.round(lv.val));
+    const y = at(d + 1);
+    y.vah = Math.round(lv.vah);
+    y.val = Math.round(lv.val);
   }
-  return { day, px };
+  const days = [...by.keys()].filter((d) => d >= d0 && d <= d1).sort((a, b) => a - b);
+  return {
+    day: days,
+    pdh: days.map((d) => by.get(d)!.pdh),
+    pdl: days.map((d) => by.get(d)!.pdl),
+    vah: days.map((d) => by.get(d)!.vah),
+    val: days.map((d) => by.get(d)!.val),
+  };
 }
 
 function versionOf(parts: unknown[], final: boolean, fp: string): string {
@@ -412,6 +475,7 @@ export function registerRefillRoutes(app: FastifyInstance, deps: Deps): void {
     const nPct = p.int('npct', 0, RFL_N_PCT_MAX, RFL_DEFAULT_N_PCT);
     const xBp = p.int('xbp', 1, RFL_X_BP_MAX, RFL_DEFAULT_X_BP);
     const preVis = p.int('pre', 0, 1, 1) === 1;
+    const v0Min = p.int('v0min', 0, RFL_MAX_MIN_USDT, 0);
     const loc = (p.strOpt('loc', LOC_RE) ?? 'all') as RflLoc;
     p.done();
     const s = requireSymbol(deps, symName);
@@ -434,8 +498,10 @@ export function registerRefillRoutes(app: FastifyInstance, deps: Deps): void {
       nPct,
       xBp,
       preVis,
+      v0Min,
       loc,
       REFILL_MAX_ROWS,
+      REFILL_MAX_SOURCE_ROWS,
     ];
     const now = Date.now();
     const plan0 = refillPlan(from, to, infoInRange(s.refill, from, to), now);
@@ -444,7 +510,7 @@ export function registerRefillRoutes(app: FastifyInstance, deps: Deps): void {
       final: plan0.final,
     };
     req.ctx.src = 'refill_episode';
-    const key = `rfl|${s.name}|${tf}|${from}|${to}|${minReq}|${nPct}|${xBp}|${preVis ? 1 : 0}|${loc}`;
+    const key = `rfl|${s.name}|${tf}|${from}|${to}|${minReq}|${nPct}|${xBp}|${preVis ? 1 : 0}|${v0Min}|${loc}`;
     const unitsPerUsdt = 10 ** (s.priceDecimals + s.qtyDecimals);
     return serveVersioned(deps, req, reply, key, pre, async (ctx) => {
       const r = await guardedRead(deps, ctx, async (tx) => {
@@ -467,7 +533,35 @@ export function registerRefillRoutes(app: FastifyInstance, deps: Deps): void {
           );
         }
         const empty = scanned === 0 || plan.storedDays.length === 0;
-        const levels = loc === 'levels' && !empty ? await queryRefillLevels(tx, s, from, to) : null;
+        // Ortsfilter: nur über die gespeicherten Tage (harte Obergrenze REFILL_LOC_MAX_DAYS, unabhängig vom
+        // Zeitrahmen); 1-min-Bars ab 4 h vor dem ersten Tag bzw. Bereichsbeginn
+        let levels: RefillQuery['levels'] = null;
+        let locMissingDays = 0;
+        if (loc === 'levels' && !empty) {
+          const fd = plan.storedDays[0]!;
+          const ld = plan.storedDays[plan.storedDays.length - 1]!;
+          if (ld - fd + 1 > REFILL_LOC_MAX_DAYS) {
+            const end =
+              Math.floor(((fd + REFILL_LOC_MAX_DAYS) * DAY_MS) / (tfSec * 1000)) * tfSec * 1000;
+            throw unprocessable(
+              `Ortsfilter höchstens über ${REFILL_LOC_MAX_DAYS} Tage mit Refill-Daten; kürzer anfragen`,
+              {
+                reason: 'loc_span_exceeded',
+                days: ld - fd + 1,
+                limit: REFILL_LOC_MAX_DAYS,
+                suggestTo: end > from && end < to ? end : null,
+              },
+            );
+          }
+          const lv = await queryRefillLevels(tx, s, fd, ld);
+          const have = new Set(lv.day);
+          locMissingDays = plan.storedDays.filter((d) => !have.has(d)).length;
+          levels = {
+            ...lv,
+            extFrom: Math.max(from, fd * DAY_MS) - REFILL_LOC_EXT_MS,
+            extTo: Math.min(to, (ld + 1) * DAY_MS),
+          };
+        }
         const res = empty
           ? null
           : await queryRefills(tx, {
@@ -481,12 +575,13 @@ export function registerRefillRoutes(app: FastifyInstance, deps: Deps): void {
               nPct,
               xBp,
               pre: preVis,
+              v0MinUsdt: v0Min,
               maxRows: REFILL_MAX_ROWS,
               levels,
             });
-        return { plan, res, scanned, minUsdt };
+        return { plan, res, scanned, minUsdt, locMissingDays };
       });
-      const { plan, res, scanned, minUsdt } = r;
+      const { plan, res, scanned, minUsdt, locMissingDays } = r;
       const dataVersion = versionOf(parts, plan.final, plan.fingerprint);
       const events: RflEventColumns = res?.events ?? {
         ts: new Float64Array(0),
@@ -529,7 +624,9 @@ export function registerRefillRoutes(app: FastifyInstance, deps: Deps): void {
         nPct,
         xBp,
         pre: preVis,
+        v0MinUsdt: v0Min,
         loc,
+        locMissingDays,
         storedMinUsdt: plan.storedMinUsdt,
         maxRows: REFILL_MAX_ROWS,
         total,

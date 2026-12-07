@@ -38,7 +38,9 @@ function meta(over: Partial<RflMeta> = {}): RflMeta {
     nPct: 50,
     xBp: 2,
     pre: true,
+    v0MinUsdt: 0,
     loc: 'all',
+    locMissingDays: 0,
     storedMinUsdt: 10_000,
     maxRows: 100,
     total: 2,
@@ -83,7 +85,7 @@ function data(over: Partial<RflMeta> = {}): RflData {
 }
 
 describe('isRefillCandidate (vorläufige Regel)', () => {
-  const r = { minUsdt: 100_000, nPct: 50, xBp: 2, pre: true };
+  const r = { minUsdt: 100_000, nPct: 50, xBp: 2, pre: true, v0MinUsdt: 0 };
   const base = { px: 5_500_000, g: 3000, v0: 2000, v1: 4000, x10: 5, flags: 0 };
 
   it('Grundfall und jede Bedingung einzeln', () => {
@@ -104,6 +106,9 @@ describe('isRefillCandidate (vorläufige Regel)', () => {
     // vorher sichtbar
     expect(isRefillCandidate({ ...base, v0: 0 }, r, TICK, U)).toBe(false);
     expect(isRefillCandidate({ ...base, v0: 0 }, { ...r, pre: false }, TICK, U)).toBe(true);
+    // sichtbar vorher ≥: V0 · P = 2 BTC · 55 000 = 110 000 USDT
+    expect(isRefillCandidate(base, { ...r, v0MinUsdt: 110_000 }, TICK, U)).toBe(true);
+    expect(isRefillCandidate(base, { ...r, v0MinUsdt: 110_001 }, TICK, U)).toBe(false);
     // fehlende Werte
     for (const k of ['v0', 'v1', 'x10'] as const)
       expect(isRefillCandidate({ ...base, [k]: null }, { ...r, pre: false }, TICK, U)).toBe(false);
@@ -152,6 +157,7 @@ describe('isRefillCandidate (vorläufige Regel)', () => {
           nPct: fc.integer({ min: 0, max: 500 }),
           xBp: fc.integer({ min: 1, max: 50 }),
           pre: fc.boolean(),
+          v0MinUsdt: fc.integer({ min: 0, max: 1_000_000 }),
         }),
         (e, q) => {
           if (!isRefillCandidate(e, q, TICK, U)) return;
@@ -195,7 +201,7 @@ describe('Format RFL1', () => {
 
   it('lehnt Unstimmiges ab', () => {
     const bad = (over: Partial<RflMeta>) => () => encodeRfl(data(over));
-    expect(bad({ provisional: false as unknown as true })).toThrow(RflFormatError);
+    expect(bad({ provisional: false })).toThrow(RflFormatError);
     expect(bad({ total: 3 })).toThrow(/total\/omitted/);
     expect(bad({ omitted: 1, total: 3, k: null })).toThrow(/k ungültig/);
     expect(bad({ minUsdt: 200_000 })).toThrow(/unter minUsdt/);
@@ -217,6 +223,32 @@ describe('Format RFL1', () => {
     const z = data();
     z.events.v1[1] = 0;
     expect(() => encodeRfl(z)).toThrow(/kein Kandidat/);
+  });
+
+  it('Decoder nimmt provisional: false an (künftige kalibrierte Regel), Encoder schreibt nur true', () => {
+    const u8 = encodeRfl(data());
+    const dv = new DataView(u8.buffer, u8.byteOffset);
+    const hlen = dv.getUint32(4, true);
+    const h = JSON.parse(new TextDecoder().decode(u8.subarray(8, 8 + hlen))) as Record<
+      string,
+      unknown
+    >;
+    h.provisional = false;
+    let json = JSON.stringify(h);
+    json += ' '.repeat((8 - ((8 + json.length) % 8)) % 8);
+    const hdr = new TextEncoder().encode(json);
+    const out = new Uint8Array(8 + hdr.length + (u8.length - 8 - hlen));
+    out.set(u8.subarray(0, 8));
+    new DataView(out.buffer).setUint32(4, hdr.length, true);
+    out.set(hdr, 8);
+    out.set(u8.subarray(8 + hlen), 8 + hdr.length);
+    expect(decodeRfl(out).meta.provisional).toBe(false);
+  });
+
+  it('sichtbar vorher ≥ wird geprüft', () => {
+    // zweites Ereignis: V0 0,1 BTC · 55 100 = 5 510 USDT
+    expect(() => encodeRfl(data({ v0MinUsdt: 5_511 }))).toThrow(/V0 unter v0MinUsdt/);
+    expect(decodeRfl(encodeRfl(data({ v0MinUsdt: 5_510 }))).meta.v0MinUsdt).toBe(5_510);
   });
 
   it('fremdes Magic und Restbytes', () => {
