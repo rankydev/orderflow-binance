@@ -136,6 +136,7 @@ describe('refillSql', () => {
     symId: 1,
     from: D,
     to: D + DAY,
+    days: [D / DAY],
     tfSec: 60,
     tickUnits: 10,
     unitsPerUsdt: 100_000,
@@ -149,7 +150,9 @@ describe('refillSql', () => {
   };
   it('Regel als ganzzahlige Bedingungen, Ortsfilter nur auf Wunsch', () => {
     const { text, params } = refillSql(q);
-    expect(params).toEqual([1]);
+    expect(params).toEqual([1, `{${D / DAY}}`]);
+    // nur gespeicherte Tage (M1)
+    expect(text).toContain('floor(extract(epoch FROM e.t0))::int8 / 86400 = ANY($2::int8[])');
     expect(text).toContain('e.g * e.px::int8 >= 10000000000');
     expect(text).toContain('e.x10::int8 * 100000 < 2 * e.px::int8');
     expect(text).toContain('(e.g - (e.v0 - e.v1)) * 100 >= 50 * e.g');
@@ -191,7 +194,9 @@ describe('refillSql', () => {
       '{NULL}',
       '{5520000,NULL}',
       '{5480000,NULL}',
+      `{${D / DAY}}`,
     ]);
+    expect(l.text).toContain('= ANY($8::int8[])');
   });
   it('wirft bei nicht ganzzahligen Werten (kein SQL aus Zeichenketten)', () => {
     expect(() => refillSql({ ...q, nPct: 1.5 })).toThrow();

@@ -23,12 +23,15 @@ export const ms = (c: string) => `(extract(epoch FROM ${c}) * 1000)::int8`;
 /**
  * Gemeinsame SQL-Teile für Katalog und Antwort (gleicher Fingerabdruck → gleiche Version): refill_status als `s`,
  * die Ableitung der Tagestabelle (R3b) als `c`. Ein Tag zählt nur als gespeichert, wenn er in der aktuellen
- * Ableitungsversion aus GENAU diesem Lauf abgeleitet ist (src_finished = finished_at); eine Wiederholung ohne neue
- * Ableitung erscheint bis dahin als „nicht berechnet".
+ * Ableitungsversion aus GENAU diesem Lauf abgeleitet ist (src_finished = finished_at) und die Einheiten des Symbols
+ * seitdem gleich sind; eine Wiederholung ohne neue Ableitung erscheint bis dahin als „nicht berechnet".
  */
 export const REFILL_CAND_JOIN_SQL = `LEFT JOIN refill_cand_day c ON c.sym_id = s.sym_id AND c.day = s.day
-                       AND c.rv = s.rv AND c.dv = ${RFL_CAND_DV}`;
-export const REFILL_DERIVED_SQL = `(c.sym_id IS NOT NULL AND c.src_finished IS NOT DISTINCT FROM s.finished_at)`;
+                       AND c.rv = s.rv AND c.dv = ${RFL_CAND_DV}
+                     LEFT JOIN symbol cs ON cs.sym_id = s.sym_id`;
+/** abgeleitet aus genau diesem Lauf UND mit den aktuellen Einheiten des Symbols (X-Grenze, Größenklasse) */
+export const REFILL_DERIVED_SQL = `(c.sym_id IS NOT NULL AND c.src_finished IS NOT DISTINCT FROM s.finished_at
+              AND c.tick_ref = cs.tick_ref_units AND c.units = cs.price_unit * cs.qty_unit)`;
 export const REFILL_DAY_FP_SQL = `s.state || '|' || coalesce(${ms('s.finished_at')}::text, '') || '|' ||
               coalesce(s.n_episodes::text, '') || '|' || coalesce(s.n_sampled::text, '') || '|' ||
               coalesce(${ms('s.written_to')}::text, '') || '|' || coalesce(c.n::text, '-') || '|' ||

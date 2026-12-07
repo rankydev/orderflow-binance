@@ -40,17 +40,27 @@ export async function backfillCand(
   rv: number,
   all: boolean,
   log: (s: string) => void,
-): Promise<{ days: number; rows: number }> {
+  /** vor jedem Symbol-Tag: Grund zum Anhalten (Ruhefenster, Importer-Sperre) oder null */
+  blocked: () => Promise<string | null> = async () => null,
+): Promise<{ days: number; rows: number; stopped: string | null }> {
   const todo = await sql<{ sym_id: number; day: string }[]>`
     SELECT s.sym_id, s.day::text AS day
       FROM refill_status s
+      JOIN symbol y ON y.sym_id = s.sym_id
       LEFT JOIN refill_cand_day c ON c.sym_id = s.sym_id AND c.day = s.day AND c.rv = s.rv AND c.dv = ${RFL_CAND_DV}
      WHERE s.rv = ${rv} AND s.state IN ('ok', 'tail_pending') AND s.sym_id = ANY(${symIds})
        AND s.day >= ${from}::date AND s.day <= ${to}::date
-       AND (${all} OR c.sym_id IS NULL OR c.src_finished IS DISTINCT FROM s.finished_at)
+       AND (${all} OR c.sym_id IS NULL OR c.src_finished IS DISTINCT FROM s.finished_at
+            OR c.tick_ref <> y.tick_ref_units OR c.units <> y.price_unit * y.qty_unit)
      ORDER BY s.day, s.sym_id`;
   let rows = 0;
+  let done = 0;
   for (const t of todo) {
+    const why = await blocked();
+    if (why) {
+      log(`cand angehalten vor ${t.sym_id} ${t.day}: ${why}`);
+      return { days: done, rows, stopped: why };
+    }
     const t0 = performance.now();
     const r = await sql.begin(async (tx) => {
       await tx`SET LOCAL statement_timeout = '600s'`;
@@ -62,9 +72,10 @@ export async function backfillCand(
       return deriveCandDay(tx as unknown as Tx, t.sym_id, t.day, rv);
     });
     rows += r.rows;
+    done++;
     log(
       `cand ${t.sym_id} ${t.day}: ${r.rows} Kandidaten (${Math.round(performance.now() - t0)} ms)`,
     );
   }
-  return { days: todo.length, rows };
+  return { days: done, rows, stopped: null };
 }

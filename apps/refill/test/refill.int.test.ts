@@ -24,6 +24,7 @@ import {
 } from '@orderflow/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { putVisionFile, tmpDir } from '../../importer/test/helpers.ts';
+import { backfillCand } from '../src/cand.ts';
 import { markRun, runDay, type RunDayOptions } from '../src/run-day.ts';
 
 const base = parseConfig(process.env).db;
@@ -100,7 +101,8 @@ async function seed(db: Sql): Promise<void> {
     }
     const diffs: Level[] = [{ side: 1, px: BB - 190, q: (flip = flip === 1 ? 2 : 1) }];
     if (T === ep + 100) diffs.push({ side: 2, px: BA, q: 440 });
-    if (T === ep + 300) diffs.push({ side: 2, px: BA, q: 380 });
+    // V1 = 450 < V0 = 500, G = 120 → N = 120 − (500 − 450) = 70 > 0: ein echter Kandidat der Tagestabelle (R3b)
+    if (T === ep + 300) diffs.push({ side: 2, px: BA, q: 450 });
     for (const d of diffs) book.set(`${d.side}|${d.px}`, d.q);
     const pu = u;
     u += 3;
@@ -219,13 +221,13 @@ describe('Nachrechnung eines Symbol-Tags', () => {
         e.cls,
       ]),
     ).toEqual([
-      [120, 500, 380, CLS.HOLD],
+      [120, 500, 450, CLS.HOLD],
       // zwischen guter Probe (D + 4 h) und abweichender (D + 5 h): Werte gerechnet, aber nachträglich GAP_BOOK
-      [150, 380, 380, CLS.HOLD],
+      [150, 450, 450, CLS.HOLD],
       // in der Lücke: kein V0 (Buch ungültig), V1 nach dem Neuaufsetzen bekannt, Klasse nicht bestimmbar
-      [200, null, 380, CLS.NONE],
+      [200, null, 450, CLS.NONE],
       // letzte Minute des Tages: die abweichende Probe kommt erst nach dem Nachlauf (N1) – trotzdem GAP_BOOK
-      [200, 380, 380, CLS.HOLD],
+      [200, 450, 450, CLS.HOLD],
     ]);
     expect(eps[3]!.flags & FLAG.GAP_BOOK).toBe(FLAG.GAP_BOOK);
     expect(eps[0]!.flags & FLAG.GAP_BOOK).toBe(0);
@@ -277,8 +279,8 @@ describe('Nachrechnung eines Symbol-Tags', () => {
       const h1 = await tableHash('refill_episode');
       const p1 = await tableHash('refill_probe');
       const c1 = await tableHash('refill_cand');
-      // Die Tagestabelle ist für genau diesen Lauf abgeleitet (die Testepisoden erfüllen den Kandidatenfilter
-      // nicht alle – die Zeilenzahl selbst ist hier unerheblich, der Abgleich mit refill_status nicht).
+      // Die Tagestabelle ist für genau diesen Lauf abgeleitet; die Wiederholung (als of_refill) öffnet auch ihren
+      // komprimierten Chunk (of_refill_open_day) und schreibt bitgleich.
       const candDay = async () =>
         admin`SELECT d.n, (SELECT count(*)::int FROM refill_cand) AS rows,
                      d.src_finished = s.finished_at AS same_run
@@ -287,6 +289,8 @@ describe('Nachrechnung eines Symbol-Tags', () => {
       expect(cd1).toHaveLength(1);
       expect(cd1[0]!.same_run).toBe(true);
       expect(cd1[0]!.n).toBe(cd1[0]!.rows);
+      // mindestens ein echter Kandidat (Episode „Wand hält" bei BA), sonst verglichen die Hashes nur Leere
+      expect(cd1[0]!.rows).toBeGreaterThan(0);
       // alle Chunks (auch die der Tagestabelle) liegen vor der Wiederholung im Columnstore
       for (const t of ['refill_episode', 'refill_probe', 'refill_cand'])
         await admin.unsafe(
@@ -310,6 +314,29 @@ describe('Nachrechnung eines Symbol-Tags', () => {
     } finally {
       for (const j of jobs) await admin`SELECT alter_job(${j.id}, scheduled => true)`;
     }
+  });
+
+  it('cand: zieht nur nicht passend abgeleitete Tage nach und hält bei Sperre/Ruhefenster an (N1)', async () => {
+    await admin`DELETE FROM refill_cand_day`;
+    const logs: string[] = [];
+    const stop = await backfillCand(
+      sql,
+      [BTC.symId],
+      DAYS,
+      DAYS,
+      1,
+      false,
+      (x) => logs.push(x),
+      async () => 'Ruhefenster',
+    );
+    expect(stop).toEqual({ days: 0, rows: 0, stopped: 'Ruhefenster' });
+    expect((await admin`SELECT count(*)::int AS n FROM refill_cand_day`)[0]!.n).toBe(0);
+    const r = await backfillCand(sql, [BTC.symId], DAYS, DAYS, 1, false, (x) => logs.push(x));
+    expect(r.stopped).toBeNull();
+    expect(r.days).toBe(1);
+    expect(r.rows).toBeGreaterThan(0);
+    // erneut: nichts zu tun
+    expect((await backfillCand(sql, [BTC.symId], DAYS, DAYS, 1, false, () => {})).days).toBe(0);
   });
 
   it('Messlauf schreibt nichts und liefert die Verteilung je Kandidat', async () => {

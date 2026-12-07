@@ -204,6 +204,16 @@ suite('release.sh harden_check: Release mit Migration 0020 (neue Rolle of_oi)', 
     );
     await sql`REVOKE INSERT ON refill_cand FROM of_api`;
     expect(harden('nach den Migrationen').out).toContain('HARDEN_OK');
+    // auch die Neben-Tabellen: Schreibrecht von of_api fällt auf, fehlendes UPDATE von of_refill ebenso
+    await sql`GRANT DELETE ON refill_cand_day TO of_api`;
+    expect(harden('nach den Migrationen').out).toMatch(/refillcand\|.*api_write=true/);
+    await sql`REVOKE DELETE ON refill_cand_day FROM of_api`;
+    await sql`REVOKE UPDATE ON refill_cand_day FROM of_refill`;
+    const u = harden('nach den Migrationen');
+    expect(u.status).toBe(1);
+    expect(u.out).toMatch(/refillcand\|.*refill_write=false/);
+    await sql`GRANT UPDATE ON refill_cand_day TO of_refill`;
+    expect(harden('nach den Migrationen').out).toContain('HARDEN_OK');
   });
 
   it('dbq-Fehler und unerwartete Antworten brechen ausdrücklich ab', () => {

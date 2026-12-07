@@ -6,6 +6,8 @@
 // Abgeleitet wird die weiteste Menge, die bei irgendeiner Reglerstellung Kandidat sein kann (RFL_CAND_DV): gültig und
 // keine Stichprobe (RFL_EXCLUDE_MASK), V0/V1(1 s)/x10 bekannt, V1 > 0, N > 0 und x10 · Tick < RFL_X_BP_MAX/10 000 · P.
 // Die Größenklasse ub = ⌊log2(G · P / 10 000 USDT)⌋ (0…15) rechnet in numeric über price_unit · qty_unit des Symbols.
+// Beide Einheiten (tick_ref_units für die X-Grenze, price_unit · qty_unit für ub) stehen in refill_cand_day; ändern
+// sie sich im symbol, gilt der Tag als nicht abgeleitet (API: not_computed; `refill-batch cand` leitet neu ab).
 import { RFL_CAND_DV, RFL_EXCLUDE_MASK, RFL_X_BP_MAX, rflClassSql } from './chart.ts';
 
 const DAY = 86_400_000;
@@ -29,9 +31,12 @@ export function candDeriveSql(symId: number, day: string, rv: number): string[] 
   const dv = int(RFL_CAND_DV, 'dv');
   const where = `sym_id = ${sym} AND rv = ${r} AND dv = ${dv}`;
   const range = `t0 >= ${lit(a)} AND t0 < ${lit(a + DAY)}`;
+  // gelöscht werden die Zeilen ALLER Ableitungsversionen des Tages (ältere dv blieben sonst als totes Gewicht)
+  const anyDv = `sym_id = ${sym} AND rv = ${r}`;
   return [
-    `DELETE FROM refill_cand WHERE ${where} AND ${range}`,
-    `DELETE FROM refill_cand_hour WHERE ${where} AND day = '${day}'::date`,
+    `DELETE FROM refill_cand WHERE ${anyDv} AND ${range}`,
+    `DELETE FROM refill_cand_hour WHERE ${anyDv} AND day = '${day}'::date`,
+    `DELETE FROM refill_cand_day WHERE ${anyDv} AND day = '${day}'::date AND dv <> ${dv}`,
     `INSERT INTO refill_cand (sym_id, t0, side, px, rv, dv, ub, dur, g, v0, v1, x10, n_trades, flags)
      SELECT e.sym_id, e.t0, e.side, e.px, e.rv, ${dv},
             ${rflClassSql('e.g::numeric * e.px * s.price_unit * s.qty_unit')},
@@ -47,13 +52,14 @@ export function candDeriveSql(symId: number, day: string, rv: number): string[] 
      SELECT sym_id, '${day}'::date, extract(hour FROM t0 AT TIME ZONE 'UTC')::smallint, rv, dv, ub, count(*)::int
        FROM refill_cand WHERE ${where} AND ${range}
       GROUP BY 1, 2, 3, 4, 5, 6`,
-    `INSERT INTO refill_cand_day (sym_id, day, rv, dv, n, src_finished, derived_at)
+    `INSERT INTO refill_cand_day (sym_id, day, rv, dv, n, src_finished, tick_ref, units, derived_at)
      SELECT ${sym}, '${day}'::date, ${r}, ${dv},
             (SELECT coalesce(sum(n), 0)::int FROM refill_cand_hour WHERE ${where} AND day = '${day}'::date),
             (SELECT finished_at FROM refill_status WHERE sym_id = ${sym} AND day = '${day}'::date AND rv = ${r}),
-            now()
+            s.tick_ref_units, s.price_unit * s.qty_unit, now()
+       FROM symbol s WHERE s.sym_id = ${sym}
      ON CONFLICT (sym_id, day, rv, dv) DO UPDATE SET n = EXCLUDED.n, src_finished = EXCLUDED.src_finished,
-       derived_at = EXCLUDED.derived_at
+       tick_ref = EXCLUDED.tick_ref, units = EXCLUDED.units, derived_at = EXCLUDED.derived_at
      RETURNING n`,
   ];
 }

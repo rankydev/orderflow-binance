@@ -11,10 +11,12 @@
 //   main.ts measure  --symbol S[,S] --date D[,D] [--out DATEI]            Messlauf R0, schreibt NICHTS in die DB
 //   main.ts decide   DATEI…                                                Entscheidungsregel F aus Messergebnissen
 //   main.ts status   [--days 20]                                           Status, Größen, Lücken (nur lesend)
-//   main.ts cand     [--from D] [--to D] [--symbol S[,S]] [--all]          Tagestabelle der Kandidaten (R3b) aus den
-//                                                     gespeicherten Episoden nachfüllen (ohne Rohdaten): je fehlendem,
-//                                                     veraltetem oder nach einer Wiederholung nicht mehr passendem Tag;
-//                                                     --all leitet alle Tage im Bereich neu ab
+//   main.ts cand     [--from D] [--to D] [--symbol S[,S]] [--all] [--force]  Tagestabelle der Kandidaten (R3b) aus
+//                                                     den gespeicherten Episoden nachfüllen (ohne Rohdaten): je fehlendem,
+//                                                     veraltetem, nach einer Wiederholung nicht mehr passendem Tag oder
+//                                                     nach geänderten Symbol-Einheiten; --all leitet alle Tage neu ab.
+//                                                     day/backfill leiten jeden geschriebenen Tag selbst mit ab; einen
+//                                                     nur nicht abgeleiteten Tag ziehen sie NICHT nach (das ist cand).
 //
 // Schutz des laufenden Betriebs: kein Symbol-Tag beginnt im Ruhefenster (OF_REFILL_QUIET_*, Standard 07:45–09:30
 // UTC) oder solange Importer/Finalisierung die Sperre 7042025 halten (geprüft vor JEDEM Symbol-Tag; ein Backfill
@@ -22,7 +24,7 @@
 // (Sperre 7042029); book_diff stundenweise mit Pause; Rolle mit statement_timeout.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
-import { getSymbol } from '@orderflow/core';
+import { getSymbol, RFL_CAND_DV } from '@orderflow/core';
 import {
   decideMinNotional,
   REFILL_RULE_VERSION,
@@ -152,6 +154,29 @@ async function status(sql: Sql, nDays: number): Promise<void> {
            left(coalesce(r.run_note, ''), 160) AS note
       FROM refill_status r JOIN symbol s USING (sym_id)
      WHERE r.day > current_date - ${nDays}::int ORDER BY r.day, s.name`;
+  // Tagestabelle (R3b, ab 0024): cand=ok (für genau diesen Lauf und die aktuellen Einheiten abgeleitet),
+  // cand=fehlt (gespeicherter Tag ohne passende Ableitung → `cand` ausführen), cand=- (Tag nicht gespeichert)
+  const [hasCand] = await sql`SELECT to_regclass('public.refill_cand_day') IS NOT NULL AS ok`;
+  const cand = new Map<string, boolean>();
+  if (hasCand?.ok)
+    for (const c of await sql`
+      SELECT s.name || '|' || r.day::text || '|' || r.rv AS k,
+             (c.sym_id IS NOT NULL AND c.src_finished IS NOT DISTINCT FROM r.finished_at
+              AND c.tick_ref = s.tick_ref_units AND c.units = s.price_unit * s.qty_unit) AS ok
+        FROM refill_status r JOIN symbol s USING (sym_id)
+        LEFT JOIN refill_cand_day c ON c.sym_id = r.sym_id AND c.day = r.day AND c.rv = r.rv AND c.dv = ${RFL_CAND_DV}
+       WHERE r.day > current_date - ${nDays}::int`)
+      cand.set(String(c.k), c.ok === true);
+  const candOf = (r: Record<string, unknown>) =>
+    !hasCand?.ok
+      ? 'cand=-'
+      : r.state !== 'ok' && r.state !== 'tail_pending'
+        ? 'cand=-'
+        : cand.get(`${String(r.name)}|${String(r.day)}|${String(r.rv)}`)
+          ? 'cand=ok'
+          : 'cand=fehlt';
+  let missing = 0;
+  for (const r of rows) if (candOf(r) === 'cand=fehlt') missing++;
   for (const r of rows)
     console.log(
       [
@@ -168,6 +193,7 @@ async function status(sql: Sql, nDays: number): Promise<void> {
         `rss=${r.rss ?? '-'}`,
         `checks=${JSON.stringify(r.checks ?? {})}`,
         `run=${r.run_state}@${(r.run_started as Date).toISOString()}`,
+        candOf(r),
         r.note,
       ].join('|'),
     );
@@ -176,6 +202,10 @@ async function status(sql: Sql, nDays: number): Promise<void> {
            (SELECT count(*) FROM timescaledb_information.chunks c WHERE c.hypertable_name = h.hypertable_name) AS chunks,
            (SELECT count(*) FROM timescaledb_information.chunks c WHERE c.hypertable_name = h.hypertable_name AND c.is_compressed) AS compressed
       FROM timescaledb_information.hypertables h WHERE h.hypertable_name IN ('refill_episode', 'refill_probe', 'refill_cand') ORDER BY 1`;
+  if (missing)
+    console.log(
+      `cand_missing|${missing}|gespeicherte Tage ohne passende Tagestabelle – deploy/book.sh refill-cand`,
+    );
   for (const s of sizes)
     console.log(`size|${s.t}|${s.total}|chunks=${s.chunks}|columnstore=${s.compressed}`);
   const raw = await sql`
@@ -241,10 +271,12 @@ async function main(argv: string[]): Promise<number> {
         REFILL_RULE_VERSION,
         !!v.all,
         log,
+        () => blocked(sql, cfg, !!v.force),
       );
       log(`cand: ${r.days} Symbol-Tage abgeleitet, ${r.rows} Kandidaten`);
       console.log(JSON.stringify({ cand: r }));
-      return 0;
+      // wie der Tageslauf: im Ruhefenster bzw. bei gehaltener Importer-Sperre Exit 3 (später erneut aufrufen)
+      return r.stopped ? 3 : 0;
     }
     if (cmd === 'measure' || cmd === 'day' || cmd === 'backfill') {
       await takeLock(sql);

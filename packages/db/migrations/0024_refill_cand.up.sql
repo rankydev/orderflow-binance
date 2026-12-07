@@ -71,6 +71,10 @@ CREATE TABLE refill_cand_day (
   n          integer     NOT NULL,
   -- Quelle: refill_status.finished_at der abgeleiteten Fassung (eine Wiederholung ohne neue Ableitung fällt auf)
   src_finished timestamptz,
+  -- Einheiten der Ableitung (symbol.tick_ref_units für die X-Grenze, price_unit · qty_unit für die Größenklasse):
+  -- weichen sie vom aktuellen symbol ab, gilt der Tag als nicht abgeleitet
+  tick_ref   integer     NOT NULL,
+  units      numeric     NOT NULL,
   derived_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (sym_id, day, rv, dv)
 );

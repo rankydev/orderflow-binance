@@ -156,7 +156,14 @@ const RANDOM: Ep[] = [];
     const g = 1 + Math.floor(r() ** 2 * 40_000); // bis 40 BTC
     const v0 = r() < 0.05 ? null : r() < 0.3 ? 0 : Math.floor(r() * 30_000);
     const v1 = r() < 0.05 ? null : r() < 0.3 ? 0 : Math.floor(r() * 30_000);
-    const x10 = r() < 0.05 ? null : Math.floor(r() * 400);
+    // x10: meist klein, jede vierte nahe der Grenze 50 Bp (±2 Ticks um x10 · Tick · 10 000 = 50 · P), die die
+    // Ableitung und xbp=50 der Abfrage trennt
+    const x10 =
+      r() < 0.05
+        ? null
+        : r() < 0.25
+          ? Math.round((px * 50) / 10_000 / TICK) + Math.floor(r() * 5) - 2
+          : Math.floor(r() * 400);
     RANDOM.push({
       t,
       side,
@@ -298,7 +305,7 @@ beforeAll(async () => {
       rv: 1,
       dv: RFL_CAND_DV,
       ub: 5,
-      n: 150_000,
+      n: 90_000,
     });
   await admin`INSERT INTO refill_cand_hour ${admin(ch)}`;
   // Ortsfilter: 1-min-Bars für D0 (Vortag von D1: Hoch 56 000, Tief 54 000) und D1 bis Stunde 12
@@ -359,6 +366,7 @@ const keysOf = (d: DecodedRfl) =>
 describe('Tagestabelle der Kandidaten (R3b)', () => {
   const base = {
     symId: 1,
+    days: [D0, D1, D3, D5].map((d) => d / DAY),
     tickUnits: TICK,
     unitsPerUsdt: U,
     maxRows: REFILL_MAX_ROWS,
@@ -457,6 +465,28 @@ describe('Tagestabelle der Kandidaten (R3b)', () => {
       levels,
     };
     expect(await run({ ...q, source: 'cand' })).toEqual(await run({ ...q, source: 'episode' }));
+    // Ortsfilter über mehrere Tage: Level nur für D1 (Index von D0 außerhalb der Felder → NULL, dort wirkt nur
+    // das 4-h-Extrem), Kandidaten an D0 und D1
+    const ex2 = await queryRefillExtremes(tx, 1, D0, D1 + DAY);
+    const q2 = {
+      ...q,
+      from: D0,
+      levels: { ...levels, mFrom: D0, hi4: ex2.hi4, lo4: ex2.lo4 },
+    };
+    const a2 = await run({ ...q2, source: 'cand' });
+    expect(a2).toEqual(await run({ ...q2, source: 'episode' }));
+    const evDays = new Set(
+      a2
+        .map((r) => JSON.parse(r) as unknown[])
+        .filter((r) => r[0] === 'e')
+        .map((r) => Math.floor(Number(r[1]) / DAY)),
+    );
+    expect([...evDays].sort()).toEqual([D0 / DAY, D1 / DAY]);
+    // x10 an der Grenze 50 Bp: Episoden mit x10 · Tick · 10 000 = 50 · P gehören nicht dazu, eine darunter schon
+    const edge = RANDOM.filter(
+      (e) => e.x10 !== null && Math.abs(e.x10 * TICK * 10_000 - 50 * e.px) <= 2 * TICK * 10_000,
+    );
+    expect(edge.length).toBeGreaterThan(50);
   });
 
   it('4-h-Extrem in JS = Fensterfunktion RANGE 4 h … 1 min PRECEDING über bar_1m', async () => {
@@ -521,9 +551,52 @@ describe('Tagestabelle der Kandidaten (R3b)', () => {
       { from: D7, to: D7 + DAY, status: 'none', reason: 'not_computed' },
     ]);
     expect(stale.events.ts.length).toBe(0);
+    // Mischbereich (M1): gespeicherter Nachbartag D5 mit einem Kandidaten + D7 mit noch vorhandenen Altzeilen der
+    // alten Ableitung → nur D5 erscheint (Marker, Bar-Summen, total)
+    await insertEpisodes([
+      { t: D5 + H, side: 2, px: 5_500_000, g: 3000, v0: 2000, v1: 4000, x10: 0, flags: 0 },
+    ]);
+    const [old] = await admin`SELECT count(*)::int AS n FROM refill_cand
+                                WHERE sym_id = 1 AND t0 >= ${new Date(D7)} AND t0 < ${new Date(D7 + DAY)}`;
+    expect(old!.n).toBe(1);
+    const mixed = (await get(url(D5, D7 + DAY, 'min=10000'))).decode();
+    expect([...mixed.events.ts]).toEqual([D5 + H]);
+    expect(mixed.meta.total).toBe(1);
+    expect([...mixed.bars.bar].map((b) => b * 1000)).toEqual([D5 + H]);
+    // D6 (keine Zeile) und D7 (nicht abgeleitet) bilden einen Abschnitt „nicht berechnet"
+    expect(mixed.meta.coverage.find((c) => c.from <= D7 && c.to >= D7 + DAY)).toMatchObject({
+      status: 'none',
+      reason: 'not_computed',
+    });
+    // geänderte Einheiten des Symbols (tick_ref_units): Tage gelten bis zur neuen Ableitung als nicht abgeleitet
+    await admin`UPDATE symbol SET tick_ref_units = 5 WHERE sym_id = 1`;
+    try {
+      const [u] = await admin`
+        SELECT count(*)::int AS n FROM refill_cand_day c JOIN symbol y USING (sym_id)
+         WHERE c.sym_id = 1 AND c.tick_ref = y.tick_ref_units`;
+      expect(u!.n).toBe(0);
+    } finally {
+      await admin`UPDATE symbol SET tick_ref_units = 10 WHERE sym_id = 1`;
+    }
     await derive(1, D7);
     const again = (await get(url(D7, D7 + DAY, 'min=10002'))).decode();
     expect(again.events.ts.length).toBe(1);
+  });
+
+  it('Neuableitung entfernt Zeilen älterer Ableitungsversionen des Tages', async () => {
+    const day = new Date(D1).toISOString().slice(0, 10);
+    await admin.unsafe(
+      `INSERT INTO refill_cand SELECT sym_id, t0, side, px, rv, dv + 100, ub, dur, g, v0, v1, x10, n_trades, flags
+         FROM refill_cand WHERE sym_id = 1 AND t0 >= $1 AND t0 < $2 LIMIT 10`,
+      [new Date(D1), new Date(D1 + DAY)],
+    );
+    await admin`INSERT INTO refill_cand_day (sym_id, day, rv, dv, n, src_finished, tick_ref, units)
+                VALUES (1, ${day}::date, 1, ${RFL_CAND_DV + 100}, 10, NULL, 10, 0.00001)`;
+    await derive(1, D1);
+    const [x] = await admin`
+      SELECT (SELECT count(*)::int FROM refill_cand WHERE sym_id = 1 AND dv <> ${RFL_CAND_DV}) AS c,
+             (SELECT count(*)::int FROM refill_cand_day WHERE sym_id = 1 AND dv <> ${RFL_CAND_DV}) AS d`;
+    expect(x).toEqual({ c: 0, d: 0 });
   });
 });
 
@@ -663,7 +736,7 @@ describe('GET /api/v1/refills', () => {
     const j = r.json();
     expect(j.reason).toBe('source_rows_exceeded');
     expect(j.limit).toBe(REFILL_MAX_SOURCE_ROWS);
-    // 150 000 je Stunde: 2 Stunden passen in 400 000
+    // 90 000 je Stunde: 2 Stunden passen in 200 000
     expect(j.suggestTo).toBe(D3 + 2 * H);
     expect(r.res.headers.get('cache-control')).toBe('no-store');
   });

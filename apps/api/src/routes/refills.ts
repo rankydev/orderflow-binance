@@ -60,14 +60,15 @@ export const REFILL_MAX_SPAN_DAYS = 1_100;
 export const REFILL_MAX_ROWS = 10_000;
 /**
  * Höchstzahl zu lesender Kandidaten je Anfrage (refill_cand in den Größenklassen der Mindestgröße, vorab exakt aus
- * refill_cand_hour gezählt). Gemessen (R3b, Mac, Wegwerf-DB, 34 BTC-Extremtage, ohne Parallelarbeiter): ≈ 0,2 µs je
- * gelesener Zeile im Columnstore, ≈ 0,26 µs im Zeilenspeicher, dazu ≈ 1,2 µs je Kandidat nach der Regel (Sortierung,
- * Rang, Summen); Standardschwellen ≈ 11 % Kandidaten → ≈ 0,33–0,4 µs je gelesener Zeile. 400 000 Zeilen ≈ 130–160 ms
- * am Mac, mit Faktor 2 für den VPS ≈ 300 ms. Das sind bei Standardschwellen ≈ 12 Extremtage bzw. ≈ 50 gewöhnliche
- * BTC-Tage je Anfrage, mit den kleinsten Schwellen ≈ 2,5 Extremtage. Darüber 422 mit suggestTo (der Browser teilt am
- * sichtbaren Bereich).
+ * refill_cand_hour gezählt). Gemessen (R3b, Mac, Wegwerf-DB, 34 BTC-Extremtage, ohne Parallelarbeiter, warm):
+ * Standardschwellen ≈ 0,28 µs je gelesener Zeile (15m: 341 Tsd. Zeilen in 97 ms), kleinste Schwellen (fast jede
+ * Zeile ein Kandidat; Rang, Sortierung, Summen ≈ 1,2 µs je Kandidat) ≈ 1,1 µs je Zeile (1m: ≈ 167 Tsd. in 179 ms).
+ * Der VPS war bei der alten Abfrage ≈ 4–5 × langsamer als der Mac (≈ 1,0–1,3 µs/Zeile warm). Hochrechnung mit
+ * Faktor 5 für 200 000 Zeilen, warm: Standard ≈ 0,3 s, kleinste Schwellen ≈ 1,1 s; kalt ist nicht gemessen. Das
+ * Zeitlimit (5 s) hat in beiden Fällen Abstand; am Server nachmessen. ≈ 6 Extremtage bzw. ≈ 25 gewöhnliche BTC-Tage
+ * je Anfrage bei Standardschwellen. Darüber 422 mit suggestTo (der Browser teilt am sichtbaren Bereich).
  */
-export const REFILL_MAX_SOURCE_ROWS = 400_000;
+export const REFILL_MAX_SOURCE_ROWS = 200_000;
 /** Ortsfilter: halbe Bandbreite um ein Level in Basispunkten des Preises. */
 export const REFILL_LOC_TOL_BP = 5;
 /** Ortsfilter: Fenster des 4-h-Extrems. */
@@ -140,6 +141,11 @@ export interface RefillQuery {
   symId: number;
   from: number;
   to: number;
+  /**
+   * gespeicherte (abgeleitete) UTC-Tage im Bereich (plan.storedDays): nur Kandidaten dieser Tage zählen – Zeilen
+   * eines nicht (mehr) passend abgeleiteten Nachbartags erscheinen weder als Marker noch in Summen oder `total`
+   */
+  days: readonly number[];
   tfSec: number;
   tickUnits: number;
   /** 10^(Preis- + Mengenstellen): G · P je USDT */
@@ -219,6 +225,10 @@ export function refillSql(q: RefillQuery): { text: string; params: (string | num
   const srcCond = cand
     ? ` AND e.dv = ${lit(RFL_CAND_DV, 'dv')} AND e.ub >= ${rflClassSql(`${lit(q.minUsdt, 'min')}::numeric`)}`
     : '';
+  // nur gespeicherte Tage (Parameter nach den Ortsfilter-Feldern)
+  const pDays = q.levels ? 8 : 2;
+  const dayCond = `
+             AND floor(extract(epoch FROM e.t0))::int8 / 86400 = ANY($${pDays}::int8[])`;
   const text = `
     WITH
     c AS MATERIALIZED (
@@ -232,7 +242,7 @@ export function refillSql(q: RefillQuery): { text: string; params: (string | num
                  e.x10, e.n_trades, e.flags
             FROM ${table} e ${join}
            WHERE e.sym_id = $1 AND e.rv = ${lit(REFILL_RV, 'rv')}${srcCond}
-             AND e.t0 >= ${tsLit(q.from)} AND e.t0 < ${tsLit(q.to)}
+             AND e.t0 >= ${tsLit(q.from)} AND e.t0 < ${tsLit(q.to)}${dayCond}
              AND (e.flags & ${lit(RFL_EXCLUDE_MASK, 'mask')}) = 0
              AND e.v0 IS NOT NULL AND e.x10 IS NOT NULL AND ${V1} > 0${q.pre ? ' AND e.v0 > 0' : ''}
              AND e.g * e.px::int8 >= ${lit(minUnits, 'min')}${
@@ -273,6 +283,8 @@ export function refillSql(q: RefillQuery): { text: string; params: (string | num
       arrLit(L.lo4, 'lo4'),
     );
   }
+  params.push(arrLit(q.days, 'day'));
+  if (params.length !== pDays) throw new Error('Parameterzählung');
   return { text, params };
 }
 
@@ -611,7 +623,11 @@ export function registerRefillRoutes(app: FastifyInstance, deps: Deps): void {
         const plan = refillPlan(from, to, info, now);
         // F der gespeicherten Tage: darunter gibt es keine Zeilen (nur die Stichprobe, nie ein Ereignis)
         const minUsdt = Math.max(minReq, Math.ceil(plan.storedMinUsdt ?? 0));
-        const hours = await queryRefillHours(tx, s.symId, from, to, minUsdt);
+        // gezählt (und gelesen) werden nur Zeilen gespeicherter Tage, s. RefillQuery.days
+        const stored = new Set(plan.storedDays);
+        const hours = (await queryRefillHours(tx, s.symId, from, to, minUsdt)).filter(([h]) =>
+          stored.has(Math.floor(h / DAY_MS)),
+        );
         const scanned = hours.reduce((a, h) => a + h[1], 0);
         if (scanned > REFILL_MAX_SOURCE_ROWS) {
           const suggestTo = refillSuggestTo(hours, from, tfSec * 1000, REFILL_MAX_SOURCE_ROWS);
@@ -669,6 +685,7 @@ export function registerRefillRoutes(app: FastifyInstance, deps: Deps): void {
               symId: s.symId,
               from,
               to,
+              days: plan.storedDays,
               tfSec,
               tickUnits: s.tickRefUnits,
               unitsPerUsdt,
