@@ -54,15 +54,21 @@
 #                    [liest]    Messlauf R0 für einen Symbol-Tag (Standard beide): Verteilungen je Mindestgröße-Kandidat
 #                               als JSON auf stdout, schreibt NICHTS in die DB (Rohdaten lesend, Vision-Dateien ggf. nach
 #                               /var/lib/orderflow-binance/refill geladen)
-#   refill-day TAG [SYM] [--force]
+#   refill-day TAG [SYM] [--force] [--allow-degrade]
 #                    [schreibt] einen Tag ersetzen (idempotent: Löschen + Schreiben in einer Transaktion)
-#   refill-backfill VON BIS [SYM] [--redo] [--force]
-#                    [schreibt] Tage aufsteigend (älteste zuerst), je Tag beide Symbole; ok-Tage nur mit --redo
+#   refill-backfill VON BIS [SYM] [--redo] [--force] [--allow-degrade]
+#                    [schreibt] Tage aufsteigend (älteste zuerst), je Tag beide Symbole; ok-Tage nur mit --redo.
+#                               Ein gespeicherter ok/tail_pending-Tag wird nie durch schlechtere Daten ersetzt
+#                               (Rohdaten teilweise abgelaufen u. a.), außer mit --allow-degrade
+#   refill-stop      [schreibt] laufende refill-batch-Container beenden (SIGTERM, 30 s): die DB-Verbindung endet,
+#                               eine offene Schreibtransaktion wird zurückgerollt, die Sperre 7042029 fällt; der Tag
+#                               bleibt unverändert (Status run=running bis zum nächsten Lauf). Strg-C am Mac reicht
+#                               NICHT (ssh ohne -t beendet den Container nicht)
 #   Alle verlangen refill.env und Migration 0022; nicht im Finalisierungsfenster 07:45–09:30 UTC und nicht, solange
 #   Importer/Finalisierung ihre Sperre halten (--force übergeht beides); schreibende brechen unter 15 GB freiem Platz ab.
 #
 # Pfade/Namen für lokale Tests überschreibbar: OF_ROOT, OF_COMPOSE, OF_DB_CONTAINER, OF_DB_NAME,
-# OF_BOOK_CONTAINER, OF_OI_CONTAINER, OF_FUNDING_CONTAINER.
+# OF_BOOK_CONTAINER, OF_OI_CONTAINER, OF_FUNDING_CONTAINER, OF_COMPOSE_PROJECT.
 set -euo pipefail
 R=${OF_ROOT:-/opt/orderflow-binance}
 C=${OF_COMPOSE:-docker compose -p orderflow-binance -f $R/compose.prod.yml --env-file $R/.env}
@@ -72,6 +78,7 @@ BKC=${OF_BOOK_CONTAINER:-orderflow-book-recorder}
 APIC=${OF_API_CONTAINER:-orderflow-api}
 OIC=${OF_OI_CONTAINER:-orderflow-oi-recorder}
 FDC=${OF_FUNDING_CONTAINER:-orderflow-funding-recorder}
+PRJ=${OF_COMPOSE_PROJECT:-orderflow-binance}
 say() { printf '[book-ctl %s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 psql_admin() { docker exec -i "$DBC" psql -X -At -v ON_ERROR_STOP=1 -U of_admin -d "$DBN" "$@"; }
 book_health() {
@@ -303,6 +310,13 @@ SQL
     done
     exit $rc
     ;;
+  refill-stop)
+    ids=$(docker ps -q --filter "label=com.docker.compose.project=$PRJ" --filter label=com.docker.compose.service=refill-batch)
+    [ -n "$ids" ] || { say "kein refill-batch-Container läuft"; exit 0; }
+    # shellcheck disable=SC2086
+    docker stop -t 30 $ids >/dev/null
+    say "refill-batch beendet: $(printf '%s' "$ids" | tr '\n' ' ')"
+    ;;
   refill-status | refill-measure | refill-day | refill-backfill)
     [ -f /etc/orderflow-binance/refill.env ] || [ -n "${OF_ROOT:-}" ] || { say "refill.env fehlt – zuerst install-server.sh"; exit 1; }
     migrated 0022 || { say "Migration 0022 fehlt – zuerst release.sh … --migrate 0022"; exit 1; }
@@ -325,13 +339,13 @@ SQL
       isday "${1:-}" || { say "refill-day TAG [SYM] [--force]"; exit 2; }
       args=(day --date "$1"); shift
     else
-      isday "${1:-}" && isday "${2:-}" || { say "refill-backfill VON BIS [SYM] [--redo] [--force]"; exit 2; }
+      isday "${1:-}" && isday "${2:-}" || { say "refill-backfill VON BIS [SYM] [--redo] [--force] [--allow-degrade]"; exit 2; }
       args=(backfill --from "$1" --to "$2"); shift 2
     fi
     sym=BTCUSDT,ETHUSDT
     for a in "$@"; do
       case "$a" in
-        --force|--redo) extra+=("$a") ;;
+        --force|--redo|--allow-degrade) extra+=("$a") ;;
         *) issym "$a" || { say "unbekanntes Argument: $a"; exit 2; }; sym=$a ;;
       esac
     done

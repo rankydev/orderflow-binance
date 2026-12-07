@@ -1088,22 +1088,40 @@ Zustandsdatei, Abbruchkriterien und Rückweg: Rollout-Plan (Scratch `refill-roll
 
 **Bedienung** (alle über `deploy/book.sh`, Ausgaben durch `deploy/bin/mask.sh`):
 
-| Befehl                                             | Wirkung                                                                                                                                                                                                                           |
-| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `refill-status [TAGE]`                             | nur lesend: Zustand je Symbol-Tag (`ok`, `tail_pending`, `failed`, `running`), Episoden, Laufzeit, RSS, Prüfwerte (Schnappschuss-/REST-Abweichungen, unentdeckte Lücken, Σ G gegen Σ Trades), Größen, Beginn der Rohdaten, Lücken |
-| `refill-measure TAG [SYM]`                         | Messlauf R0: Verteilungen je Mindestgröße-Kandidat als JSON (stdout), schreibt nichts in die DB                                                                                                                                   |
-| `refill-day TAG [SYM] [--force]`                   | einen Tag ersetzen (idempotent, eine Transaktion; komprimierte Chunks werden vorher entpackt)                                                                                                                                     |
-| `refill-backfill VON BIS [SYM] [--redo] [--force]` | Tage aufsteigend, je Tag beide Symbole; `ok`-Tage nur mit `--redo`                                                                                                                                                                |
+| Befehl                                                               | Wirkung                                                                                                                                                                                                                           |
+| -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `refill-status [TAGE]`                                               | nur lesend: Zustand je Symbol-Tag (`ok`, `tail_pending`, `failed`, `running`), Episoden, Laufzeit, RSS, Prüfwerte (Schnappschuss-/REST-Abweichungen, unentdeckte Lücken, Σ G gegen Σ Trades), Größen, Beginn der Rohdaten, Lücken |
+| `refill-measure TAG [SYM]`                                           | Messlauf R0: Verteilungen je Mindestgröße-Kandidat als JSON (stdout), schreibt nichts in die DB                                                                                                                                   |
+| `refill-day TAG [SYM] [--force] [--allow-degrade]`                   | einen Tag ersetzen (idempotent, eine Transaktion; komprimierte Chunks werden vorher entpackt)                                                                                                                                     |
+| `refill-backfill VON BIS [SYM] [--redo] [--force] [--allow-degrade]` | Tage aufsteigend, je Tag beide Symbole; `ok`-Tage nur mit `--redo`                                                                                                                                                                |
+| `refill-stop`                                                        | laufenden `refill-batch` beenden (SIGTERM, 30 s). **Strg-C am Mac beendet ihn nicht** (ssh ohne Terminal)                                                                                                                         |
 
-Schutz: kein Start 07:45–09:30 UTC und nicht, solange Importer/Finalisierung die Sperre 7042025 halten (`--force`
-übergeht beides – nur nach Prüfung); höchstens ein Lauf (Sperre 7042029); schreibende Befehle brechen unter 15 GB
-freiem Platz ab; `book_diff` wird stundenweise mit 500 ms Pause gelesen.
+Schutz:
 
-**Wiederholung**: Ein Tag mit `failed` oder `tail_pending` (Vision-Datei des Folgetags fehlte) wird mit
-`refill-day TAG` bzw. `refill-backfill … --redo` ersetzt, solange seine Rohdaten noch da sind (`refill-status` zeigt
-`book_diff_from`). Ein abgebrochener Lauf hinterlässt `running` und die alten Zeilen des Tages (unverändert); einfach
-wiederholen. Zwischendateien liegen unter `/var/lib/orderflow-binance/refill` und werden am Laufende gelöscht; nach
-einem harten Abbruch (`refill-<SYM>-<TAG>-<pid>.*.tsv`) dürfen sie gelöscht werden.
+- vor **jedem** Symbol-Tag: nicht 07:45–09:30 UTC und nicht, solange Importer/Finalisierung die Sperre 7042025 halten
+  (Backfill hält mit Exit 3 an; `--force` übergeht beides – nur nach Prüfung);
+- höchstens ein Lauf (Sperre 7042029); schreibende Befehle brechen unter 15 GB freiem Platz ab; `book_diff` wird
+  stundenweise mit 500 ms Pause gelesen;
+- **Daten**: fehlt die Vision-Datei des Tages, wird nichts geschrieben; ein gespeicherter `ok`/`tail_pending`-Tag wird
+  nie durch schlechtere Daten ersetzt (Rohdaten beginnen nach dem Vorlauf, weniger Buchnachrichten, schlechterer
+  Zustand) – der Lauf endet mit `run=refused`. Übergehen nur mit `--allow-degrade` und nur bewusst.
+  **Kein `--redo` über Tage, deren `book_diff` ganz oder teilweise abgelaufen ist** (`refill-status` zeigt
+  `book_diff_from`).
+
+`refill-status` zeigt je Tag den Zustand der gespeicherten Daten (`ok`, `tail_pending`, `none`) und getrennt den letzten
+Lauf (`run=running|done|failed|refused`). Nach `refill-stop` bleibt `run=running` stehen, bis der Tag neu gerechnet
+wird; die gespeicherten Daten sind unverändert (nachgestellt: Abbruch während der Schreibtransaktion → keine
+Sitzung, keine Sperre, keine Zeile bleibt zurück).
+
+**Wiederholung**: Ein Tag mit `run=failed` oder `state=tail_pending` (Vision-Datei des Folgetags fehlte) wird mit
+`refill-day TAG` bzw. `refill-backfill … --redo` ersetzt, solange seine Rohdaten noch da sind. Zwischendateien liegen
+unter `/var/lib/orderflow-binance/refill`; jeder Lauf löscht Reste abgebrochener Läufe (> 1 h) und nachgeladene
+Vision-Dateien, die älter als 3 Tage sind.
+
+**Release-Schritt Passwort**: `release.sh` setzt das Passwort von `of_refill` über den `ops`-Dienst (bindet
+`refill.env` ein, nachgestellt mit einer lokalen Compose-Instanz). Scheitert der Schritt nach angewendeter 0022
+(z. B. `refill.env` fehlt), bleibt die API auf dem bisherigen Release; nach `install-server.sh` dasselbe Release
+**ohne** `--migrate` erneut ausrollen (0022 ist schon angewendet, die ausstehende Liste ist leer).
 
 **Täglicher Lauf** (R4, noch nicht eingerichtet): Timer nach 09:30 UTC mit `refill-backfill <gestern> <gestern>` und
 für `tail_pending`-Tage des Vortags `refill-day <vorgestern>`.

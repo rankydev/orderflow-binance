@@ -209,6 +209,8 @@ services:
         required: false
       - path: /etc/orderflow-binance/oi.env # OF_OI_DB_PASSWORD (Rollenpasswort of_oi, ab 0020)
         required: false
+      - path: /etc/orderflow-binance/refill.env # OF_REFILL_DB_PASSWORD (Rollenpasswort of_refill, ab 0022)
+        required: false
     environment:
       OF_DB_HOST: db
       OF_DB_PORT: '5432'

@@ -31,23 +31,31 @@ spätestens Do 2026-12-11 ausgerollt sein.
   Neubeginn (`split_cont`). Keine Mindestdauer.
 - **Vorgänger (Kette)**: gleiche Seite, |ΔP| ≤ 2 Ticks, Pause ≤ 30 s; gewählt wird der mit dem spätesten `t_last`,
   dann kleinster Abstand, dann niedrigerer Preis. Gespeichert als Verweis (`pred_dt_ms` = t0 − t0 des Vorgängers,
-  `pred_dpx` in Ticks). Eine Kette ergibt sich durch Verfolgen der Verweise.
+  `pred_dpx` in Ticks). Der Vorgänger kann eine nicht gespeicherte Episode (unter F) sein – bei hohem F meist; die
+  vollständige Kette ergibt sich dann nur aus den Trades (jederzeit neu rechenbar), unter den gespeicherten Zeilen
+  bricht sie ab.
 - **Zeitbasis**: T der Matching-Engine; Ordnung (T, Buch vor Trade, u bzw. aggId). Eingänge mit rückläufigem T werden
   auf das vorige T geklammert und gezählt (`lateEvents`). `RefillMerger` führt die beiden Ströme mit Wasserstand
   zusammen (live: R4); die Ausgabe hängt nicht von der Stückelung der Eingabe ab (Eigenschaftstest).
 - **Gespeichert** wird eine Episode, wenn G·P ≥ F (Mindestgröße, §4). Kleinere zählen in `refill_hour` (Anzahl, Σ G)
   und in `g_small_between` der nächsten gespeicherten Episode derselben Stufe.
+- **Stichprobe unter F**: jede 32. Episode unter F (Auswahl per 32-Bit-Hash aus Symbol, t0, Seite, P – reproduzierbar,
+  unabhängig von Stückelung und Startpunkt) wird mit allen Feldern gespeichert, Kennzeichen `SAMPLED_BELOW_F`, in
+  `refill_hour.n_sampled` gezählt (nicht in `n_stored`). Hochrechnung: Gewicht 32 (`RULE.SAMPLE_BELOW_F`). Damit
+  bleiben Verteilungen unter F und eine Verzerrung durch die Auswahl über F später prüfbar.
 
 ### 2.1 Messgrößen je Episode
 
 | Größe | Definition |
 |---|---|
 | G | Σ q der Episode (Seite, P). Ein Taker über mehrere Preise erzeugt je Preis eine aggTrade und damit Episoden je Preis |
-| G_band, G_row | Σ q der angreifenden Seite im Band bzw. in der Zeile mit T in [t0, t_last] |
+| G_band, G_row | Σ q der angreifenden Seite im Band bzw. in der Zeile mit T in [t0, t_last] (auch Trades gleichen T mit kleinerer aggId, die vor dem Entstehen der Episode kamen) |
 | V0 | Menge bei P nach allen Buchnachrichten mit T < t0 (streng vor t0) |
 | V0(−1/−5/−30 s) | Stand nach allen Nachrichten mit T < t0 − x |
 | V1(s), s ∈ {0; 0,3; 1; 3; 10 s} | Stand nach allen Nachrichten mit T = T_m, T_m = erstes Nachrichten-T ≥ t_last + 100 ms + s |
 | vmax, q_inc, q_dec, n_msg | über die Änderungen bei P mit T in [t0, t_last + 100 ms]: höchste Menge (mindestens V0), Σ echte Zu-/Abnahmen (wie `book_1m`), Zahl der Änderungen |
+| v_first | Stand bei P nach allen Nachrichten mit T = erstes Nachrichten-T ≥ t0 – Variante N′ = G − (max(V0, v_first) − V1) der Festlegung (Neuanlage im selben Takt) |
+| cov_lo0/hi0, cov_lo1/hi1 | vollständig bekannter Bereich (Fenster ∩ Coverage) der Seite der Stufe relativ zu P in Ticks, bei t0 und T_m(1 s): Gebote ab P + lo, Angebote bis P + hi. Damit lässt sich für jede Summe (Tiefe, Band, Zeile) auch nach Ablauf der Rohdaten feststellen, ob sie vollständig war |
 | u0, u1 | u der letzten Nachricht vor t0 bzw. der letzten mit T = T_m(1 s) – exakte Nachprüfung mit `book-check reconstruct` |
 | a_first, a_last, n_trades | aggTrade-IDs und Anzahl |
 | age_ms | seit wann P ununterbrochen > 0 ist (Deckel 30 min); `age_censored`, wenn der Beginn nicht beobachtet ist (Synchronisation, Fenstereintritt) und das Alter unter dem Deckel liegt |
@@ -71,7 +79,7 @@ G = Σ G + Σ g_small_between, V0 der ersten, V1 der letzten → N = ΣG − V0_
 | 2 | Rückzug | 2C ≥ V0 und C·P ≥ F |
 | 3 | Refill | V1 > 0 und N ≥ V0 und N·P ≥ F |
 | 4 | Wand hält | alles Übrige |
-| 0 | – | Buchwerte oder x10 fehlen |
+| 0 | – | Buchwerte oder x10 fehlen, oder V0 = V1 = 0 (vorher und nachher nichts sichtbar – weder Wand noch Nachschub messbar) |
 
 Die Klasse ist nur eine Bequemlichkeit: Sie folgt aus gespeicherten Feldern und lässt sich mit anderen Schwellen
 jederzeit neu rechnen. **Refill-Ereignis** (Zutaten q95(G), q90(N|N>0) über 7 Vortage, Aufwärmphase) wird **nicht**
@@ -91,6 +99,15 @@ gespeichert, sondern in R2/R3 aus den gespeicherten Verteilungen abgeleitet [off
 | 256 | NO_BOOK | kein gültiges Buch, Buchfelder NULL |
 | 512 | TAIL_OPEN | Daten endeten vor dem letzten Messpunkt (Folgetag fehlte); fehlende Felder NULL |
 | 1024 | RPI | reserviert (BTC/ETH am 2026-12-07 nicht betroffen; Prüfung von `exchangeInfo` nicht gebaut) [offen] |
+| 2048 / 4096 | DEPTH0_PARTIAL / DEPTH1_PARTIAL | Tiefe ±10 Bp bei t0 bzw. T_m(1 s) reicht über den bekannten Bereich oder das Fenster (Summe evtl. zu klein) |
+| 8192 | BAND_PARTIAL | Band bei t0 oder T_m(1 s) nicht vollständig bekannt |
+| 16384 | ROW_PARTIAL | Zeile bei t0 oder T_m(1 s) nicht vollständig bekannt |
+| 32768 | SAMPLED_BELOW_F | Episode unter F, als Stichprobe gespeichert |
+| 65536 | LOOKBACK_SHORT | Trades liegen < 31 min vor t0 vor (Rechnungsbeginn, fehlende Vortagesdatei): `g_small_between`/`prev_stored_dt_ms` evtl. zu klein (aus Trades neu rechenbar) |
+
+Die Teil-Kennzeichen (2048–16384) machen eine Episode nicht ungültig; P selbst ist dann bekannt, nur die jeweilige
+Summe nicht sicher vollständig. GAP_TRADES wird erst beim nächsten Trade nach einem aggId-Sprung eingetragen; eine
+schon abgeschlossene Episode davor bleibt ohne Kennzeichen (nur Trades betroffen, neu rechenbar).
 
 „Ungültig" (keine Ereignisse in der Standardansicht) = eines von 1, 2, 4, 8, 256, 512.
 
@@ -156,14 +173,15 @@ unberührt.
 | `refill_probe` | Stichprobe, Schlüssel (sym_id, ts, rv) | wie oben (segmentby sym_id) |
 | `refill_hour` | je (Symbol, Tag, Stunde, Seite, rv): alle Episoden, gespeicherte, gespeicherte ungültige, aggTrades der angreifenden Seite | klein |
 | `refill_gap` | Lücken der Erkennung (book_invalid, trades_gap, trades_missing, tail_open, no_data, später late) | klein |
-| `refill_status` | je Symbol-Tag: Zustand (running/ok/tail_pending/failed), F, Wasserstand `written_to`, Parameter, Prüfwerte | klein |
+| `refill_status` | je (Symbol, Tag, rv): Zustand der **gespeicherten** Daten (none/ok/tail_pending), F, Zähler, Wasserstand `written_to`, Parameter, Prüfwerte – und getrennt davon der letzte Lauf (`run_state` running/done/failed/refused, `run_note`) | klein |
 
 Mengen in Lots, Preise in `price_unit` wie `fp_1m`. Ein Tag wird nur als Ganzes ersetzt (Löschen + COPY in einer
 Transaktion); ist er schon komprimiert, entpackt `of_refill_open_day(day)` (SECURITY DEFINER, nur diese beiden
 Tabellen, `lock_timeout` 5 s) die betroffenen Chunks vorher, die Policy verdichtet sie später wieder vollständig.
 
 Rolle `of_refill`: LOGIN, CONNECTION LIMIT 3, `statement_timeout` 300 s, `lock_timeout` 10 s; liest `symbol`,
-`book_diff`, `book_snap`, `book_gap`, `book_status`; schreibt nur `refill_*`; keine Rechte an Trade-, Footprint-,
+`book_diff`, `book_snap`, `book_gap`; schreibt nur `refill_*` (auf Episoden und Stichprobe nur INSERT/DELETE und
+UPDATE der Spalte `flags`); keine Rechte an Trade-, Footprint-,
 Recorder- oder Laborobjekten. Passwort aus `/etc/orderflow-binance/refill.env` (install-server.sh), gesetzt von
 release.sh nach den Migrationen (SCRAM-Verifier, nie ausgegeben). `of_api` liest die neuen Tabellen (R3).
 
@@ -176,16 +194,23 @@ release.sh nach den Migrationen (SCRAM-Verifier, nie ausgegeben). `of_api` liest
   Datei ersetzt ihn.
 - Buch gestreamt: `book_diff` stundenweise per Cursor (32 Zeilen je Abruf), Pause zwischen den Stunden
   (`OF_REFILL_PAUSE_MS`), Schnappschüsse vorausschauend in Stundenstücken. Proben wie `book-check verify`:
-  Schnappschuss-Probe (periodic/check gegen die eigene Rekonstruktion; bei Abweichung Neuaufsetzen + Lücke),
-  REST-Probe, Ketten-Probe (pu; unentdeckte Lücke → ungültig bis zum nächsten Schnappschuss). Zählwerte in
-  `refill_status.stats`.
+  Schnappschuss-Probe (periodic/check gegen die eigene Rekonstruktion), REST-Probe (unabhängiger Börsenstand),
+  Ketten-Probe (pu; unentdeckte Lücke → ungültig bis zum nächsten Schnappschuss). Weicht eine Schnappschuss- oder
+  REST-Probe ab, gilt der **ganze Zeitraum seit der letzten bestandenen Probe** (bzw. dem letzten Neuaufsetzen) als
+  Buchlücke: Lücke `snapshot_mismatch`/`rest_mismatch` in `refill_gap`, GAP_BOOK für alle Episoden und Stichproben
+  in ±30 s darum – auch für schon abgeschlossene (nachträglich in derselben Schreibtransaktion). Danach setzt der
+  Strom aus dem Schnappschuss neu auf (REST: beim nächsten Schnappschuss). Zählwerte in `refill_status.stats`.
 - Trades: Datei des Recorder-Archivs (nur lesend gemountet), sonst Kopie bzw. Download nach `/work` mit `.CHECKSUM`;
   jede Datei wird vor dem Lesen gegen ihre CHECKSUM geprüft.
 - Ausgabe zuerst in Zwischendateien unter `/work` (kein Halten des Tages im Speicher), dann eine kurze
   Schreibtransaktion. Speicher hängt nur vom Geschehen der letzten ≈ 125 s ab (offene Episoden, Buch-Historie,
   Trade-Extremwerte), nie von der Tagesgröße.
-- Schutz des Betriebs: höchstens ein Lauf (Advisory-Lock 7042029), kein Start im Finalisierungsfenster 07:45–09:30 UTC
-  und nicht, solange Importer/Finalisierung die Sperre 7042025 halten (`--force` übergeht beides); keine Sperren auf
+- Schutz der Daten: Fehlt die Vision-Datei des Tages, wird nichts geschrieben. Ein gespeicherter ok/tail_pending-Tag
+  wird nicht durch einen schlechteren Lauf ersetzt (Rohdaten beginnen nach dem Vorlauf, weniger Buchnachrichten,
+  schlechterer Zustand) – nur mit `--allow-degrade`. Ein Lauf ändert `state` und Zähler nur, wenn er schreibt.
+- Schutz des Betriebs: höchstens ein Lauf (Advisory-Lock 7042029); **vor jedem Symbol-Tag** geprüft: kein Beginn im
+  Finalisierungsfenster 07:45–09:30 UTC und nicht, solange Importer/Finalisierung die Sperre 7042025 halten
+  (ein Backfill hält dann mit Exit 3 an; `--force` übergeht beides); Abbruch von außen mit `book.sh refill-stop`; keine Sperren auf
   Book-/Trade-Tabellen außer AccessShare beim Lesen (kurze Abfragen, kein Konflikt mit Retention/Columnstore-Jobs der
   Book-Tabellen, die Buchtage des Backfills laufen frühestens 12-14 ab).
 - Täglicher Lauf (R4): `refill-backfill <gestern> <gestern>` per Timer nach 09:30 UTC; Tage mit `tail_pending`
@@ -201,12 +226,13 @@ release.sh nach den Migrationen (SCRAM-Verifier, nie ausgegeben). `of_api` liest
    stundenlang laufen); der Verweis ist lokal und deterministisch.
 4. **V1/Tiefe „nach allen Nachrichten mit T = T_m"** statt „nach der ersten": gleich, solange jede Depth-Nachricht ihr
    eigenes T hat (Normalfall); nur Hilfsdatensätze gleichen T werden mitgezählt.
-5. **G von Band/Zeile**: Trades mit T ≤ t_last (auch spätere aggIds desselben T, z. B. beim Fegen).
+5. **G von Band/Zeile**: alle Trades der Seite im Band bzw. in der Zeile mit T in [t0, t_last], auch die mit gleichem T
+   vor bzw. nach der ersten aggId der Episode (Fegen).
 6. **Stichprobe**: G über [τ, τ + 1 s] (die Festlegung nennt „dieselben Fenster", ohne Episodenende).
 7. **RPI-Kennzeichen** nicht gesetzt (Prüfung `exchangeInfo` nicht gebaut; BTC/ETH nicht betroffen).
 8. **Health/Bericht, Export zum Mac (`refill_episode` per COPY binary), Timer**: nicht in R1 (Auftrag: Timer erst R4);
    Status über `deploy/book.sh refill-status`.
-9. **Determinismus Nachrechnung ↔ live**: für Tag D unabhängig vom Startpunkt bis auf einen Sonderfall: ein
+9. **Determinismus Nachrechnung ↔ live** (Test „Unabhängigkeit vom Startpunkt"): für Tag D unabhängig vom Startpunkt bis auf einen Sonderfall: ein
    ununterbrochener Angriff (Trades bei P im Abstand ≤ 1 s) über mehr als 35 min verschiebt die 60-s-Teilung.
 
 10. **Coverage (Festlegung §1.7) gilt nicht immer**: Die Festlegung nahm an, ±10 Bp um die Mitte lägen immer im
@@ -215,6 +241,15 @@ release.sh nach den Migrationen (SCRAM-Verifier, nie ausgegeben). `of_api` liest
     `coverage_out` (12-06: 5 % bzw. 3 %). Die Kennzeichnung ist richtig (Stufen außerhalb des bekannten Bereichs
     können fehlen); ob der Book-Recorder den bekannten Bereich bei Preisbewegung erweitern soll, ist eine offene Frage
     an den Book-Recorder (nicht Teil von R1, Recorder unverändert).
+
+11. **N′ der Festlegung** (Neuanlage im selben Takt) ist über `v_first` ableitbar; zusätzlich gespeichert, nicht als
+    eigene Spalte.
+12. **Klasse bei V0 = V1 = 0**: nicht klassifizierbar (0) statt „Wand hält" (die Regel der Festlegung ergäbe
+    „Wand hält", obwohl vorher und nachher nichts sichtbar war). Klassen sind neu rechenbar.
+13. **Bekannte Grenzen ohne Datenverlust** (nur Trades oder Betrieb, neu rechenbar bzw. ohne Folgen): GAP_TRADES erst
+    beim nächsten Trade (§2.3); Vorgänger oft unter F (§2); beim Backfill alter Tage kann die Columnstore-Policy einen
+    Tag zwischen zwei Läufen verdichten, der nächste Lauf entpackt ihn wieder (Arbeit, kein Fehler);
+    `statement_timeout` 300 s gilt je Stunden-Cursor – gemessen ≈ 20 s, auf dem Server einmal beobachten.
 
 ## 8. Grenzen der Aussage (unverändert aus der Festlegung)
 
