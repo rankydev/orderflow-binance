@@ -676,6 +676,13 @@ Prüfen (alles nur lesend):
   derselben Update-ID; eine Abweichung führt automatisch zur Neusynchronisation und steht als Lücke
   `check_mismatch` in `book_gap`). `out.viewErrors` 0 (Fensterstrom-Fehler: nie normal, macht den
   Dienst `unhealthy`, Lücke `window_mismatch`).
+- Rand-Prüfung (ab dem Release mit 4bbc05c; `book.sh health` zeigt je Symbol `edge` und `prunes`, bei einem älteren
+  Recorder `null`): `edge.checks` steigt nur, wenn die Mitte dem Rand des bekannten Bereichs nahekommt;
+  `edge.failed` sollte 0 bleiben (jede Abweichung erzwingt eine Neusynchronisation, Lücke in `book_gap`);
+  wächst `edge.ineffective` stetig mit `edge.checks`, bringen die Prüfungen keine Reichweite (Backoff greift, kein
+  Fehler, aber beobachten). `reachBp` = Reichweite des letzten REST-Schnappschusses, `thresholdBp` = wirksame
+  Schwelle (≤ `reachBp`); `thresholdBp` null heißt „noch nicht synchron/gemessen". `prunes` zählt
+  Fenster-Beschneidungen des lokalen Buchs (Zunahme normal bei starker Bewegung).
 - `deploy/book.sh report nach-start` → `status|…|synced=t`, keine `gap_open|` außer ggf. `liq`,
   `size|…`, `retention|book_diff|14 days`.
 - Nach ≥ 30 min: `deploy/book.sh verify 2026-MM-DDTHH:MM:00Z 2026-MM-DDTHH:MM:00Z` (Zeitraum der
