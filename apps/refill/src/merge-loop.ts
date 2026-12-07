@@ -23,6 +23,8 @@ export interface FeedOptions {
   dayStart: number;
   /** bekannte fehlende Tradebereiche; wird während des Lesens ergänzt (Tradequelle) */
   missing: readonly MissingRange[];
+  /** Buchquelle am Ende schließen (Standard true) */
+  closeBook?: boolean;
   /** alle n Ereignisse aufgerufen (Speichermessung) */
   onTick?: () => void;
 }
@@ -85,9 +87,10 @@ export async function feed(
       if (o.onTick && ++k % 200_000 === 0) o.onTick();
     }
   } finally {
-    // vorzeitig beendete Quellen schließen (offener book_diff-Cursor blockiert sonst die Verbindung)
-    await book.return?.(undefined);
+    // vorzeitig beendete Tradequelle schließen; die Buchquelle schließt der Aufrufer (er liest sie ggf. weiter, um
+    // die nächste Probe nach dem Datenende zu sehen) – offener book_diff-Cursor blockiert sonst die Verbindung
     await trades.return?.(undefined);
+    if (o.closeBook !== false) await book.return?.(undefined);
   }
   return dataEnd(o);
 }

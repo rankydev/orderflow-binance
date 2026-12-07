@@ -42,6 +42,8 @@ export interface BookSourceStats {
    * gekennzeichnet (auch nachträglich, run-day writeDay).
    */
   badRanges: { from: number; to: number; reason: string }[];
+  /** T der letzten bestandenen Probe bzw. des letzten Neuaufsetzens (−∞: keine) */
+  lastGoodT: number;
 }
 
 export function newBookStats(): BookSourceStats {
@@ -67,6 +69,7 @@ export function newBookStats(): BookSourceStats {
     lastT: null,
     examples: [],
     badRanges: [],
+    lastGoodT: -Infinity,
   };
 }
 
@@ -248,6 +251,7 @@ export async function* bookEvents(
     stats.resets++;
     stats.firstT ??= s.snap.T;
     lastGood = s.snap.T;
+    stats.lastGoodT = lastGood;
     out.push({ k: 'reset', snap: s.snap, gap });
   };
   if (start) {
@@ -291,7 +295,7 @@ export async function* bookEvents(
         valid = false;
         stats.invalidations++;
         out.push({ k: 'invalid', T: s.snap.T, reason: 'rest_mismatch' });
-      } else lastGood = s.snap.T;
+      } else stats.lastGoodT = lastGood = s.snap.T;
       return;
     }
     if (k === 'start' || k === 'sync' || k === 'resume' || !valid) {
@@ -314,7 +318,7 @@ export async function* bookEvents(
       doReset(s, true);
       return;
     }
-    lastGood = s.snap.T;
+    stats.lastGoodT = lastGood = s.snap.T;
     out.push({ k: 'coverage', T: s.snap.T, coverage: s.snap.coverage });
   };
 

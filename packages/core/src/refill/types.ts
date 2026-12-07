@@ -292,6 +292,8 @@ export interface RefillStats {
   maxPending: number;
   maxHistory: number;
   lateEvents: number;
+  /** nachträglich gemeldete Lücken mit Beginn vor dem aktuellen Stand (keine verspäteten Ereignisse) */
+  pastGaps: number;
 }
 
 export interface RefillSink {

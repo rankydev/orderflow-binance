@@ -10,6 +10,7 @@ import {
   FLAG,
   mergeEpisodes,
   probeSlot,
+  RefillEngine,
   RefillMeasure,
   sampledBelowF,
   RULE,
@@ -537,7 +538,9 @@ describe('Wächter der Regelversion', () => {
     // Neu eingefroren 2026-12-07 (Review-Korrekturen vor jedem Rollout, rv bleibt 1, da noch nichts gespeichert
     // ist): neue Felder v_first/cov_*, Kennzeichen *_PARTIAL/SAMPLED_BELOW_F/LOOKBACK_SHORT, Stichprobe unter F,
     // Band/Zeile mit früheren Trades gleichen T, V0 = V1 = 0 → nicht klassifizierbar
-    expect(h).toBe('3cc9e2cbcf066408');
+    // 2026-12-07 (Nachreview N2): nur der neue Zähler stats.pastGaps kam hinzu; ohne ihn ergibt dieselbe Ausgabe
+    // weiter 3cc9e2cbcf066408 (geprüft) – Episoden, Stichproben, Stunden und Lücken unverändert
+    expect(h).toBe('850740b5e3ceb5ee');
   });
 });
 
@@ -675,5 +678,38 @@ describe('Korrekturen nach Review (H1–H3, L1, L3, L4)', () => {
     expect(JSON.stringify(late.episodes)).toBe(JSON.stringify(full.episodes));
     expect(JSON.stringify(late.probes)).toBe(JSON.stringify(full.probes));
     expect(JSON.stringify(late.res.hours)).toBe(JSON.stringify(full.res.hours));
+  });
+});
+
+describe('Nachreview (N2, N4)', () => {
+  it('N4: mergeEpisodes verweigert Zeilen der Stichprobe unter F (sonst G doppelt)', () => {
+    const r = { t0: 0, tLast: 10, g: 5, v0: 1, v1: [null, null, 1, null, null], gSmallBetween: 0 };
+    expect(() => mergeEpisodes([r, { ...r, t0: 2_000, flags: FLAG.SAMPLED_BELOW_F }])).toThrow(
+      /SAMPLED_BELOW_F/,
+    );
+    expect(mergeEpisodes([r, { ...r, t0: 2_000, flags: FLAG.GAP_BOOK }]).g).toBe(10);
+  });
+
+  it('N2: nachträglich gemeldete Lücke zählt als pastGaps, nicht als lateEvents', () => {
+    const s = new Script().reset(D0, lv(50)).pulse(D0 + 50, T0 + 40_000);
+    s.buy(T0, BA, 5);
+    const ev: In[] = [...s.build()];
+    // Lücke mit Beginn in der Vergangenheit, eingeordnet nach T0 + 20 s (wie eine abweichende Probe)
+    const i = ev.findIndex((x) => 'b' in x && x.b.k === 'msg' && x.b.m.T >= T0 + 20_000);
+    ev.splice(i, 0, {
+      b: { k: 'gap', from: T0 - 10_000, to: T0 + 20_000, reason: 'snapshot_mismatch', book: true },
+    });
+    // Einordnung bei from (< aktueller Stand) – im Merger nach Klammerung; direkt in die Engine
+    const eps: EpisodeRow[] = [];
+    const eng = new RefillEngine(cfg({ minNotional: 0 }), {
+      episode: (r) => eps.push(r),
+      probe: () => {},
+    });
+    for (const x of ev)
+      if ('b' in x) eng.book(x.b);
+      else eng.trade(x.t);
+    const res = eng.finish(END);
+    expect([res.stats.pastGaps, res.stats.lateEvents]).toEqual([1, 0]);
+    expect(at(eps, BA)[0]!.flags & FLAG.GAP_BOOK).toBe(FLAG.GAP_BOOK);
   });
 });

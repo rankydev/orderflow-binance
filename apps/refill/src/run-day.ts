@@ -39,6 +39,11 @@ import {
 } from './trade-source.ts';
 
 const DAY = 86_400_000;
+/**
+ * Wie weit der Buchstrom über das Datenende hinaus gelesen wird, um die nächste Probe zu sehen (periodic alle 60 s,
+ * REST alle 5 min; 15 min Reserve gegen eine Verbindungspause). Nur Probe, keine Episoden.
+ */
+export const PROBE_LOOKAHEAD_MS = 15 * 60_000;
 
 /** Eigene Sperre: höchstens ein Nachrechnungslauf gleichzeitig (Schlüssel neben 7042025–7042028). */
 export const REFILL_LOCK_KEY = 7_042_029;
@@ -169,7 +174,9 @@ export async function runDay(o: RunDayOptions): Promise<RunDayResult> {
     const bookIt = bookEvents(
       dbBookStore(o.sql, o.sqlRead, spec.symId, bstats),
       from,
-      to,
+      // Buch über das Datenende hinaus lesen: die nächste Probe nach Tagesende entscheidet, ob die letzten Episoden
+      // des Tages aus einem falschen Buch stammen (Nachlauf, höchstens 15 min; die Engine bekommt nur bis `to`)
+      to + PROBE_LOOKAHEAD_MS,
       bstats,
       o.pauseMs,
     )[Symbol.asyncIterator]();
@@ -179,8 +186,27 @@ export async function runDay(o: RunDayOptions): Promise<RunDayResult> {
       dayStart,
       missing: tstats.missing,
       onTick: sample,
+      closeBook: false,
     });
+    // Nachlauf nur für die Proben: weiterlesen, bis eine Probe nach dem Datenende bestanden hat oder eine
+    // abweicht (dann liegt ein Zeitraum in bstats.badRanges, writeDay kennzeichnet die betroffenen Zeilen)
+    const badBefore = bstats.badRanges.length;
+    try {
+      while (bstats.lastGoodT < endT && bstats.badRanges.length === badBefore) {
+        const r = await bookIt.next();
+        if (r.done) break;
+      }
+    } finally {
+      await bookIt.return?.(undefined);
+    }
+    const lateBad = bstats.badRanges.slice(badBefore);
     const res = eng.finish(endT);
+    // nach dem Ende erkannte Abweichungen auch als Lücke des Tages vermerken
+    for (const r of lateBad) {
+      const a = Math.max(r.from, dayStart);
+      const b = Math.min(r.to, dayEnd);
+      if (a <= b) res.gaps.push({ from: a, to: b, reason: r.reason });
+    }
     sample();
     epSpool?.close();
     prSpool?.close();

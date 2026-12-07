@@ -55,7 +55,7 @@ spätestens Do 2026-12-11 ausgerollt sein.
 | V1(s), s ∈ {0; 0,3; 1; 3; 10 s} | Stand nach allen Nachrichten mit T = T_m, T_m = erstes Nachrichten-T ≥ t_last + 100 ms + s |
 | vmax, q_inc, q_dec, n_msg | über die Änderungen bei P mit T in [t0, t_last + 100 ms]: höchste Menge (mindestens V0), Σ echte Zu-/Abnahmen (wie `book_1m`), Zahl der Änderungen |
 | v_first | Stand bei P nach allen Nachrichten mit T = erstes Nachrichten-T ≥ t0 – Variante N′ = G − (max(V0, v_first) − V1) der Festlegung (Neuanlage im selben Takt) |
-| cov_lo0/hi0, cov_lo1/hi1 | vollständig bekannter Bereich (Fenster ∩ Coverage) der Seite der Stufe relativ zu P in Ticks, bei t0 und T_m(1 s): Gebote ab P + lo, Angebote bis P + hi. Damit lässt sich für jede Summe (Tiefe, Band, Zeile) auch nach Ablauf der Rohdaten feststellen, ob sie vollständig war |
+| cov_lo0/hi0, cov_lo1/hi1 | vollständig bekannter Bereich (Fenster ∩ Coverage) der Seite der Stufe relativ zu P in Ticks, bei t0 und T_m(1 s): Gebote ab P + lo, Angebote bis P + hi. Damit sind Band und Zeile (t0, t1) sowie die Tiefe bei t0 (Mitte aus best_bid/best_ask) auch nach Ablauf der Rohdaten auf Vollständigkeit prüfbar. **Tiefe bei t1 nur über DEPTH1_PARTIAL** (die Mitte bei T_m(1 s) ist nicht gespeichert). Für V0(−1/−5/−30 s) und V1 bei s ≠ 1 s gibt es keine eigene Coverage: P liegt bei t0 im bekannten Bereich (sonst COVERAGE_OUT), und die Coverage ändert sich nur mit Schnappschüssen – Restrisiko klein, für R2 vermerkt |
 | u0, u1 | u der letzten Nachricht vor t0 bzw. der letzten mit T = T_m(1 s) – exakte Nachprüfung mit `book-check reconstruct` |
 | a_first, a_last, n_trades | aggTrade-IDs und Anzahl |
 | age_ms | seit wann P ununterbrochen > 0 ist (Deckel 30 min); `age_censored`, wenn der Beginn nicht beobachtet ist (Synchronisation, Fenstereintritt) und das Alter unter dem Deckel liegt |
@@ -98,7 +98,7 @@ gespeichert, sondern in R2/R3 aus den gespeicherten Verteilungen abgeleitet [off
 | 128 | AGE_CENSORED | Alter zensiert |
 | 256 | NO_BOOK | kein gültiges Buch, Buchfelder NULL |
 | 512 | TAIL_OPEN | Daten endeten vor dem letzten Messpunkt (Folgetag fehlte); fehlende Felder NULL |
-| 1024 | RPI | reserviert (BTC/ETH am 2026-12-07 nicht betroffen; Prüfung von `exchangeInfo` nicht gebaut) [offen] |
+| 1024 | RPI | reserviert; nicht gesetzt. Geprüft 2026-12-07 10:30 UTC über die öffentliche `GET fapi/v1/exchangeInfo`: BTCUSDT und ETHUSDT ohne `RPI` in `permissionSets` (andere Symbole, z. B. LTCUSDT, mit). Laufende Prüfung (täglich, Festlegung §1.7) nicht gebaut [offen, R4] |
 | 2048 / 4096 | DEPTH0_PARTIAL / DEPTH1_PARTIAL | Tiefe ±10 Bp bei t0 bzw. T_m(1 s) reicht über den bekannten Bereich oder das Fenster (Summe evtl. zu klein) |
 | 8192 | BAND_PARTIAL | Band bei t0 oder T_m(1 s) nicht vollständig bekannt |
 | 16384 | ROW_PARTIAL | Zeile bei t0 oder T_m(1 s) nicht vollständig bekannt |
@@ -242,7 +242,7 @@ release.sh nach den Migrationen (SCRAM-Verifier, nie ausgegeben). `of_api` liest
 5. **G von Band/Zeile**: alle Trades der Seite im Band bzw. in der Zeile mit T in [t0, t_last], auch die mit gleichem T
    vor bzw. nach der ersten aggId der Episode (Fegen).
 6. **Stichprobe**: G über [τ, τ + 1 s] (die Festlegung nennt „dieselben Fenster", ohne Episodenende).
-7. **RPI-Kennzeichen** nicht gesetzt (Prüfung `exchangeInfo` nicht gebaut; BTC/ETH nicht betroffen).
+7. **RPI-Kennzeichen** nicht gesetzt: einmal geprüft (2026-12-07, `exchangeInfo`: BTCUSDT/ETHUSDT ohne `RPI` in `permissionSets`), tägliche Prüfung nicht gebaut (R4).
 8. **Health/Bericht, Export zum Mac (`refill_episode` per COPY binary), Timer**: nicht in R1 (Auftrag: Timer erst R4);
    Status über `deploy/book.sh refill-status`.
 9. **Determinismus Nachrechnung ↔ live** (Test „Unabhängigkeit vom Startpunkt"): für Tag D unabhängig vom Startpunkt bis auf einen Sonderfall: ein
@@ -259,6 +259,14 @@ release.sh nach den Migrationen (SCRAM-Verifier, nie ausgegeben). `of_api` liest
     eigene Spalte.
 12. **Klasse bei V0 = V1 = 0**: nicht klassifizierbar (0) statt „Wand hält" (die Regel der Festlegung ergäbe
     „Wand hält", obwohl vorher und nachher nichts sichtbar war). Klassen sind neu rechenbar.
+14. **Probe nach Tagesende (Nachreview N1)**: Der Lauf für D liest das Buch bis zur nächsten bestandenen Probe nach dem
+    Datenende weiter (höchstens 15 min, nur Proben, keine Episoden). Weicht diese ab, werden die betroffenen Episoden
+    von D in derselben Schreibtransaktion gekennzeichnet; kein Episodenwert ändert sich.
+15. **Zusammenfassen** (`mergeEpisodes`) verweigert Zeilen der Stichprobe unter F (SAMPLED_BELOW_F): deren G steckt
+    schon in `g_small_between` der nächsten gespeicherten Episode.
+16. **Zähler** (Nachreview N2): `stats.pastGaps` zählt nachträglich gemeldete Lücken (Beginn in der Vergangenheit, z. B.
+    seit der letzten guten Probe) getrennt von `lateEvents` (verspätete Ereignisse; live in R4 ein Fehlerfall).
+
 13. **Bekannte Grenzen ohne Datenverlust** (nur Trades oder Betrieb, neu rechenbar bzw. ohne Folgen): GAP_TRADES erst
     beim nächsten Trade (§2.3); Vorgänger oft unter F (§2); beim Backfill alter Tage kann die Columnstore-Policy einen
     Tag zwischen zwei Läufen verdichten, der nächste Lauf entpackt ihn wieder (Arbeit, kein Fehler);

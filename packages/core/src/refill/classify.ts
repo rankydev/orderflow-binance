@@ -1,7 +1,7 @@
 // Klassenregel Regelversion 1 (Festlegung §1.6): vier Ausgänge, vollständig und überschneidungsfrei, die
 // Reihenfolge entscheidet. Nur aus gespeicherten Feldern – später mit anderen Schwellen neu rechenbar.
 // Ganzzahlig: Vergleiche mit F als Notional (Menge · P ≥ F), 0,5 · V0 als 2 · C ≥ V0.
-import { CLS, RULE } from './types.ts';
+import { CLS, FLAG, RULE } from './types.ts';
 
 export interface ClassInput {
   px: number;
@@ -43,6 +43,8 @@ export function classify(e: ClassInput, minNotional: number): number {
 }
 
 export interface MergeInput {
+  /** Kennzeichen; Zeilen der Stichprobe unter F (SAMPLED_BELOW_F) sind nicht zusammenfassbar */
+  flags?: number;
   t0: number;
   tLast: number;
   g: number;
@@ -68,6 +70,11 @@ export function mergeEpisodes(rows: readonly MergeInput[]): {
   approx: boolean;
 } {
   if (!rows.length) throw new Error('mergeEpisodes: leer');
+  // Stichprobe unter F steckt schon in g_small_between der nächsten gespeicherten Episode: mitzählen hieße G doppelt
+  if (rows.some((r) => ((r.flags ?? 0) & FLAG.SAMPLED_BELOW_F) !== 0))
+    throw new Error(
+      'mergeEpisodes: Zeilen der Stichprobe unter F (SAMPLED_BELOW_F) nicht zusammenfassen',
+    );
   const first = rows[0]!;
   const last = rows[rows.length - 1]!;
   let g = 0;

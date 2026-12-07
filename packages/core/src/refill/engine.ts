@@ -138,6 +138,7 @@ export class RefillEngine {
     maxPending: 0,
     maxHistory: 0,
     lateEvents: 0,
+    pastGaps: 0,
   };
 
   constructor(cfg: RefillConfig, sink: RefillSink) {
@@ -214,7 +215,11 @@ export class RefillEngine {
   book(ev: RefillBookEvent): void {
     const T0 =
       ev.k === 'msg' ? ev.m.T : ev.k === 'reset' ? ev.snap.T : ev.k === 'gap' ? ev.from : ev.T;
-    const T = this.clock(T0);
+    // eine nachträglich gemeldete Lücke (Beginn in der Vergangenheit, z. B. seit der letzten guten Probe) ist kein
+    // verspätetes Ereignis: eigener Zähler, eingeordnet beim aktuellen Stand, Intervall mit den echten Grenzen
+    const past = ev.k === 'gap' && T0 < this.now;
+    if (past) this.stats.pastGaps++;
+    const T = past ? this.now : this.clock(T0);
     this.step(T);
     switch (ev.k) {
       case 'msg':
