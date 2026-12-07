@@ -26,7 +26,13 @@ import {
   groupOf,
   type LiqGroup,
 } from '../liq/model.ts';
-import { plainFetch, RequestQueue, type FetchFn, type Want } from '../request-queue.ts';
+import {
+  plainFetch,
+  RequestQueue,
+  retryAfterMs,
+  type FetchFn,
+  type Want,
+} from '../request-queue.ts';
 import { chunkSpanSec } from '../tiles.ts';
 import { displayZone, fmtShown, zoneLabel } from '../time-format.ts';
 import type { BarItem, SymbolInfo } from '../types.ts';
@@ -78,14 +84,17 @@ export const RFL_MAX_CHUNKS = 24;
  * Abschnitt; je Ansicht entstehen so nur Anfragen für das Sichtbare und seine beiden Ränder (2 gleichzeitig).
  */
 export const RFL_MAX_PIECES = 16;
+/** Längste Wartezeit der Bremse bei einem langsamen Server (ms). */
+export const RFL_SLOW_MAX_MS = 60_000;
 export const RFL_CLUSTER_MARGIN = 16;
 /** Mindestabstand (CSS-px) zweier Rauten derselben Seite, unter dem sie gebündelt werden. */
 export const RFL_CLUSTER_PX = 12;
 /**
  * Cache: höchstens so viele Antworten und Bytes (Spalten als Typed Arrays, ≈ 80 B je Kandidat; Marker-Objekte
- * entstehen nur für den sichtbaren Bereich). 24 MB ≈ 300 000 Kandidaten je Panel.
+ * entstehen nur für den sichtbaren Bereich). 24 MB ≈ 300 000 Kandidaten je Panel; viele kleine Stücke eines geteilten
+ * Abschnitts zählen nach Bytes, nicht nach Anzahl.
  */
-const RFL_CACHE_ENTRIES = 32;
+const RFL_CACHE_ENTRIES = 64;
 export const RFL_CACHE_BYTES = 24 * 1024 * 1024;
 const HOLD_MS = 150;
 const MAX_HOLD_MS = 2_000;
@@ -202,10 +211,22 @@ export class RefillLayer implements IPanePrimitive<Time> {
 
   constructor(host: RflHost, fetchFn?: FetchFn) {
     this.host = host;
+    const f = fetchFn ?? plainFetch;
+    // Rückmeldung je Antwort für die Bremse der ganzen Ebene (langsamer Server: 503/Zeitlimit)
+    const watched: FetchFn = async (u, i) => {
+      try {
+        const r = await f(u, i);
+        this.noteStatus(r.status, r.headers.get('Retry-After'));
+        return r;
+      } catch (e) {
+        if (!i.signal.aborted) this.noteStatus(0, null);
+        throw e;
+      }
+    };
     this.queue = new RequestQueue(
       (key, buf) => this.onLoaded(key, buf),
       (key, status, err, body) => this.onRejected(key, status, err, body),
-      fetchFn ?? plainFetch,
+      watched,
       2,
     );
     this.queue.label = () => 'Refill';
@@ -252,6 +273,32 @@ export class RefillLayer implements IPanePrimitive<Time> {
     this.hovered = -1;
     this.frame();
     this.redraw();
+  }
+
+  /**
+   * Bremse der ganzen Ebene: nach einer vorübergehenden Ablehnung (5xx, 408/429, Netzwerkfehler) fragt die Ebene
+   * bis `slowUntil` nichts Neues an – auch nicht andere Abschnitte, Nachbarn oder nach einer Geste –, die
+   * Wartezeit wächst je Fehler in Folge (2, 4, 8 … 60 s, mindestens Retry-After). Die Warteschlange hat zusätzlich
+   * ihren Backoff je Schlüssel; ohne diese Bremse liefen bei einem langsamen Server alle Abschnitte gleichzeitig in
+   * dieselbe Zeitgrenze.
+   */
+  private slowUntil = 0;
+  private slowFails = 0;
+
+  private noteStatus(status: number, retryAfter: string | null): void {
+    if (status >= 200 && status < 300) {
+      this.slowFails = 0;
+      this.slowUntil = 0;
+      return;
+    }
+    if (!(status === 0 || status >= 500 || status === 408 || status === 429)) return;
+    this.slowFails++;
+    const ra = retryAfterMs(retryAfter) ?? 0;
+    const wait = Math.max(
+      Math.min(RFL_SLOW_MAX_MS, 2000 * 2 ** (this.slowFails - 1)),
+      Math.min(ra, RFL_SLOW_MAX_MS),
+    );
+    this.slowUntil = performance.now() + wait;
   }
 
   /** Ebene für dieses Symbol angekündigt (/symbols refills.available)? Ältere Server: nein. */
@@ -316,6 +363,13 @@ export class RefillLayer implements IPanePrimitive<Time> {
       for (let i = 0; i + 1 < b.length; i++) {
         const key = this.pieceKey(s.name, tf, c, b[i]!, b[i + 1]!);
         if (this.rejected.has(key)) continue;
+        // geteilter Abschnitt: nur Stücke beim sichtbaren Bereich anfragen (sonst wüchse der Bedarf mit jedem
+        // Schnitt und verdrängte sich im Cache gegenseitig); die übrigen stehen als „nicht geladen – wird beim
+        // Hineinscrollen geladen" im Bild
+        if (b.length > 2 && !this.cache.has(key) && !this.nearVisible(b[i]!, b[i + 1]!)) {
+          if (this.queue.isPending(key)) retain.add(key);
+          continue;
+        }
         if (this.deferred.has(key)) {
           // erst wenn es ins Bild kommt: erneut anfragen (die Antwort 422 teilt es dann am Sichtbaren)
           if (!this.overlapsVisible(b[i]!, b[i + 1]!)) continue;
@@ -340,6 +394,15 @@ export class RefillLayer implements IPanePrimitive<Time> {
           reload: e !== undefined,
         });
       }
+    }
+    if (now < this.slowUntil) {
+      // Bremse: nur laufende Anfragen behalten, nichts Neues (Wiederholung erst nach der Wartezeit)
+      this.queue.setWanted(
+        wants.filter((w) => this.queue.isPending(w.key)),
+        retain,
+      );
+      this.armRetry(this.slowUntil - now + 20);
+      return;
     }
     if (wants.length > 0 && this.host.busy()) {
       this.holdSince ??= now;
@@ -431,6 +494,25 @@ export class RefillLayer implements IPanePrimitive<Time> {
     queueMicrotask(() => this.onChange?.());
   }
 
+  /**
+   * Teilungsplan verdichten: einen Schnitt nur behalten, wenn ein angrenzendes Stück geladen (Cache), gerade
+   * angefragt oder das abgelehnte Stück selbst ist.
+   */
+  private compactPlan(prefix: string, plan: readonly number[], rejectedKey: string): number[] {
+    const live = (a: number, b: number) => {
+      const key = `${prefix}|${a}|${b}`;
+      return key === rejectedKey || this.cache.has(key) || this.queue.isPending(key);
+    };
+    const out = [plan[0]!];
+    for (let i = 1; i + 1 < plan.length; i++) {
+      const left = live(out[out.length - 1]!, plan[i]!) || live(plan[i - 1]!, plan[i]!);
+      const right = live(plan[i]!, plan[i + 1]!);
+      if (left || right) out.push(plan[i]!);
+    }
+    out.push(plan[plan.length - 1]!);
+    return out;
+  }
+
   /** Sichtbarer Bereich in ms, an den Zeitrahmen ausgerichtet [va, vb); null ohne Bereich. */
   private visibleMs(): [number, number] | null {
     const vis = this.host.visibleTimeRange();
@@ -440,6 +522,14 @@ export class RefillLayer implements IPanePrimitive<Time> {
       Math.floor((vis[0] * 1000) / tfMs) * tfMs,
       (Math.floor((vis[1] * 1000) / tfMs) + 1) * tfMs,
     ];
+  }
+
+  /** Stück schneidet den sichtbaren Bereich oder liegt höchstens eine Bildbreite daneben. */
+  private nearVisible(a: number, b: number): boolean {
+    const v = this.visibleMs();
+    if (v === null) return false;
+    const w = v[1] - v[0];
+    return a < v[1] + w && b > v[0] - w;
   }
 
   private overlapsVisible(a: number, b: number): boolean {
@@ -470,8 +560,22 @@ export class RefillLayer implements IPanePrimitive<Time> {
           const cuts = [v[0], v[1]].filter((t) => t > k.a && t < k.b);
           if (cuts.length === 0 && j.suggestTo && j.suggestTo > k.a && j.suggestTo < k.b)
             cuts.push(j.suggestTo);
-          const next = [...new Set([...plan, ...cuts])].sort((x, y) => x - y);
-          if (cuts.length > 0 && next.length - 1 <= RFL_MAX_PIECES) {
+          // Grenze nur für noch nicht geladene Stücke (geladene kosten nichts mehr, M6); vorher den Plan
+          // verdichten – Schnitte zwischen Stücken, von denen keines geladen ist oder läuft, sind überflüssig
+          const prefix0 = `rf|${k.sym}|${k.tf}|${k.c}|${k.pk}`;
+          const open = (bs: readonly number[]) =>
+            bs.slice(1).filter((b, n) => !this.cache.has(`${prefix0}|${bs[n]}|${b}`)).length;
+          let next = [...new Set([...plan, ...cuts])].sort((x, y) => x - y);
+          if (open(next) > RFL_MAX_PIECES) {
+            const base = this.compactPlan(prefix0, plan, key);
+            next = [...new Set([...base, ...cuts])].sort((x, y) => x - y);
+          }
+          if (cuts.length > 0 && open(next) <= RFL_MAX_PIECES) {
+            // zurückgestellte Stücke, die es nach dem Verdichten nicht mehr gibt, vergessen
+            const prefix = `rf|${k.sym}|${k.tf}|${k.c}|${k.pk}|`;
+            const keep = new Set(next.slice(1).map((b, n) => `${prefix}${next[n]}|${b}`));
+            for (const d of this.deferred)
+              if (d.startsWith(prefix) && !keep.has(d)) this.deferred.delete(d);
             this.plans.set(pk, next);
             this.queue.forgetFailure(key);
             this.frame();
@@ -523,7 +627,7 @@ export class RefillLayer implements IPanePrimitive<Time> {
           st.entries.push(e);
           continue;
         }
-        if (this.deferred.has(pk)) {
+        if (this.deferred.has(pk) || (b.length > 2 && !this.nearVisible(b[i]!, b[i + 1]!))) {
           failed.push({ from: b[i]!, to: b[i + 1]!, status: 'none', reason: 'deferred' });
           continue;
         }

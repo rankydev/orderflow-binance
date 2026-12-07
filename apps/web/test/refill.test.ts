@@ -9,7 +9,7 @@ import {
   type RflCoverageSpan,
   type RflData,
 } from '@orderflow/core/browser';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { RefillLayer, RFL_MAX_PIECES, type RflHost } from '../src/lib/refill/layer.ts';
 import {
   defaultRflMin,
@@ -549,6 +549,66 @@ describe('RefillLayer mit gefälschter API', () => {
     ).toBe(true);
     layer.destroy();
   });
+
+  it('langsamer Server (503): Bremse der ganzen Ebene – keine Anfragenflut, auch nicht durch Gesten/frame()', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    try {
+      let ok = false;
+      const urls: string[] = [];
+      const layer = new RefillLayer(
+        host({ visibleTimeRange: () => [T0 / 1000 + 600, T0 / 1000 + 1200] }),
+        (async (u: string) => {
+          urls.push(u);
+          if (!ok)
+            return new Response('zu langsam', { status: 503, headers: { 'Retry-After': '2' } });
+          const p = new URL(u, 'http://x').searchParams;
+          return new Response(
+            encodeRfl(response(Number(p.get('from')), Number(p.get('to')), [])).slice().buffer,
+          );
+        }) as never,
+      );
+      layer.enabled = true;
+      // 120 s lang alle 100 ms frame() (Gestenende, Auswertung, Zeichnen)
+      for (let t = 0; t < 120_000; t += 100) {
+        layer.frame();
+        await vi.advanceTimersByTimeAsync(100);
+      }
+      // ohne Bremse: 3 Abschnitte × (0, 2, 6, 36, 38, 42, 72, …) s ≈ 25 Anfragen; mit Bremse höchstens 2 je Runde,
+      // Runden nach 2, 4, 8, 16, 32, 60 s …
+      expect(urls.length).toBeLessThanOrEqual(14);
+      const per = new Map<string, number>();
+      for (const u of urls) per.set(u, (per.get(u) ?? 0) + 1);
+      expect(Math.max(...per.values())).toBeLessThanOrEqual(8);
+      // Server wieder schnell: nach der laufenden Wartezeit wird geladen, die Bremse löst sich
+      ok = true;
+      await vi.advanceTimersByTimeAsync(61_000);
+      layer.frame();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(layer.readout().loading).toBe(0);
+      layer.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('Teilungsplan wird verdichtet (M6): altes Hin- und Herscrollen sperrt den Abschnitt nicht', async () => {
+    const urls: string[] = [];
+    const vis: [number, number] = [0, 0];
+    const layer = new RefillLayer(host({ visibleTimeRange: () => vis }), rowServer(10, 400, urls));
+    layer.enabled = true;
+    // 20 Sprünge an verschiedene Stellen desselben Abschnitts: jedes Mal Schnitte am sichtbaren Bereich
+    for (let i = 0; i < 20; i++) {
+      const m = 30 + i * 45;
+      vis[0] = (c0 * CH + m * 60_000) / 1000;
+      vis[1] = (c0 * CH + (m + 19) * 60_000) / 1000;
+      layer.frame();
+      await tick(500);
+      const ro = layer.readout();
+      expect(ro.error).toBe('');
+      expect([i, ro.loading, ro.markers]).toEqual([i, 0, 2]);
+    }
+    layer.destroy();
+  }, 30_000);
 
   it('endgültig abgelehnter Abschnitt: Band „nicht geladen", Fehler bleibt trotz späterer Erfolge', async () => {
     let ok = 0;
