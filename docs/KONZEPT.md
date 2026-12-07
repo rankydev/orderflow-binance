@@ -2119,3 +2119,15 @@ gegen die alte Versionssemantik (Minute „jetzt" in der Version), „nachher" d
 - Szenarien nach dem Nachreview (Skript oben): A 6 Neurechnungen (nur Endstück, 0,02 Tage), 12 × 200
   (2,9 MB); B 0 Neurechnungen, 7 Prüfrunden, 6 × 200 / 1 × 304; C 8 Neurechnungen (0,03 Tage), 16 × 200 /
   4 × 304. Die 200er sind der offene Block (neue Minuten).
+
+### 13.15 Ebene „Refill" (Etappe R3, vorläufig, 2026-12-07)
+
+Chart-Ebene **Refill** (Gruppe EBENEN, Standard aus; URL `rf…` je Panel): vorläufige, unkalibrierte
+Refill-Kandidaten aus den gespeicherten Episoden der Nachrechnung R1 als Rauten am Preis der Stufe – blau
+Bid-Stufe (Käufer laden nach), orange Ask-Stufe (Verkäufer laden nach), Fläche nach dem gehandelten Volumen G,
+überlagernde Rauten als Bündel „×n". Regler: Mindestgröße (je Coin gemerkt), Mindest-Nachschub, Durchbruchsgrenze,
+„Stufe vorher sichtbar", Ortsfilter. Zeiträume ohne Daten als Band („nicht berechnet", „Lücke der Erkennung",
+„Tag noch nicht abgeschlossen"); dauerhafter Hinweis „Schätzung aus sichtbarem Buch (L2); Schwellen vorläufig; nur
+abgeschlossene Tage". Regel und Begründung: [`KONZEPT-REFILL.md`](KONZEPT-REFILL.md) §10; Vertrag, Grenzen und
+Messung: [`REFILL-API.md`](REFILL-API.md). Der Browser fragt `/api/v1/refills` nur an, wenn `/symbols` die Ebene
+ankündigt (älterer Server: Schalter gesperrt mit Hinweis).

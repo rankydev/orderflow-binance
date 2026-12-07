@@ -1136,6 +1136,30 @@ für `tail_pending`-Tage des Vortags `refill-day <vorgestern>`.
    Rechten; die Rolle bleibt ohne Rechte bestehen).
 4. Release zurück: `deploy/release.sh --rollback` – 0022 kann bleiben (das alte Image kennt die Tabellen nicht).
 
+## Refill R3 (Ebene „Refill" im Chart, vorläufig, Migration 0023) – vorbereitet, nicht ausgeführt
+
+Voraussetzung: R1 ausgerollt (0022, `refill_*` gefüllt). Vertrag: `docs/REFILL-API.md`; Regel: `docs/KONZEPT-REFILL.md` §10.
+
+**Was das Release mitbringt:**
+
+- **Migration 0023** (nur Rechte, `lock_timeout` 5 s, keine Daten-, Schema- oder Indexänderung): `of_api` liest
+  `refill_episode`, `refill_hour`, `refill_gap`, `refill_status` (schon seit 0022 gewährt, hier idempotent);
+  `refill_probe` wird `of_api` **entzogen** (die API braucht die Stichprobe nicht). Rollout:
+  `deploy/release.sh "$ID" --migrate 0023`. `harden_check` prüft danach die Zeile
+  `apirefill|episode=true|hour=true|gap=true|status=true|probe=false` (sonst Abbruch, API bleibt auf dem alten Release).
+- **API**: neuer Endpunkt `GET /api/v1/refills`, `/symbols` je Symbol `refills` und `limits.refills`. Ohne 0023
+  funktioniert die Ebene ebenfalls (0022 hat die Leserechte); nur die Härtungsprüfung kennt 0023 dann nicht.
+- **Web**: Ebene „Refill" (Standard aus). Ein alter Browser ignoriert die neuen Felder; ein neuer Browser gegen einen
+  alten Server sperrt den Schalter („Server kündigt die Refill-Ebene nicht an").
+- Last: je Anfrage höchstens 5 Mio. gelesene Episoden (`refill_hour`), Antwort ≤ 10 000 Kandidaten; gemessen am Mac
+  ≈ 30–90 ms je 1 000-Bar-Abschnitt mit Standardschwellen, ≤ 0,45 s mit den kleinsten. **Nach dem Rollout einmal
+  messen** (VPS, 2 vCPU): `Server-Timing` mit `OF_API_DIAG_HEADERS=1` oder das Log-Feld `dbMs` der Zeilen
+  `/api/v1/refills`.
+
+**Rückweg**: Release zurück (`deploy/release.sh --rollback`; 0023 kann bleiben – das alte Image liest die Tabellen
+nicht). Migration zurück: `… run --rm -T ops node packages/db/src/cli.ts down 1 --yes` (gibt `of_api` wieder
+SELECT auf `refill_probe`, Stand nach 0022).
+
 ## Nach dem Rollout – wichtig
 
 - `deploy/recorder.sh report <name>` ist der **volle Prüfbericht** aus dem DB-Transfer (`sql/verify-db.sql`:

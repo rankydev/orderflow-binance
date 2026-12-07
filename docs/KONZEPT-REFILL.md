@@ -196,7 +196,9 @@ Rolle `of_refill`: LOGIN, CONNECTION LIMIT 3, `statement_timeout` 300 s, `lock_t
 `book_diff`, `book_snap`, `book_gap`; schreibt nur `refill_*` (auf Episoden und Stichprobe nur INSERT/DELETE und
 UPDATE der Spalte `flags`); keine Rechte an Trade-, Footprint-,
 Recorder- oder Laborobjekten. Passwort aus `/etc/orderflow-binance/refill.env` (install-server.sh), gesetzt von
-release.sh nach den Migrationen (SCRAM-Verifier, nie ausgegeben). `of_api` liest die neuen Tabellen (R3).
+release.sh nach den Migrationen (SCRAM-Verifier, nie ausgegeben). `of_api` liest `refill_episode`, `refill_hour`,
+`refill_gap`, `refill_status` (R3, Migration 0023 legt das ausdrücklich fest und entzieht `refill_probe`, die die
+API nicht braucht; geprüft von `harden-db.sql`/`release.sh`, Zeile `apirefill|`).
 
 ## 6. Nachrechnung (Batch) [gebaut: `apps/refill`, Dienst `refill-batch`]
 
@@ -292,3 +294,43 @@ unterscheidbar. N ist eine Untergrenze und sagt nicht, dass es ein Teilnehmer wa
 R0 Messung → R1 Kern, Tabellen, Batch, Backfill ab 11-30 (dieses Dokument) → R2 Auswertung (Kalibrierung nur auf
 Eingangsgrößen, Placebo, Vorab-Fragen) → R3 Chart (API RFL1, Ebene) → R4 Live (Container `refill-detector`, Timer,
 Live-vs-final) → R5 Labor.
+
+**Reihenfolge geändert (Nutzerwunsch 2026-12-07):** eine **vorläufige** R3 (§10) kommt vor R2, damit Menge und
+Verteilung im Chart sichtbar sind, bevor kalibriert wird. Die Kalibrierung in R2 ersetzt die vorläufige Regel
+(neue `rule`-Kennung, gleiche Ebene).
+
+## 10. Refill im Chart – vorläufige Regel (R3, vorläufig, unkalibriert) [gebaut: `packages/core/src/refill/chart.ts`, `apps/api/src/routes/refills.ts`, `apps/web/src/lib/refill`]
+
+**Vorläufig, unkalibriert.** Die Ebene „Refill" zeigt Kandidaten, die zur Abfragezeit aus den gespeicherten
+Rohgrößen gebildet werden (nichts davon wird gespeichert; Vertrag und Messung: `docs/REFILL-API.md`). Kennung
+`r3-provisional-1`; jede Antwort trägt `provisional: true`, Legende und Tooltip sagen dauerhaft „Schätzung aus
+sichtbarem Buch (L2); Schwellen vorläufig; nur abgeschlossene Tage".
+
+| Bedingung | vorläufig | Begründung |
+|---|---|---|
+| gültig | keines von GAP_BOOK, GAP_TRADES, GAP_DETECTOR, COVERAGE_OUT, NO_BOOK, TAIL_OPEN; nie SAMPLED_BELOW_F | §2.3 „ungültig"; die Stichprobe unter F ist nur für Verteilungen da |
+| Größe G | G · P ≥ Regler (Standard 100 000 USDT, je Coin gemerkt, Boden F = 10 000) | F ist die Speichergrenze; 100 000 ergibt am gewöhnlichen Tag einige hundert Marker (Tabelle unten) |
+| Preis hält | V1(1 s) > 0 **und** x10 · Tick < X · P mit **X = 2 Bp** (Regler 1/2/3/5/10 Bp) | Die 10 Ticks der Klassenregel rv 1 sind bei BTC 1 USDT ≈ 0,2 Bp – 94–97 % aller Episoden wären „Durchbruch" (§4). Eine relative Grenze macht BTC und ETH vergleichbar. Gemessen (BTC 03.12., gültige Episoden ≥ F): x10 in Bp hat Quantile 10/25/50/75/90 % = 0,9/2,7/6,4/12,8/22,5 Bp; 2 Bp liegt unter dem unteren Quartil, „hält" ist also strenger als der typische 10-s-Ausschlag. W = 10 s ist der Standard der Klassen; V1 > 0 heißt, die Stufe war 1 s nach dem Ende noch auf ihrer Seite sichtbar (sonst wäre sie durchbrochen oder abgeräumt). |
+| Nachschub N | N = G − (V0 − V1(1 s)) > 0 und N ≥ Regler · G (Standard 50 %, Stufen 0/10/25/50/100/200 %) | N ist die Untergrenze des Nachgeladenen (§2.1); ≥ 50 % von G heißt, mindestens die Hälfte des Gehandelten wurde ersetzt |
+| vorher sichtbar | V0 > 0 (Standard an, abschaltbar) | Ohne sie sind 34–46 % der Kandidaten Stufen mit V0 = 0 (erst im selben 100-ms-Takt erschienen) – dort ist „nachgeladen" nicht von „neu gestellt" zu unterscheiden. **Offen:** auch mit V0 > 0 ist V0 oft nur Staub – bei 28–45 % der Standard-Kandidaten V0 · P < 1 000 USDT, bei 55–68 % V0 < 10 % von G; eine Mindestgröße für V0 gehört in die Kalibrierung R2 |
+| Ort (zuschaltbar) | ± 5 Bp um pdh/pdl und VAH/VAL des Vortags (UTC, Volumenprofil `fp_1d_b100`, VA 70 %, `vpLevelPrices` aus `core/lab`) oder am 4-h-Extrem (Ask ≥ / Bid ≤ Hoch/Tief der 1-min-Bars der 4 h vor der Minute, ± 5 Bp) | aus vorhandenen Bausteinen günstig: Level je Tag in Node, 4-h-Extrem als Fensterfunktion über `bar_1m` in derselben Abfrage. Vorläufig: UTC-Tag statt Sitzungsbeginn, TPO-Level und ATR-Band (wie im Labor) fehlen |
+
+**Anzahl Marker je Tag** (Standard X = 2 Bp, V0 > 0; Tag 06.12. ohne die letzten 30 s, `tail_open`):
+
+| Mindestgröße | N > 0 | N ≥ 25 % | **N ≥ 50 %** | N ≥ 100 % |
+|---|---|---|---|---|
+| BTC 03.12. (Extremtag) 100 000 | 6 571 | 4 426 | **3 945** | 2 288 |
+| BTC 06.12. 100 000 | 1 601 | 820 | **678** | 339 |
+| ETH 03.12. 100 000 | 2 953 | 2 039 | **1 788** | 1 060 |
+| ETH 06.12. 100 000 | 852 | 416 | **326** | 172 |
+
+Vollständige Tabelle (10 000 … 500 000 USDT, X = 2/5 Bp, mit/ohne V0 > 0) im Bericht zu R3. Darstellung: Raute am
+Preis der Stufe, blau = Bid-Stufe (Käufer laden nach), orange = Ask-Stufe (Verkäufer laden nach), Fläche ∝ G;
+überlagernde Rauten derselben Seite werden (an Daten verankert wie die Liquidations-Kaskaden) zu einem Bündel „×n"
+– in großen Zeitrahmen fallen so viele Kandidaten je Kerze zusammen; Server-seitig je (Bar, Seite) höchstens die
+k größten (Antwort ≤ 10 000 Kandidaten), Bar-Summen über alle.
+
+**Nächste Schritte:** Kalibrierung in R2 (Quantile q95(G)/q90(N) je Stunde über 7 Vortage, Mindest-V0, X relativ zu
+A_d/ATR); Ortsfilter mit Sitzungsbeginn und TPO-Leveln aus dem Labor; eine Tagestabelle der Kandidaten für lange
+Zeiträume (heute begrenzt `maxSourceRows` = 5 Mio. gelesene Zeilen ≈ 5–10 Tage je Anfrage; der Browser teilt
+größere Abschnitte).
