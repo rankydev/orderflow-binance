@@ -9,8 +9,13 @@ import {
   type RflCoverageSpan,
   type RflData,
 } from '@orderflow/core/browser';
-import { describe, expect, it, vi } from 'vitest';
-import { RefillLayer, RFL_MAX_PIECES, type RflHost } from '../src/lib/refill/layer.ts';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  RefillLayer,
+  resetRefillBrakes,
+  RFL_MAX_PIECES,
+  type RflHost,
+} from '../src/lib/refill/layer.ts';
 import {
   defaultRflMin,
   loadRflMin,
@@ -48,6 +53,7 @@ function memStore() {
   };
 }
 
+beforeEach(() => resetRefillBrakes());
 describe('Refill: URL, Mindestgröße, Stufen', () => {
   it('rf…: Rundlauf, Standardwerte fehlen in der URL, ungültige Werte fallen auf den Standard', () => {
     const p = parseRflParams(
@@ -586,6 +592,58 @@ describe('RefillLayer mit gefälschter API', () => {
       await vi.advanceTimersByTimeAsync(1000);
       expect(layer.readout().loading).toBe(0);
       layer.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('Bremse gemeinsam für beide Panels (Split View); 2xx dazwischen setzt die Steigerung nicht zurück', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    try {
+      const left: string[] = [];
+      const right: string[] = [];
+      // linkes Panel (BTCUSDT): Server überlastet (503); rechtes Panel: wechselt alle 2 s das Symbol und bekommt
+      // sofort 200 (wie aus dem Browser-Cache) – erzeugt also laufend neue Anfragen und Erfolge
+      const server = (async (u: string) => {
+        const p = new URL(u, 'http://x').searchParams;
+        if (p.get('sym') === SYM.name) {
+          left.push(u);
+          return new Response('zu langsam', { status: 503 });
+        }
+        right.push(u);
+        return new Response(
+          encodeRfl({
+            ...response(Number(p.get('from')), Number(p.get('to')), []),
+            meta: {
+              ...response(Number(p.get('from')), Number(p.get('to')), []).meta,
+              sym: p.get('sym')!,
+            },
+          }).slice().buffer,
+        );
+      }) as never;
+      let t = 0;
+      const vis = () => [T0 / 1000 + 600, T0 / 1000 + 1200] as [number, number];
+      const a = new RefillLayer(host({ visibleTimeRange: vis }), server);
+      const b = new RefillLayer(
+        host({
+          visibleTimeRange: vis,
+          sym: () => ({ ...SYM, name: `R${Math.floor(t / 2000)}USDT` }),
+        }),
+        server,
+      );
+      a.enabled = true;
+      b.enabled = true;
+      for (; t < 120_000; t += 100) {
+        a.frame();
+        b.frame();
+        await vi.advanceTimersByTimeAsync(100);
+      }
+      // links: Steigerung bis 60 s trotz der Erfolge rechts (≈ 2 Anfragen je Runde nach 2, 4, 8, 16, 32, 60 s …)
+      expect(left.length).toBeLessThanOrEqual(14);
+      // rechts: in den Pausen der gemeinsamen Bremse nichts Neues – ohne gemeinsame Bremse ≈ 60 Symbolwechsel
+      expect(right.length).toBeLessThanOrEqual(16);
+      a.destroy();
+      b.destroy();
     } finally {
       vi.useRealTimers();
     }

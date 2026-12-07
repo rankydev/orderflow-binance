@@ -86,6 +86,33 @@ export const RFL_MAX_CHUNKS = 24;
 export const RFL_MAX_PIECES = 16;
 /** Längste Wartezeit der Bremse bei einem langsamen Server (ms). */
 export const RFL_SLOW_MAX_MS = 60_000;
+/** Die Steigerung der Bremse fällt erst zurück, wenn so lange (mindestens) kein Fehler kam (ms). */
+export const RFL_SLOW_CALM_MS = 10_000;
+
+/**
+ * Bremse bei langsamem Server, gemeinsam für ALLE Refill-Ebenen derselben API-Basis (auch beide Panels im Split
+ * View): nach einer vorübergehenden Ablehnung (5xx, 408/429, Netzwerkfehler/Zeitlimit) wird bis `until` nichts
+ * Neues angefragt; die Wartezeit wächst je Fehler (2, 4, 8 … 60 s, mindestens Retry-After). Eine 2xx-Antwort hebt
+ * die Pause NICHT auf (sie kann aus dem Browser-Cache stammen oder vor dem Fehler gestartet sein) und setzt die
+ * Steigerung erst zurück, wenn seit dem letzten Fehler mindestens max(RFL_SLOW_CALM_MS, letzte Wartezeit)
+ * vergangen ist – bei einem halb überlasteten Server steigt die Wartezeit also weiter.
+ */
+interface SlowBrake {
+  until: number;
+  fails: number;
+  lastFail: number;
+  lastWait: number;
+}
+const brakes = new Map<string, SlowBrake>();
+function brakeOf(apiBase: string): SlowBrake {
+  let b = brakes.get(apiBase);
+  if (!b) brakes.set(apiBase, (b = { until: 0, fails: 0, lastFail: -Infinity, lastWait: 0 }));
+  return b;
+}
+/** Nur für Tests: Bremsen aller API-Basen zurücksetzen. */
+export function resetRefillBrakes(): void {
+  brakes.clear();
+}
 export const RFL_CLUSTER_MARGIN = 16;
 /** Mindestabstand (CSS-px) zweier Rauten derselben Seite, unter dem sie gebündelt werden. */
 export const RFL_CLUSTER_PX = 12;
@@ -276,29 +303,30 @@ export class RefillLayer implements IPanePrimitive<Time> {
   }
 
   /**
-   * Bremse der ganzen Ebene: nach einer vorübergehenden Ablehnung (5xx, 408/429, Netzwerkfehler) fragt die Ebene
-   * bis `slowUntil` nichts Neues an – auch nicht andere Abschnitte, Nachbarn oder nach einer Geste –, die
-   * Wartezeit wächst je Fehler in Folge (2, 4, 8 … 60 s, mindestens Retry-After). Die Warteschlange hat zusätzlich
-   * ihren Backoff je Schlüssel; ohne diese Bremse liefen bei einem langsamen Server alle Abschnitte gleichzeitig in
-   * dieselbe Zeitgrenze.
+   * Bremse (s. SlowBrake): gemeinsam je API-Basis – auch andere Abschnitte, Nachbarn, Gesten und das zweite Panel
+   * fragen in der Pause nichts Neues an. Die Warteschlange hat zusätzlich ihren Backoff je Schlüssel.
    */
-  private slowUntil = 0;
-  private slowFails = 0;
+  private get slowUntil(): number {
+    return brakeOf(this.host.apiBase).until;
+  }
 
   private noteStatus(status: number, retryAfter: string | null): void {
+    const b = brakeOf(this.host.apiBase);
+    const now = performance.now();
     if (status >= 200 && status < 300) {
-      this.slowFails = 0;
-      this.slowUntil = 0;
+      if (b.fails > 0 && now - b.lastFail >= Math.max(RFL_SLOW_CALM_MS, b.lastWait)) b.fails = 0;
       return;
     }
     if (!(status === 0 || status >= 500 || status === 408 || status === 429)) return;
-    this.slowFails++;
+    b.fails++;
     const ra = retryAfterMs(retryAfter) ?? 0;
     const wait = Math.max(
-      Math.min(RFL_SLOW_MAX_MS, 2000 * 2 ** (this.slowFails - 1)),
+      Math.min(RFL_SLOW_MAX_MS, 2000 * 2 ** (b.fails - 1)),
       Math.min(ra, RFL_SLOW_MAX_MS),
     );
-    this.slowUntil = performance.now() + wait;
+    b.lastFail = now;
+    b.lastWait = wait;
+    b.until = Math.max(b.until, now + wait);
   }
 
   /** Ebene für dieses Symbol angekündigt (/symbols refills.available)? Ältere Server: nein. */
