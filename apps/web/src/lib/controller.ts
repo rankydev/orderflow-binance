@@ -305,6 +305,9 @@ export class ChartController {
       // Kopplung: den Endstand einer Nutzergeste noch einmal senden (das Ziel landet sicher deckungsgleich)
       this.emitUserRange();
       this.evaluate();
+      // Refill: Bedarf am Gestenende auch im Modus „nur Kerzen" (evaluate kehrt dort vor frame() zurück) –
+      // sonst lüde ein beim Scrollen ins Bild gekommener, zurückgestellter Abschnitt erst nach 60 s
+      this.refill?.frame();
     },
     onResize: () => {
       if (!this.destroyed) this.evaluate();
