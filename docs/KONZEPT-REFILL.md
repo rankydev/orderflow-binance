@@ -132,15 +132,15 @@ Dauer (Histogramme mit konstantem Speicher); dazu Laufzeit und Speicher.
 
 | Größe | Wert |
 |---|---|
-| Bytes je Zeile `refill_episode` | roh 426 B, Columnstore **84 B** (2,55 Mio. Zeilen); Stichprobe 104 B |
+| Bytes je Zeile `refill_episode` | roh 426 B; Columnstore 84 B bei F = 1 000 USDT (2,55 Mio. Zeilen), **106 B** bei F = 100 000 / 50 000 (212 763 Zeilen); Stichprobe 104 B |
 | Episoden je Tag (alle) | BTC 7,41 Mio. (12-03) / 4,12 Mio. (12-06); ETH 2,83 / 1,66 Mio. |
 | gespeichert bei F = 10 000 USDT | BTC 725 016 / 340 203; ETH 377 165 / 187 094 |
 | gespeichert bei F = 50 000 USDT | BTC 252 525 / 70 766; ETH 96 966 / 32 942 |
 | gespeichert bei F = 100 000 USDT | BTC 115 797 / 22 907; ETH 36 435 / 9 345 |
-| Regel (30 MB, 84 B, aktivster Tag) | **BTC 100 000 USDT, ETH 50 000 USDT** → ≈ 18,4 MB am 03.12. |
+| Regel (30 MB, 106 B, aktivster Tag) | **BTC 100 000 USDT, ETH 50 000 USDT** → gemessen 22,6 MB Episoden + 1,8 MB Stichprobe = **24,4 MB** am 03.12. (komprimiert, beide Symbole) |
 
-Der Vorschlag der Festlegung (10 000 / 5 000 USDT) ergäbe am 03.12. ≈ 106 MB/Tag (≈ 61 + 44 MB), an einem ruhigen
-Tag ≈ 50 MB. **F ist eine Nutzerentscheidung** (Budget erhöhen oder F wie die Regel); im Code und in
+Der Vorschlag der Festlegung (10 000 / 5 000 USDT) ergäbe am 03.12. ≈ 110–130 MB/Tag (1,25 Mio. Zeilen · 84–106 B),
+an einem ruhigen Tag (12-06) ≈ 55–65 MB. **F ist eine Nutzerentscheidung** (Budget erhöhen oder F wie die Regel); im Code und in
 `compose.prod.yml` steht der Regelwert.
 
 **Befunde für R2** (Klassen sind änderbar, nicht eingebrannt): Mit X = 10 Ticks sind 94–97 % aller Episoden

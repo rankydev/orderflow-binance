@@ -9,10 +9,11 @@ export const F_CANDIDATES_USDT = [1_000, 2_000, 5_000, 10_000, 20_000, 50_000, 1
 
 /**
  * Bytes je Zeile roh bzw. im Columnstore, gemessen 2026-12-07 an BTC+ETH 2026-12-03 (2,55 Mio. Episoden bei
- * F = 1 000 USDT, Wegwerf-DB, TimescaleDB 2.31.2): roh 426 B, komprimiert 84 B (Stichprobe: 104 B). Festlegung
- * hatte 250–300 B bzw. 50–80 B angenommen.
+ * F = 1 000 USDT, Wegwerf-DB, TimescaleDB 2.31.2): roh 426 B, komprimiert 84 B; bei F = 100 000 / 50 000 USDT
+ * (212 763 Zeilen) 106 B – der größere, vorsichtigere Wert gilt (Stichprobe: 104 B). Festlegung hatte 250–300 B bzw.
+ * 50–80 B angenommen.
  */
-export const DEFAULT_ROW_BYTES = { raw: 426, compressed: 84 };
+export const DEFAULT_ROW_BYTES = { raw: 426, compressed: 106 };
 /** Budget der Festlegung (Entscheidung 1): ≤ 30 MB je Tag komprimiert, alle Symbole zusammen. */
 export const BUDGET_BYTES_PER_DAY = 30 * 1024 * 1024;
 /** Stichprobe: 8 640 Zeilen je Symbol und Tag, gleiche Spaltenzahl wie Episoden (Schätzung). */
