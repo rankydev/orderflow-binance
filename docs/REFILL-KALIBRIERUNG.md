@@ -1,9 +1,9 @@
 # Refill R2 – Kalibrierung: vorab festgelegte Auswertung (Präregistrierung)
 
-Fassung **`r2-prereg-2`**, festgelegt am 2026-12-07, **bevor irgendein Ergebnis der Zielgröße angesehen wurde**.
+Fassung **`r2-prereg-3`**, festgelegt am 2026-12-07, **bevor irgendein Ergebnis der Zielgröße angesehen wurde**.
 Alle Zahlen stehen als Konstanten in `packages/core/src/refill/calib.ts` (`CALIB_VERSION`, `CALIB`, `CALIB_GRID`,
-Tageslisten). Werkzeug: `node apps/refill/src/main.ts calib …` (§12). Die Fassung `r2-prereg-1` wurde nie
-eingefroren und nie benutzt; sie wurde nach einem unabhängigen Review vor dem Einfrieren ersetzt (Gründe in §14).
+Tageslisten). Werkzeug: `node apps/refill/src/main.ts calib …` (§12). Die Fassungen `r2-prereg-1` und `-2` wurden nie
+eingefroren und nie benutzt; sie wurden nach unabhängigen Reviews vor dem Einfrieren ersetzt (Änderungsprotokoll §14).
 
 Ab dem ersten Lauf der Phase `tune` wird diese Datei inhaltlich nicht mehr geändert; Nachträge stehen unten als
 datierte Abweichungen mit Begründung. Eine Änderung an Ereignis, Zielgröße, Kontrollen, Raster oder Regeln ist eine
@@ -21,7 +21,7 @@ als Hinweis für Umkehr-Einstiege an Levels, Zeithorizont Minuten bis etwa eine 
 
 | Ergebnis | was du im Chart bekommst |
 |---|---|
-| **bestanden** (§7.2) | zusätzlich zu den manuellen Reglern einen wählbaren Modus „kalibriert" mit genau der geprüften Einstellung; „manuell" bleibt Standard und unverändert |
+| **bestanden** (§7.2) | zusätzlich zu den manuellen Reglern einen wählbaren Modus „kalibriert" mit genau der geprüften Einstellung; „manuell" bleibt Standard und unverändert. Geprüft ist dabei der **erste Marker je 15 min** an einem Coin, nicht jeder Marker |
 | **kein Standard ableitbar** | nichts ändert sich; die manuellen Regler bleiben, wie sie sind |
 | **nicht auswertbar** (§7.3) | Daten unvollständig – später mit vollständigen Daten prüfen |
 
@@ -130,21 +130,32 @@ vorher sichtbar, **Wand aufgebraucht G ≥ V0**, Preis hält), nur: nachgeladen 
 (Größe 10–20 Tsd., 20–40 Tsd., … USDT) wird die Haltquote von A bestimmt und mit dem Anteil der Refill-Ereignisse in
 dieser Kombination gewichtet. Refill-Ereignisse in Kombinationen ganz ohne A werden für A nicht verglichen (gezählt).
 
-**Kontrolle B – dieselbe Preisstufe zu anderer Zeit, ohne Refill-Ereignis.** Je Refill-Ereignis bis zu **3** Sekunden
-desselben UTC-Tags im Abstand bis 3 h, in denen an der Kernstufe gehandelt wurde, in einer aus Symbol/Zeit/Seite/Stufe
-fest bestimmten Zufallsreihenfolge (höchstens 200 geprüft). Angenommen nur, wenn
-- sich die Messfenster nicht überschneiden: das Fenster der Ziehung (bis 60 min nach ihrer Erkennung) endet vor dem
-  Ereignis oder beginnt erst nach dessen 60-min-Fenster – kein gemeinsamer Kursverlauf;
-- in der Wartezeit an dieser Stufe (± 2 Bp) kein Refill-Ereignis dieser Zelle **derselben Seite**, kein ungültiges
-  oder unklares Ereignis dieser Seite und keine Lücke der Erkennung lag;
-- der Kurs bis zur gleichen Wartezeit ebenso „hielt" (höchstens x · ATR über denselben Rand).
+**Kontrolle B – dieselbe Preisstufe später am Tag, ohne bekanntes Refill-Ereignis.** Je Refill-Ereignis bis zu **3**
+Sekunden, in denen wieder an der Kernstufe gehandelt wurde – **erst nach** dem 60-min-Messfenster des Ereignisses
+und höchstens 6 h nach seinem Beginn, im selben UTC-Tag (auch das Messfenster der Ziehung endet vor Mitternacht).
+Die Berührungen werden **in Zeitfolge** durchgegangen, jede bekommt einen eigenen, fest bestimmten Münzwurf
+(Wahrscheinlichkeit 50 %). Eine Berührung wird genommen, wenn
+- in ihrer Wartezeit an dieser Stufe (± 2 Bp) kein Refill-Ereignis dieser Zelle **derselben Seite** lag, das **bis zur
+  Erkennung der Ziehung schon erkannt** war (ebenso kein so erkanntes ungültiges/unklares Ereignis dieser Seite und
+  keine Lücke der Erkennung);
+- der Kurs bis zur gleichen Wartezeit ebenso „hielt" (höchstens x · ATR über denselben Rand, ATR bei der Berührung).
 
-Gemessen genauso (ab dem Kurs bei der Erkennung der Ziehung, d aus der ATR dort). **Paarung:** Δ_B vergleicht nur
-Ereignisse, die entschieden sind **und** mindestens eine entschiedene Ziehung haben; jedes solche Ereignis zählt
-einmal, seine entschiedenen Ziehungen zusammen ebenfalls einmal (Gewicht 1/Anzahl). **Bekannte Schwäche:** Ziehungen
-gibt es nur, wenn der Kurs die Stufe in den 3 h erneut berührt; Ziehungen vor dem Ereignis wissen, dass der Kurs
-später wieder bei P war. Bei symmetrischen Schranken verschiebt das die Haltquote nicht, erhöht aber den Anteil
-„offen" und kann B weniger trennscharf machen.
+Gemessen genauso (ab dem Kurs bei der Erkennung der Ziehung, d aus der ATR dort). **Vergleich:** Δ_B = Haltquote
+**aller** gezählten Refill-Ereignisse − Haltquote der Ziehungen; die entschiedenen Ziehungen eines Ereignisses zählen
+zusammen einmal (Gewicht 1/Anzahl).
+
+**Warum so (Zukunftswissen vermeiden):** Jede Auswahl darf nur benutzen, was zum Messbeginn des jeweiligen Falls
+schon feststand. Drei naheliegende Varianten verstoßen dagegen und wurden im Placebo (§7.6) gemessen:
+(1) Ziehungen wegen eines Ereignisses verwerfen, das erst **nach** ihrem Messbeginn als Refill-Ereignis erkannt wird
+(ob es eines wird, hängt vom Kurs danach ab) – im Placebo des Reviewers Δ_B bis +6 pp zugunsten „bestanden";
+(2) Ziehungen **vor** dem Ereignis – sie wissen, dass der Kurs später wieder bei P steht – Δ_B bei 60 min ≈ +4 pp;
+(3) eine Ziehung **gleichverteilt** unter allen Berührungen eines Fensters wählen – das normiert über spätere
+Berührungen und bevorzugt Kurse, die danach wegliefen: B-Quote bis ≈ 9 pp zu hoch (gegen „bestanden", aber
+verzerrt); (4) nur Ereignisse **mit** Ziehungen vergleichen – ob es später Berührungen gibt, hängt vom Ergebnis des
+Ereignisses ab – Δ_B ≈ −1 bis −2 pp. Die jetzige
+Regel zeigt im Placebo keine messbare Verzerrung (§7.6). Bleibende Eigenheit: B kommt nur von Ereignissen, zu deren
+Stufe der Kurs nach mehr als einer Stunde zurückkehrt (eher ruhigere Phasen); B ist deshalb eine Kontrolle „dieselbe
+Stufe, andere Zeit", keine zeitgleiche.
 
 ## 6. Tage
 
@@ -165,26 +176,27 @@ Ereignisse je Symbol-Tag werden auf **24 h Daten** umgerechnet (30.11. ist nur e
 
 - **Entclusterung:** je Symbol und Gruppe (Refill-Ereignis bzw. A; beide Seiten zusammen) zählt für einen Horizont H
   nur ein Fall, dessen Messbeginn mindestens H nach dem des zuletzt gezählten liegt (der frühere gewinnt). So
-  überlappen gezählte Messfenster einer Gruppe nie (15 min: höchstens 96 Fälle je Symbol-Tag). B-Ziehungen gibt es
-  nur für gezählte Ereignisse.
+  überlappen gezählte Messfenster einer Gruppe nie (15 min: höchstens 96 Fälle je Symbol-Tag). **Geprüft wird damit
+  „der erste Marker je Horizontlänge", nicht jeder Marker** (§9). B-Ziehungen gibt es nur für gezählte Ereignisse.
 - **Unsicherheit:** Bootstrap über feste 4-h-Blöcke (Tag × 6 Blöcke, beide Symbole gemeinsam, auch leere Blöcke),
   10 000 Wiederholungen, Startwert 20261207 + Index des Horizonts; berichtet wird das 90-%-Intervall (5. bis 95.
-  Perzentil) der Unterschiede Δ_A = Quote Refill − Quote A und Δ_B = Quote Refill − Quote B. Nicht bestimmbares Δ
-  zählt in einer Wiederholung mit −100 Prozentpunkten. **Ehrlich:** Das Intervall behandelt die Blöcke eines Tags als
-  unabhängig und erfasst die Abhängigkeit zwischen ganzen Tagen (Extremtage) nicht. Die eigentliche Absicherung
-  sind deshalb die Tages- und Symbolregeln unten.
-- **Konsistenz je Symbol-Tag:** Δ_A > 0 **und** Δ_B > 0 an mindestens **¾** der Symbol-Tage (6 von 8; Nachmessung
-  21 von 28).
+  Perzentil) von Δ_A = Quote Refill − Quote A und Δ_B = Quote Refill − Quote B. Nicht bestimmbares Δ zählt in einer
+  Wiederholung mit −100 Prozentpunkten. **Ehrlich:** Das Intervall behandelt die Blöcke eines Tags als unabhängig und
+  erfasst die Abhängigkeit zwischen ganzen Tagen (Extremtage) nicht. Die eigentliche Absicherung sind die Tagesregeln.
+- **Konsistenz je Kalendertag** (BTC und ETH zusammengefasst, weil stark korreliert): Δ_A > 0 **und** Δ_B > 0 an
+  mindestens **3 von 4** Tagen (Nachmessung **11 von 14**). Fester Nenner: ein fehlender Tag zählt als nicht erfüllt.
+- **Fester Nenner auch sonst:** Mindestzahlen werden aus der **Soll**-Zahl der Symbol-Tage gebildet (Prüftage 8,
+  Nachmessung 28), nicht aus den vorhandenen.
 
 ### 7.1 Auswahl auf den Einstelltagen
 
 Wählbar sind Zellen mit (je 24 h Daten) mindestens **20** gezählten, entschiedenen Refill-Ereignissen, höchstens
 **500** Markern (alle Refill-Ereignisse vor der Entclusterung – mehr wäre Markerflut), je Kontrolle mindestens **10**
-Vergleichsfällen (A: entschiedene Fälle; B: Ereignisse mit Gegenstück) und konsistentem Vorzeichen an ≥ 6 von 8
-Symbol-Tagen. Gewählt wird die mit dem größten **min(5.-Perzentil Δ_A, 5.-Perzentil Δ_B)** bei 15 min; Gleichstand →
-mehr Ereignisse. Ist dieser Wert **≤ 0** oder nichts wählbar: **„kein Standard ableitbar"**, die Prüftage bleiben
-ungeöffnet. Das Ergebnis steht in `selection.json` (Fassung, Zelle, Prüfsummen der gelesenen Dateien, eigene
-Prüfsumme); nur diese Datei öffnet die Prüftage.
+Vergleichsfällen (A: entschiedene Fälle; B: Ereignisse, die Ziehungen beisteuern) und Δ_A > 0, Δ_B > 0 an ≥ 3 von 4
+Einstelltagen. Gewählt wird die mit dem größten **min(5.-Perzentil Δ_A, 5.-Perzentil Δ_B)** bei 15 min; Gleichstand
+→ mehr Ereignisse. Ist dieser Wert **≤ 0** oder nichts wählbar: **„kein Standard ableitbar"**, die Prüftage bleiben
+ungeöffnet. Das Ergebnis steht in `selection.json` (Fassung, Zelle, Prüfsummen der gelesenen Dateien, Prüfsumme der
+Konstanten, eigene Prüfsumme); nur diese Datei öffnet die Prüftage.
 
 ### 7.2 Entscheidung auf den Prüftagen („klar besser")
 
@@ -192,12 +204,12 @@ Für die eine gewählte Zelle müssen **alle** Prüfungen gelten (Hauptwert 15 m
 
 | Prüfung | Bedingung |
 |---|---|
-| Anzahl | ≥ 20 gezählte entschiedene Ereignisse je vorhandenem Symbol-Tag (bei 8: ≥ 160) |
-| Kontrollen | A ≥ 10 und Ereignisse mit Gegenstück in B ≥ 10 je Symbol-Tag – weniger: der Vergleich ist nicht belegbar |
-| Abstand | Δ_A ≥ **5 Prozentpunkte** und Δ_B ≥ **5 Prozentpunkte** |
-| Unsicherheit | unteres Ende (5. Perzentil) von Δ_A **und** Δ_B **> 0** |
+| Anzahl | ≥ 20 gezählte entschiedene Ereignisse je **Soll**-Symbol-Tag (Prüftage: ≥ 160) |
+| Kontrollen | A ≥ 10 und Ereignisse mit Ziehungen B ≥ 10 je Soll-Symbol-Tag (≥ 80) – weniger: der Vergleich ist nicht belegbar |
+| Abstand | **im Mittel** Δ_A ≥ **5 Prozentpunkte** und Δ_B ≥ **5 Prozentpunkte** |
+| Unsicherheit | **und** das untere Ende (5. Perzentil) von Δ_A und Δ_B liegt noch **über 0** |
 | beide Symbole | Δ_A > 0 und Δ_B > 0 für BTCUSDT und ETHUSDT je allein |
-| Symbol-Tage | an ≥ 6 von 8 Symbol-Tagen Δ_A > 0 und Δ_B > 0 |
+| Tage | an ≥ 3 von 4 Prüftagen Δ_A > 0 und Δ_B > 0 (fehlender Tag = nicht erfüllt) |
 | ohne einzelnen Tag | lässt man irgendeinen Prüftag weg, bleiben Δ_A > 0 und Δ_B > 0 |
 | Nebenhorizonte | bei 5 und 60 min Δ_A ≥ 0 und Δ_B ≥ 0 |
 
@@ -206,18 +218,83 @@ Sonst: **„kein Standard ableitbar"**. Es wird nicht nachträglich an Zelle, Ko
 ### 7.3 „Nicht auswertbar" (vom Werkzeug hart geprüft)
 
 - Einstelltage: nicht alle 8 Symbol-Tage vorhanden (gespeichert, `ok`/`tail_pending`).
-- Prüftage: weniger als 6 von 8, Nachmessung weniger als 21 von 28 Symbol-Tagen vorhanden – fehlende Tage zählen
-  dagegen, es wird nicht still mit weniger gerechnet.
+- Prüftage: weniger als 6 von 8, Nachmessung weniger als 21 von 28 Symbol-Tagen vorhanden. Auch darüber zählen
+  fehlende Tage gegen die Regeln in §7.2 (fester Nenner); still mit weniger gerechnet wird nie.
 - Mehr als 10 % der gezählten Fälle (Ereignisse + A, 15 min) ohne vollen Horizont.
 
-Dann Exit 5 und Bericht „nicht auswertbar" – nicht „kein Standard". Prüfung später mit vollständigen Daten.
+Dann Exit 5 und Bericht „nicht auswertbar" – nicht „kein Standard". Ein solcher Lauf **verbraucht den einmaligen
+Lauf nicht**; Prüfung später mit vollständigen Daten.
 
 ### 7.4 Einmaligkeit und Nachmessung
 
-`test` und `followup` lesen die Zelle nur aus `selection.json` und laufen je Fassung **einmal**: jeder Lauf wird in
-`calib-protocol.jsonl` (im Exportverzeichnis) eingetragen; ein zweiter Lauf geht nur mit `--rerun` und steht dann
-fett als „WIEDERHOLUNG" im Bericht. Die Nachmessung prüft 8.–21.12. nach §7.2 (Symbol-Tage: 21 von 28, „ohne
-einzelnen Tag" über alle 14 Tage). Erst sie erlaubt die Beschriftung „bestätigt".
+`test` und `followup` lesen die Zelle nur aus `selection.json` und laufen je Fassung und Phase **einmal**. Jeder Lauf
+wird an einem **festen Ort** eingetragen, unabhängig vom Export- und Ausgabeverzeichnis:
+`~/.cache/orderflow-binance/state/refill-calib-protocol.jsonl` (bzw. `$OF_RELEASE_DIR/state/…`), Schlüssel Fassung +
+Phase. Ein zweiter Lauf geht nur mit `--rerun` und steht dann fett als „WIEDERHOLUNG" im Bericht; Läufe mit
+„nicht auswertbar" zählen nicht. Die Prüfsumme über **alle Konstanten** dieser Fassung steht in `selection.json`
+und jedem Bericht; weicht sie ab (Konstante geändert ohne neue Fassung), bricht `test`/`followup` ab. Die
+Nachmessung prüft 8.–21.12. nach §7.2 (Tage: 11 von 14, „ohne einzelnen Tag" über alle 14 Tage) und **verweigert
+vor dem 22.12.2026**. Erst sie erlaubt die Beschriftung „bestätigt".
+
+### 7.5 Zusatzauswertung ohne Einfluss: Startabstand
+
+Für die gewählte bzw. geprüfte Zelle werden Δ_A und Δ_B bei 15 min zusätzlich getrennt nach Startabstand
+**unter 1 ATR** und **ab 1 ATR** berichtet (Schwelle vorab: ungefähr der Median der Anzahlen aus §13). Grund: Ein
+Kurs, der bis zur Erkennung schon weit weggelaufen ist, könnte im echten Markt selbst etwas vorhersagen. Diese
+Aufteilung hat **keinen Einfluss** auf Auswahl und Entscheidung; sie zeigt nur, ob ein Ergebnis an einer Hälfte hängt.
+
+### 7.6 Placebo: prüft die Methode selbst
+
+Rein synthetische Irrfahrt-Tage laufen durch den **echten** Ablauf (Ereignisbildung, Rollen, Entclusterung, Zielgröße,
+Kontrollen; `evaluateSymDay`). „Nachschub" wird zufällig zugeteilt, absichtlich abhängig vom Startabstand (der Fall,
+der in Fassung 1 zur Verzerrung führte). Ohne Vorhersagekraft müssen Δ_A und Δ_B in allen Horizonten bei 0 liegen.
+Voller Lauf: `node apps/refill/scripts/calib-placebo.ts` (1 500 Tage, 600 Episoden je Tag, ≈ 70 s); in der
+Unit-Suite eine verkleinerte Fassung (120 Tage, |Δ| ≤ 3 Standardfehler). Ergebnis des vollen Laufs (Fassung 3,
+Prozentpunkte ± Standardfehler über Tage):
+
+| Zelle | Horizont | Ereignisse | A | Ereignisse mit B | Haltquote Ereignis | Δ_A | Δ_B |
+|---|---|---|---|---|---|---|---|
+| s0.001-v0.1-k1-x0.25 | 5 min | 96 713 | 32 846 | 65 993 | 50,05 % | +0,14 ± 0,32 | +0,08 ± 0,23 |
+| | 15 min | 61 438 | 27 484 | 41 111 | 49,88 % | +0,19 ± 0,36 | −0,07 ± 0,31 |
+| | 60 min | 23 608 | 16 177 | 15 427 | 49,80 % | −0,05 ± 0,51 | −0,30 ± 0,50 |
+| s0.001-v0.1-k1-x0.5 | 5 min | 136 190 | 70 926 | 96 231 | 50,12 % | +0,27 ± 0,23 | +0,41 ± 0,20 |
+| | 15 min | 75 344 | 49 985 | 52 152 | 49,93 % | +0,17 ± 0,28 | +0,09 ± 0,28 |
+| | 60 min | 25 348 | 21 628 | 17 063 | 49,91 % | +0,23 ± 0,47 | +0,39 ± 0,51 |
+
+Anforderung |Δ| ≤ 1,5 pp: erfüllt (größter Wert 0,41 pp; höchstens ≈ 2 Standardfehler, bei 12 Werten erwartbar).
+Zum Vergleich die Varianten aus §5, die Zukunftswissen benutzen: Δ_B bis −2 pp bzw. +4 pp in demselben Placebo.
+
+### 7.7 Güte: wie wahrscheinlich ist „bestanden"?
+
+Überschlag per Simulation (`node apps/refill/scripts/calib-power.ts`, synthetische Zählungen: 4 Prüftage × 2 Symbole,
+Kontrollen wahr 50 %, Refill 50 % + δ, Tag-zu-Tag-Schwankung je 3 pp; 300 Simulationen je Feld). Anteil bestanden
+nach §7.2:
+
+| Fallzahlen je Symbol-Tag (Ereignisse / A / Ereignisse mit B) | δ = 0 | δ = 5 pp | δ = 7 pp | δ = 10 pp |
+|---|---|---|---|---|
+| an den Mindestzahlen (20 / 10 / 10) | 1 % | 8 % | 16 % | 24 % |
+| mittel (50 / 35 / 25) | 1 % | 26 % | 44 % | 67 % |
+| hoch (90 / 50 / 35) | 1 % | 28 % | 64 % | 84 % |
+
+(Die Simulation nimmt die Nebenhorizonte wie den Hauptwert an – eher günstig; echte Werte liegen eher darunter.)
+
+Bei reinem Zufall besteht die Regel in etwa 1 % der Fälle – sie schützt gut vor Fehlalarm. Dafür ist sie streng:
+**„kein Standard ableitbar" ist auch bei einem echten, mäßigen Unterschied (5–7 Prozentpunkte) das wahrscheinlichere
+Ergebnis**, erst recht bei wenigen Fällen. Die Mindestzahlen (20 Ereignisse, je 10 Kontrollfälle je Symbol-Tag) sind
+Untergrenzen, tragen allein aber kein Urteil über 5 pp.
+
+### 7.8 Prüfung jeder Auswahlregel auf Zukunftswissen
+
+| Regel | benutzt nur, was zum Messbeginn des Falls feststeht? |
+|---|---|
+| Ereignisbildung, Erkennung + 91 s | ja – jede anschließbare Episode ist bis dahin beendet und erkannt |
+| Rolle Refill / Kontrolle A (Größe, V0, G ≥ V0, N, Preis hält) | ja – Episodenwerte bis 1 s nach Episodenende, Kurs bis zur Erkennung, Volumen/ATR davor |
+| Entclusterung | ja – ein Fall zählt, wenn der zuletzt gezählte Fall (früherer Messbeginn) mindestens H zurückliegt |
+| Mitternachts-Ausschluss | ja – hängt nur von der Uhrzeit der Erkennung ab |
+| Kontrolle B | ja seit Fassung 3 – nur spätere Berührungen, in Zeitfolge mit eigenem Münzwurf, nur schon erkannte Ereignisse sortieren aus; ihr Ereignis liegt in ihrer Vergangenheit |
+| Mindestzahlen, Wählbarkeit | betreffen ganze Zellen, nicht einzelne Fälle; Zählung „entschieden" hängt vom Ergebnis ab, gilt aber für alle Gruppen gleich |
+| Schichten ohne A (für Δ_A nicht verglichen) | auf Ebene der Schicht; abhängig davon, ob A-Fälle entschieden sind – wie oben |
+| „offen" nicht in der Quote | für alle Gruppen gleich; Anteile werden berichtet |
 
 ## 8. Daten und Export
 
@@ -261,6 +338,9 @@ deploy/bin/mask.sh ~/.cache/orderflow-binance/state/refill-export.log \
   zur Aussage.
 - Die gewählte Zelle ist nicht „das Optimum", nur die beste von 24 vorab festgelegten. Der Ortsfilter ist nicht
   kalibriert; „kalibriert" zusammen mit dem Ortsfilter ist eine ungeprüfte Kombination.
+- Geprüft ist **der erste Marker je Horizontlänge** an einem Coin (Entclusterung, §7), nicht jeder Marker: folgen
+  im Chart mehrere Marker innerhalb von 15 min, sagt das Ergebnis über die späteren nichts.
+- Die Güte ist begrenzt (§7.7): „kein Standard" heißt nicht „kein Effekt".
 
 ## 10. Durchgerechnetes Beispiel (auch als Test: `packages/core/test/refill-calib.test.ts`)
 
@@ -286,19 +366,21 @@ unter dem Rand ≤ 0,25 · 60 = 15 (x = 0,25 und 0,5). → Refill-Ereignis in **
 erst um 10:17:13 zählte nicht mehr (offen).
 
 **Kontrolle A:** ein anderes Bid-Ereignis mit G = 6,0 BTC, V0 = 3,0 (G ≥ V0), N = 0,4 < ¼ · 3,0 → A, Größenklasse wie
-das Beispiel. **Kontrolle B:** z. B. um 12:40:05 wurde bei 89 998,5 gehandelt (innerhalb von 3 h nach 10:00:05), dort lief
-kein Refill-Ereignis, und das Fenster beginnt nach dem 60-min-Fenster des Ereignisses (bis 11:02:12) → Erkennung nach
-derselben Wartezeit (127 s) um 12:42:12, gemessen ab dem Kurs dort.
+das Beispiel. **Kontrolle B:** Ab 11:02:12 (Ende des 60-min-Fensters) werden die Sekunden, in denen bei 89 998,5
+gehandelt wurde, der Reihe nach durchgegangen; z. B. 12:40:05 gewinnt den Münzwurf, bis 12:42:12 war dort kein
+Refill-Ereignis dieser Zelle erkannt und der Kurs hielt → Erkennung nach derselben Wartezeit (127 s) um 12:42:12,
+gemessen ab dem Kurs dort. Δ_B vergleicht alle gezählten Refill-Ereignisse mit allen solchen Ziehungen.
 
 **Entscheidungsbeispiel (erfunden):** Refill 58 %, A 50 %, B 51 % → Δ_A = 8, Δ_B = 7 Prozentpunkte; unteres Ende
-+2 bzw. +1 → Abstand und Unsicherheit erfüllt; dazu müssen Anzahl, Kontrollen, beide Symbole, Symbol-Tage, „ohne
++2 bzw. +1 → Abstand und Unsicherheit erfüllt; dazu müssen Anzahl, Kontrollen, beide Symbole, Tage, „ohne
 einzelnen Tag" und Nebenhorizonte stimmen. Läge das untere Ende bei −1 → „kein Standard ableitbar".
 
 ## 11. Ausgaben und Exit-Codes
 
 `report.md` (Kennzahlen je Symbol-Tag, je Zelle Marker/24 h, Ereignisse, A, gezählte Fälle, Ereignisse mit B,
 Ziehungen, ohne vollen Horizont, Startabstände; ab `tune` Quoten, Δ mit Intervall, Konsistenz, Auswahl bzw.
-Entscheidung), `cells.csv`, `tech.json`, bei `tune` `selection.json`; `calib-protocol.jsonl` im Exportverzeichnis.
+Entscheidung, Zusatzauswertung §7.5, Prüfsumme der Konstanten), `cells.csv`, `tech.json`, bei `tune`
+`selection.json`; Protokoll `~/.cache/orderflow-binance/state/refill-calib-protocol.jsonl`.
 Exit 0 = Zelle gewählt bzw. Standard ableitbar, 4 = kein Standard ableitbar, 5 = nicht auswertbar.
 
 ## 12. Ablauf
@@ -314,10 +396,14 @@ node apps/refill/src/main.ts calib --phase tune  … --out <Ziel>/tune
 node apps/refill/src/main.ts calib --phase test --selection <Ziel>/tune/selection.json … --out <Ziel>/test
 # 5. Nachmessung ab 22.12. (8.–21.12. exportiert)
 node apps/refill/src/main.ts calib --phase followup --selection <Ziel>/tune/selection.json … --out <Ziel>/followup
+# Methodenprüfung (rein synthetisch, jederzeit): Placebo §7.6, Güte §7.7
+node apps/refill/scripts/calib-placebo.ts
+node apps/refill/scripts/calib-power.ts
 ```
 
-Laufzeit (Mac): Blindlauf 14,7 s für 4 Symbol-Tage (3.12./6.12.), ≈ 0,7 GB; Bootstrap aller 24 Zellen × 3 Horizonte
-× 10 000 auf synthetischen Zählern 8,6 s. Für 8 Symbol-Tage grob 40 s erwartet.
+Laufzeit (Mac): Blindlauf 15 s für 4 Symbol-Tage (3.12./6.12.), ≈ 0,7 GB; Bootstrap aller 24 Zellen × 3 Horizonte
+× 10 000 auf synthetischen Zählern 8,6 s; volles Placebo ≈ 70 s; Güte-Simulation ≈ 10 s. Für 8 Symbol-Tage grob
+40 s erwartet.
 
 ## 13. Was vor dem Einfrieren gesehen wurde (vollständig)
 
@@ -329,9 +415,12 @@ Laufzeit (Mac): Blindlauf 14,7 s für 4 Symbol-Tage (3.12./6.12.), ≈ 0,7 GB; B
 - Der Reviewer hat auf BTC 3.12. und ETH 6.12. nur **Eingangsgrößen bis zur Erkennung** gezählt (Skript
   `review-r2/offset.ts`, nicht im Repo): mittlerer Startabstand in Halte-Richtung ≈ 0,3–0,6 ATR je Gruppe und der
   Anteil G < V0 (Kontrolle A 39–75 %, Ereignisse 0–5 %). Daraus folgten die symmetrische Zielgröße und G ≥ V0.
-- Nach den Änderungen erneut nur Anzahlen (Blindlauf, 4 Symbol-Tage): Marker je 24 h 4–718 je Zelle; gezählte
-  Refill-Ereignisse bei 15 min 15–309, Kontrolle A 24–200, Ereignisse mit B 10–167; ohne vollen Horizont 0;
-  mittlerer Startabstand Refill 0,85–1,28 ATR, A 0,72–0,94, B 0,55–1,28 (nur Kennzahl). Raster unverändert.
+- Nach den Änderungen von Fassung 2 erneut nur Anzahlen (Blindlauf, 4 Symbol-Tage): Marker je 24 h 4–718 je Zelle;
+  gezählte Refill-Ereignisse bei 15 min 15–309, Kontrolle A 24–200; ohne vollen Horizont 0; mittlerer Startabstand
+  Refill 0,85–1,28 ATR, A 0,72–0,94 (nur Kennzahl). Raster unverändert.
+- Fassung 3 (Kontrolle B neu): Anzahlen der Ereignisse mit Ziehungen bei 15 min erst 1–78 (Münzwurf 20 %, bis 3 h),
+  daraufhin – nur wegen der Anzahl – Münzwurf 50 % und bis 6 h: **5–139** je Zelle über 4 Symbol-Tage. Alles
+  andere unverändert. Placebo und Güte sind rein synthetisch (keine echten Kurse, keine echten Episoden).
 - Die vorläufigen Marker sind seit R3 für **alle** Tage im Chart sichtbar. Ein Eindruck aus dem Chart ist keine
   Messung und hat nichts hier bestimmt, lässt sich für die Prüftage aber nicht ausschließen. Deshalb ist die
   **Nachmessung 8.–21.12.** die eigentlich unberührte Prüfung.
@@ -342,7 +431,16 @@ Besteht §7.2, kommt die Einstellung als **zusätzlicher, wählbarer Modus „ka
 manuellen Regler; **„manuell" bleibt Standard**. Ob „kalibriert" je Standard wird, ist eine spätere, ausdrückliche
 Entscheidung des Nutzers. Besteht §7.2 nicht, bleibt alles, wie es ist.
 
-**Änderungen gegenüber `r2-prereg-1` (vor dem Einfrieren, nach Review):** Zielgröße symmetrisch um den Kurs bei
+**Änderungsprotokoll.** `r2-prereg-3` gegenüber `-2` (nach Nachreview): Kontrolle B sortiert nur noch wegen schon
+erkannter Ereignisse aus, zieht nur Berührungen **nach** dem Messfenster des Ereignisses, in Zeitfolge mit eigenem
+Münzwurf (50 %, bis 6 h), und Δ_B vergleicht alle gezählten Ereignisse mit B (keine Paarung) – alles, um
+Zukunftswissen zu vermeiden (§5, §7.8); Placebo über den echten Ablauf mit Anforderung |Δ| ≤ 1,5 pp (§7.6);
+Konsistenz je Kalendertag 3 von 4 (Nachmessung 11 von 14) statt je Symbol-Tag; feste Nenner (Soll-Tage) für
+Anzahl, Kontrollen und Konsistenz; Protokoll an festem Ort, „nicht auswertbar" verbraucht keinen Lauf, Nachmessung
+erst ab 22.12., Prüfsumme aller Konstanten; Güte offen genannt (§7.7); Zusatzauswertung nach Startabstand (§7.5);
+„erster Marker je Horizontlänge" in §0/§9.
+
+`r2-prereg-2` gegenüber `-1` (vor dem Einfrieren, nach Review): Zielgröße symmetrisch um den Kurs bei
 Messbeginn statt um die Stufe (sonst lag die Nullerwartung je nach Startabstand bei 57–65 % statt 50 %, mechanisch
 bis ≈ 6 Prozentpunkte zugunsten der Ereignisse); G ≥ V0 für Ereignisse und Kontrolle A; Erkennung + 61 s; keine
 Höchstdauer; Messfenster nie über Mitternacht; Kontrolle B ohne gemeinsames Messfenster und gepaart nur über

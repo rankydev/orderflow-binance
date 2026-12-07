@@ -12,7 +12,7 @@
 import { RFL_EXCLUDE_MASK } from './chart.ts';
 
 /** Fassung der vorab festgelegten Auswertung (steht in jedem Bericht und in der Auswahldatei). */
-export const CALIB_VERSION = 'r2-prereg-2';
+export const CALIB_VERSION = 'r2-prereg-3';
 
 /** Vorab festgelegte Parameter (Dokument §2–§7). Nicht nach dem Ansehen von Ergebnissen ändern. */
 export const CALIB = {
@@ -41,10 +41,10 @@ export const CALIB = {
   A_N_SHARE: 0.25,
   /** Kontrolle B (§5): je Ereignis so viele Berührungen derselben Stufe … */
   B_PER_EVENT: 3,
-  /** … in ± B_WINDOW_MS um den Beginn (und im selben UTC-Tag), Messfenster ohne Überschneidung mit dem Ereignis … */
-  B_WINDOW_MS: 3 * 3_600_000,
-  /** … höchstens so viele geprüfte Berührungen je Ereignis. */
-  B_MAX_TRIES: 200,
+  /** … bis B_WINDOW_MS nach dem Beginn (im selben UTC-Tag), erst nach dem längsten Messfenster des Ereignisses … */
+  B_WINDOW_MS: 6 * 3_600_000,
+  /** … in Zeitfolge, jede Berührung mit eigener Wahrscheinlichkeit B_ACCEPT geprüft (keine Gleichverteilung). */
+  B_ACCEPT: 0.5,
   /** Bootstrap (§7): Blocklänge (UTC, beide Symbole gemeinsam), Wiederholungen, Startwert (+ Horizontindex). */
   BLOCK_MS: 4 * 3_600_000,
   BOOT_R: 10_000,
@@ -58,8 +58,8 @@ export const CALIB = {
    * Ereignisse mit Gegenstück). Auf Prüftagen weniger → „kein Standard ableitbar" (Vergleich nicht belegbar).
    */
   MIN_CONTROL_PER_SYMDAY: 10,
-  /** Konsistenz (§7): Anteil der Symbol-Tage, an denen Δ_A > 0 und Δ_B > 0 (aufgerundet: 6 von 8, 21 von 28). */
-  SYMDAY_CONSISTENT_SHARE: 0.75,
+  /** Konsistenz (§7): Anteil der Kalendertage (beide Symbole zusammen) mit Δ_A > 0 und Δ_B > 0 (3 von 4, 11 von 14). */
+  DAY_CONSISTENT_SHARE: 0.75,
   /** Entscheidung (§7.2): Mindestabstand (Anteil, Punktschätzung) */
   MIN_DELTA: 0.05,
   /** §7.3: Mindestanteil vorhandener Symbol-Tage (Prüf-/Nachmessung) und höchster Anteil ohne vollen Horizont */
@@ -79,6 +79,9 @@ export const CALIB_FOLLOWUP_DAYS: readonly string[] = (() => {
   return out;
 })();
 
+/** Nachmessung erst ab diesem UTC-Tag (der Tag nach dem letzten Nachmessungstag). */
+export const CALIB_FOLLOWUP_NOT_BEFORE = '2026-12-22';
+
 /** Kandidatenraster (§4): 3 · 2 · 2 · 2 = 24 Zellen, vollständig vorab festgelegt. */
 export const CALIB_GRID = {
   /** Größe G · P relativ zum Volumen der Stunde davor (beide Seiten) */
@@ -90,6 +93,23 @@ export const CALIB_GRID = {
   /** Preis hält bis zur Erkennung: höchstens so weit jenseits des Rands (Vielfaches der ATR) */
   xAtr: [0.25, 0.5],
 } as const;
+
+/**
+ * Alle festgelegten Konstanten der Fassung als kanonischer Text – das Werkzeug bildet daraus eine Prüfsumme, die in
+ * selection.json und jedem Bericht steht; weicht sie ab, bricht test/followup ab (Konstante geändert ohne neue Fassung).
+ */
+export function calibConstantsJson(): string {
+  return JSON.stringify({
+    version: CALIB_VERSION,
+    calib: CALIB,
+    grid: CALIB_GRID,
+    symbols: CALIB_SYMBOLS,
+    tune: CALIB_TUNE_DAYS,
+    test: CALIB_TEST_DAYS,
+    followup: CALIB_FOLLOWUP_DAYS,
+    followupNotBefore: CALIB_FOLLOWUP_NOT_BEFORE,
+  });
+}
 
 export interface CalibCell {
   id: string;
@@ -638,6 +658,8 @@ export class BusyIndex {
   private readonly to: Float64Array;
   private readonly lo: Float64Array;
   private readonly hi: Float64Array;
+  /** ab wann der Eintrag bekannt ist: Ereignis bei seiner Erkennung, Lücke bei ihrem Beginn */
+  private readonly known: Float64Array;
   private readonly maxLen: number;
 
   constructor(evs: readonly CalibEvent[], gaps: readonly { from: number; to: number }[] = []) {
@@ -647,19 +669,25 @@ export class BusyIndex {
         to: decisionTime(e),
         lo: e.pMin - spanUnits(e.pMin),
         hi: e.pMax + spanUnits(e.pMax),
+        known: decisionTime(e),
       })),
-      ...gaps.map((g) => ({ from: g.from, to: g.to, lo: -Infinity, hi: Infinity })),
+      ...gaps.map((g) => ({ from: g.from, to: g.to, lo: -Infinity, hi: Infinity, known: g.from })),
     ].sort((a, b) => a.from - b.from);
     this.from = Float64Array.from(s, (e) => e.from);
     this.to = Float64Array.from(s, (e) => e.to);
     this.lo = Float64Array.from(s, (e) => e.lo);
     this.hi = Float64Array.from(s, (e) => e.hi);
+    this.known = Float64Array.from(s, (e) => e.known);
     let m = 0;
     for (let i = 0; i < s.length; i++) m = Math.max(m, this.to[i]! - this.from[i]!);
     this.maxLen = m;
   }
 
-  /** Überdeckt ein Fenster (± SPAN) den Preis p irgendwo in [a, b]? */
+  /**
+   * Überdeckt ein Fenster (± SPAN) den Preis p irgendwo in [a, b] – und ist der Eintrag spätestens bei b BEKANNT
+   * (Ereignis erkannt, Lücke begonnen)? Später erkannte Ereignisse zählen nicht: ob ein gerade laufender Angriff ein
+   * Refill-Ereignis wird, hängt vom Kurs danach ab (Zukunftswissen, Nachreview N1).
+   */
   overlaps(a: number, b: number, p: number): boolean {
     let l = 0;
     let r = this.from.length;
@@ -670,7 +698,8 @@ export class BusyIndex {
       else r = m;
     }
     for (let i = l; i < this.from.length && this.from[i]! <= b; i++)
-      if (this.to[i]! >= a && this.lo[i]! <= p && this.hi[i]! >= p) return true;
+      if (this.to[i]! >= a && this.known[i]! <= b && this.lo[i]! <= p && this.hi[i]! >= p)
+        return true;
     return false;
   }
 }
@@ -703,12 +732,14 @@ export function touchSeconds(
 }
 
 /**
- * Kontrolle B (§5): bis zu B_PER_EVENT Berührungen der Kernstufe (touchSeconds) in zufälliger, aus `seed` bestimmter
- * Reihenfolge (höchstens B_MAX_TRIES geprüft). Angenommen wird τ, wenn
- * - das längste Messfenster [τ, τ + Wartezeit + 60 min] das des Ereignisses [tFirst, Erkennung + 60 min] nicht
- *   überschneidet (kein gemeinsamer Kursverlauf) und innerhalb von `bounds` (UTC-Tag des Ereignisses) endet,
- * - in [τ, τ + Wartezeit] an dieser Stufe kein Ereignis der Zelle DERSELBEN Seite, kein unklares Ereignis dieser
- *   Seite und keine Lücke der Erkennung lag (BusyIndex),
+ * Kontrolle B (§5): bis zu B_PER_EVENT Berührungen der Kernstufe (touchSeconds), in Zeitfolge durchlaufen, jede mit
+ * einem eigenen, aus `seed` bestimmten Münzwurf (Wahrscheinlichkeit B_ACCEPT) geprüft. Angenommen wird τ, wenn
+ * - τ NACH dem längsten Messfenster des Ereignisses liegt (τ ≥ Erkennung + 60 min) und das längste Messfenster der
+ *   Ziehung innerhalb von `bounds` (UTC-Tag des Ereignisses) endet. Nur spätere Ziehungen: eine Ziehung vor dem
+ *   Ereignis wüsste, dass der Kurs später wieder bei P steht (Brückenbedingung; im Placebo bei 60 min ≈ +4 pp zu
+ *   Gunsten „bestanden"). Für die Ziehung selbst ist das Ereignis Vergangenheit.
+ * - in [τ, τ + Wartezeit] an dieser Stufe kein bis zur Erkennung der Ziehung schon ERKANNTES Ereignis der Zelle
+ *   derselben Seite, kein so erkanntes unklares Ereignis dieser Seite und keine Lücke der Erkennung lag (BusyIndex),
  * - die ATR bei τ bestimmbar ist und der Preis bis τ + Wartezeit höchstens x · ATR über denselben Rand ging.
  * Wartezeit = Erkennung − tFirst des Ereignisses.
  */
@@ -723,18 +754,19 @@ export function drawControlB(
 ): ControlBDraw[] {
   const hMax = CALIB.HORIZONS_MS[CALIB.HORIZONS_MS.length - 1]!;
   const rnd = rng32(seed);
-  const pool = touches.slice();
   const out: ControlBDraw[] = [];
   const evDec = decisionTime(ev);
   const delay = evDec - ev.tFirst;
-  for (let i = 0; i < CALIB.B_MAX_TRIES && i < pool.length && out.length < CALIB.B_PER_EVENT; i++) {
-    const j = i + Math.floor(rnd() * (pool.length - i));
-    const tau = pool[j]!;
-    pool[j] = pool[i]!;
-    pool[i] = tau;
+  // Berührungen in ZEITFOLGE, je Berührung ein eigener Münzwurf (B_ACCEPT): ob τ genommen wird, hängt nur von τ
+  // selbst und von früheren Berührungen ab. (Gleichverteilt unter allen Berührungen des Fensters zu wählen hieße,
+  // durch die Zahl SPÄTERER Berührungen zu normieren – Kurse, die wegliefen, würden bevorzugt: im Placebo +9 pp.)
+  for (const tau of touches) {
+    if (out.length >= CALIB.B_PER_EVENT) break;
+    if (tau < evDec + hMax || tau < bounds.from) continue;
+    const take = rnd() < CALIB.B_ACCEPT;
+    if (!take) continue;
     const tDec = tau + delay;
-    if (tDec + hMax > bounds.to || tau < bounds.from) continue;
-    if (!(tDec + hMax <= ev.tFirst || tau >= evDec + hMax)) continue;
+    if (tDec + hMax > bounds.to) break;
     if (busy.overlaps(tau, tDec, ev.pCore)) continue;
     const atr = bars.atrBefore(tau, CALIB.ATR_MINUTES, CALIB.ATR_MIN_MINUTES);
     if (atr === null) continue;
@@ -777,9 +809,9 @@ const isDecided = (o: Outcome) => o === 'hold' || o === 'break' || o === 'tie';
 export interface CellTallies {
   ev: Map<string, Map<string, Tally>>;
   a: Map<string, Map<string, Tally>>;
-  /** Kontrolle B (gewichtet, s. tallyPairB) */
+  /** Kontrolle B (gewichtet, s. tallyB) */
   b: Map<string, Map<string, Tally>>;
-  /** Ereignisse mit Gegenstück in B (gepaarter Vergleich) */
+  /** Anzahl Ereignisse, die Ziehungen beisteuern (nur Feld hold) */
   evB: Map<string, Map<string, Tally>>;
 }
 
@@ -806,20 +838,21 @@ export function tallyA(c: CellTallies, blk: string, st: string, o: Outcome): voi
 }
 
 /**
- * Gepaarter Vergleich mit B (§5): nur wenn das Ereignis entschieden ist und mindestens eine Ziehung entschieden ist;
- * dann zählt das Ereignis einmal in evB und seine entschiedenen Ziehungen zusammen einmal in b (Gewicht 1/Anzahl).
+ * Kontrolle B (§5): die entschiedenen Ziehungen EINES Ereignisses zählen zusammen einmal (Gewicht 1/Anzahl). Ob das
+ * Ereignis selbst entschieden ist, spielt keine Rolle – Δ_B vergleicht ALLE gezählten Ereignisse mit B; eine Auswahl
+ * der Ereignisse danach, ob es (spätere) Ziehungen gibt, hinge vom Kursverlauf NACH ihrem Messbeginn ab
+ * (Zukunftswissen, Nachreview N1/N2). `evB` zählt nur, wie viele Ereignisse Ziehungen beisteuern (Feld hold).
  * Gibt zurück, ob gezählt wurde.
  */
-export function tallyPairB(
+export function tallyB(
   c: CellTallies,
   blk: string,
   st: string,
-  own: Outcome,
   draws: readonly Outcome[],
 ): boolean {
   const dec = draws.filter(isDecided);
-  if (!isDecided(own) || !dec.length) return false;
-  addOutcome(bump(c.evB, blk, st), own);
+  if (!dec.length) return false;
+  bump(c.evB, blk, st).hold += 1;
   for (const o of dec) addOutcome(bump(c.b, blk, st), o, 1 / dec.length);
   return true;
 }
@@ -842,7 +875,7 @@ export interface Comparison {
   /** entschiedene Ereignisse */
   nEvents: number;
   nA: number;
-  /** Ereignisse mit Gegenstück in B (gepaart) */
+  /** Ereignisse, die Ziehungen B beisteuern */
   nEvB: number;
   rateEv: number | null;
   /** Kontrolle A, standardisiert auf die Schichten der Ereignisse (nur Schichten mit beiden) */
@@ -850,7 +883,7 @@ export interface Comparison {
   rateB: number | null;
   /** Δ_A = Haltquote der Ereignisse in Schichten mit A − standardisierte Quote A */
   deltaA: number | null;
-  /** Δ_B = Haltquote der gepaarten Ereignisse − Quote ihrer Ziehungen */
+  /** Δ_B = Haltquote aller gezählten Ereignisse − Quote der Ziehungen B */
   deltaB: number | null;
   /** entschiedene Ereignisse in Schichten ohne Kontrolle A (für A nicht verglichen) */
   evNoA: number;
@@ -922,17 +955,16 @@ export function compare(
   for (const t of a.values()) addInto(aAll, t);
   const rateA = wSum > 0 ? aStd / wSum : null;
   const rateEvA = holdRate(evWithA);
-  const rateEvB = holdRate(evB);
   const rateB = holdRate(b);
   return {
     nEvents: decided(evAll),
     nA: decided(aAll),
-    nEvB: decided(evB),
+    nEvB: evB.hold,
     rateEv: holdRate(evAll),
     rateA,
     rateB,
     deltaA: rateEvA !== null && rateA !== null ? rateEvA - rateA : null,
-    deltaB: rateEvB !== null && rateB !== null ? rateEvB - rateB : null,
+    deltaB: holdRate(evAll) !== null && rateB !== null ? holdRate(evAll)! - rateB : null,
     evNoA,
     open: { ev: evAll.open, a: aAll.open },
     ties: { ev: evAll.tie, a: aAll.tie },
@@ -986,21 +1018,22 @@ export function bootstrap(
   };
 }
 
-/** Symbol-Tage, an denen Δ_A > 0 und Δ_B > 0 (Punktschätzung je Symbol-Tag; nicht bestimmbar = nicht positiv). */
-export function consistentSymDays(
+/**
+ * Konsistenz (§7): Kalendertage (BTC und ETH zusammen – stark korreliert), an denen Δ_A > 0 und Δ_B > 0
+ * (Punktschätzung je Tag; nicht bestimmbar oder Tag fehlt = nicht positiv). `days` = die SOLL-Tage der Phase
+ * (fester Nenner, fehlende Tage zählen dagegen).
+ */
+export function consistentDays(
   c: CellTallies,
-  symDays: readonly { symbol: string; day: string }[],
-): { positive: number; total: number; per: { symbol: string; day: string; cmp: Comparison }[] } {
-  const per = symDays.map((x) => ({
-    ...x,
-    cmp: compare(c, blocksOfDays([x.day]), undefined, (st) => st.startsWith(`${x.symbol}|`)),
-  }));
+  days: readonly string[],
+): { positive: number; total: number; per: { day: string; cmp: Comparison }[] } {
+  const per = days.map((day) => ({ day, cmp: compare(c, blocksOfDays([day])) }));
   const positive = per.filter((p) => (p.cmp.deltaA ?? -1) > 0 && (p.cmp.deltaB ?? -1) > 0).length;
-  return { positive, total: symDays.length, per };
+  return { positive, total: days.length, per };
 }
 
-/** Mindestzahl konsistenter Symbol-Tage (§7): ⌈SYMDAY_CONSISTENT_SHARE · n⌉. */
-export const minConsistent = (n: number) => Math.ceil(CALIB.SYMDAY_CONSISTENT_SHARE * n - 1e-9);
+/** Mindestzahl konsistenter Tage (§7): ⌈DAY_CONSISTENT_SHARE · n⌉ (4 → 3, 14 → 11). */
+export const minConsistent = (n: number) => Math.ceil(CALIB.DAY_CONSISTENT_SHARE * n - 1e-9);
 
 // ---------------------------------------------------------------- Auswahl und Entscheidung
 
@@ -1015,14 +1048,17 @@ export interface CellSummary {
   /** gezählte entschiedene Fälle der Kontrolle A bzw. Ereignisse mit Gegenstück B im Hauptwert je 24 h Daten */
   aPerSymDay: number;
   evBPerSymDay: number;
-  /** Symbol-Tage mit Δ_A > 0 und Δ_B > 0 im Hauptwert */
+  /** Kalendertage mit Δ_A > 0 und Δ_B > 0 im Hauptwert, von `days` Soll-Tagen (fester Nenner) */
   consistent: number;
-  symDays: number;
+  days: number;
+  /** Soll-Zahl der Symbol-Tage der Phase (fester Nenner für Anzahl und Kontrollen) */
+  symDaysRequired: number;
 }
 
 /**
  * Auswahl auf Einstelltagen (§7.1): wählbar sind Zellen mit ≥ MIN_EVENTS_PER_SYMDAY gezählten Ereignissen,
- * ≤ MAX_MARKERS_PER_SYMDAY Markern und je Kontrolle ≥ MIN_CONTROL_PER_SYMDAY Vergleichsfällen je 24 h Daten und mit konsistentem Vorzeichen an ≥ ¾ der Symbol-Tage; gewählt
+ * ≤ MAX_MARKERS_PER_SYMDAY Markern und je Kontrolle ≥ MIN_CONTROL_PER_SYMDAY Vergleichsfällen je 24 h Daten und mit
+ * konsistentem Vorzeichen an ≥ ¾ der Kalendertage; gewählt
  * wird die mit dem größten min(5.-Perzentil Δ_A, 5.-Perzentil Δ_B) im Hauptwert; Gleichstand → mehr Ereignisse →
  * Reihenfolge des Rasters. Ist dieser Wert ≤ 0 oder nichts wählbar: keine Zelle (§7.3).
  */
@@ -1035,7 +1071,7 @@ export function selectCell(s: readonly CellSummary[]): { cell: CalibCell | null;
     if (x.markersPerSymDay > CALIB.MAX_MARKERS_PER_SYMDAY) continue;
     if (x.aPerSymDay < CALIB.MIN_CONTROL_PER_SYMDAY) continue;
     if (x.evBPerSymDay < CALIB.MIN_CONTROL_PER_SYMDAY) continue;
-    if (x.consistent < minConsistent(x.symDays)) continue;
+    if (x.consistent < minConsistent(x.days)) continue;
     const b = x.boot[H]!;
     if (!b.deltaA || !b.deltaB) continue;
     const v = Math.min(b.deltaA[0], b.deltaB[0]);
@@ -1083,13 +1119,13 @@ export function decide(x: DecideInput): Verdict {
   const checks: Verdict['checks'] = [];
   const f = (v: number | null | undefined) =>
     v === null || v === undefined ? '–' : (v * 100).toFixed(1);
-  const minN = CALIB.MIN_EVENTS_PER_SYMDAY * sum.symDays;
+  const minN = CALIB.MIN_EVENTS_PER_SYMDAY * sum.symDaysRequired;
   checks.push({
     name: 'Anzahl',
     ok: p.nEvents >= minN,
-    detail: `${p.nEvents} gezählte entschiedene Ereignisse (≥ ${minN} = ${CALIB.MIN_EVENTS_PER_SYMDAY} je Symbol-Tag)`,
+    detail: `${p.nEvents} gezählte entschiedene Ereignisse (≥ ${minN} = ${CALIB.MIN_EVENTS_PER_SYMDAY} je Soll-Symbol-Tag)`,
   });
-  const minC = CALIB.MIN_CONTROL_PER_SYMDAY * sum.symDays;
+  const minC = CALIB.MIN_CONTROL_PER_SYMDAY * sum.symDaysRequired;
   checks.push({
     name: 'Kontrollen',
     ok: p.nA >= minC && p.nEvB >= minC,
@@ -1111,11 +1147,11 @@ export function decide(x: DecideInput): Verdict {
     ok: syms.length >= 2 && syms.every(([, c]) => (c.deltaA ?? -1) > 0 && (c.deltaB ?? -1) > 0),
     detail: syms.map(([s, c]) => `${s} Δ_A ${f(c.deltaA)} / Δ_B ${f(c.deltaB)}`).join(', ') || '–',
   });
-  const need = minConsistent(sum.symDays);
+  const need = minConsistent(sum.days);
   checks.push({
-    name: 'Symbol-Tage',
+    name: 'Tage',
     ok: sum.consistent >= need,
-    detail: `${sum.consistent} von ${sum.symDays} Symbol-Tagen mit Δ_A > 0 und Δ_B > 0 (≥ ${need})`,
+    detail: `${sum.consistent} von ${sum.days} Tagen mit Δ_A > 0 und Δ_B > 0 (≥ ${need}; fehlende Tage zählen dagegen)`,
   });
   const loo = Object.entries(leaveOneOut);
   checks.push({

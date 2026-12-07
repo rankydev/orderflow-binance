@@ -1,6 +1,7 @@
 // Kalibrierung R2 (packages/core/src/refill/calib.ts): Ereignisbildung, Preisverlauf, Zielgröße (symmetrisch um den
 // Preis bei Messbeginn), Kontrollen, Entclusterung, Bootstrap, Auswahl- und Entscheidungsregel – mit den Randfällen
-// der Präregistrierung (docs/REFILL-KALIBRIERUNG.md), dem durchgerechneten Beispiel §10 und einem Placebo-Test.
+// der Präregistrierung (docs/REFILL-KALIBRIERUNG.md) und dem durchgerechneten Beispiel §10. Das Placebo über den
+// echten Ablauf steht in apps/refill/test/calib.test.ts (verkleinert) und apps/refill/scripts/calib-placebo.ts (voll).
 import { describe, expect, it } from 'vitest';
 import {
   addOutcome,
@@ -16,7 +17,7 @@ import {
   CALIB_TUNE_DAYS,
   calibCells,
   compare,
-  consistentSymDays,
+  consistentDays,
   decide,
   decisionTime,
   Declusterer,
@@ -41,7 +42,7 @@ import {
   startOffset,
   tallyA,
   tallyEvent,
-  tallyPairB,
+  tallyB,
   type BootResult,
   type CalibCell,
   type CalibEpisode,
@@ -380,7 +381,7 @@ describe('Rollen, Entclusterung, Kontrolle B', () => {
     bars.finish();
     return bars;
   }
-  it('Kontrolle B: deterministisch, ohne Überschneidung der Messfenster, im Tag, nicht in belegten Fenstern', () => {
+  it('Kontrolle B: deterministisch, nur nach dem Messfenster des Ereignisses, im Tag, in Zeitfolge', () => {
     const bars = walk(D - 3_600_000 - 600_000, D + 86_400_000);
     const tF = D + 12 * 3_600_000;
     const ev = base({ tFirst: tF, tLast: tF + 1000, pCore: P, pMin: P, pMax: P });
@@ -394,12 +395,13 @@ describe('Rollen, Entclusterung, Kontrolle B', () => {
     const evDec = decisionTime(ev);
     for (const d of a) {
       expect(d.tDec - d.tau).toBe(evDec - ev.tFirst);
-      expect(d.tDec + 3_600_000 <= ev.tFirst || d.tau >= evDec + 3_600_000).toBe(true);
-      expect(Math.abs(d.tau - tF)).toBeLessThanOrEqual(CALIB.B_WINDOW_MS);
+      expect(d.tau).toBeGreaterThanOrEqual(evDec + 3_600_000);
+      expect(d.tau - tF).toBeLessThanOrEqual(CALIB.B_WINDOW_MS);
     }
+    // in Zeitfolge: die Ziehungen sind frühe Berührungen nach dem Fenster (keine Gleichverteilung über das Fenster)
+    expect(a[2]!.tau - (evDec + 3_600_000)).toBeLessThan(60_000);
+    // nie gehandelte Stufe; Lücke der Erkennung über den ganzen Tag → keine Ziehung
     expect(drawControlB(bars, { ...ev, pCore: P + 5000 }, cell, busy, seed, bounds)).toEqual([]);
-    const wide = base({ tFirst: D, tLast: D + 86_000_000, pMin: P, pMax: P });
-    expect(drawControlB(bars, ev, cell, new BusyIndex([wide]), seed, bounds)).toEqual([]);
     expect(
       drawControlB(
         bars,
@@ -410,15 +412,28 @@ describe('Rollen, Entclusterung, Kontrolle B', () => {
         bounds,
       ),
     ).toEqual([]);
+    // am Tagesende: Messfenster der Ziehung endet im Tag, sonst keine
     const evLate = base({
-      tFirst: D + 86_400_000 - 1_800_000,
-      tLast: D + 86_400_000 - 1_799_000,
+      tFirst: D + 86_400_000 - 3 * 3_600_000,
+      tLast: D + 86_400_000 - 3 * 3_600_000 + 1000,
       pCore: P,
       pMin: P,
       pMax: P,
     });
     for (const d of drawControlB(bars, evLate, cell, busy, seed, bounds))
       expect(d.tDec + 3_600_000).toBeLessThanOrEqual(bounds.to);
+  });
+  it('BusyIndex: nur bis zur Erkennung der Ziehung schon erkannte Ereignisse zählen (kein Zukunftswissen)', () => {
+    const e = base({ tFirst: D + 100_000, tLast: D + 101_000, pCore: P, pMin: P, pMax: P });
+    const dec = decisionTime(e); // D + 192 000
+    const bi = new BusyIndex([e]);
+    expect(bi.overlaps(D + 150_000, dec - 1, P)).toBe(false); // läuft schon, aber noch nicht erkannt
+    expect(bi.overlaps(D + 150_000, dec, P)).toBe(true);
+    expect(bi.overlaps(dec + 1, dec + 100_000, P)).toBe(false); // vorbei
+    expect(bi.overlaps(D + 150_000, dec + 10, P + 5000)).toBe(false); // andere Stufe
+    const gap = new BusyIndex([], [{ from: D + 200_000, to: D + 300_000 }]);
+    expect(gap.overlaps(D + 150_000, D + 199_999, P)).toBe(false);
+    expect(gap.overlaps(D + 150_000, D + 200_000, P)).toBe(true);
   });
   it('Kontrolle B auf der Ask-Seite und Ablehnung über den Ausschlag', () => {
     const bars = walk(D - 4_200_000, D + 86_400_000);
@@ -446,15 +461,17 @@ describe('Vergleich, Bootstrap, Konsistenz', () => {
     expect(r.deltaA).toBeCloseTo(0.3);
     expect(r.evNoA).toBe(1);
   });
-  it('Kontrolle B gepaart: nur entschiedene Paare, Gewicht über die entschiedenen Ziehungen', () => {
+  it('Kontrolle B: alle gezählten Ereignisse gegen B; Gewicht über die entschiedenen Ziehungen je Ereignis', () => {
     const c = newCellTallies();
-    expect(tallyPairB(c, 'b', 'x', 'open', ['hold'])).toBe(false);
-    expect(tallyPairB(c, 'b', 'x', 'break', ['open', 'nodata'])).toBe(false);
-    expect(tallyPairB(c, 'b', 'x', 'break', ['hold', 'open', 'break'])).toBe(true);
+    tallyEvent(c, 'b', 'x', 'break');
+    tallyEvent(c, 'b', 'x', 'hold'); // ohne Ziehungen – zählt trotzdem für Δ_B
+    expect(tallyB(c, 'b', 'x', ['open', 'nodata'])).toBe(false);
+    expect(tallyB(c, 'b', 'x', ['hold', 'open', 'break'])).toBe(true);
+    expect(tallyB(c, 'b', 'x', ['hold'])).toBe(true);
     const r = compare(c, ['b']);
-    expect(r.nEvB).toBe(1);
-    expect(r.rateB).toBeCloseTo(0.5);
-    expect(r.deltaB).toBeCloseTo(-0.5);
+    expect(r.nEvB).toBe(2);
+    expect(r.rateB).toBeCloseTo((0.5 + 1) / 2);
+    expect(r.deltaB).toBeCloseTo(0.5 - 0.75);
   });
   it('Bootstrap deterministisch; nicht bestimmbares Δ zählt −1; feste Blöcke', () => {
     const c = newCellTallies();
@@ -464,7 +481,7 @@ describe('Vergleich, Bootstrap, Konsistenz', () => {
       for (let i = 0; i < 10; i++) {
         tallyEvent(c, blk, 's', i < 7 ? 'hold' : 'break');
         tallyA(c, blk, 's', i < 5 ? 'hold' : 'break');
-        tallyPairB(c, blk, 's', i < 7 ? 'hold' : 'break', [i < 5 ? 'hold' : 'break']);
+        tallyB(c, blk, 's', [i < 5 ? 'hold' : 'break']);
       }
     const a = bootstrap(c, blocks, 300);
     expect(a).toEqual(bootstrap(c, blocks, 300));
@@ -475,21 +492,19 @@ describe('Vergleich, Bootstrap, Konsistenz', () => {
     expect(bootstrap(one, blocks, 300).deltaA![0]).toBe(-1);
     expect(blockOf(D + 86_400_000 - 1)).toBe('2026-12-03#5');
   });
-  it('Konsistenz je Symbol-Tag; Mindestzahl ⌈¾ n⌉', () => {
+  it('Konsistenz je Kalendertag (beide Symbole zusammen), fester Nenner; Mindestzahl ⌈¾ n⌉', () => {
     const c = newCellTallies();
-    const sd = [
-      { symbol: 'BTCUSDT', day: '2026-12-02' },
-      { symbol: 'ETHUSDT', day: '2026-12-02' },
-    ];
+    // 2.12.: positiv; 4.12.: negativ; 5.12.: fehlt (zählt dagegen)
     tallyEvent(c, '2026-12-02#1', 'BTCUSDT|1|3', 'hold');
     tallyA(c, '2026-12-02#1', 'BTCUSDT|1|3', 'break');
-    tallyPairB(c, '2026-12-02#1', 'BTCUSDT|1|3', 'hold', ['break']);
-    tallyEvent(c, '2026-12-02#1', 'ETHUSDT|1|3', 'break');
-    tallyA(c, '2026-12-02#1', 'ETHUSDT|1|3', 'hold');
-    expect(consistentSymDays(c, sd).positive).toBe(1);
-    expect(minConsistent(8)).toBe(6);
-    expect(minConsistent(28)).toBe(21);
+    tallyB(c, '2026-12-02#1', 'ETHUSDT|1|3', ['break']);
+    tallyEvent(c, '2026-12-04#1', 'ETHUSDT|1|3', 'break');
+    tallyA(c, '2026-12-04#1', 'ETHUSDT|1|3', 'hold');
+    tallyB(c, '2026-12-04#1', 'ETHUSDT|1|3', ['hold']);
+    const r = consistentDays(c, ['2026-12-02', '2026-12-04', '2026-12-05']);
+    expect(r).toMatchObject({ positive: 1, total: 3 });
     expect(minConsistent(4)).toBe(3);
+    expect(minConsistent(14)).toBe(11);
   });
 });
 
@@ -528,8 +543,9 @@ function summ(o: Partial<CellSummary> = {}): CellSummary {
     markersPerSymDay: 100,
     aPerSymDay: 30,
     evBPerSymDay: 30,
-    consistent: 8,
-    symDays: 8,
+    consistent: 4,
+    days: 4,
+    symDaysRequired: 8,
     ...o,
   };
 }
@@ -548,7 +564,7 @@ describe('Auswahl (§7.1)', () => {
     expect(selectCell([summ({ markersPerSymDay: 501 })]).cell).toBeNull();
     expect(selectCell([summ({ aPerSymDay: 9.9 })]).cell).toBeNull();
     expect(selectCell([summ({ evBPerSymDay: 9.9 })]).cell).toBeNull();
-    expect(selectCell([summ({ consistent: 5 })]).cell).toBeNull();
+    expect(selectCell([summ({ consistent: 2 })]).cell).toBeNull();
     const low = boot(0.08, 0.08, 0);
     expect(selectCell([summ({ boot: [low, low, low] })]).reason).toMatch(/≤ 0/);
     const tie = selectCell([summ({ cell: c[0]! }), summ({ cell: c[1]!, eventsPerSymDay: 50 })]);
@@ -598,7 +614,7 @@ describe('Entscheidung (§7.2) je Bedingung', () => {
         }),
       ),
     ).toEqual(['beide Symbole']);
-    expect(failed(decide({ sum: summ({ consistent: 5 }), ...good }))).toEqual(['Symbol-Tage']);
+    expect(failed(decide({ sum: summ({ consistent: 2 }), ...good }))).toEqual(['Tage']);
     expect(
       failed(
         decide({ sum: summ(), ...good, leaveOneOut: { a: cmp(0.07, 0.07), b: cmp(0, 0.09) } }),
@@ -650,81 +666,5 @@ describe('durchgerechnetes Beispiel (Dokument §10)', () => {
     late.add(t10 + 17 * 60_000 + 13_000, 9_020_000, 1);
     late.finish();
     expect(firstPassage(late, 1, tDec, 900_000, d)).toBe('open');
-  });
-});
-
-// ---------------------------------------------------------------- Placebo
-
-describe('Placebo: Irrfahrt mit zufällig zugeteiltem „Nachschub" ergibt Δ ≈ 0', () => {
-  it('Δ_A und Δ_B bleiben nahe 0, auch wenn Ereignisse mit großem Startabstand bevorzugt werden', () => {
-    const rnd = rng32(20261207);
-    const cell: CalibCell = { id: 'p', sizeRel: 0, v0Share: 0, nK: 1, xAtr: 1 };
-    const H = 900_000;
-    const c = newCellTallies();
-    // 10 unabhängige Tage (je ein eigener Pfad), je 400 Zufallsereignisse
-    for (let day = 0; day < 10; day++) {
-      const d0 = D + day * 86_400_000;
-      const from = d0 - 2 * 3_600_000;
-      const to = d0 + 86_400_000;
-      const bars = new SecondBars(from, to);
-      bars.markAvailable(from, to);
-      let p = P;
-      for (let t = from; t < to; t += 1000) {
-        p += (Math.floor(rnd() * 7) - 3) * TICK;
-        bars.add(t, p, 1);
-        bars.add(t + 500, p + (rnd() < 0.5 ? -TICK : TICK), 1);
-      }
-      bars.finish();
-      const evs: CalibEvent[] = [];
-      const roles: ('event' | 'ctrlA')[] = [];
-      for (let k = 0; k < 400; k++) {
-        const tF = d0 + 3_600_000 + Math.floor(rnd() * 72_000) * 1000;
-        const side = (rnd() < 0.5 ? 1 : 2) as 1 | 2;
-        const px = bars.priceAt(tF);
-        const ev = buildEvents([ep({ t0: tF, px, side })])[0]!;
-        const ctx = eventContext(bars, ev);
-        if (ctx.atr === null || ctx.exc === null || ctx.exc > ctx.atr) continue;
-        // Zuteilung abhängig vom Startabstand (der Fehler aus B1): Abstand > 0 eher „Ereignis"
-        const off = startOffset(bars, side, px, decisionTime(ev), ctx.atr) ?? 0;
-        evs.push(ev);
-        roles.push(rnd() < (off > 0 ? 0.8 : 0.2) ? 'event' : 'ctrlA');
-      }
-      const busy = [1, 2].map(
-        (s) => new BusyIndex(evs.filter((e, i) => e.side === s && roles[i] === 'event')),
-      );
-      const blk = `d${day}`;
-      evs.forEach((ev, i) => {
-        const atr = eventContext(bars, ev).atr!;
-        const o = firstPassage(bars, ev.side, decisionTime(ev), H, moveDistance(atr, H, TICK));
-        if (o === 'nodata') return;
-        if (roles[i] === 'ctrlA') return tallyA(c, blk, 's', o);
-        tallyEvent(c, blk, 's', o);
-        const draws = drawControlB(
-          bars,
-          ev,
-          cell,
-          busy[ev.side - 1]!,
-          seedOf(1, ev.tFirst, ev.side, ev.pCore),
-          { from: d0, to: d0 + 86_400_000 },
-        );
-        tallyPairB(
-          c,
-          blk,
-          's',
-          o,
-          draws.map((d) => firstPassage(bars, ev.side, d.tDec, H, moveDistance(d.atr, H, TICK))),
-        );
-      });
-    }
-    const r = compare(
-      c,
-      [...Array(10).keys()].map((d) => `d${d}`),
-    );
-    expect(r.nEvents).toBeGreaterThan(1200);
-    expect(r.nA).toBeGreaterThan(900);
-    expect(r.nEvB).toBeGreaterThan(900);
-    expect(Math.abs(r.rateEv! - 0.5)).toBeLessThan(0.04);
-    expect(Math.abs(r.deltaA!)).toBeLessThan(0.05);
-    expect(Math.abs(r.deltaB!)).toBeLessThan(0.05);
   });
 });

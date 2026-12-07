@@ -1,7 +1,15 @@
 // Werkzeug der Kalibrierung R2 (apps/refill/src/calib.ts) Ende zu Ende auf konstruierten Dateien: Lesen und Prüfen
 // der Exportdateien, Blindlauf ohne Zielgröße, tune mit bekanntem Ausgang (Halt) und Auswahldatei, test nur mit der
 // Auswahldatei und nur einmal (Protokoll, --rerun sichtbar), „nicht auswertbar" bei fehlenden Tagen, Nachmessung.
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
@@ -13,8 +21,10 @@ import {
   calibCells,
 } from '@orderflow/core/refill';
 import { putVisionFile, tmpDir } from '../../importer/test/helpers.ts';
+import { runPlacebo } from '../src/calib-placebo.ts';
 import {
   EPISODE_HEADER,
+  constantsSha256,
   EXIT,
   makeSelection,
   parseMeta,
@@ -96,13 +106,15 @@ const run = (
   s: ReturnType<typeof setup>,
   phase: CalibPhase,
   out: string,
-  more: { selectionFile?: string; rerun?: boolean } = {},
+  more: { selectionFile?: string; rerun?: boolean; now?: number } = {},
 ) =>
   runCalib({
     episodesDir: s.epDir,
     outDir: join(s.root, out),
     phase,
     reps: 200,
+    // Protokoll im Testverzeichnis (nie im echten ~/.cache)
+    protocolFile: join(s.root, 'state/refill-calib-protocol.jsonl'),
     trades: { dataDir: s.dataDir, workDir: join(s.root, 'work'), download: false },
     ...more,
   });
@@ -166,7 +178,7 @@ describe('Lauf', () => {
       expect(t.cells[c.id].ev).toBe(c.nK === 1 ? 1 : 0); // 900 < 2 · 500
       expect(t.cells[c.id].a).toBe(1);
     }
-    expect(existsSync(join(s.epDir, 'calib-protocol.jsonl'))).toBe(false);
+    expect(existsSync(join(s.root, 'state/refill-calib-protocol.jsonl'))).toBe(false);
   });
 
   it('tune: bekanntes Ereignis hält, Auswahldatei mit Prüfsumme, deterministisch; unvollständig → nicht auswertbar', async () => {
@@ -205,10 +217,39 @@ describe('Lauf', () => {
           reason: 'Test',
           days: [...CALIB_TUNE_DAYS],
           inputs: {},
+          constantsSha256: constantsSha256(),
         }),
       ),
     );
     await expect(run(s, 'test', 'x')).rejects.toThrow(/--selection/);
+    // Konstanten geändert ohne neue Fassung → Abbruch
+    const wrong = makeSelection({
+      version: CALIB_VERSION,
+      cell,
+      reason: 'Test',
+      days: [],
+      inputs: {},
+      constantsSha256: 'x',
+    });
+    writeFileSync(join(s.root, 'wrong.json'), JSON.stringify(wrong));
+    await expect(
+      run(s, 'test', 'x', { selectionFile: join(s.root, 'wrong.json') }),
+    ).rejects.toThrow(/Konstanten/);
+    // zuerst „nicht auswertbar" (3 von 8 fehlen): verbraucht den Lauf nicht
+    const moved: string[] = [];
+    for (const [sym, day] of [
+      ['BTCUSDT', '2026-12-04'],
+      ['ETHUSDT', '2026-12-04'],
+      ['ETHUSDT', '2026-12-05'],
+    ]) {
+      const f = join(s.epDir, `${sym}-${day}.episodes.csv.gz`);
+      renameSync(f, `${f}.weg`);
+      moved.push(f);
+    }
+    const ne = await run(s, 'test', 't0', { selectionFile: selFile });
+    expect(ne.code).toBe(EXIT.NOT_EVALUABLE);
+    expect(readFileSync(join(s.root, 't0/report.md'), 'utf8')).toContain('Nicht auswertbar');
+    for (const f of moved) renameSync(`${f}.weg`, f);
     const first = await run(s, 'test', 't1', { selectionFile: selFile });
     expect(first.code).toBe(EXIT.NO_STANDARD); // zu wenige Ereignisse/Kontrollen
     const rep = readFileSync(join(s.root, 't1/report.md'), 'utf8');
@@ -222,8 +263,21 @@ describe('Lauf', () => {
     const again = await run(s, 'test', 't3', { selectionFile: selFile, rerun: true });
     expect(again.code).toBe(EXIT.NO_STANDARD);
     expect(readFileSync(join(s.root, 't3/report.md'), 'utf8')).toContain('WIEDERHOLUNG: 2. Lauf');
-    const proto = readFileSync(join(s.epDir, 'calib-protocol.jsonl'), 'utf8').trim().split('\n');
-    expect(proto.map((l) => JSON.parse(l).rerun)).toEqual([false, true]);
+    const proto = readFileSync(join(s.root, 'state/refill-calib-protocol.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    expect(proto.map((l) => [l.result, l.rerun])).toEqual([
+      ['not_evaluable', false],
+      ['no_standard', false],
+      ['no_standard', true],
+    ]);
+    // ein anderes Export-/Ausgabeverzeichnis umgeht das Protokoll nicht (fester Ort, Schlüssel Fassung + Phase)
+    const copy = join(s.root, 'ep2');
+    cpSync(s.epDir, copy, { recursive: true });
+    await expect(
+      run({ ...s, epDir: copy }, 'test', 't5', { selectionFile: selFile }),
+    ).rejects.toThrow(/schon gerechnet/);
     // veränderte Auswahldatei
     const tampered = JSON.parse(readFileSync(selFile, 'utf8'));
     tampered.cell = calibCells()[2]!.id;
@@ -231,16 +285,6 @@ describe('Lauf', () => {
     await expect(
       run(s, 'test', 'x', { selectionFile: join(s.root, 'bad.json'), rerun: true }),
     ).rejects.toThrow(/Prüfsumme/);
-    // 3 von 8 Symbol-Tagen fehlen → nicht auswertbar (§7.3)
-    for (const [sym, day] of [
-      ['BTCUSDT', '2026-12-04'],
-      ['ETHUSDT', '2026-12-04'],
-      ['ETHUSDT', '2026-12-05'],
-    ])
-      rmSync(join(s.epDir, `${sym}-${day}.episodes.csv.gz`));
-    const ne = await run(s, 'test', 't4', { selectionFile: selFile, rerun: true });
-    expect(ne.code).toBe(EXIT.NOT_EVALUABLE);
-    expect(readFileSync(join(s.root, 't4/report.md'), 'utf8')).toContain('Nicht auswertbar');
   });
 
   it('Nachmessung: fester Zeitraum 8.–21.12., fehlende Tage zählen gegen §7.3', async () => {
@@ -255,10 +299,17 @@ describe('Lauf', () => {
           reason: 'Test',
           days: [],
           inputs: {},
+          constantsSha256: constantsSha256(),
         }),
       ),
     );
-    const r = await run(s, 'followup', 'f', { selectionFile: selFile });
+    await expect(
+      run(s, 'followup', 'f', { selectionFile: selFile, now: Date.UTC(2026, 11, 21, 23) }),
+    ).rejects.toThrow(/erst ab 2026-12-22/);
+    const r = await run(s, 'followup', 'f', {
+      selectionFile: selFile,
+      now: Date.UTC(2026, 11, 22),
+    });
     expect(r.code).toBe(EXIT.NOT_EVALUABLE);
     expect(readFileSync(join(s.root, 'f/report.md'), 'utf8')).toContain(
       'Symbol-Tage vorhanden: 4 von 28',
@@ -270,5 +321,19 @@ describe('Lauf', () => {
     writeFileSync(join(s.epDir, 'BTCUSDT-2026-12-03.meta.txt'), META('BTCUSDT', '2026-12-03', 99));
     // Metadatei mit falschem Zähler gilt als vorhanden, der Lauf bricht beim Lesen ab
     await expect(run(s, 'tech', 'x')).rejects.toThrow(/Metadatei sagt 99/);
+  });
+});
+
+describe('Placebo über den echten Ablauf (verkleinert; voll: apps/refill/scripts/calib-placebo.ts)', () => {
+  it('zufällig zugeteilter Nachschub auf Irrfahrt-Tagen: Δ_A und Δ_B nahe 0 in allen Horizonten', () => {
+    const r = runPlacebo({ days: 120 });
+    for (const c of r.cells)
+      for (const h of c.horizons) {
+        expect(h.cmp.nEvents).toBeGreaterThan(1000);
+        expect(Math.abs(h.cmp.rateEv! - 0.5)).toBeLessThan(0.02);
+        // verkleinert: höchstens 3 Standardfehler (voller Lauf: |Δ| ≤ 1,5 pp, Bericht)
+        expect(Math.abs(h.cmp.deltaA!)).toBeLessThan(3 * h.seA + 0.002);
+        expect(Math.abs(h.cmp.deltaB!)).toBeLessThan(3 * h.seB + 0.002);
+      }
   });
 });

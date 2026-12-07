@@ -22,7 +22,8 @@ import {
   readFileSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { createGunzip } from 'node:zlib';
 import { getSymbol, type SymbolSpec } from '@orderflow/core';
@@ -34,13 +35,15 @@ import {
   BusyIndex,
   CALIB,
   CALIB_FOLLOWUP_DAYS,
+  CALIB_FOLLOWUP_NOT_BEFORE,
+  calibConstantsJson,
   CALIB_SYMBOLS,
   CALIB_TEST_DAYS,
   CALIB_TUNE_DAYS,
   CALIB_VERSION,
   calibCells,
   compare,
-  consistentSymDays,
+  consistentDays,
   decide,
   decisionTime,
   Declusterer,
@@ -58,7 +61,7 @@ import {
   startOffset,
   tallyA,
   tallyEvent,
-  tallyPairB,
+  tallyB,
   touchSeconds,
   type CalibCell,
   type CalibEpisode,
@@ -85,8 +88,13 @@ export interface CalibOptions {
   selectionFile?: string | undefined;
   /** test/followup ein zweites Mal rechnen (im Bericht sichtbar) */
   rerun?: boolean | undefined;
-  /** Protokoll der Läufe (Standard: <episodesDir>/calib-protocol.jsonl) */
+  /**
+   * Protokoll der Läufe, fester Ort unabhängig vom Exportverzeichnis (Standard:
+   * $OF_RELEASE_DIR bzw. ~/.cache/orderflow-binance + /state/refill-calib-protocol.jsonl); Schlüssel Fassung + Phase
+   */
   protocolFile?: string | undefined;
+  /** Uhr (ms) für die Sperre der Nachmessung vor CALIB_FOLLOWUP_NOT_BEFORE; Standard Date.now() (Tests) */
+  now?: number | undefined;
   trades: TradeSourceOptions;
   reps?: number | undefined;
   log?: (s: string) => void;
@@ -94,6 +102,8 @@ export interface CalibOptions {
 
 const num = (s: string): number | null => (s === '' ? null : Number(s));
 const sha256 = (b: Buffer | string) => createHash('sha256').update(b).digest('hex');
+/** Prüfsumme aller Konstanten der Fassung (§7.4). */
+export const constantsSha256 = () => sha256(calibConstantsJson());
 
 export interface SymDayMeta {
   symbol: string;
@@ -267,6 +277,7 @@ async function runSymDay(
   day: string,
   cells: readonly CalibCell[],
   tallies: Map<string, CellTallies[]>,
+  split: Map<string, CellTallies[]>,
   blind: boolean,
 ): Promise<Tech> {
   const t0 = performance.now();
@@ -283,7 +294,6 @@ async function runSymDay(
     throw new Error(`${spec.name} ${day}: ${cur.rows} Zeilen, Metadatei sagt ${meta.count}`);
   const prev = hasPrev ? (await readEpisodes(epFile(dir, spec.name, prevDay))).eps : [];
   const all = buildEvents([...prev, ...cur.eps]);
-  const { events, otherDay, boundary, windowEnd } = eventsOfDay(all, dayStart, dayEnd, hasPrev);
   // Datenstunden (30.11. beginnt erst mittags): ab der vollen Stunde der ersten Episode
   const firstT = cur.eps.length ? cur.eps[0]!.t0 : dayEnd;
   const dataHours = Math.max(
@@ -303,19 +313,79 @@ async function runSymDay(
     }
   bars.finish();
 
+  const tech = evaluateSymDay(
+    {
+      spec,
+      day,
+      all,
+      hasPrev,
+      bars,
+      gaps: meta.gaps,
+      episodes: cur.rows,
+      dataHours,
+      trades: ts.used,
+      tradeFiles: ts.files.map((f) => `${f.day}:${f.source}`).join(' '),
+    },
+    cells,
+    tallies,
+    split,
+    blind,
+  );
+  tech.ms = Math.round(performance.now() - t0);
+  tech.rssMb = Math.round(process.memoryUsage().rss / 1048576);
+  return tech;
+}
+
+/** Eingaben eines Symbol-Tags für die Auswertung (Dateien schon gelesen). */
+export interface DayInput {
+  spec: Pick<SymbolSpec, 'name' | 'symId' | 'priceDecimals' | 'qtyDecimals' | 'tickRefUnits'>;
+  day: string;
+  /** Ereignisse aus Vortag + Tag (buildEvents) */
+  all: CalibEvent[];
+  hasPrev: boolean;
+  /** Sekundenkurse ab mindestens 70 min vor Tagesbeginn bis Tagesende (fertig, finish()) */
+  bars: SecondBars;
+  gaps: { from: number; to: number }[];
+  episodes: number;
+  dataHours: number;
+  trades: number;
+  tradeFiles: string;
+}
+
+/** Startabstand, ab dem ein Fall in der Zusatzauswertung (§7.5) als „weit" gilt (ATR). */
+export const OFFSET_SPLIT_ATR = 1;
+
+/**
+ * Der eigentliche Ablauf je Symbol-Tag (rein bis auf Zeitmessung): Ereignisse des Tags, Kontext, Rollen, Entclusterung,
+ * Zielgröße, Kontrollen. Zähler gehen in `tallies` (je Zelle und Horizont) und `split` (je Zelle: Hauptwert getrennt
+ * nach Startabstand < / ≥ OFFSET_SPLIT_ATR, Zusatzauswertung ohne Einfluss). Auch vom Placebo benutzt.
+ */
+export function evaluateSymDay(
+  inp: DayInput,
+  cells: readonly CalibCell[],
+  tallies: Map<string, CellTallies[]>,
+  split: Map<string, CellTallies[]>,
+  blind: boolean,
+): Tech {
+  const { spec, day, all, hasPrev, bars } = inp;
+  const meta = { gaps: inp.gaps };
+  const dayStart = Date.parse(`${day}T00:00:00Z`);
+  const dayEnd = dayStart + DAY;
+  const { events, otherDay, boundary, windowEnd } = eventsOfDay(all, dayStart, dayEnd, hasPrev);
+
   const unitsPerUsdt = 10 ** (spec.priceDecimals + spec.qtyDecimals);
   const tech: Tech = {
     symDay: `${spec.name} ${day}`,
-    dataHours,
-    episodes: cur.rows,
+    dataHours: inp.dataHours,
+    episodes: inp.episodes,
     events: events.length,
     invalid: 0,
     otherDay,
     boundary,
     windowEnd,
     noContext: 0,
-    trades: ts.used,
-    tradeFiles: ts.files.map((f) => `${f.day}:${f.source}`).join(' '),
+    trades: inp.trades,
+    tradeFiles: inp.tradeFiles,
     ms: 0,
     rssMb: 0,
     cells: Object.fromEntries(cells.map((c) => [c.id, newCellTech()])),
@@ -364,6 +434,8 @@ async function runSymDay(
   cells.forEach((cell, ci) => {
     const tc = tech.cells[cell.id]!;
     const ct = tallies.get(cell.id)!;
+    const sp = split.get(cell.id);
+    const PH = CALIB.PRIMARY_H;
     const dc = new Declusterer();
     const busy = ([1, 2] as const).map(
       (s) =>
@@ -382,6 +454,7 @@ async function runSymDay(
       const st = `${spec.name}|${ev.side}|${sizeStratum(ev.notional, unitsPerUsdt)}`;
       const off = startOffset(bars, ev.side, ev.pCore, r.tDec, r.ctx.atr!);
       const grp = role === 'event' ? 'ev' : 'a';
+      const half = off !== null && off >= OFFSET_SPLIT_ATR ? 1 : 0;
       if (role === 'event') tc.ev++;
       else tc.a++;
       if (off !== null) {
@@ -398,14 +471,18 @@ async function runSymDay(
       if (role === 'ctrlA') {
         if (!blind)
           outcomes(r).forEach((o, i) => {
-            if (counted[i] && o !== 'nodata') tallyA(ct[i]!, blk, st, o);
+            if (!counted[i] || o === 'nodata') return;
+            tallyA(ct[i]!, blk, st, o);
+            if (i === PH && sp) tallyA(sp[half]!, blk, st, o);
           });
         continue;
       }
       if (!counted.some(Boolean)) continue;
       if (!blind)
         outcomes(r).forEach((o, i) => {
-          if (counted[i] && o !== 'nodata') tallyEvent(ct[i]!, blk, st, o);
+          if (!counted[i] || o === 'nodata') return;
+          tallyEvent(ct[i]!, blk, st, o);
+          if (i === PH && sp) tallyEvent(sp[half]!, blk, st, o);
         });
       let tch = touchCache.get(ev);
       if (!tch) touchCache.set(ev, (tch = touchSeconds(bars, ev.pCore, ev.tFirst, bounds)));
@@ -435,12 +512,11 @@ async function runSymDay(
         const os = draws.map((d) =>
           firstPassage(bars, ev.side, d.tDec, h, moveDistance(d.atr, h, spec.tickRefUnits)),
         );
-        if (tallyPairB(ct[i]!, blk, st, outcomes(r)[i]!, os)) tc.evWithB[i]!++;
+        if (tallyB(ct[i]!, blk, st, os)) tc.evWithB[i]!++;
+        if (i === PH && sp) tallyB(sp[half]!, blk, st, os);
       });
     }
   });
-  tech.ms = Math.round(performance.now() - t0);
-  tech.rssMb = Math.round(process.memoryUsage().rss / 1048576);
   return tech;
 }
 
@@ -456,6 +532,8 @@ export interface Selection {
   days: string[];
   /** Prüfsummen der gelesenen Exportdateien */
   inputs: Record<string, string>;
+  /** sha256 über alle Konstanten der Fassung (calibConstantsJson) */
+  constantsSha256: string;
   /** sha256 über den Inhalt ohne dieses Feld */
   sha256: string;
 }
@@ -468,6 +546,7 @@ function selectionHash(s: Omit<Selection, 'sha256'>): string {
       reason: s.reason,
       days: s.days,
       inputs: s.inputs,
+      constantsSha256: s.constantsSha256,
     }),
   );
 }
@@ -485,6 +564,10 @@ export function readSelection(path: string): Selection & { fileSha256: string } 
     throw new Error(`Auswahldatei: Fassung ${s.version}, Werkzeug ${CALIB_VERSION}`);
   if (selectionHash(s) !== s.sha256)
     throw new Error('Auswahldatei: Prüfsumme stimmt nicht (verändert?)');
+  if (s.constantsSha256 !== constantsSha256())
+    throw new Error(
+      'Auswahldatei: Konstanten der Fassung weichen ab (geändert ohne neue Fassung?) – abgebrochen',
+    );
   if (!s.cell)
     throw new Error(
       `Auswahldatei: keine Zelle gewählt (${s.reason}) – Prüftage bleiben ungeöffnet`,
@@ -516,7 +599,17 @@ function readProtocol(path: string): ProtocolLine[] {
 export async function runCalib(opt: CalibOptions): Promise<{ code: number; summary: string }> {
   const log = opt.log ?? (() => {});
   const blind = opt.phase === 'tech';
-  const protocolFile = opt.protocolFile ?? join(opt.episodesDir, 'calib-protocol.jsonl');
+  const protocolFile =
+    opt.protocolFile ??
+    join(
+      process.env.OF_RELEASE_DIR || join(homedir(), '.cache/orderflow-binance'),
+      'state/refill-calib-protocol.jsonl',
+    );
+  if (opt.phase === 'followup') {
+    const now = opt.now ?? Date.now();
+    if (now < Date.parse(`${CALIB_FOLLOWUP_NOT_BEFORE}T00:00:00Z`))
+      throw new Error(`Nachmessung erst ab ${CALIB_FOLLOWUP_NOT_BEFORE} (UTC) – verweigert`);
+  }
   const allCells = calibCells();
   let cells = allCells;
   let selection: (Selection & { fileSha256: string }) | null = null;
@@ -526,8 +619,9 @@ export async function runCalib(opt: CalibOptions): Promise<{ code: number; summa
       throw new Error(`--selection fehlt (Phase ${opt.phase} prüft die von tune gewählte Zelle)`);
     selection = readSelection(opt.selectionFile);
     cells = allCells.filter((c) => c.id === selection!.cell);
+    // „nicht auswertbar" verbraucht den Lauf nicht
     const before = readProtocol(protocolFile).filter(
-      (p) => p.phase === opt.phase && p.version === CALIB_VERSION,
+      (p) => p.phase === opt.phase && p.version === CALIB_VERSION && p.result !== 'not_evaluable',
     );
     if (before.length && !opt.rerun)
       throw new Error(
@@ -543,7 +637,9 @@ export async function runCalib(opt: CalibOptions): Promise<{ code: number; summa
   mkdirSync(opt.outDir, { recursive: true });
   const L: string[] = [];
   L.push(`# Refill-Kalibrierung – Phase ${opt.phase}`, '');
-  L.push(`Fassung \`${CALIB_VERSION}\`, Tage: ${days.join(', ')}.`);
+  L.push(
+    `Fassung \`${CALIB_VERSION}\` (Konstanten-sha256 ${constantsSha256().slice(0, 16)}…), Tage: ${days.join(', ')}.`,
+  );
   if (selection)
     L.push(
       `Zelle aus der Auswahldatei: \`${selection.cell}\` (Datei-sha256 ${selection.fileSha256.slice(0, 16)}…).`,
@@ -560,6 +656,7 @@ export async function runCalib(opt: CalibOptions): Promise<{ code: number; summa
   );
   const finish = (code: number, summary: string, result: string) => {
     writeFileSync(join(opt.outDir, 'report.md'), L.join('\n') + '\n');
+    if (opt.phase !== 'tech') mkdirSync(dirname(protocolFile), { recursive: true });
     if (opt.phase !== 'tech')
       appendFileSync(
         protocolFile,
@@ -597,6 +694,7 @@ export async function runCalib(opt: CalibOptions): Promise<{ code: number; summa
     return finish(EXIT.NOT_EVALUABLE, 'nicht auswertbar (zu wenige Symbol-Tage)', 'not_evaluable');
   }
   const tallies = new Map(cells.map((c) => [c.id, CALIB.HORIZONS_MS.map(() => newCellTallies())]));
+  const split = new Map(cells.map((c) => [c.id, [newCellTallies(), newCellTallies()]]));
   const techs: Tech[] = [];
   const inputs: Record<string, string> = {};
   const tStart = performance.now();
@@ -604,7 +702,7 @@ export async function runCalib(opt: CalibOptions): Promise<{ code: number; summa
   for (const { symbol, day } of symDays) {
     for (const f of [epFile(opt.episodesDir, symbol, day), metaFile(opt.episodesDir, symbol, day)])
       inputs[f.split('/').pop()!] = sha256(readFileSync(f));
-    const t = await runSymDay(opt, getSymbol(symbol), day, cells, tallies, blind);
+    const t = await runSymDay(opt, getSymbol(symbol), day, cells, tallies, split, blind);
     rssPeak = Math.max(rssPeak, t.rssMb);
     techs.push(t);
     log(
@@ -705,7 +803,7 @@ export async function runCalib(opt: CalibOptions): Promise<{ code: number; summa
   }
   const blocks = blocksOfDays(symDays.map((x) => x.day).filter((d, i, a) => a.indexOf(d) === i));
   const csv = [
-    'cell,horizon_min,n_ev,n_a,n_ev_b,rate_ev,rate_a_std,rate_b,delta_a,delta_a_lo,delta_a_hi,delta_b,delta_b_lo,delta_b_hi,ev_without_a,open_ev,open_a,ties_ev,consistent_symdays',
+    'cell,horizon_min,n_ev,n_a,n_ev_b,rate_ev,rate_a_std,rate_b,delta_a,delta_a_lo,delta_a_hi,delta_b,delta_b_lo,delta_b_hi,ev_without_a,open_ev,open_a,ties_ev,consistent_days',
   ];
   const sums: CellSummary[] = [];
   for (const c of cells) {
@@ -713,7 +811,7 @@ export async function runCalib(opt: CalibOptions): Promise<{ code: number; summa
     const boot = ct.map((x, i) =>
       bootstrap(x, blocks, opt.reps ?? CALIB.BOOT_R, CALIB.BOOT_SEED + i),
     );
-    const cons = consistentSymDays(ct[CALIB.PRIMARY_H]!, symDays);
+    const cons = consistentDays(ct[CALIB.PRIMARY_H]!, days);
     sums.push({
       cell: c,
       boot,
@@ -722,7 +820,8 @@ export async function runCalib(opt: CalibOptions): Promise<{ code: number; summa
       aPerSymDay: (boot[CALIB.PRIMARY_H]!.point.nA * 24) / hours,
       evBPerSymDay: (boot[CALIB.PRIMARY_H]!.point.nEvB * 24) / hours,
       consistent: cons.positive,
-      symDays: cons.total,
+      days: cons.total,
+      symDaysRequired: wanted.length,
     });
     boot.forEach((b, i) => {
       const p = b.point;
@@ -766,15 +865,30 @@ export async function runCalib(opt: CalibOptions): Promise<{ code: number; summa
     '',
   );
   L.push(
-    '| Zelle | gezählt | je 24 h | Symbol-Tage Δ>0 | Ereignis | A (standard.) | B | Δ_A [5 %; 95 %] | Δ_B [5 %; 95 %] |',
+    '| Zelle | gezählt | je 24 h | Tage Δ>0 | Ereignis | A (standard.) | B | Δ_A [5 %; 95 %] | Δ_B [5 %; 95 %] |',
   );
   L.push('|---|---|---|---|---|---|---|---|---|');
   for (const s of sums) {
     const b = s.boot[CALIB.PRIMARY_H]!;
     L.push(
-      `| ${s.cell.id} | ${b.point.nEvents} | ${s.eventsPerSymDay.toFixed(1)} | ${s.consistent}/${s.symDays} | ${pp(b.point.rateEv)} | ${pp(b.point.rateA)} | ${pp(b.point.rateB)} | ${pp(b.point.deltaA)} ${ci(b.deltaA)} | ${pp(b.point.deltaB)} ${ci(b.deltaB)} |`,
+      `| ${s.cell.id} | ${b.point.nEvents} | ${s.eventsPerSymDay.toFixed(1)} | ${s.consistent}/${s.days} | ${pp(b.point.rateEv)} | ${pp(b.point.rateA)} | ${pp(b.point.rateB)} | ${pp(b.point.deltaA)} ${ci(b.deltaA)} | ${pp(b.point.deltaB)} ${ci(b.deltaB)} |`,
     );
   }
+  // §7.5 Zusatzauswertung, ohne Einfluss auf Auswahl und Entscheidung
+  const offsetSplit = (id: string) => {
+    const sp = split.get(id)!;
+    L.push(
+      '',
+      `## Zusatzauswertung (§7.5, ohne Einfluss) – ${id}, ${CALIB.HORIZONS_MS[CALIB.PRIMARY_H]! / 60_000} min nach Startabstand`,
+      '',
+      '| Startabstand | gezählt | Δ_A | Δ_B |',
+      '|---|---|---|---|',
+    );
+    ['< 1 ATR', '≥ 1 ATR'].forEach((name, i) => {
+      const x = compare(sp[i]!, blocks);
+      L.push(`| ${name} | ${x.nEvents} | ${pp(x.deltaA)} | ${pp(x.deltaB)} |`);
+    });
+  };
   if (opt.phase === 'tune') {
     const sel = selectCell(sums);
     L.push('', '## Auswahl (§7.1)', '', sel.reason);
@@ -784,8 +898,10 @@ export async function runCalib(opt: CalibOptions): Promise<{ code: number; summa
       reason: sel.reason,
       days,
       inputs,
+      constantsSha256: constantsSha256(),
     };
     const file = makeSelection(body);
+    if (sel.cell) offsetSplit(sel.cell.id);
     writeFileSync(join(opt.outDir, 'selection.json'), JSON.stringify(file, null, 1) + '\n');
     L.push('', `Auswahldatei: \`selection.json\` (für \`--phase test --selection …\`).`);
     return finish(
@@ -806,6 +922,7 @@ export async function runCalib(opt: CalibOptions): Promise<{ code: number; summa
       blocks.filter((b) => !b.startsWith(`${d}#`)),
     );
   const v = decide({ sum: s, perSymbol, leaveOneOut });
+  offsetSplit(s.cell.id);
   L.push(
     '',
     `## Entscheidung (§7.2) – Zelle ${s.cell.id}`,
