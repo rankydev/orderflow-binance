@@ -448,6 +448,10 @@ services:
       OF_BOOK_WINDOW_BP: '100'
       OF_BOOK_ROW_TICKS: BTCUSDT:10,ETHUSDT:10
       OF_BOOK_CHECK_MS: '300000'
+      # Rand-Prüfung: zusätzliche Selbstprüfung, sobald die Mitte < 15 Bp am Rand des vollständig bekannten
+      # Bereichs liegt (≥ 30 s Abstand je Symbol, nur mit Budget-Reserve); 0 = aus (Abschalt-Schalter)
+      OF_BOOK_EDGE_BP: '15'
+      OF_BOOK_EDGE_MIN_MS: '30000'
       # REST nur für Schnappschüsse: eigenes Budget 120/min (5 % von 2 400) und Warten, solange die
       # IP (Trade-Recorder + dieser Prozess) mehr als 1 200 verbraucht hat
       OF_BOOK_WEIGHT_PER_MIN: '120'

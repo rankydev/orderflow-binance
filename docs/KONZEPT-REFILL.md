@@ -252,8 +252,16 @@ release.sh nach den Migrationen (SCRAM-Verifier, nie ausgegeben). `of_api` liest
     vollständig bekannten Bereich. Gemessen am 2026-12-03 (BTC zwischen ≈ 57 600 und ≈ 51 000 USDT): `bid_lo`/`ask_hi` der
     gespeicherten Schnappschüsse folgen dem Preis nicht, 11 % der BTC- und 4 % der ETH-Episoden tragen deshalb
     `coverage_out` (12-06: 5 % bzw. 3 %). Die Kennzeichnung ist richtig (Stufen außerhalb des bekannten Bereichs
-    können fehlen); ob der Book-Recorder den bekannten Bereich bei Preisbewegung erweitern soll, ist eine offene Frage
-    an den Book-Recorder (nicht Teil von R1, Recorder unverändert).
+    können fehlen). Ursache (geprüft 2026-12-07): Der Recorder erweitert den Bereich nur bei der Synchronisation und
+    bei der Selbstprüfung alle 5 min (Vereinigung mit dem REST-Schnappschuss, ±≈ 25 Bp BTC, ±≈ 70 Bp ETH); dazwischen
+    läuft der Preis bei starken Bewegungen hinaus. Die Engine übernimmt die Coverage schon exakt so, wie der
+    Recorder sie kannte (`periodic`/`check`); `rest`-Zeilen enthalten nur den schon verglichenen Bereich – aus den
+    gespeicherten Daten lässt sich nichts nachträglich erweitern (Stufen außerhalb, die sich nie geändert haben,
+    bleiben unbekannt). Abhilfe im Book-Recorder: **Rand-Prüfung** (KONZEPT §13.2, `OF_BOOK_EDGE_BP`). Simuliert auf
+    12-03/12-06: P außerhalb des bekannten Bereichs BTC 9,8 → 2,2 % bzw. 3,9 → 0,8 %, ETH 3,7 → 0,2 % bzw.
+    1,2 → 0,1 %. Die Engine bleibt unverändert (keine neue Regelversion): Tage vor dem Rollout behalten ihre
+    (richtigen) Kennzeichen; ab dem Rollout sinkt der Anteil. Auswertungen über beide Zeiträume müssen deshalb
+    ohnehin nach Kennzeichen filtern (wie vorgesehen) und dürfen den Anteil `coverage_out` nicht als Marktgröße lesen.
 
 11. **N′ der Festlegung** (Neuanlage im selben Takt) ist über `v_first` ableitbar; zusätzlich gespeichert, nicht als
     eigene Spalte.

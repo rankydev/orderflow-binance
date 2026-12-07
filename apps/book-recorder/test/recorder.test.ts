@@ -83,10 +83,15 @@ function env(extra: Record<string, string> = {}) {
   return { OF_BOOK_SYMBOLS: 'BTCUSDT', OF_BOOK_CHECK_MS: '0', ...extra };
 }
 
-function setup(extra: Record<string, string> = {}, free = () => 100 * 1024 ** 3) {
+function setup(
+  extra: Record<string, string> = {},
+  free = () => 100 * 1024 ** 3,
+  now: () => number = Date.now,
+) {
   const cfg = bookConfig(env(extra));
   const socks: FakeSocket[] = [];
   const mkt = new Market(21);
+  let restCalls = 0;
   const writer = new BookWriter(
     { host: 'x', port: 1, user: 'u', password: 'p', database: 'd' },
     {
@@ -95,14 +100,16 @@ function setup(extra: Record<string, string> = {}, free = () => 100 * 1024 ** 3)
       rowPx: () => 100,
     },
   );
-  const fetchFn = (async () =>
-    new Response(JSON.stringify(rawSnap(mkt.snapshot(300))), {
+  const fetchFn = (async () => {
+    restCalls++;
+    return new Response(JSON.stringify(rawSnap(mkt.snapshot(300))), {
       status: 200,
       headers: { 'x-mbx-used-weight-1m': '42' },
-    })) as unknown as typeof fetch;
+    });
+  }) as unknown as typeof fetch;
   const rest = new BookRest(
     'http://rest',
-    new BookWeightBudget(120, 1200),
+    new BookWeightBudget(120, 1200, now),
     fetchFn,
     async () => {},
   );
@@ -117,8 +124,9 @@ function setup(extra: Record<string, string> = {}, free = () => 100 * 1024 ** 3)
     },
     log: () => {},
     freeBytes: free,
+    now,
   });
-  return { cfg, rec, socks, mkt, writer };
+  return { cfg, rec, socks, mkt, writer, rest, restCalls: () => restCalls };
 }
 const tickAsync = () => new Promise((r) => setTimeout(r, 5));
 
@@ -352,6 +360,8 @@ describe('Konfiguration', () => {
       keepBp: 500,
       blockMs: 10_000,
       checkMs: 300_000,
+      edgeBp: 15,
+      edgeMinMs: 30_000,
       weightPerMin: 120,
       ipWeightMax: 1200,
       httpPort: 7702,
@@ -368,6 +378,9 @@ describe('Konfiguration', () => {
     expect(() => bookConfig({ OF_BOOK_DIFF: 'ja' })).toThrow(/0 oder 1/);
     expect(() => bookConfig({ OF_BOOK_DIFF_RETENTION_DAYS: '0' })).toThrow();
     expect(() => bookConfig({ OF_BOOK_WEIGHT_PER_MIN: '2400' })).toThrow();
+    expect(bookConfig({ OF_BOOK_EDGE_BP: '0' }).edgeBp).toBe(0);
+    expect(() => bookConfig({ OF_BOOK_EDGE_BP: '500' })).toThrow();
+    expect(() => bookConfig({ OF_BOOK_EDGE_MIN_MS: '1000' })).toThrow();
     expect(() => bookConfig({ OF_BOOK_SYMBOLS: 'XYZ' })).toThrow(/Unbekanntes Symbol/);
     expect(() => bookDbConfig({})).toThrow(/OF_BOOK_DB_PASSWORD/);
     expect(() =>
@@ -378,6 +391,138 @@ describe('Konfiguration', () => {
       }),
     ).toThrow(/Admin/);
     expect(bookDbConfig({ OF_BOOK_DB_PASSWORD: 'x' }).user).toBe('of_book');
+  });
+});
+
+describe('Rand-Prüfung (OF_BOOK_EDGE_BP)', () => {
+  // Markt: Mitte 60 000,00, Tick 0,10, REST-Schnappschuss 300 Stufen je Seite (≈ ±7 Bp bekannt)
+  function edgeSetup(extra: Record<string, string> = {}) {
+    let t = 1_795_000_000_000;
+    const h = setup(
+      { OF_BOOK_CHECK_MS: '300000', OF_BOOK_EDGE_BP: '5', ...extra },
+      () => 100 * 1024 ** 3,
+      () => t,
+    );
+    h.rec.depth.start();
+    const depth = h.socks[0]!;
+    const send = (drift = 0) => depth.send('btcusdt@depth@100ms', rawDepth(h.mkt.next(100, drift)));
+    const st = h.rec.sym.get('BTCUSDT')!;
+    const tick = () => (h.rec as unknown as { tick(): void }).tick();
+    return {
+      ...h,
+      st,
+      send,
+      tick,
+      advance: (ms: number) => (t += ms),
+      now: () => t,
+    };
+  }
+  async function synced(h: ReturnType<typeof edgeSetup>) {
+    for (let i = 0; i < 3; i++) h.send();
+    await tickAsync(); // Synchronisations-Schnappschuss
+    h.send();
+    expect(h.st.book.sync.state).toBe('synced');
+    h.tick(); // plant die 5-min-Prüfung (frühestens in 150 s)
+  }
+
+  it('Kurs nähert sich dem Rand: zusätzliche Prüfung, Bereich folgt dem Preis, keine Neusynchronisation', async () => {
+    const h = edgeSetup();
+    await synced(h);
+    const calls0 = h.restCalls();
+    const before = { ...h.st.book.sync.coverage };
+    expect(h.st.book.sync.coverageMarginBp()!).toBeGreaterThan(5);
+    h.tick();
+    expect(h.restCalls()).toBe(calls0); // weit vom Rand: nichts
+    // 600 Ticks (≈ 10 Bp) nach unten: Gebote nahe der Mitte jenseits des bekannten Bereichs
+    h.advance(31_000);
+    h.send(-600);
+    expect(h.st.book.sync.coverageMarginBp()!).toBeLessThan(5);
+    h.tick();
+    expect(h.restCalls()).toBe(calls0 + 1);
+    expect(h.st.edge).toMatchObject({ checks: 1, streak: 1, errors: 0 });
+    h.tick(); // Prüfung läuft noch / Mindestabstand: keine zweite
+    await tickAsync();
+    h.send(); // Prüfung wird nach dem nächsten Ereignis ausgewertet
+    const sy = h.st.book.sync;
+    expect(sy.stats.checksPassed).toBe(1);
+    expect(sy.stats.resyncs).toBe(0);
+    expect(sy.coverage.bidLo).toBeLessThan(before.bidLo);
+    expect(sy.coverageMarginBp()!).toBeGreaterThan(5);
+    h.advance(1000);
+    h.tick();
+    expect(h.st.edge.streak).toBe(0); // Abstand wieder ≥ edgeBp
+    expect(h.restCalls()).toBe(calls0 + 1);
+    // der 5-min-Takt beginnt mit der Rand-Prüfung neu
+    expect(h.st.nextCheck).toBeGreaterThan(h.now() + 250_000);
+    expect(h.rec.health().symbols.BTCUSDT!.edge.checks).toBe(1);
+    h.rec.depth.stop();
+  });
+
+  it('Mindestabstand, Backoff wenn die Prüfung den Abstand nicht hebt, Budget-Reserve, Abschalter', async () => {
+    // edgeBp 50 > Reichweite des Schnappschusses: der Abstand bleibt immer zu klein
+    const h = edgeSetup({ OF_BOOK_EDGE_BP: '50' });
+    await synced(h);
+    // die erste Rand-Prüfung startet schon beim Takt nach der Synchronisation
+    expect(h.st.edge.checks).toBe(1);
+    await tickAsync();
+    h.send();
+    const at: number[] = [h.now()];
+    let calls = h.restCalls();
+    for (let i = 0; i < 1000; i++) {
+      h.advance(1000);
+      h.tick();
+      if (h.restCalls() > calls) {
+        calls = h.restCalls();
+        at.push(h.now());
+        await tickAsync();
+        h.send();
+      }
+    }
+    const gaps = at.slice(1).map((x, i) => x - at[i]!);
+    // 30 s, 60 s, 120 s, 240 s … (gedeckelt durch den 5-min-Takt)
+    expect(gaps.slice(0, 4)).toEqual([30_000, 60_000, 120_000, 240_000]);
+    expect(h.st.book.sync.stats.resyncs).toBe(0);
+    h.rec.depth.stop();
+
+    // Budget: Platz für zwei Synchronisationen bleibt frei – keine Rand-Prüfung, kein Warten
+    const b = edgeSetup();
+    await synced(b);
+    const c0 = b.restCalls();
+    b.advance(31_000);
+    b.rest.budget.take(80 - b.rest.budget.used()); // 80 von 120 verbraucht
+    b.send(-600);
+    b.tick();
+    expect(b.restCalls()).toBe(c0);
+    expect(b.st.edge.budgetSkips).toBe(1);
+    b.rec.depth.stop();
+
+    // Abschalter
+    const off = edgeSetup({ OF_BOOK_EDGE_BP: '0' });
+    await synced(off);
+    const c1 = off.restCalls();
+    off.advance(31_000);
+    off.send(-2000);
+    off.tick();
+    expect(off.restCalls()).toBe(c1);
+    expect(off.st.edge.checks).toBe(0);
+    off.rec.depth.stop();
+  });
+
+  it('ein Fehler in der Rand-Prüfung stört die Aufzeichnung nicht', async () => {
+    const h = edgeSetup();
+    await synced(h);
+    h.st.book.sync.coverageMarginBp = () => {
+      throw new Error('kaputt');
+    };
+    h.advance(31_000);
+    expect(() => h.tick()).not.toThrow();
+    h.tick();
+    expect(h.st.edge.errors).toBe(2);
+    h.send();
+    expect(h.st.book.sync.state).toBe('synced');
+    expect(h.st.book.sync.stats.resyncs).toBe(0);
+    expect(h.st.parseErrors).toBe(0);
+    h.rec.depth.stop();
   });
 });
 

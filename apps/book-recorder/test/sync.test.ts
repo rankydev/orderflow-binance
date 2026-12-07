@@ -91,6 +91,8 @@ describe('BookSync nach der offiziellen Anleitung', () => {
     s.event(ev(16, 25, 15, [L(BID, 11, 3)]));
     expect(s.state).toBe('synced');
     expect(log).toContain('synced:20:25');
+    // der wartende Schnappschuss genügt: keine zweite Anforderung (Gewicht 20)
+    expect(log.filter((x) => x.startsWith('req:'))).toEqual(['req:sync']);
   });
 
   it('veralteter Schnappschuss (erstes Ereignis U > lastUpdateId) → neu anfordern', () => {
@@ -353,5 +355,38 @@ describe('Selbstprüfung gegen REST auf derselben Update-ID', () => {
     const h = harness();
     h.s.check(snap(1, [], []));
     expect(h.checks[0]).toMatchObject({ status: 'skipped', reason: 'not_synced' });
+  });
+});
+
+describe('Abstand zum Rand des vollständig bekannten Bereichs (Rand-Prüfung)', () => {
+  it('Bp von der Mitte zum näheren Rand; null ohne Synchronisation; −∞ ohne eine Seite', () => {
+    const h = harness();
+    expect(h.s.coverageMarginBp()).toBeNull();
+    h.s.connected();
+    h.s.event(ev(5, 10, 4));
+    // Mitte 10 000, bekannt: Gebote ab 9 990, Angebote bis 10 040 → 10 Bp zum unteren Rand
+    h.s.snapshot(
+      snap(
+        8,
+        [
+          [9_999, 1],
+          [9_990, 1],
+        ],
+        [
+          [10_001, 1],
+          [10_040, 1],
+        ],
+      ),
+    );
+    expect(h.s.state).toBe('synced');
+    expect(h.s.coverageMarginBp()).toBeCloseTo(10, 6);
+    // Kurs fällt unter den bekannten Bereich: negativ
+    h.s.event(
+      ev(11, 12, 10, [L(BID, 9_999, 0), L(BID, 9_990, 0), L(BID, 9_980, 2), L(ASK, 9_981, 1)]),
+    );
+    expect(h.s.coverageMarginBp()!).toBeLessThan(0);
+    // keine Gebote mehr bekannt: Bereich sicher verlassen
+    h.s.event(ev(13, 14, 12, [L(BID, 9_980, 0)]));
+    expect(h.s.coverageMarginBp()).toBe(-Infinity);
   });
 });

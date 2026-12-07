@@ -195,7 +195,8 @@ export class BookSync {
         this.buffer.shift();
         this.stats.bufferOverflows++;
       }
-      if (!this.requested) {
+      // ein noch nicht anwendbarer Schnappschuss (neuer als der Strom) wartet auf seine Ereignisse – kein zweiter
+      if (!this.requested && !this.pending) {
         this.requested = true;
         this.hooks.requestSnapshot('sync');
       }
@@ -307,6 +308,21 @@ export class BookSync {
     this.lastU = ev.u;
     this.lastT = Math.max(this.lastT, ev.T);
     this.stats.applied++;
+  }
+
+  /**
+   * Abstand der Mitte zum näheren Rand des vollständig bekannten Bereichs in Basispunkten (negativ = die Mitte
+   * liegt schon außerhalb). null = nicht synchron. Fehlt eine Seite ganz, gilt −∞ (Bereich sicher verlassen).
+   * Grundlage der Rand-Prüfung (OF_BOOK_EDGE_BP).
+   */
+  coverageMarginBp(): number | null {
+    if (this.state !== 'synced') return null;
+    const bb = this.bids.max();
+    const ba = this.asks.min();
+    if (bb === null || ba === null) return -Infinity;
+    const mid = (bb + ba) / 2;
+    if (!(mid > 0)) return -Infinity;
+    return (Math.min(mid - this.coverage.bidLo, this.coverage.askHi - mid) * 10_000) / mid;
   }
 
   /**

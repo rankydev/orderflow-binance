@@ -13,6 +13,11 @@
 //   OF_BOOK_BLOCK_MS             Blocklänge book_diff (Standard 10 000)
 //   OF_BOOK_SNAPSHOT_MS          periodischer Schnappschuss (Standard 60 000)
 //   OF_BOOK_CHECK_MS             Selbstprüfung gegen REST je Symbol (Standard 300 000, 0 = aus)
+//   OF_BOOK_EDGE_BP              Rand-Prüfung: zusätzliche Selbstprüfung, sobald die Mitte näher als so viele
+//                                Basispunkte am Rand des vollständig bekannten Bereichs liegt (Standard 15,
+//                                0 = aus; nur mit OF_BOOK_CHECK_MS > 0). Läuft nur mit Budget-Reserve für zwei
+//                                Synchronisationen und wartet nie auf das Budget
+//   OF_BOOK_EDGE_MIN_MS          Mindestabstand zur vorigen Prüfung desselben Symbols (Standard 30 000)
 //   OF_BOOK_WEIGHT_PER_MIN       eigenes REST-Budget (Standard 120 = 5 % von 2 400)
 //   OF_BOOK_IP_WEIGHT_MAX        warten, solange die IP (beide Prozesse) mehr als das verbraucht hat
 //                                (Standard 1 200 = 50 %)
@@ -49,6 +54,8 @@ export interface BookConfig {
   blockMs: number;
   snapshotMs: number;
   checkMs: number;
+  edgeBp: number;
+  edgeMinMs: number;
   weightPerMin: number;
   ipWeightMax: number;
   httpPort: number;
@@ -135,6 +142,8 @@ export function bookConfig(env: Env): BookConfig {
     blockMs: num('OF_BOOK_BLOCK_MS', 10_000, 1000, 60_000),
     snapshotMs: num('OF_BOOK_SNAPSHOT_MS', 60_000, 10_000, 3_600_000),
     checkMs: num('OF_BOOK_CHECK_MS', 300_000, 0, 86_400_000),
+    edgeBp: num('OF_BOOK_EDGE_BP', 15, 0, 200),
+    edgeMinMs: num('OF_BOOK_EDGE_MIN_MS', 30_000, 10_000, 3_600_000),
     weightPerMin,
     ipWeightMax: num('OF_BOOK_IP_WEIGHT_MAX', 1200, 100, 2000),
     httpPort: num('OF_BOOK_HTTP_PORT', 7702, 0, 65535),

@@ -5,6 +5,7 @@ import { statfsSync } from 'node:fs';
 import type { SymbolSpec } from '@orderflow/core';
 import {
   type BookRest,
+  DEPTH_WEIGHT,
   type LiqEvent,
   liqKey,
   parseDepthEvent,
@@ -41,6 +42,9 @@ interface SymState {
   snapLastAt: number;
   checkInFlight: boolean;
   nextCheck: number;
+  /** Beginn der letzten Selbstprüfung (Takt oder Rand) */
+  lastCheckAt: number;
+  edge: EdgeStats;
   liqCount: number;
   liqDup: number;
   liqLastAt: number;
@@ -48,7 +52,22 @@ interface SymState {
   parseErrors: number;
 }
 
+/** Rand-Prüfungen je Symbol (Health). */
+export interface EdgeStats {
+  checks: number;
+  /** Rand-Prüfungen in Folge, ohne dass der Abstand zwischendurch ≥ edgeBp war (Backoff) */
+  streak: number;
+  /** Sekunden-Takte, in denen eine fällige Rand-Prüfung wegen des Budgets unterblieb */
+  budgetSkips: number;
+  errors: number;
+  lastAt: number | null;
+  /** zuletzt gemessener Abstand der Mitte zum Rand des bekannten Bereichs (Bp; null = Seite fehlt) */
+  lastMarginBp: number | null;
+}
+
 const GB = 1024 ** 3;
+/** Rand-Prüfungen lassen im eigenen Minutenbudget Platz für zwei Synchronisationen. */
+const EDGE_RESERVE = 2 * DEPTH_WEIGHT;
 
 /** Wartezeit vor dem n-ten REST-Schnappschuss einer Neusynchronisationsfolge (0, 1, 2, 4 … 60 s). */
 export function snapshotDelayMs(attempts: number): number {
@@ -126,6 +145,15 @@ export class BookRecorder {
         snapLastAt: 0,
         checkInFlight: false,
         nextCheck: 0,
+        lastCheckAt: 0,
+        edge: {
+          checks: 0,
+          streak: 0,
+          budgetSkips: 0,
+          errors: 0,
+          lastAt: null,
+          lastMarginBp: null,
+        },
         liqCount: 0,
         liqDup: 0,
         liqLastAt: 0,
@@ -400,8 +428,17 @@ export class BookRecorder {
         continue;
       }
       if (s.nextCheck === 0) s.nextCheck = t + this.cfg.checkMs * (0.5 + Math.random() * 0.5);
-      if (t < s.nextCheck || s.checkInFlight) continue;
+      if (s.checkInFlight) continue;
+      const edge = t < s.nextCheck && this.edgeDue(s, t);
+      if (t < s.nextCheck && !edge) continue;
       s.checkInFlight = true;
+      s.lastCheckAt = t;
+      if (edge) {
+        s.edge.checks++;
+        s.edge.streak++;
+        s.edge.lastAt = t;
+      }
+      // jede Prüfung (auch die am Rand) startet den 5-min-Takt neu: spart Gewicht in Bewegungen
       s.nextCheck = t + this.cfg.checkMs * (0.9 + Math.random() * 0.2);
       this.rest.depth(s.spec.name).then(
         (raw) => {
@@ -411,9 +448,49 @@ export class BookRecorder {
         },
         (e: unknown) => {
           s.checkInFlight = false;
-          this.log('self-check snapshot failed', { symbol: s.spec.name, error: String(e) });
+          this.log('self-check snapshot failed', {
+            symbol: s.spec.name,
+            trigger: edge ? 'edge' : 'timer',
+            error: String(e),
+          });
         },
       );
+    }
+  }
+
+  /**
+   * Rand-Prüfung (OF_BOOK_EDGE_BP): zusätzliche Selbstprüfung, sobald die Mitte näher als edgeBp am Rand des
+   * vollständig bekannten Bereichs liegt. Die bestandene Prüfung erweitert den Bereich um den REST-Schnappschuss
+   * (BookSync.runCheck) – derselbe Weg wie die 5-min-Prüfung, kein neuer Schreib- oder Synchronisationspfad.
+   * Grenzen: Mindestabstand edgeMinMs je Symbol, verdoppelt (bis checkMs), solange eine Rand-Prüfung den Abstand
+   * nicht über edgeBp hebt (Buch dichter als die 1 000 REST-Stufen); nur ohne Warten auf das Budget und mit Reserve
+   * für zwei Synchronisationen. Ein Fehler hier heißt nur „keine Rand-Prüfung", nie Störung der Aufzeichnung.
+   */
+  private edgeDue(s: SymState, t: number): boolean {
+    if (this.cfg.edgeBp <= 0) return false;
+    try {
+      const m = s.book.sync.coverageMarginBp();
+      if (m === null) return false;
+      s.edge.lastMarginBp = Number.isFinite(m) ? Math.round(m * 10) / 10 : null;
+      if (m >= this.cfg.edgeBp) {
+        s.edge.streak = 0;
+        return false;
+      }
+      const gap = Math.min(
+        Math.max(this.cfg.checkMs, this.cfg.edgeMinMs),
+        this.cfg.edgeMinMs * 2 ** Math.max(0, s.edge.streak - 1),
+      );
+      if (t - s.lastCheckAt < gap) return false;
+      const b = this.rest.budget;
+      if (b.waitFor(DEPTH_WEIGHT) > 0 || b.used() + DEPTH_WEIGHT + EDGE_RESERVE > b.perMinute) {
+        s.edge.budgetSkips++;
+        return false;
+      }
+      return true;
+    } catch (e) {
+      if (s.edge.errors++ === 0)
+        this.log('edge check error (ignored)', { symbol: s.spec.name, error: String(e) });
+      return false;
     }
   }
 
@@ -536,6 +613,7 @@ export class BookRecorder {
       eventLagMs: sy.lastE && sy.lastT ? sy.lastE - sy.lastT : null,
       lastU: sy.lastU || null,
       coverage: sy.coverage,
+      edge: s.edge,
       window: b.emitter.view.window,
       windowLevels: b.emitter.view.bids.size + b.emitter.view.asks.size,
       bookLevels: sy.bids.size + sy.asks.size,
