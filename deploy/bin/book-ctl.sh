@@ -48,7 +48,8 @@
 #
 # Refill R1 (Nachrechnung, Dienst refill-batch im Profil „ops", Rolle of_refill, Migration 0022, docs/KONZEPT-REFILL.md):
 #   refill-status [TAGE]
-#                    [liest]    Status je Symbol-Tag (Zustand, Episoden, Laufzeit, RSS, Prüfwerte), Größen der Tabellen,
+#                    [liest]    Zeile timer| (Tageslauf orderflow-refill.timer: an/aus, nächster/letzter Lauf, Ergebnis),
+#                               Status je Symbol-Tag (Zustand, Episoden, Laufzeit, RSS, Prüfwerte), Größen der Tabellen,
 #                               Beginn der Buch-Rohdaten, Lücken der letzten TAGE (Standard 20)
 #   refill-measure TAG [SYM]
 #                    [liest]    Messlauf R0 für einen Symbol-Tag (Standard beide): Verteilungen je Mindestgröße-Kandidat
@@ -355,6 +356,15 @@ SQL
     case "$cmd" in
       refill-status)
         n=${1:-20}; grep -qE '^[0-9]{1,3}$' <<<"$n" || { say "refill-status [TAGE]"; exit 2; }
+        # Tageslauf (orderflow-refill.timer): eingeschaltet?, nächster/letzter Lauf, Ergebnis der Unit
+        if command -v systemctl >/dev/null && systemctl cat orderflow-refill.timer >/dev/null 2>&1; then
+          printf 'timer|%s|next=%s|last=%s|result=%s|%s\n' "$(systemctl is-enabled orderflow-refill.timer 2>/dev/null)" \
+            "$(systemctl show -p NextElapseUSecRealtime --value orderflow-refill.timer)" \
+            "$(systemctl show -p LastTriggerUSec --value orderflow-refill.timer)" \
+            "$(systemctl show -p Result --value orderflow-refill.service)" "$(systemctl show -p ActiveState --value orderflow-refill.service)"
+        else
+          echo 'timer|nicht installiert'
+        fi
         exec $C run --rm -T refill-batch "${RB[@]}" status --days "$n" </dev/null ;;
       refill-measure)
         isday "${1:-}" || { say "refill-measure TAG [SYM]"; exit 2; }

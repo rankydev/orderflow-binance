@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Minimales Monitoring (systemd-Timer orderflow-monitor.timer, alle 5 min): schreibt eine Zeile in
-# das Journal und endet mit Exit 1, wenn etwas nicht stimmt (Unit „failed" → systemctl --failed).
+# das Journal und endet mit Exit 1, wenn etwas nicht stimmt (Unit „failed" → systemctl --failed). Ein Befund wird
+# nach OF_MONITOR_RECHECK_S (Standard 60 s) einmal nachgeprüft (kurze Neustarts beim Rollout lösen keinen Alarm aus).
 #   journalctl -u orderflow-monitor.service
 # Externer Totmann (KONZEPT §2.5, healthchecks.io) vorbereitet, aber AUS: aktiv erst, wenn
 # /etc/orderflow-binance/healthcheck.env mit HC_PING_URL=https://hc-ping.com/<uuid> existiert
@@ -12,9 +13,12 @@ BKC=${OF_BOOK_CONTAINER:-orderflow-book-recorder}
 OIC=${OF_OI_CONTAINER:-orderflow-oi-recorder}
 HOT_SQL=${OF_HOT_SQL:-/opt/orderflow-binance/sql/hot-chunks.sql}
 ROOT=${OF_ROOT:-/opt/orderflow-binance}
-reasons=()
+reasons=() infos=()
 
 health() { docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$1" 2>/dev/null || echo missing; }
+# Alle Prüfungen; füllt reasons (Alarm) und infos (nur Journal). Zweimal aufrufbar (Nachprüfung, s. u.).
+checks() {
+reasons=() infos=()
 for c in "$DBC" "$APIC"; do
   h=$(health "$c")
   [ "$h" = healthy ] || reasons+=("$c: $h")
@@ -64,12 +68,12 @@ docker inspect "$RECC" >/dev/null 2>&1 && sm=$(stop_marker "$RECC" "$ROOT/record
 if [ "${sm%% *}" = valid ]; then
   age=${sm#valid }
   if python3 -c "import sys; sys.exit(0 if float('$age') < $STOP_MAX_H else 1)"; then
-    echo "info: Recorder bewusst angehalten seit $(cat "$ROOT/recorder.stopped") (${age} h; recorder.sh start hebt das auf)"
+    infos+=("info: Recorder bewusst angehalten seit $(cat "$ROOT/recorder.stopped") (${age} h; recorder.sh start hebt das auf)")
   else
     reasons+=("recorder bewusst angehalten seit ${age} h (> ${STOP_MAX_H} h)")
   fi
 elif docker inspect "$RECC" >/dev/null 2>&1; then
-  [ "$sm" != stale ] || echo "info: Haltemarke des Recorders ungültig (Container lief danach weiter oder wurde nie gestartet) – wird ignoriert"
+  [ "$sm" != stale ] || infos+=("info: Haltemarke des Recorders ungültig (Container lief danach weiter oder wurde nie gestartet) – wird ignoriert")
   h=$(health "$RECC")
   [ "$h" = healthy ] || reasons+=("$RECC: $h")
   r=$(docker exec "$RECC" node -e "fetch('http://127.0.0.1:7701/health').then(r=>r.json()).then(j=>{const o=[];if(j.hotCompressedChunks)o.push('hotCompressedChunks='+j.hotCompressedChunks);if(j.partialChunkAlert)o.push('partialChunkAlert '+(j.partialChunkAlertReason||''));if(j.postCommitErrors)o.push('postCommitErrors='+j.postCommitErrors);if(j.finaliseAlert)o.push('finalise failing: '+j.finaliseAlert);if(!j.spoolEnabled)o.push('spool disabled');console.log(o.join('; '))},e=>console.log('recorder health unreachable'))" 2>/dev/null) || r="recorder health unreachable"
@@ -77,7 +81,7 @@ elif docker inspect "$RECC" >/dev/null 2>&1; then
   # dbWriteErrors zählt seit dem Start (auch erfolgreich wiederholte Schreibversuche) → nur ins
   # Journal, kein Alarm; eingefrorene Tage und Rückstand zeigen echte Probleme (Health „unhealthy")
   w=$(docker exec "$RECC" node -e "fetch('http://127.0.0.1:7701/health').then(r=>r.json()).then(j=>console.log(j.dbWriteErrors||0),()=>console.log('?'))" 2>/dev/null) || w='?'
-  [ "$w" = 0 ] || echo "info: recorder dbWriteErrors seit Start: $w"
+  [ "$w" = 0 ] || infos+=("info: recorder dbWriteErrors seit Start: $w")
 fi
 # Container ganz weg (compose down / docker rm), obwohl der Recorder schon geschrieben hat (Spool
 # vorhanden): Alarm – außer mit einer Haltemarke jünger als STOP_MAX_H (Gültigkeit gegen den
@@ -90,7 +94,7 @@ m = dt.datetime.strptime(sys.argv[1].strip(), '%Y-%m-%dT%H:%M:%SZ').replace(tzin
 sys.exit(0 if (dt.datetime.now(dt.timezone.utc) - m).total_seconds() / 3600 < float(sys.argv[2]) else 1)
 PY
   then
-    echo "info: Recorder-Container entfernt, Haltemarke seit $(cat "$ROOT/recorder.stopped")"
+    infos+=("info: Recorder-Container entfernt, Haltemarke seit $(cat "$ROOT/recorder.stopped")")
   else
     reasons+=("recorder container missing (spool present, no recent stop marker)")
   fi
@@ -102,7 +106,7 @@ fi
 if docker inspect "$BKC" >/dev/null 2>&1; then
   bsm=$(stop_marker "$BKC" "$ROOT/book.stopped")
   if [ "${bsm%% *}" = valid ]; then
-    echo "info: Book-Recorder bewusst angehalten seit $(cat "$ROOT/book.stopped") (${bsm#valid } h)"
+    infos+=("info: Book-Recorder bewusst angehalten seit $(cat "$ROOT/book.stopped") (${bsm#valid } h)")
   else
     h=$(health "$BKC")
     if [ "$h" != healthy ]; then
@@ -116,7 +120,7 @@ fi
 if docker inspect "$OIC" >/dev/null 2>&1; then
   osm=$(stop_marker "$OIC" "$ROOT/oi.stopped")
   if [ "${osm%% *}" = valid ]; then
-    echo "info: oi-recorder bewusst angehalten seit $(cat "$ROOT/oi.stopped") (${osm#valid } h)"
+    infos+=("info: oi-recorder bewusst angehalten seit $(cat "$ROOT/oi.stopped") (${osm#valid } h)")
   else
     h=$(health "$OIC")
     if [ "$h" != healthy ]; then
@@ -138,6 +142,28 @@ mem_mb=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
 [ "$mem_mb" -ge 500 ] || reasons+=("MemAvailable ${mem_mb} MB < 500 MB")
 # Uhr
 [ "$(timedatectl show -p NTPSynchronized --value)" = yes ] || reasons+=("clock not NTP-synchronized")
+# Refill-Tageslauf (orderflow-refill.timer) – nur wenn der Timer eingeschaltet ist (vorher bzw. nach dem Abschalten
+# kein Alarm): letzter Lauf der Unit fehlgeschlagen, oder Symbol-Tage mit noch vollständigen Rohdaten nicht ok und
+# überfällig bzw. letzter Lauf failed/refused (Details und Restzeit bis zum Verfall: orderflow-refill --check)
+if systemctl is-enabled --quiet orderflow-refill.timer 2>/dev/null; then
+  ! systemctl is-failed --quiet orderflow-refill.service 2>/dev/null \
+    || reasons+=("refill: letzter Lauf fehlgeschlagen (journalctl -u orderflow-refill.service)")
+  ro=$("$ROOT/bin/orderflow-refill" --check 2>&1) || case "$ro" in alarm:*) ;; *) ro="alarm: Refill-Prüfung fehlgeschlagen: ${ro:-ohne Ausgabe}" ;; esac
+  case "$ro" in alarm:*) reasons+=("refill: ${ro#alarm: }") ;; esac
+fi
+}
+
+# Eine Rollout-Umstellung (API/Recorder werden neu erstellt) lässt einzelne Prüfungen für Sekunden scheitern; ohne
+# Nachprüfung stünde die Unit dann bis zum nächsten Lauf auf „failed" und healthchecks.io bekäme /fail. Daher bei
+# Befund nach RECHECK_S (Standard 60 s, 0 = aus) einmal komplett neu prüfen; gemeldet wird nur das zweite Ergebnis.
+RECHECK_S=${OF_MONITOR_RECHECK_S:-60}
+checks
+if [ ${#reasons[@]} -gt 0 ] && [ "$RECHECK_S" -gt 0 ]; then
+  echo "info: erste Prüfung: $(IFS='; '; echo "${reasons[*]}") – Nachprüfung in ${RECHECK_S} s"
+  sleep "$RECHECK_S"
+  checks
+fi
+for i in ${infos[@]+"${infos[@]}"}; do echo "$i"; done
 
 if [ ${#reasons[@]} -eq 0 ]; then
   status=healthy

@@ -1,0 +1,257 @@
+#!/usr/bin/env bash
+# Täglicher Refill-Lauf (R4-Timer; systemd orderflow-refill.timer, mehrmals täglich ab 10:00 UTC). Zieht jeden
+# Symbol-Tag der letzten OF_REFILL_DAYS Tage nach, der noch nicht „ok" ist und dessen Rohdaten (book_diff samt
+# 35 min Vorlauf) noch vollständig vorhanden sind – nicht nur „gestern": ein ausgefallener Lauf heilt sich so
+# selbst, solange die Rohdaten reichen (Aufbewahrung 14 Tage). Je Symbol-Tag genau ein Aufruf
+#   book-ctl.sh refill-backfill TAG TAG SYMBOL        (überspringt ok-Tage; nie --redo/--allow-degrade/--force)
+# Auswahl (älteste Tage zuerst):
+#   - fehlend/none:   wenn die Vision-Tagesdatei des Tages vorliegt (sonst schreibt der Batch nichts);
+#                     fehlt die des Folgetags noch, entsteht tail_pending
+#   - tail_pending:   erst wenn der Folgetag abgeschlossen ist UND seine Vision-Datei vorliegt (sonst käme
+#                     dasselbe heraus – keine 8 min Leerlauf je Zeitpunkt)
+#   - ok:             nie; Tage in /opt/orderflow-binance/refill.skip („TAG [SYMBOL]" je Zeile): nie
+#   - letzter Lauf refused (Überschreibschutz): nie automatisch – Entscheidung von Hand, der Monitor meldet ihn
+# Vision-Datei „vorhanden": im Recorder-Archiv oder im Arbeitsverzeichnis des Batches (je .zip + .CHECKSUM),
+# sonst HEAD auf data.binance.vision (.zip.CHECKSUM).
+# Ergebnis (Journal: journalctl -u orderflow-refill.service):
+#   Exit 0  alles Fällige erledigt, nichts fällig, oder vertagt (Exit 3 des Batches = Ruhefenster 07:45–09:30 UTC
+#           bzw. Importer-/Finalisierungssperre; anderer Refill-Lauf aktiv; Vision-Datei fehlt noch) – der nächste
+#           Zeitpunkt des Timers versucht es erneut
+#   Exit 1  mindestens ein Symbol-Tag failed/refused oder Fehler vor dem Lauf → Unit „failed", der Monitor meldet es
+# Nie zwei Läufe: flock (dieses Skript), vor jedem Aufruf Prüfung auf laufende refill-batch-Container und die
+# DB-Sperre 7042029 (auch von Hand über deploy/book.sh gestartete Läufe); der Batch selbst nimmt dieselbe Sperre.
+# SIGTERM (systemctl stop, Zeitlimit) beendet auch den laufenden Container (book-ctl.sh refill-stop).
+#
+#   orderflow-refill --check   nur lesend, für orderflow-monitor: meldet Symbol-Tage, die nicht ok sind, obwohl ihre
+#                              Rohdaten noch vollständig sind – älter als OF_REFILL_GRACE_DAYS (Standard 3: ein Tag D
+#                              ist normal am Tag D + 2 ab 10:00 UTC ok) oder mit letztem Lauf failed/refused –, samt
+#                              Resttagen bis zum Verfall der Rohdaten
+#
+# Für lokale Tests überschreibbar: OF_ROOT, OF_DB_CONTAINER, OF_DB_NAME, OF_COMPOSE_PROJECT, OF_REFILL_CTL,
+# OF_REFILL_SYMBOLS, OF_REFILL_DAYS, OF_REFILL_ARCHIVE, OF_REFILL_WORKARCH, OF_VISION_BASE, OF_REFILL_SKIP,
+# OF_REFILL_LOCKFILE, OF_REFILL_DB_TRIES, OF_REFILL_DB_WAIT_S, OF_REFILL_GRACE_DAYS.
+set -uo pipefail
+R=${OF_ROOT:-/opt/orderflow-binance}
+DBC=${OF_DB_CONTAINER:-orderflow-db}
+DBN=${OF_DB_NAME:-orderflow}
+PRJ=${OF_COMPOSE_PROJECT:-orderflow-binance}
+CTL=${OF_REFILL_CTL:-$R/bin/book-ctl.sh}
+SYMS=${OF_REFILL_SYMBOLS:-BTCUSDT ETHUSDT}
+DAYS=${OF_REFILL_DAYS:-14}
+ARCH=${OF_REFILL_ARCHIVE:-/var/lib/orderflow-binance/data/raw/binance-vision}
+WORKARCH=${OF_REFILL_WORKARCH:-/var/lib/orderflow-binance/refill/raw/binance-vision}
+VISION=${OF_VISION_BASE:-https://data.binance.vision/data}
+SKIP=${OF_REFILL_SKIP:-$R/refill.skip}
+LOCKFILE=${OF_REFILL_LOCKFILE:-/run/lock/orderflow-refill.lock}
+DB_TRIES=${OF_REFILL_DB_TRIES:-3}
+DB_WAIT_S=${OF_REFILL_DB_WAIT_S:-20}
+REFILL_LOCK=7042029
+
+say() { printf '[refill-timer] %s\n' "$*"; }
+grep -qE '^[0-9]{1,2}$' <<<"$DAYS" && [ "$DAYS" -ge 1 ] && [ "$DAYS" -le 30 ] || { say "OF_REFILL_DAYS 1…30"; exit 1; }
+for s in $SYMS; do grep -qE '^(BTCUSDT|ETHUSDT)$' <<<"$s" || { say "unbekanntes Symbol: $s"; exit 1; }; done
+
+psql_admin() { docker exec -i "$DBC" psql -X -At -v ON_ERROR_STOP=1 -U of_admin -d "$DBN" "$@"; }
+
+# Tag in der Skip-Liste? ($1 Tag, $2 Symbol)
+skipped() {
+  [ -f "$SKIP" ] || return 1
+  sed 's/#.*//' "$SKIP" | awk -v d="$1" -v s="$2" '$1 == d && (NF == 1 || $2 == s) { f = 1 } END { exit !f }'
+}
+
+# Vision-Tagesdatei aggTrades vorhanden? ($1 Symbol, $2 Tag)
+vision_has() {
+  local rel="futures/um/daily/aggTrades/$1/$1-aggTrades-$2.zip"
+  { [ -f "$ARCH/$rel" ] && [ -f "$ARCH/$rel.CHECKSUM" ]; } && return 0
+  { [ -f "$WORKARCH/$rel" ] && [ -f "$WORKARCH/$rel.CHECKSUM" ]; } && return 0
+  curl -fsS -o /dev/null -I -m 20 --retry 2 "$VISION/$rel.CHECKSUM" 2>/dev/null
+}
+
+lock_held() {
+  psql_admin <<SQL
+SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND classid = 0 AND objid = $REFILL_LOCK AND objsubid = 1 AND granted;
+SQL
+}
+
+# Läuft schon ein Refill (Container des Dienstes refill-batch oder Sperre 7042029 gehalten)? 0 ja, 1 nein, 2 unklar
+busy() {
+  local ids held
+  ids=$(docker ps -q --filter "label=com.docker.compose.project=$PRJ" --filter label=com.docker.compose.service=refill-batch 2>/dev/null) || ids=""
+  [ -z "$ids" ] || { echo "refill-batch-Container läuft ($(printf '%s' "$ids" | tr '\n' ' '))"; return 0; }
+  held=$(lock_held 2>/dev/null) || { echo "Sperrprüfung (DB) fehlgeschlagen"; return 2; }
+  [ "$held" = 0 ] && return 1
+  echo "DB-Sperre $REFILL_LOCK gehalten"
+  return 0
+}
+
+# Kandidaten: Tag|Folgetag|Folgetag abgeschlossen (true/false)|Symbol|state|run_state|Rohdaten vollständig (true/false)
+# (Datumsrechnung in UTC in der DB; rv = jüngste Regelversion in refill_status, sonst 1)
+query() {
+  psql_admin -v days="$DAYS" -v syms="$SYMS" <<'SQL'
+WITH k AS (
+  SELECT (now() AT TIME ZONE 'UTC')::date AS today, coalesce((SELECT max(rv) FROM refill_status), 1) AS rv
+), s AS (
+  SELECT y.sym_id, y.name, (SELECT min(b.ts) FROM book_diff b WHERE b.sym_id = y.sym_id) AS raw_from
+    FROM symbol y WHERE y.name = ANY (string_to_array(:'syms', ' '))
+)
+SELECT g::date || '|' || (g::date + 1) || '|' || (g::date + 1 < k.today) || '|' || s.name || '|'
+       || coalesce(r.state, 'missing') || '|' || coalesce(r.run_state, '-') || '|'
+       || coalesce(s.raw_from <= (g::date::timestamp AT TIME ZONE 'UTC') - interval '35 minutes', false)
+  FROM k CROSS JOIN s
+ CROSS JOIN generate_series(k.today - :days::int, k.today - 1, interval '1 day') AS g
+  LEFT JOIN refill_status r ON r.sym_id = s.sym_id AND r.day = g::date AND r.rv = k.rv
+ ORDER BY g, s.name;
+SQL
+}
+
+# Überwachung (orderflow-monitor ruft „orderflow-refill --check" alle 5 min auf; nur lesend, ohne Sperre):
+# je Symbol-Tag der letzten 30 Tage, dessen Rohdaten noch vollständig sind und der nicht ok ist (Tage in refill.skip
+# ausgenommen): Name|Tag|state|run_state|überfällig (älter als GRACE Tage, true/false)|Resttage|Verfallsdatum der Rohdaten.
+# Verfall: der Vorlauf (D − 35 min) liegt im Chunk des Vortags, die Aufbewahrung (drop_after von book_diff, sonst
+# 14 Tage) löscht ihn ab ≈ D + drop_after; danach ist der Tag nicht mehr vollständig nachrechenbar.
+check_rows() {
+  psql_admin -v grace="$GRACE" -v syms="$SYMS" <<'SQL'
+WITH k AS (
+  SELECT (now() AT TIME ZONE 'UTC')::date AS today, coalesce((SELECT max(rv) FROM refill_status), 1) AS rv,
+         coalesce((SELECT (j.config ->> 'drop_after')::interval FROM timescaledb_information.jobs j
+                    WHERE j.proc_name = 'policy_retention' AND j.hypertable_name = 'book_diff' LIMIT 1),
+                  interval '14 days') AS keep
+), s AS (
+  SELECT y.sym_id, y.name, (SELECT min(b.ts) FROM book_diff b WHERE b.sym_id = y.sym_id) AS raw_from
+    FROM symbol y WHERE y.name = ANY (string_to_array(:'syms', ' '))
+), d AS (
+  SELECT s.sym_id, s.name, s.raw_from, g::date AS day
+    FROM s CROSS JOIN k CROSS JOIN generate_series(k.today - 30, k.today - 1, interval '1 day') AS g
+)
+SELECT d.name || '|' || d.day || '|' || coalesce(r.state, 'missing') || '|' || coalesce(r.run_state, '-') || '|'
+       || (d.day <= k.today - :grace::int) || '|'
+       || floor(extract(epoch FROM (d.day::timestamp AT TIME ZONE 'UTC') + k.keep - now()) / 86400)::int || '|'
+       || (((d.day::timestamp AT TIME ZONE 'UTC') + k.keep) AT TIME ZONE 'UTC')::date
+  FROM d CROSS JOIN k
+  LEFT JOIN refill_status r ON r.sym_id = d.sym_id AND r.day = d.day AND r.rv = k.rv
+ WHERE d.raw_from <= (d.day::timestamp AT TIME ZONE 'UTC') - interval '35 minutes'
+   AND coalesce(r.state, 'missing') <> 'ok'
+ ORDER BY d.day, d.name;
+SQL
+}
+
+# Ausgabe für den Monitor: „alarm: …" (eine Zeile, alle betroffenen Tage) bzw. nichts; Exit 0 (Exit 1 nur, wenn die
+# Abfrage scheitert – der Monitor meldet das als Alarm)
+check() {
+  local rows bad="" n=0 min_left=""
+  rows=$(check_rows 2>/dev/null) || { echo "alarm: Refill-Prüfung: DB-Abfrage fehlgeschlagen"; return 1; }
+  while IFS='|' read -r sym day state run overdue left until; do
+    [ -n "$day" ] || continue
+    skipped "$day" "$sym" && continue
+    case "$run" in failed | refused) ;; *) [ "$overdue" = true ] || continue ;; esac
+    n=$((n + 1))
+    bad="$bad; $sym $day $state/Lauf $run (Rohdaten noch ≈ $left d, bis $until)"
+    if [ -z "$min_left" ] || [ "$left" -lt "$min_left" ]; then min_left=$left; fi
+  done <<<"$rows"
+  [ "$n" = 0 ] || echo "alarm: $n Symbol-Tag(e) nicht ok, kürzeste Restzeit der Rohdaten ≈ $min_left Tag(e) – danach unwiederbringlich (deploy/book.sh refill-status): ${bad#; }"
+  return 0
+}
+
+GRACE=${OF_REFILL_GRACE_DAYS:-3}
+if [ "${1:-}" = --check ]; then
+  grep -qE '^[0-9]{1,2}$' <<<"$GRACE" || { echo "alarm: OF_REFILL_GRACE_DAYS ungültig"; exit 1; }
+  check
+  exit $?
+fi
+[ $# -eq 0 ] || { say "Aufruf: orderflow-refill [--check]"; exit 2; }
+
+# Höchstens eine Instanz dieses Skripts (systemd startet die Unit ohnehin nicht doppelt; das gilt für Handaufrufe)
+exec 9>"$LOCKFILE" || { say "Sperrdatei $LOCKFILE nicht beschreibbar"; exit 1; }
+flock -n 9 || { say "läuft bereits (Sperre $LOCKFILE) – nichts zu tun"; exit 0; }
+
+rows=""
+for i in $(seq 1 "$DB_TRIES"); do
+  if rows=$(query); then break; fi
+  rows=__fail__
+  [ "$i" -lt "$DB_TRIES" ] && { say "DB-Abfrage fehlgeschlagen – neuer Versuch in ${DB_WAIT_S} s"; sleep "$DB_WAIT_S"; }
+done
+[ "$rows" != __fail__ ] || { say "DB-Abfrage fehlgeschlagen ($DB_TRIES Versuche; DB-Container, Migration 0022?) – Abbruch"; exit 1; }
+
+# Auswahl
+todo=() waiting=0
+while IFS='|' read -r day next next_closed sym state run raw_ok; do
+  [ -n "$day" ] || continue
+  [ "$state" != ok ] || continue
+  if [ "$raw_ok" != true ]; then
+    say "$sym $day: $state, Rohdaten nicht mehr vollständig – nicht nachholbar (kein --allow-degrade)"
+    continue
+  fi
+  if skipped "$day" "$sym"; then say "$sym $day: $state, in $SKIP – übersprungen"; continue; fi
+  if [ "$run" = refused ]; then
+    # Überschreibschutz hat angeschlagen: ein neuer Lauf käme zum selben Ergebnis → Entscheidung von Hand
+    # (refill-day … --allow-degrade bewusst, oder Eintrag in refill.skip); der Monitor meldet den Tag
+    say "$sym $day: $state, letzter Lauf refused – nicht automatisch wiederholt (deploy/book.sh refill-status)"
+    continue
+  fi
+  # tail_pending wird erst mit abgeschlossenem Folgetag besser (sonst wieder tail_pending)
+  [ "$state" != tail_pending ] || [ "$next_closed" = true ] || continue
+  if ! vision_has "$sym" "$day"; then
+    say "$sym $day: $state, Vision-Datei des Tages fehlt noch – nächster Zeitpunkt"
+    waiting=1; continue
+  fi
+  if [ "$state" = tail_pending ]; then
+    if ! vision_has "$sym" "$next"; then
+      say "$sym $day: tail_pending, Vision-Datei des Folgetags $next fehlt noch – nächster Zeitpunkt"
+      waiting=1; continue
+    fi
+  fi
+  say "$sym $day: $state (letzter Lauf $run) – fällig"
+  todo+=("$day $sym")
+done <<<"$rows"
+
+[ ${#todo[@]} -gt 0 ] || { say "nichts zu tun$([ "$waiting" = 1 ] && echo ' (wartet auf Vision-Dateien)')"; exit 0; }
+
+child="" out=""
+cleanup() { [ -z "$out" ] || rm -f "$out"; }
+on_term() {
+  say "SIGTERM – beende laufenden refill-batch"
+  [ -z "$child" ] || "$CTL" refill-stop || true
+  cleanup
+  exit 143
+}
+trap on_term TERM INT
+trap cleanup EXIT
+out=$(mktemp)
+
+rc=0 done_n=0
+for item in "${todo[@]}"; do
+  day=${item% *} sym=${item#* }
+  why=$(busy)
+  case $? in
+    0) say "anderer Refill-Lauf aktiv ($why) – vertagt auf den nächsten Zeitpunkt"; break ;;
+    2) say "$why – Abbruch"; rc=1; break ;;
+  esac
+  say "Start $sym $day"
+  "$CTL" refill-backfill "$day" "$day" "$sym" >"$out" 2>&1 &
+  child=$!
+  wait "$child"
+  r=$?
+  child=""
+  cat "$out"
+  case $r in
+    0)
+      done_n=$((done_n + 1))
+      st=$(sed -n 's/.*"state":"\([a-z_]*\)".*/\1/p' "$out" | tail -1)
+      say "$sym $day: fertig (${st:-übersprungen})"
+      ;;
+    3)
+      say "$sym $day: Batch hält an (Exit 3: Ruhefenster oder Importer-/Finalisierungssperre) – vertagt auf den nächsten Zeitpunkt"
+      break
+      ;;
+    *)
+      if grep -q "Sperre $REFILL_LOCK" "$out"; then
+        say "$sym $day: anderer Refill-Lauf hält die Sperre – vertagt auf den nächsten Zeitpunkt"
+        break
+      fi
+      say "$sym $day: FEHLGESCHLAGEN (Exit $r) – deploy/book.sh refill-status"
+      rc=1
+      ;;
+  esac
+done
+say "Ende: $done_n von ${#todo[@]} fälligen Symbol-Tagen gerechnet, Exit $rc"
+exit $rc

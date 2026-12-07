@@ -1,0 +1,16 @@
+[Unit]
+Description=orderflow-binance: Refill-Tageslauf ab 10:00 UTC, Wiederholung alle 2 h bis 22:00 UTC
+
+[Timer]
+# 10:00 UTC: nach dem Ruhefenster der Finalisierung (07:45–09:30 UTC) mit 30 min Abstand. Vision-Tagesdateien
+# (aggTrades) des Vortags erschienen 2026-10-23…12-06 meist 06:45–08:40 UTC (Last-Modified), später nur
+# 09:10, 09:46, 10:08 und 14:53 UTC. Spätere Zeitpunkte holen verspätete Dateien, vertagte Läufe (Sperre, anderer
+# Lauf) und Fehlschläge nach; ohne Fälliges dauert ein Zeitpunkt wenige Sekunden. Läuft die Unit noch, startet ein
+# Zeitpunkt keinen zweiten Lauf. „UTC" im Kalenderausdruck: unabhängig von der Zeitzone des Servers.
+OnCalendar=*-*-* 10,12,14,16,18,20,22:00:00 UTC
+Persistent=true
+AccuracySec=1min
+RandomizedDelaySec=2min
+
+[Install]
+WantedBy=timers.target

@@ -162,6 +162,7 @@ fi
 [ -z "$(ss -ltnH 'sport = :7701')" ] || { echo "  Port 7701 lauscht auf dem Host"; exit 1; }
 # (Produktionsmarker: oben vor diesem Block geprüft, Exit 4/5)
 systemctl is-active orderflow-monitor.timer >/dev/null && journalctl -u orderflow-monitor.service -n 1 --no-pager -o cat || echo "  Monitor-Timer noch nicht aktiv"
+systemctl is-active --quiet orderflow-refill.timer && echo "  Refill-Timer aktiv, nächster Lauf $(systemctl show -p NextElapseUSecRealtime --value orderflow-refill.timer), letzter $(systemctl show -p Result --value orderflow-refill.service)" || echo "  Refill-Timer nicht aktiv"
 EOF
 if [ "$bad" != 0 ]; then
   warn "eigene Site nicht wie erwartet (Nachbarn unverändert)"

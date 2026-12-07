@@ -2,17 +2,25 @@
 # Einmalige (idempotente) Grundeinrichtung auf dem VPS. Verändert NUR eigene Pfade:
 #   /opt/orderflow-binance, /etc/orderflow-binance, /var/lib/orderflow-binance, /var/www/orderflow-acme,
 #   Systembenutzer orderflow (UID 10001), Docker-Projekt orderflow-binance (Netz/Volume mit Präfix),
-#   systemd-Units orderflow-monitor.{service,timer}.
+#   systemd-Units orderflow-monitor.{service,timer} und orderflow-refill.{service,timer}.
 # Nichts an nginx, certbot, anderen Containern oder Diensten.
 #
 #   deploy/install-server.sh [root@host]                 Dateien, Secrets, DB-Container starten
 #   deploy/install-server.sh [root@host] --enable-monitor  zusätzlich Monitor-Timer einschalten
+#   deploy/install-server.sh [root@host] --enable-refill   zusätzlich Refill-Timer einschalten (verlangt R1/0022)
+#   (beide Schalter kombinierbar; ein eingeschalteter Timer bleibt bei späteren Aufrufen ohne Schalter an)
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 resolve_host "${1:-}"
 [ "$SHIFTED" = 1 ] && shift
-MON=0
-[ "${1:-}" = --enable-monitor ] && MON=1
+MON=0 RFL=0
+for a in "$@"; do
+  case "$a" in
+    --enable-monitor) MON=1 ;;
+    --enable-refill) RFL=1 ;;
+    *) die "unbekanntes Argument: $a" ;;
+  esac
+done
 
 log "Dateien übertragen ($DEPLOY_HOST)"
 STAGE=/root/.orderflow-binance-stage
@@ -24,9 +32,9 @@ rsync -a -e "ssh ${SSH_OPTS[*]}" \
   "$DEPLOY_DIR/compose.prod.yml" "$DEPLOY_DIR/sql" "$DEPLOY_DIR/bin" "$DEPLOY_DIR/systemd" \
   "$DEPLOY_HOST:$STAGE/"
 
-remote "$STAGE" "$MON" <<'EOF'
+remote "$STAGE" "$MON" "$RFL" <<'EOF'
 set -euo pipefail
-STAGE=$1 MON=$2
+STAGE=$1 MON=$2 RFL=$3
 R=/opt/orderflow-binance E=/etc/orderflow-binance V=/var/lib/orderflow-binance
 # Systembenutzer für den API-Prozess (UID im Container = 10001; reserviert die UID auf dem Host)
 getent group orderflow >/dev/null || groupadd --system --gid 10001 orderflow
@@ -41,7 +49,7 @@ install -d -m 755 -o root -g root "$V/lab" "$V/lab/packs"
 install -d -m 700 -o 10001 -g 10001 "$V/refill"
 install -m 644 "$STAGE/compose.prod.yml" "$R/compose.prod.yml"
 install -m 644 "$STAGE"/sql/*.sql "$R/sql/"
-install -m 755 "$STAGE/bin/restore-db.sh" "$STAGE/bin/orderflow-monitor" "$STAGE/bin/hot-chunks.sh" "$STAGE/bin/recorder-ctl.sh" "$STAGE/bin/book-ctl.sh" "$STAGE/bin/lab-ctl.sh" "$R/bin/"
+install -m 755 "$STAGE/bin/restore-db.sh" "$STAGE/bin/orderflow-monitor" "$STAGE/bin/hot-chunks.sh" "$STAGE/bin/recorder-ctl.sh" "$STAGE/bin/book-ctl.sh" "$STAGE/bin/lab-ctl.sh" "$STAGE/bin/orderflow-refill" "$R/bin/"
 [ -f "$R/.env" ] || printf 'OF_RELEASE=none\n' > "$R/.env"
 chmod 644 "$R/.env"
 
@@ -83,7 +91,8 @@ fi
 chmod 600 "$E/db.env" "$E/api.env" "$E/recorder.env" "$E/book.env" "$E/oi.env" "$E/refill.env"
 
 # systemd-Units (nur eigene Dateien)
-install -m 644 "$STAGE/systemd/orderflow-monitor.service" "$STAGE/systemd/orderflow-monitor.timer" /etc/systemd/system/
+install -m 644 "$STAGE/systemd/orderflow-monitor.service" "$STAGE/systemd/orderflow-monitor.timer" \
+  "$STAGE/systemd/orderflow-refill.service" "$STAGE/systemd/orderflow-refill.timer" /etc/systemd/system/
 systemctl daemon-reload
 rm -rf -- "$STAGE"
 
@@ -98,6 +107,13 @@ if [ "$MON" = 1 ]; then
   systemctl enable --now orderflow-monitor.timer
   systemctl start orderflow-monitor.service || true
   journalctl -u orderflow-monitor.service -n 20 --no-pager
+fi
+if [ "$RFL" = 1 ]; then
+  # Refill-Tageslauf (R4): verlangt Migration 0022 (refill_status); läuft ab dem nächsten Zeitpunkt des Timers
+  [ "$(docker exec orderflow-db psql -X -At -U of_admin -d orderflow -c "SELECT to_regclass('public.refill_status') IS NOT NULL" </dev/null)" = t ] \
+    || { echo "refill_status fehlt (Migration 0022) – Refill-Timer NICHT eingeschaltet" >&2; exit 1; }
+  systemctl enable --now orderflow-refill.timer
+  systemctl list-timers orderflow-refill.timer --no-pager
 fi
 EOF
 log "fertig"

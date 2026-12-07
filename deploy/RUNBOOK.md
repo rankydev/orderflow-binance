@@ -1130,8 +1130,7 @@ Vision-Dateien, die älter als 3 Tage sind.
 (z. B. `refill.env` fehlt), bleibt die API auf dem bisherigen Release; nach `install-server.sh` dasselbe Release
 **ohne** `--migrate` erneut ausrollen (0022 ist schon angewendet, die ausstehende Liste ist leer).
 
-**Täglicher Lauf** (R4, noch nicht eingerichtet): Timer nach 09:30 UTC mit `refill-backfill <gestern> <gestern>` und
-für `tail_pending`-Tage des Vortags `refill-day <vorgestern>`.
+**Täglicher Lauf**: systemd-Timer `orderflow-refill`, siehe „Refill-Tageslauf (Timer)" unten.
 
 **Rückweg**:
 
@@ -1234,6 +1233,70 @@ Voraussetzung: R3 ausgerollt (0023). Vertrag: `docs/REFILL-API.md` („Tagestabe
    `deploy/book.sh refill-cand` – unter dem R3-Image neu gerechnete Tage sind sonst nicht abgeleitet und erscheinen
    als „nicht berechnet" (`refill-status`: `cand=fehlt`).
 
+## Refill-Tageslauf (Timer `orderflow-refill`) – vorbereitet, nicht ausgeführt
+
+Voraussetzung: R1 ausgerollt (0022) und der Rückstand seit 2026-11-30 nachgerechnet (`refill-backfill`); der Timer
+holt sonst selbst nach, was noch Rohdaten hat (je Symbol-Tag ≈ 8 min).
+
+**Was läuft:** `orderflow-refill.timer` startet täglich um **10:00, 12:00, …, 22:00 UTC** (± 2 min)
+`/opt/orderflow-binance/bin/orderflow-refill`. Das Skript fragt in der DB je Symbol-Tag der letzten 14 Tage
+`refill_status` und den Beginn von `book_diff` ab und ruft für jeden fälligen Tag (älteste zuerst)
+`book-ctl.sh refill-backfill TAG TAG SYMBOL` auf – nie `--redo`, `--allow-degrade` oder `--force`:
+
+| Zustand des Symbol-Tags                                                       | Timer                                                                                             |
+| ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `ok`                                                                          | nichts                                                                                            |
+| fehlt / `none` (auch nach `failed`)                                           | rechnen, sobald die Vision-Datei des Tages vorliegt                                               |
+| `tail_pending`                                                                | erneut rechnen, sobald der Folgetag abgeschlossen ist und seine Vision-Datei vorliegt (dann `ok`) |
+| letzter Lauf `refused` (Überschreibschutz)                                    | nichts – Entscheidung von Hand, der Monitor meldet den Tag                                        |
+| Rohdaten nicht mehr vollständig (`book_diff` beginnt nach Tag − 35 min)       | nichts (nicht mehr nachholbar)                                                                    |
+| in `/opt/orderflow-binance/refill.skip` (Zeile `TAG [SYMBOL]`, `#` Kommentar) | nichts (z. B. Tag ohne Buchdaten nach Recorder-Ausfall)                                           |
+
+Normalfall: Tag D wird am Tag D + 1 um 10:00 UTC `tail_pending` und am Tag D + 2 um 10:00 UTC `ok` (≈ 4 Läufe à
+≈ 8 min je Tag). „Vision-Datei vorhanden" = im Recorder-Archiv bzw. im Arbeitsverzeichnis, sonst HEAD-Anfrage an
+`data.binance.vision`. Uhrzeit: nach dem Ruhefenster 07:45–09:30 UTC (Finalisierung); die Tagesdateien erschienen
+2026-10-23…12-06 meist 06:45–08:40 UTC, vereinzelt 09:10–14:53 UTC – die späteren Zeitpunkte holen das nach.
+
+**Fehlerfälle:**
+
+- Batch Exit 3 (Ruhefenster, Importer-/Finalisierungssperre) → Lauf endet ohne Fehler, nächster Zeitpunkt.
+- anderer Refill-Lauf (von Hand über `book.sh`, Container `refill-batch` oder Sperre 7042029) → vertagt, kein Fehler.
+  Ein von Hand gestarteter Lauf, während der Timer rechnet, scheitert sofort an der Sperre 7042029 (nichts passiert).
+- Vision-Datei fehlt → wartet (Journal), nächster Zeitpunkt.
+- Symbol-Tag `failed`/`refused`, DB nicht erreichbar → Unit `failed` (Exit 1); die übrigen Tage laufen weiter.
+- `systemctl stop orderflow-refill.service` bzw. Zeitlimit (11 h) → `book-ctl.sh refill-stop` (Tag unverändert).
+
+**Überwachung** (`orderflow-monitor`, nur solange der Timer eingeschaltet ist): Alarm, wenn die Unit
+`orderflow-refill.service` `failed` ist, oder wenn ein Symbol-Tag mit noch vollständigen Rohdaten nicht `ok` ist und
+älter als 3 Tage (`OF_REFILL_GRACE_DAYS`; Tag D ist normal am Tag D + 2 `ok`) bzw. sein letzter Lauf `failed`/`refused`
+war – mit Restzeit bis zum Verfall der Rohdaten (≈ D + 14 Tage, aus der Retention-Policy von `book_diff`), z. B.
+`refill: 1 Symbol-Tag(e) nicht ok, kürzeste Restzeit der Rohdaten ≈ 9 Tag(e) – danach unwiederbringlich …`. Von Hand:
+`/opt/orderflow-binance/bin/orderflow-refill --check`. Jeder Monitor-Befund wird nach 60 s einmal nachgeprüft
+(`OF_MONITOR_RECHECK_S`), damit der kurze API-Neustart eines Rollouts keinen Alarm und kein `failed` hinterlässt.
+
+**Einschalten** (idempotent; überträgt auch Skript, Units und den neuen Monitor):
+
+```bash
+deploy/install-server.sh --enable-refill          # verweigert ohne refill_status (0022)
+deploy/book.sh refill-status 3                    # Zeile timer|enabled|next=…
+```
+
+Am Server ändert das: `/opt/orderflow-binance/bin/{orderflow-refill,orderflow-monitor,book-ctl.sh}`,
+`/etc/systemd/system/orderflow-refill.{service,timer}` und `orderflow-monitor.service` (Zeitlimit 180 s),
+`systemctl daemon-reload`, `systemctl enable --now orderflow-refill.timer` (Symlink in `timers.target.wants`). Kein
+Paket, keine Firewall, nichts an fremden Units. Sofortiger Probelauf (optional, außerhalb 07:45–09:30 UTC):
+`ssh <host> 'systemctl start orderflow-refill.service; journalctl -u orderflow-refill.service -n 50 --no-pager'`
+(blockiert, bis der Lauf endet).
+
+**Abschalten / Rückweg:**
+
+1. `ssh <host> 'systemctl disable --now orderflow-refill.timer'` – keine weiteren Läufe; ein laufender bleibt
+   (zusätzlich `systemctl stop orderflow-refill.service` beendet ihn samt Container). Der Monitor prüft den Refill
+   dann nicht mehr. Wieder an: `install-server.sh --enable-refill`.
+2. Ganz entfernen: zusätzlich `rm /etc/systemd/system/orderflow-refill.{service,timer} && systemctl daemon-reload &&
+systemctl reset-failed orderflow-refill.service`. Die Refill-Daten bleiben unverändert.
+3. Einen Tag dauerhaft auslassen: Zeile in `/opt/orderflow-binance/refill.skip` (Timer und Monitor ignorieren ihn).
+
 ## Nach dem Rollout – wichtig
 
 - `deploy/recorder.sh report <name>` ist der **volle Prüfbericht** aus dem DB-Transfer (`sql/verify-db.sql`:
@@ -1294,6 +1357,7 @@ Voraussetzung: R3 ausgerollt (0023). Vertrag: `docs/REFILL-API.md` („Tagestabe
 | 5       | `nginx -t && systemctl reload nginx` (zweimal)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | 5       | `certbot certonly --account <id aus renewal/*.conf> --webroot -w /var/www/orderflow-acme -d orderflow.rankyhub.com --cert-name orderflow.rankyhub.com --non-interactive --keep-until-expiring --deploy-hook 'nginx -t && systemctl reload nginx'` (legt `/etc/letsencrypt/{live,archive,renewal}/orderflow.rankyhub.com*` an)                                                                                                                                                                                                                                                                                                                        |
 | 6       | `systemctl enable --now orderflow-monitor.timer`; `systemctl start orderflow-monitor.service`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| RT      | `install-server.sh --enable-refill`: wie 2, zusätzlich `systemctl enable --now orderflow-refill.timer`; danach startet der Timer täglich 10–22 UTC `book-ctl.sh refill-backfill TAG TAG SYM` (schreibt `refill_*`)                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | BT      | `transfer-bigtrades.sh` (nicht mit `--dry-run`/`--verify`, die nur lesen und nur Sitzungs-temporäre Tabellen/Funktionen anlegen): `mkdir` + `rsync` `/var/lib/orderflow-binance/transfer/bigtrades-<zeit>/`, `chmod` 0700/0600 dort; `psql` als of_admin: `pg_advisory_lock(7042025)` (Importer-Lock), je Tag `LOCK` der Chunks des Tages, `DELETE`/`INSERT` `big_order` des Tages und `UPDATE data_day SET orders_n, orders_notional, big_floor_n, digest, digest_version = 2, version + 1`; `of_recompress_chunk(…)` für teilweise komprimierte bzw. neu angelegte kalte Chunks; `rm -rf` des Transferverzeichnisses                               |
 | BT-R    | `transfer-bigtrades.sh --revert <result-apply.txt>`: wie BT, je Tag der Liste (nur bei unverändertem übertragenem Stand) `DELETE` `big_order` des Tages und `UPDATE data_day SET orders_n = NULL, orders_notional = NULL, big_floor_n = NULL, digest = day_digest_all_v(…, 1), digest_version = 1, version + 1`; `of_recompress_chunk(…)`                                                                                                                                                                                                                                                                                                            |
 

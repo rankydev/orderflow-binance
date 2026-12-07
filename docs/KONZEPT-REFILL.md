@@ -228,8 +228,10 @@ API nicht braucht; geprüft von `harden-db.sql`/`release.sh`, Zeile `apirefill|`
   (ein Backfill hält dann mit Exit 3 an; `--force` übergeht beides); Abbruch von außen mit `book.sh refill-stop`; keine Sperren auf
   Book-/Trade-Tabellen außer AccessShare beim Lesen (kurze Abfragen, kein Konflikt mit Retention/Columnstore-Jobs der
   Book-Tabellen, die Buchtage des Backfills laufen frühestens 12-14 ab).
-- Täglicher Lauf (R4): `refill-backfill <gestern> <gestern>` per Timer nach 09:30 UTC; Tage mit `tail_pending`
-  wiederholt derselbe Aufruf mit `--redo` am Folgetag. Monitor/Timer sind **nicht** Teil von R1.
+- Täglicher Lauf [gebaut, R4-Timer]: systemd-Timer `orderflow-refill` (10:00–22:00 UTC alle 2 h,
+  `deploy/bin/orderflow-refill`) rechnet jeden Symbol-Tag der letzten 14 Tage nach, der nicht `ok` ist und dessen
+  Rohdaten noch vollständig sind (`tail_pending` erst, wenn die Vision-Datei des Folgetags vorliegt); ohne `--redo`/
+  `--allow-degrade`. Überwachung über `orderflow-monitor` (RUNBOOK „Refill-Tageslauf").
 
 ## 7. Abweichungen von der Festlegung (mit Grund)
 

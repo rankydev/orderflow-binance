@@ -8,5 +8,6 @@ Type=oneshot
 ExecStart=/opt/orderflow-binance/bin/orderflow-monitor
 Nice=10
 IOSchedulingClass=idle
-TimeoutStartSec=60
+# 2 × Prüfung + Nachprüfungspause (OF_MONITOR_RECHECK_S, 60 s)
+TimeoutStartSec=180
 # Kein Secret hier; die optionale Ping-URL liest das Skript aus /etc/orderflow-binance/healthcheck.env
