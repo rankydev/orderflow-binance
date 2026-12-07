@@ -69,6 +69,9 @@
 #                               dessen Episoden schon da, aber nicht (passend) abgeleitet sind, wird NUR hier nachgezogen
 #                               (refill-status zeigt ihn als cand=fehlt). Ruhefenster/Importer-Sperre wie refill-day
 #                               (Exit 3, später erneut aufrufen; --force übergeht)
+#   refill-check     [liest]    Timer/Unit-Zustand, refill-batch-Container (auch beendete), Sperre 7042029, DB-Sitzungen
+#                               orderflow-refill*, refill_status der letzten 3 Tage (Probelauf/Abbruchtest)
+#   refill-rv        [liest]    Regelversion (REFILL_RULE_VERSION) des Images im aktuellen Release
 #   refill-stop      [schreibt] laufende refill-batch-Container beenden (SIGTERM, 30 s): die DB-Verbindung endet,
 #                               eine offene Schreibtransaktion wird zurückgerollt, die Sperre 7042029 fällt; der Tag
 #                               bleibt unverändert (Status run=running bis zum nächsten Lauf). Strg-C am Mac reicht
@@ -319,6 +322,44 @@ SQL
     done
     exit $rc
     ;;
+  refill-rv)
+    # Regelversion des Batches im aktuellen Release (dieselbe Quelle wie beim Rechnen: REFILL_RULE_VERSION im Image
+    # orderflow-api:$OF_RELEASE). Eigener Wegwerf-Container ohne Netz, Secrets und Schreibrechte – bewusst nicht der
+    # Dienst refill-batch (dessen Container gelten dem Timer als „Lauf aktiv")
+    rel=$(sed -n 's/^OF_RELEASE=//p' "$R/.env")
+    grep -qE '^[A-Za-z0-9._-]+$' <<<"$rel" && [ "$rel" != none ] || { say "OF_RELEASE in $R/.env fehlt"; exit 1; }
+    exec docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 256m \
+      --entrypoint node "orderflow-api:$rel" -e \
+      "import('@orderflow/core/refill').then(m=>console.log(m.REFILL_RULE_VERSION),e=>{console.error(String(e));process.exit(1)})" </dev/null
+    ;;
+  refill-check)
+    # nur lesend: Tageslauf (Timer/Unit), refill-batch-Container (auch beendete), Sperre 7042029, DB-Sitzungen des
+    # Batches, refill_status der letzten 3 Tage – für Probelauf und Abbruchtest
+    if command -v systemctl >/dev/null && systemctl cat orderflow-refill.timer >/dev/null 2>&1; then
+      printf 'timer|%s|active=%s|next=%s|last=%s\n' "$(systemctl is-enabled orderflow-refill.timer 2>/dev/null)" \
+        "$(systemctl is-active orderflow-refill.timer 2>/dev/null)" \
+        "$(systemctl show -p NextElapseUSecRealtime --value orderflow-refill.timer)" \
+        "$(systemctl show -p LastTriggerUSec --value orderflow-refill.timer)"
+      printf 'unit|active=%s|result=%s|since=%s\n' "$(systemctl show -p ActiveState --value orderflow-refill.service)" \
+        "$(systemctl show -p Result --value orderflow-refill.service)" \
+        "$(systemctl show -p StateChangeTimestamp --value orderflow-refill.service)"
+    else
+      echo 'timer|nicht installiert'
+    fi
+    c=$(docker ps -a --filter "label=com.docker.compose.project=$PRJ" --filter label=com.docker.compose.service=refill-batch \
+          --format '{{.Names}}|{{.Status}}')
+    if [ -n "$c" ]; then printf '%s\n' "$c" | sed 's/^/container|/'; else echo 'container|keiner'; fi
+    psql_admin <<'SQL'
+SELECT 'lock|7042029|' || CASE WHEN count(*) = 0 THEN 'frei' ELSE 'gehalten pid=' || string_agg(pid::text, ',') END
+  FROM pg_locks WHERE locktype = 'advisory' AND classid = 0 AND objid = 7042029 AND objsubid = 1 AND granted;
+SELECT 'session|' || pid || '|' || application_name || '|' || state || '|' || coalesce(now() - xact_start, interval '0')::text
+  FROM pg_stat_activity WHERE application_name LIKE 'orderflow-refill%' ORDER BY pid;
+SELECT 'sessions|' || count(*) FROM pg_stat_activity WHERE application_name LIKE 'orderflow-refill%';
+SELECT 'status|' || s.name || '|' || r.day || '|rv' || r.rv || '|' || r.state || '|run=' || r.run_state || '@' || r.run_started
+       || '|' || left(coalesce(r.run_note, ''), 120)
+  FROM refill_status r JOIN symbol s USING (sym_id) WHERE r.day >= current_date - 3 ORDER BY r.day, s.name, r.rv;
+SQL
+    ;;
   refill-stop)
     ids=$(docker ps -q --filter "label=com.docker.compose.project=$PRJ" --filter label=com.docker.compose.service=refill-batch)
     [ -n "$ids" ] || { say "kein refill-batch-Container läuft"; exit 0; }
@@ -344,7 +385,7 @@ SQL
       esac
     done
     say "Refill: ${args[*]} $sym"
-    $C run --rm -T refill-batch node apps/refill/src/main.ts "${args[@]}" --symbol "$sym" </dev/null
+    $C run --rm -T --no-deps refill-batch node apps/refill/src/main.ts "${args[@]}" --symbol "$sym" </dev/null
     ;;
   refill-status | refill-measure | refill-day | refill-backfill)
     [ -f /etc/orderflow-binance/refill.env ] || [ -n "${OF_ROOT:-}" ] || { say "refill.env fehlt – zuerst install-server.sh"; exit 1; }
@@ -365,11 +406,11 @@ SQL
         else
           echo 'timer|nicht installiert'
         fi
-        exec $C run --rm -T refill-batch "${RB[@]}" status --days "$n" </dev/null ;;
+        exec $C run --rm -T --no-deps refill-batch "${RB[@]}" status --days "$n" </dev/null ;;
       refill-measure)
         isday "${1:-}" || { say "refill-measure TAG [SYM]"; exit 2; }
         [ -z "${2:-}" ] || issym "$2" || { say "Symbol BTCUSDT/ETHUSDT"; exit 2; }
-        exec $C run --rm -T refill-batch "${RB[@]}" measure --date "$1" --symbol "${2:-BTCUSDT,ETHUSDT}" </dev/null ;;
+        exec $C run --rm -T --no-deps refill-batch "${RB[@]}" measure --date "$1" --symbol "${2:-BTCUSDT,ETHUSDT}" </dev/null ;;
     esac
     free=$(df -BG --output=avail / | tail -1 | tr -dc 0-9)
     [ "$free" -ge 15 ] || { say "nur $free GB frei (< 15) – Abbruch"; exit 1; }
@@ -388,7 +429,7 @@ SQL
       esac
     done
     say "Refill: ${args[*]} $sym ${extra[*]:-} (Platz frei $free GB)"
-    $C run --rm -T refill-batch "${RB[@]}" "${args[@]}" --symbol "$sym" ${extra[@]+"${extra[@]}"} </dev/null
+    $C run --rm -T --no-deps refill-batch "${RB[@]}" "${args[@]}" --symbol "$sym" ${extra[@]+"${extra[@]}"} </dev/null
     ;;
   *) sed -n '2,/^set -euo/p' "$0" | sed '$d' >&2; exit 2 ;;
 esac

@@ -24,4 +24,6 @@ LockPersonality=yes
 # Lauf ohnehin (Exit 3 des Batches → Ende ohne Fehler). SIGTERM beendet auch den laufenden Container.
 TimeoutStartSec=11h
 TimeoutStopSec=90s
-# Kein Restart=: Wiederholung über die Zeitpunkte des Timers. Kein Secret hier.
+# Kein Restart=: Wiederholung über die Zeitpunkte des Timers (DB nicht bereit, Sperre, Ruhefenster → Exit 0, vertagt).
+# Laufzeitdateien: /run/lock/orderflow-refill.lock, /run/orderflow-refill.rv, /var/lib/orderflow-binance/refill-timer.state.
+# Kein Secret hier.

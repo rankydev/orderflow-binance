@@ -39,6 +39,8 @@ function run(args: string[] = []) {
       OF_REFILL_WORKARCH: join(dir, 'work'),
       OF_REFILL_LOCKFILE: join(dir, 'lock'),
       OF_REFILL_DB_TRIES: '1',
+      OF_REFILL_RV_CACHE: join(dir, 'rv'),
+      OF_REFILL_STATE: join(dir, 'state'),
     },
     encoding: 'utf8',
     timeout: 60_000,
@@ -61,7 +63,11 @@ suite('orderflow-refill gegen die DB', () => {
     };
     exe('curl', 'exit 0'); // alle Vision-Dateien veröffentlicht
     exe('flock', 'exit 0'); // macOS hat kein flock
-    exe('ctl', 'echo "ctl $*" >> "$FAKE_LOG"; echo "{\\"state\\":\\"ok\\"}"');
+    exe(
+      'ctl',
+      '[ "$1" = refill-rv ] && { echo 1; exit 0; }; echo "ctl $*" >> "$FAKE_LOG"; echo "{\\"state\\":\\"ok\\"}"',
+    );
+    writeFileSync(join(dir, '.env'), 'OF_RELEASE=test\n');
     await dropAndCreateDatabase(cfg);
     admin = connect(cfg);
     await migrateUp(admin);
@@ -83,6 +89,8 @@ suite('orderflow-refill gegen die DB', () => {
     await st(BTC.symId, 3, 'none', 'failed');
     await st(BTC.symId, 1, 'tail_pending', 'done'); // gestern: Folgetag offen → nicht fällig
     await st(ETH.symId, 2, 'tail_pending', 'refused'); // Rohdaten unvollständig
+    // nur in einer anderen Regelversion gerechnet: kein automatischer Lauf, kein Befund
+    await admin`INSERT INTO refill_status (sym_id, day, rv, state, run_state) VALUES (${BTC.symId}, ${day(7)}::date, 9, 'ok', 'done')`;
   }, 120_000);
 
   afterAll(async () => {
@@ -94,25 +102,63 @@ suite('orderflow-refill gegen die DB', () => {
     expect(r.out).toContain('Exit 0');
     expect(r.code).toBe(0);
     const want: string[] = [];
-    for (let n = 10; n >= 2; n--) if (n !== 5) want.push(`${day(n)} BTCUSDT`);
+    for (let n = 10; n >= 2; n--) if (n !== 5 && n !== 7) want.push(`${day(n)} BTCUSDT`);
     want.push(`${day(1)} ETHUSDT`);
     expect(r.runs).toEqual(want);
     expect(r.out).toContain(`ETHUSDT ${day(2)}: tail_pending, Rohdaten nicht mehr vollständig`);
+    expect(r.out).toContain(`BTCUSDT ${day(7)}: nur in einer anderen Regelversion`);
   });
 
   it('--check: überfällige Tage samt Restzeit aus der Retention-Policy (14 Tage)', () => {
     const r = run(['--check']);
     expect(r.code).toBe(0);
-    // BTC −10…−6 (ohne −5 ok), −4 tail_pending, −3 failed; ETH −1 und BTC −1/−2 sind nicht überfällig
+    // BTC −10, −9, −8, −6 (−5 ok, −7 nur rv 9), −4 tail_pending, −3 failed; ETH −1 und BTC −1/−2 nicht überfällig;
+    // Restzeit 3 Tage ≤ 5 → alarm
     expect(r.out).toMatch(
-      /^alarm: 7 Symbol-Tag\(e\) nicht ok, kürzeste Restzeit der Rohdaten ≈ 3 Tag\(e\)/,
+      /^alarm: 6 Symbol-Tag\(e\) nicht ok \(rv 1\), kürzeste Restzeit der Rohdaten ≈ 3 Tag\(e\)/,
     );
     expect(r.out).toContain(
       `BTCUSDT ${day(10)} missing/Lauf - (Rohdaten noch ≈ 3 d, bis ${day(-4)})`,
     );
     expect(r.out).toContain(`BTCUSDT ${day(3)} none/Lauf failed`);
     expect(r.out).not.toContain(day(2));
+    expect(r.out).not.toContain(day(7));
     expect(r.out).not.toContain('ETHUSDT');
+  });
+
+  it('book-ctl.sh refill-check (lesend): Sperre, Sitzungen, Container, Status', async () => {
+    const ctl = resolve(import.meta.dirname, '../../../deploy/bin/book-ctl.sh');
+    const check = () =>
+      spawnSync('bash', [ctl, 'refill-check'], {
+        env: {
+          ...process.env,
+          PATH: `/usr/bin:/bin:${process.env.PATH ?? ''}`,
+          OF_ROOT: dir,
+          OF_DB_CONTAINER: CONTAINER!,
+          OF_DB_NAME: cfg.database,
+          OF_COMPOSE_PROJECT: 'ofb-test-none',
+        },
+        encoding: 'utf8',
+        timeout: 60_000,
+      });
+    const a = check();
+    expect(a.status).toBe(0);
+    expect(a.stdout).toContain('container|keiner');
+    expect(a.stdout).toContain('lock|7042029|frei');
+    expect(a.stdout).toContain(`status|BTCUSDT|${day(3)}|rv1|none|run=failed@`);
+    const c = await admin.reserve();
+    try {
+      await c`SET application_name = 'orderflow-refill'`;
+      await c`SELECT pg_advisory_lock(7042029)`;
+      const b = check();
+      expect(b.stdout).toMatch(/lock\|7042029\|gehalten pid=\d+/);
+      expect(b.stdout).toMatch(/session\|\d+\|orderflow-refill\|/);
+      expect(b.stdout).toContain('sessions|1');
+    } finally {
+      await c`SELECT pg_advisory_unlock_all()`;
+      await c`RESET application_name`;
+      c.release();
+    }
   });
 
   it('gehaltene Sperre 7042029 (anderer Lauf): vertagt ohne Batch-Aufruf', async () => {

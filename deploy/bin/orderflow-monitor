@@ -5,7 +5,8 @@
 #   journalctl -u orderflow-monitor.service
 # Externer Totmann (KONZEPT §2.5, healthchecks.io) vorbereitet, aber AUS: aktiv erst, wenn
 # /etc/orderflow-binance/healthcheck.env mit HC_PING_URL=https://hc-ping.com/<uuid> existiert
-# (root, 0600; die URL kommt vom Nutzer). Dann Ping nur bei „healthy", sonst /fail mit Gründen.
+# (root, 0600; die URL kommt vom Nutzer). Dann Ping nur bei „healthy", sonst /fail mit Gründen. Optional in derselben
+# Datei HC_REFILL_PING_URL (eigener Check nur für den Refill-Tageslauf, meldet schon Hinweise; s. Refill-Block).
 set -uo pipefail
 # Namen/Pfade für lokale Tests überschreibbar
 DBC=${OF_DB_CONTAINER:-orderflow-db} APIC=${OF_API_CONTAINER:-orderflow-api} RECC=${OF_REC_CONTAINER:-orderflow-recorder}
@@ -13,7 +14,7 @@ BKC=${OF_BOOK_CONTAINER:-orderflow-book-recorder}
 OIC=${OF_OI_CONTAINER:-orderflow-oi-recorder}
 HOT_SQL=${OF_HOT_SQL:-/opt/orderflow-binance/sql/hot-chunks.sql}
 ROOT=${OF_ROOT:-/opt/orderflow-binance}
-reasons=() infos=()
+reasons=() infos=() refill_issues=()
 
 health() { docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$1" 2>/dev/null || echo missing; }
 # Alle Prüfungen; füllt reasons (Alarm) und infos (nur Journal). Zweimal aufrufbar (Nachprüfung, s. u.).
@@ -138,18 +139,29 @@ code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 10 --resolve orderflow
 # Platte (KONZEPT §2.5: ≥ 10 GB frei) und Speicher
 free_gb=$(df -BG --output=avail / | tail -1 | tr -dc 0-9)
 [ "$free_gb" -ge 10 ] || reasons+=("disk free ${free_gb} GB < 10 GB")
-mem_mb=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
+mem_mb=$(awk '/MemAvailable/{print int($2/1024)}' "${OF_MEMINFO:-/proc/meminfo}")
 [ "$mem_mb" -ge 500 ] || reasons+=("MemAvailable ${mem_mb} MB < 500 MB")
 # Uhr
 [ "$(timedatectl show -p NTPSynchronized --value)" = yes ] || reasons+=("clock not NTP-synchronized")
-# Refill-Tageslauf (orderflow-refill.timer) – nur wenn der Timer eingeschaltet ist (vorher bzw. nach dem Abschalten
-# kein Alarm): letzter Lauf der Unit fehlgeschlagen, oder Symbol-Tage mit noch vollständigen Rohdaten nicht ok und
-# überfällig bzw. letzter Lauf failed/refused (Details und Restzeit bis zum Verfall: orderflow-refill --check)
+# Refill-Tageslauf (orderflow-refill.timer) – nur wenn der Timer eingeschaltet ist. Refill-Befunde (Unit failed,
+# überfällige bzw. failed/refused Symbol-Tage aus orderflow-refill --check) sind zunächst nur HINWEISE: ein offener
+# Refill-Tag darf den Gesamtzustand nicht tagelang auf UNHEALTHY halten und damit neue Ausfälle (Recorder, API)
+# verdecken. Zum Alarm wird erst „alarm:" von --check: kürzeste Restzeit bis zum Verfall der Rohdaten ≤ 5 Tage
+# (OF_REFILL_ALARM_LEFT_DAYS) oder Regelversion nicht ermittelbar. Früh meldet optional ein eigener healthchecks-Check
+# (HC_REFILL_PING_URL, s. u.). refill_issues sammelt alle Refill-Befunde für diesen Check.
+refill_issues=()
 if systemctl is-enabled --quiet orderflow-refill.timer 2>/dev/null; then
-  ! systemctl is-failed --quiet orderflow-refill.service 2>/dev/null \
-    || reasons+=("refill: letzter Lauf fehlgeschlagen (journalctl -u orderflow-refill.service)")
-  ro=$("$ROOT/bin/orderflow-refill" --check 2>&1) || case "$ro" in alarm:*) ;; *) ro="alarm: Refill-Prüfung fehlgeschlagen: ${ro:-ohne Ausgabe}" ;; esac
-  case "$ro" in alarm:*) reasons+=("refill: ${ro#alarm: }") ;; esac
+  if systemctl is-failed --quiet orderflow-refill.service 2>/dev/null; then
+    infos+=("info: refill: letzter Lauf fehlgeschlagen (journalctl -u orderflow-refill.service)")
+    refill_issues+=("letzter Lauf fehlgeschlagen")
+  fi
+  ro=$("$ROOT/bin/orderflow-refill" --check 2>&1) || ro="warn: Refill-Prüfung fehlgeschlagen: ${ro:-ohne Ausgabe}"
+  case "$ro" in
+    alarm:*) reasons+=("refill: ${ro#alarm: }"); refill_issues+=("${ro#alarm: }") ;;
+    warn:*) infos+=("info: refill: ${ro#warn: }"); refill_issues+=("${ro#warn: }") ;;
+    '') ;;
+    *) infos+=("info: refill: unerwartete Ausgabe der Prüfung: $ro"); refill_issues+=("Prüfung: $ro") ;;
+  esac
 fi
 }
 
@@ -174,9 +186,20 @@ else
   echo "orderflow UNHEALTHY: $msg"
 fi
 
-if [ -r /etc/orderflow-binance/healthcheck.env ]; then
-  # shellcheck disable=SC1091
-  . /etc/orderflow-binance/healthcheck.env
+HC_ENV=${OF_HC_ENV:-/etc/orderflow-binance/healthcheck.env}
+if [ -r "$HC_ENV" ]; then
+  # shellcheck disable=SC1090
+  . "$HC_ENV"
+  # Eigener, optionaler Refill-Check (HC_REFILL_PING_URL, eigene UUID; ohne die Variable wird nichts gesendet): Ping
+  # ohne Refill-Befund, sonst /fail mit den Befunden – unabhängig vom Gesamtzustand oben
+  if [ -n "${HC_REFILL_PING_URL:-}" ] && systemctl is-enabled --quiet orderflow-refill.timer 2>/dev/null; then
+    if [ ${#refill_issues[@]} -eq 0 ]; then
+      curl -fsS -m 10 --retry 3 -o /dev/null "$HC_REFILL_PING_URL" || echo "healthchecks refill ping failed"
+    else
+      curl -fsS -m 10 --retry 3 -o /dev/null --data-raw "$(IFS='; '; echo "${refill_issues[*]}")" "$HC_REFILL_PING_URL/fail" \
+        || echo "healthchecks refill fail-ping failed"
+    fi
+  fi
   if [ -n "${HC_PING_URL:-}" ]; then
     if [ "$status" = healthy ]; then
       curl -fsS -m 10 --retry 3 -o /dev/null "$HC_PING_URL" || echo "healthchecks ping failed"

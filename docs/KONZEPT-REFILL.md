@@ -231,7 +231,10 @@ API nicht braucht; geprüft von `harden-db.sql`/`release.sh`, Zeile `apirefill|`
 - Täglicher Lauf [gebaut, R4-Timer]: systemd-Timer `orderflow-refill` (10:00–22:00 UTC alle 2 h,
   `deploy/bin/orderflow-refill`) rechnet jeden Symbol-Tag der letzten 14 Tage nach, der nicht `ok` ist und dessen
   Rohdaten noch vollständig sind (`tail_pending` erst, wenn die Vision-Datei des Folgetags vorliegt); ohne `--redo`/
-  `--allow-degrade`. Überwachung über `orderflow-monitor` (RUNBOOK „Refill-Tageslauf").
+  `--allow-degrade`. Regelversion wie der Batch (`REFILL_RULE_VERSION` im Image); Tage, die nur in einer anderen rv
+  gerechnet sind, rechnet der Timer nicht ungefragt neu (bewusster Schritt von Hand). Überwachung über
+  `orderflow-monitor`: Hinweis ab 3 Tagen Verzug, Alarm erst ≤ 5 Tage vor dem Verfall der Rohdaten (RUNBOOK
+  „Refill-Tageslauf").
 
 ## 7. Abweichungen von der Festlegung (mit Grund)
 

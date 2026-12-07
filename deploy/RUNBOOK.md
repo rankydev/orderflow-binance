@@ -1239,16 +1239,22 @@ Voraussetzung: R1 ausgerollt (0022) und der Rückstand seit 2026-11-30 nachgerec
 holt sonst selbst nach, was noch Rohdaten hat (je Symbol-Tag ≈ 8 min).
 
 **Was läuft:** `orderflow-refill.timer` startet täglich um **10:00, 12:00, …, 22:00 UTC** (± 2 min)
-`/opt/orderflow-binance/bin/orderflow-refill`. Das Skript fragt in der DB je Symbol-Tag der letzten 14 Tage
-`refill_status` und den Beginn von `book_diff` ab und ruft für jeden fälligen Tag (älteste zuerst)
-`book-ctl.sh refill-backfill TAG TAG SYMBOL` auf – nie `--redo`, `--allow-degrade` oder `--force`:
+`/opt/orderflow-binance/bin/orderflow-refill`. Das Skript ermittelt die Regelversion des Batches (`book.sh refill-rv`:
+`REFILL_RULE_VERSION` im Image des aktuellen Release, je Release in `/run/orderflow-refill.rv` zwischengespeichert),
+fragt in der DB je Symbol-Tag der letzten 14 Tage `refill_status` dieser Regelversion und den Beginn von `book_diff`
+ab und ruft für jeden fälligen Tag (älteste zuerst) `book-ctl.sh refill-backfill TAG TAG SYMBOL` auf – nie `--redo`,
+`--allow-degrade` oder `--force`. Die Ausgabe des Batches läuft laufend ins Journal. Die schreibenden und lesenden
+`refill-*`-Aufrufe von `book-ctl.sh` starten den Container mit `--no-deps`: ein unbeaufsichtigter Lauf erstellt den
+DB-Container nie neu (ohne laufende DB scheitert er an der Verbindung; das Skript prüft die DB vorher).
 
-| Zustand des Symbol-Tags                                                       | Timer                                                                                             |
+| Zustand des Symbol-Tags (Regelversion des Batches)                            | Timer                                                                                             |
 | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
 | `ok`                                                                          | nichts                                                                                            |
 | fehlt / `none` (auch nach `failed`)                                           | rechnen, sobald die Vision-Datei des Tages vorliegt                                               |
 | `tail_pending`                                                                | erneut rechnen, sobald der Folgetag abgeschlossen ist und seine Vision-Datei vorliegt (dann `ok`) |
 | letzter Lauf `refused` (Überschreibschutz)                                    | nichts – Entscheidung von Hand, der Monitor meldet den Tag                                        |
+| nur in einer **anderen** Regelversion gerechnet                               | nichts – Neuberechnung nach rv-Wechsel ist ein bewusster Schritt von Hand (unten), kein Befund    |
+| heute (UTC) schon 2 Fehlschläge (`OF_REFILL_MAX_FAILS_PER_DAY`)               | nichts bis 00:00 UTC (`/var/lib/orderflow-binance/refill-timer.state`)                            |
 | Rohdaten nicht mehr vollständig (`book_diff` beginnt nach Tag − 35 min)       | nichts (nicht mehr nachholbar)                                                                    |
 | in `/opt/orderflow-binance/refill.skip` (Zeile `TAG [SYMBOL]`, `#` Kommentar) | nichts (z. B. Tag ohne Buchdaten nach Recorder-Ausfall)                                           |
 
@@ -1260,33 +1266,66 @@ Normalfall: Tag D wird am Tag D + 1 um 10:00 UTC `tail_pending` und am Tag D + 2
 **Fehlerfälle:**
 
 - Batch Exit 3 (Ruhefenster, Importer-/Finalisierungssperre) → Lauf endet ohne Fehler, nächster Zeitpunkt.
-- anderer Refill-Lauf (von Hand über `book.sh`, Container `refill-batch` oder Sperre 7042029) → vertagt, kein Fehler.
-  Ein von Hand gestarteter Lauf, während der Timer rechnet, scheitert sofort an der Sperre 7042029 (nichts passiert).
+- anderer Refill-Lauf (von Hand über `book.sh`: Container `refill-batch` oder Sperre 7042029) → vertagt, kein Fehler.
+  Startet jemand von Hand, während der Timer gerade einen Symbol-Tag rechnet, scheitert der Handlauf sofort an der
+  Sperre (nichts passiert); gewinnt der Handlauf in den Sekunden zwischen zwei Symbol-Tagen, vertagt der Timer.
 - Vision-Datei fehlt → wartet (Journal), nächster Zeitpunkt.
-- Symbol-Tag `failed`/`refused`, DB nicht erreichbar → Unit `failed` (Exit 1); die übrigen Tage laufen weiter.
-- `systemctl stop orderflow-refill.service` bzw. Zeitlimit (11 h) → `book-ctl.sh refill-stop` (Tag unverändert).
+- DB (noch) nicht erreichbar, z. B. direkt nach einem Neustart (`Persistent=true` holt einen verpassten Zeitpunkt
+  sofort nach): bis 10 × 30 s warten, dann vertagt (Exit 0). Ein Dauerausfall meldet der DB-Check des Monitors.
+- Symbol-Tag `failed`/`refused`, Regelversion nicht ermittelbar → Unit `failed` (Exit 1); die übrigen Tage laufen
+  weiter. Höchstens 2 Fehlschläge je Symbol-Tag und UTC-Tag, danach Ruhe bis zum nächsten Tag.
+- `systemctl stop orderflow-refill.service` bzw. Zeitlimit (11 h): systemd schickt allen Prozessen SIGTERM, das Skript
+  ruft immer `book-ctl.sh refill-stop` (`docker stop -t 30` der `refill-batch`-Container); der Tag bleibt unverändert
+  (`run=running` bis zum nächsten Lauf). Ob ein beendeter `…-run-…`-Container liegen bleibt, zeigt `refill-check`
+  (Probelauf unten); falls ja: `ssh <host> 'docker rm <name>'`.
 
-**Überwachung** (`orderflow-monitor`, nur solange der Timer eingeschaltet ist): Alarm, wenn die Unit
-`orderflow-refill.service` `failed` ist, oder wenn ein Symbol-Tag mit noch vollständigen Rohdaten nicht `ok` ist und
-älter als 3 Tage (`OF_REFILL_GRACE_DAYS`; Tag D ist normal am Tag D + 2 `ok`) bzw. sein letzter Lauf `failed`/`refused`
-war – mit Restzeit bis zum Verfall der Rohdaten (≈ D + 14 Tage, aus der Retention-Policy von `book_diff`), z. B.
-`refill: 1 Symbol-Tag(e) nicht ok, kürzeste Restzeit der Rohdaten ≈ 9 Tag(e) – danach unwiederbringlich …`. Von Hand:
-`/opt/orderflow-binance/bin/orderflow-refill --check`. Jeder Monitor-Befund wird nach 60 s einmal nachgeprüft
-(`OF_MONITOR_RECHECK_S`), damit der kurze API-Neustart eines Rollouts keinen Alarm und kein `failed` hinterlässt.
+**Überwachung** (`orderflow-monitor`, nur solange der Timer eingeschaltet ist). Ein offener Refill-Tag darf den
+Gesamtzustand nicht tagelang auf UNHEALTHY halten – sonst bliebe ein neuer Ausfall (Recorder, API) stumm, weil
+healthchecks.io nur beim Zustandswechsel benachrichtigt. Daher:
 
-**Einschalten** (idempotent; überträgt auch Skript, Units und den neuen Monitor):
+- **Hinweis** (Journalzeile `info: refill: …`, Gesamtzustand bleibt `healthy`): Unit `orderflow-refill.service`
+  `failed`; ein Symbol-Tag mit noch vollständigen Rohdaten ist nicht `ok` und älter als 3 Tage
+  (`OF_REFILL_GRACE_DAYS`; Tag D ist normal am Tag D + 2 `ok`) oder sein letzter Lauf war `failed`/`refused`.
+- **Alarm** (UNHEALTHY, `/fail`): sobald die kürzeste Restzeit bis zum Verfall der Rohdaten ≤ 5 Tage ist
+  (`OF_REFILL_ALARM_LEFT_DAYS`; Verfall ≈ D + 14 Tage aus der Retention-Policy von `book_diff`), oder die
+  Regelversion nicht ermittelbar ist. Beispiel: `refill: 1 Symbol-Tag(e) nicht ok (rv 1), kürzeste Restzeit der
+Rohdaten ≈ 4 Tag(e) – danach unwiederbringlich …`.
+- **Optional früh:** eigener healthchecks-Check nur für den Refill – `HC_REFILL_PING_URL=https://hc-ping.com/<uuid>`
+  zusätzlich in `/etc/orderflow-binance/healthcheck.env` (eigene UUID, vom Nutzer). Ohne die Variable wird nichts
+  gesendet. Ping ohne Refill-Befund, sonst `/fail` mit den Befunden (schon bei Hinweisen).
+- Von Hand: `ssh <host> /opt/orderflow-binance/bin/orderflow-refill --check` bzw. `deploy/book.sh refill-check`.
+- Jeder Monitor-Befund wird nach 60 s einmal nachgeprüft (`OF_MONITOR_RECHECK_S`), damit der kurze API-Neustart eines
+  Rollouts keinen Alarm und kein `failed` hinterlässt.
 
-```bash
-deploy/install-server.sh --enable-refill          # verweigert ohne refill_status (0022)
-deploy/book.sh refill-status 3                    # Zeile timer|enabled|next=…
-```
+**Regelversion (rv) wechseln:** Der Timer rechnet nur in der Regelversion des laufenden Images. Tage, die nur in einer
+anderen Regelversion gerechnet sind, rechnet er **nicht ungefragt neu** und meldet sie nicht (kein Lauf von ≈ 4 h,
+keine Alarmflut). Neue Tage (ohne Zeile) rechnet er ab dem Release in der neuen rv. Neuberechnung alter Tage ist ein
+bewusster Schritt: `deploy/book.sh refill-backfill VON BIS` (ohne `--redo`; nur Tage mit vollständigen Rohdaten, siehe
+`refill-status` → `book_diff_from`); danach führt der Timer sie wie jeden anderen Tag weiter (`tail_pending` → `ok`).
+
+**Einschalten mit Probelauf und Abbruchtest** (außerhalb 07:45–09:30 UTC; ≈ 45 min; nach dem 07.12. gibt es sofort
+fällige Tage, z. B. 06.12. `tail_pending` und 07.12. fehlend):
+
+| #   | Art     | Befehl (Mac)                                                                                                                                                                                                  | Erwartung / Abbruchkriterium                                                                                                                                                                   |
+| --- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | ändernd | `deploy/install-server.sh`                                                                                                                                                                                    | installiert Skript, Units, Monitor; Timer bleibt **aus**                                                                                                                                       |
+| 2   | lesend  | `ssh <host> 'systemd-analyze verify /etc/systemd/system/orderflow-refill.service /etc/systemd/system/orderflow-refill.timer; systemd-analyze calendar --iterations=3 "*-*-* 10,12,14,16,18,20,22:00:00 UTC"'` | keine Meldung zu den Units (Warnungen zu fremden Units ignorieren); nächste 3 Zeitpunkte in UTC                                                                                                |
+| 3   | lesend  | `deploy/book.sh refill-rv` und `deploy/book.sh refill-check`                                                                                                                                                  | `1`; `timer\|disabled`, `container\|keiner`, `lock\|7042029\|frei`, `sessions\|0`                                                                                                              |
+| 4   | lesend  | `ssh <host> /opt/orderflow-binance/bin/orderflow-refill --check`                                                                                                                                              | leer oder `warn: …` mit den erwarteten offenen Tagen                                                                                                                                           |
+| 5   | ändernd | `ssh <host> 'systemctl start --no-block orderflow-refill.service'`                                                                                                                                            | startet den ersten Lauf (Härtung der Unit wird hier geprüft)                                                                                                                                   |
+| 6   | lesend  | `ssh <host> 'journalctl -u orderflow-refill.service -n 40 --no-pager'` (nach ≈ 1–2 min, ggf. wiederholen)                                                                                                     | `… – fällig`, `Start BTCUSDT …`, laufende Batch-Zeilen. Abbruch, wenn `permission denied`/`read-only file system` (dann Schritt 8, `ProtectHome=read-only` aus der Unit nehmen, neu prüfen)    |
+| 7   | lesend  | `deploy/book.sh refill-check`                                                                                                                                                                                 | `unit\|active=activating`, ein `container\|…-run-…\|Up …`, `lock\|7042029\|gehalten`, `sessions\|2`                                                                                            |
+| 8   | ändernd | `ssh <host> 'systemctl stop orderflow-refill.service'` (Abbruchtest; ≤ 90 s)                                                                                                                                  | Journal: `SIGTERM – beende laufenden refill-batch`                                                                                                                                             |
+| 9   | lesend  | `deploy/book.sh refill-check`                                                                                                                                                                                 | `unit\|active=inactive`, `container\|keiner` (sonst Rest notieren, `ssh <host> 'docker rm <name>'`), `lock\|…\|frei`, `sessions\|0`, Status des abgebrochenen Tags unverändert (`run=running`) |
+| 10  | ändernd | `ssh <host> 'systemctl start orderflow-refill.service'` (blockiert bis zum Ende, ≈ 35 min)                                                                                                                    | Journal `Ende: N von N …, Exit 0`; `refill-check`: 06.12. `ok`, 07.12. `tail_pending`                                                                                                          |
+| 11  | ändernd | `deploy/install-server.sh --enable-refill`                                                                                                                                                                    | `list-timers` zeigt den nächsten Zeitpunkt                                                                                                                                                     |
+| 12  | lesend  | `deploy/book.sh refill-status 3`; nach 5 min `ssh <host> 'journalctl -u orderflow-monitor.service -n 3 --no-pager'`                                                                                           | `timer\|enabled\|next=…`; Monitor `healthy`                                                                                                                                                    |
 
 Am Server ändert das: `/opt/orderflow-binance/bin/{orderflow-refill,orderflow-monitor,book-ctl.sh}`,
 `/etc/systemd/system/orderflow-refill.{service,timer}` und `orderflow-monitor.service` (Zeitlimit 180 s),
-`systemctl daemon-reload`, `systemctl enable --now orderflow-refill.timer` (Symlink in `timers.target.wants`). Kein
-Paket, keine Firewall, nichts an fremden Units. Sofortiger Probelauf (optional, außerhalb 07:45–09:30 UTC):
-`ssh <host> 'systemctl start orderflow-refill.service; journalctl -u orderflow-refill.service -n 50 --no-pager'`
-(blockiert, bis der Lauf endet).
+`systemctl daemon-reload`, `systemctl enable --now orderflow-refill.timer` (Symlink in `timers.target.wants`), zur
+Laufzeit `/run/orderflow-refill.rv`, `/run/lock/orderflow-refill.lock`, `/var/lib/orderflow-binance/refill-timer.state`.
+Kein Paket, keine Firewall, nichts an fremden Units.
 
 **Abschalten / Rückweg:**
 
