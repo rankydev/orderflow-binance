@@ -70,11 +70,14 @@ export const RFL_NONFINAL_TTL_MS = 60_000;
 export const RFL_REJECT_TTL_MS = 5 * 60_000;
 export const RFL_MAX_CHUNKS = 24;
 /**
- * Höchstzahl Stücke je Abschnitt bei 422 (zu viele gespeicherte Zeilen bzw. Ortsfilter zu weit). Geteilt wird nur
- * ein sichtbarer Abschnitt, Nachbarabschnitte nicht – je Ansicht also höchstens ≈ 2 · RFL_MAX_PIECES Abfragen,
- * davon höchstens 2 gleichzeitig (Warteschlange). Was danach fehlt, steht als Band „nicht geladen".
+ * Teilung bei 422 (zu viele gespeicherte Zeilen bzw. Ortsfilter zu weit), am SICHTBAREN Bereich ausgerichtet:
+ * überschneidet ein abgelehntes Stück den sichtbaren Bereich, wird es zuerst an dessen Grenzen geschnitten (das
+ * Sichtbare wird ein eigenes Stück), ein Stück ganz im Sichtbaren am Vorschlag des Servers (suggestTo). Stücke
+ * außerhalb des Bildes werden nicht weiter geteilt, sondern zurückgestellt (Band „nicht geladen – wird beim
+ * Hineinscrollen geladen") und erst geteilt, wenn sie ins Bild kommen. Höchstens RFL_MAX_PIECES Stücke je
+ * Abschnitt; je Ansicht entstehen so nur Anfragen für das Sichtbare und seine beiden Ränder (2 gleichzeitig).
  */
-export const RFL_MAX_PIECES = 6;
+export const RFL_MAX_PIECES = 16;
 export const RFL_CLUSTER_MARGIN = 16;
 /** Mindestabstand (CSS-px) zweier Rauten derselben Seite, unter dem sie gebündelt werden. */
 export const RFL_CLUSTER_PX = 12;
@@ -183,6 +186,8 @@ export class RefillLayer implements IPanePrimitive<Time> {
   private readonly cache = new Map<string, Entry>();
   /** endgültig abgelehnte Stücke: Zeitpunkt und Meldung (als Band „nicht geladen" sichtbar) */
   private readonly rejected = new Map<string, { at: number; msg: string }>();
+  /** zurückgestellte Stücke: zu groß (teilbares 422), nicht im Bild – beim Hineinscrollen erneut und geteilt */
+  private readonly deferred = new Set<string>();
   private readonly plans = new Map<string, number[]>();
   private requestUpdate: (() => void) | null = null;
   private readonly views: IPanePrimitivePaneView[];
@@ -311,6 +316,12 @@ export class RefillLayer implements IPanePrimitive<Time> {
       for (let i = 0; i + 1 < b.length; i++) {
         const key = this.pieceKey(s.name, tf, c, b[i]!, b[i + 1]!);
         if (this.rejected.has(key)) continue;
+        if (this.deferred.has(key)) {
+          // erst wenn es ins Bild kommt: erneut anfragen (die Antwort 422 teilt es dann am Sichtbaren)
+          if (!this.overlapsVisible(b[i]!, b[i + 1]!)) continue;
+          this.deferred.delete(key);
+          this.queue.forgetFailure(key);
+        }
         retain.add(key);
         const e = this.cache.get(key);
         if (e) {
@@ -420,6 +431,22 @@ export class RefillLayer implements IPanePrimitive<Time> {
     queueMicrotask(() => this.onChange?.());
   }
 
+  /** Sichtbarer Bereich in ms, an den Zeitrahmen ausgerichtet [va, vb); null ohne Bereich. */
+  private visibleMs(): [number, number] | null {
+    const vis = this.host.visibleTimeRange();
+    if (!vis) return null;
+    const tfMs = this.host.tfSec() * 1000;
+    return [
+      Math.floor((vis[0] * 1000) / tfMs) * tfMs,
+      (Math.floor((vis[1] * 1000) / tfMs) + 1) * tfMs,
+    ];
+  }
+
+  private overlapsVisible(a: number, b: number): boolean {
+    const v = this.visibleMs();
+    return v !== null && a < v[1] && b > v[0];
+  }
+
   private onRejected(key: string, status: number, err: unknown, body?: string): void {
     const k = this.parseKey(key);
     if (status === 422 && body) {
@@ -427,24 +454,29 @@ export class RefillLayer implements IPanePrimitive<Time> {
         const j = JSON.parse(body) as { reason?: string; suggestTo?: number | null };
         const pk = `${k.sym}|${k.tf}|${k.c}|${k.pk}`;
         const plan = this.plans.get(pk) ?? [k.a, k.b];
-        // geteilt wird nur ein sichtbarer Abschnitt (Nachbarn: Band „nicht geladen", bis sie ins Bild kommen)
-        const visible = this.chunks().some((x) => x.c === k.c && x.priority === 0);
-        if (
-          (j.reason === 'source_rows_exceeded' || j.reason === 'loc_span_exceeded') &&
-          j.suggestTo &&
-          j.suggestTo > k.a &&
-          j.suggestTo < k.b &&
-          plan.length - 1 < RFL_MAX_PIECES &&
-          visible
-        ) {
-          // Abschnitt an suggestTo teilen (Rest in Folgeanfragen)
-          this.plans.set(
-            pk,
-            [...new Set([...plan, j.suggestTo])].sort((x, y) => x - y),
-          );
-          this.queue.forgetFailure(key);
-          this.frame();
+        const splittable = j.reason === 'source_rows_exceeded' || j.reason === 'loc_span_exceeded';
+        const v = this.visibleMs();
+        if (splittable && (v === null || k.b <= v[0] || k.a >= v[1])) {
+          // nicht im Bild: zurückstellen statt endgültig ablehnen (M4); geteilt wird beim Hineinscrollen. Die
+          // Warteschlange behält die Ablehnung (sonst fragte sie sofort erneut an); frame() vergisst sie, sobald
+          // das Stück ins Bild kommt
+          this.deferred.add(key);
+          this.redraw();
+          queueMicrotask(() => this.onChange?.());
           return;
+        }
+        if (splittable && v !== null) {
+          // zuerst an den Grenzen des Sichtbaren schneiden; liegt das Stück ganz im Sichtbaren, am Vorschlag
+          const cuts = [v[0], v[1]].filter((t) => t > k.a && t < k.b);
+          if (cuts.length === 0 && j.suggestTo && j.suggestTo > k.a && j.suggestTo < k.b)
+            cuts.push(j.suggestTo);
+          const next = [...new Set([...plan, ...cuts])].sort((x, y) => x - y);
+          if (cuts.length > 0 && next.length - 1 <= RFL_MAX_PIECES) {
+            this.plans.set(pk, next);
+            this.queue.forgetFailure(key);
+            this.frame();
+            return;
+          }
         }
       } catch {
         /* kein JSON */
@@ -489,6 +521,10 @@ export class RefillLayer implements IPanePrimitive<Time> {
         const e = this.cache.get(pk);
         if (e) {
           st.entries.push(e);
+          continue;
+        }
+        if (this.deferred.has(pk)) {
+          failed.push({ from: b[i]!, to: b[i + 1]!, status: 'none', reason: 'deferred' });
           continue;
         }
         const rej = this.rejected.get(pk);

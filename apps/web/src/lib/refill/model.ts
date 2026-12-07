@@ -261,6 +261,7 @@ export const RFL_SIDE_TEXT: Record<1 | 2, string> = {
 
 export const RFL_REASON_TEXT: Record<string, string> = {
   not_loaded: 'nicht geladen (zu groß oder Fehler) – keine Aussage',
+  deferred: 'nicht geladen (zu groß) – wird beim Hineinscrollen geladen',
   not_computed: 'nicht berechnet',
   gap: 'Lücke der Erkennung',
   pending: 'Tag noch nicht abgeschlossen',

@@ -461,33 +461,92 @@ describe('RefillLayer mit gefälschter API', () => {
     layer.destroy();
   });
 
-  it('422 mit suggestTo: Abschnitt wird geteilt und in Stücken geladen', async () => {
+  /**
+   * Nachgebildeter Server: R Zeilen je Minute, Grenze LIMIT gelesene Zeilen (422 mit suggestTo wie die API:
+   * größtes minutengenaues Ende, das passt); je 10 Minuten ein Kandidat.
+   */
+  function rowServer(rowsPerMin: number, limit: number, urls: string[]) {
+    return (async (u: string) => {
+      urls.push(u);
+      if (urls.length > 200) throw new Error(`Schleife: ${urls.slice(-4).join(' ; ')}`);
+      const p = new URL(u, 'http://x').searchParams;
+      const from = Number(p.get('from'));
+      const to = Number(p.get('to'));
+      const mins = (to - from) / 60_000;
+      if (mins * rowsPerMin > limit) {
+        const fit = Math.floor(limit / rowsPerMin);
+        return new Response(
+          JSON.stringify({
+            reason: 'source_rows_exceeded',
+            suggestTo: fit > 0 ? from + fit * 60_000 : null,
+          }),
+          { status: 422 },
+        );
+      }
+      const evs = [];
+      for (let t = Math.ceil(from / 600_000) * 600_000; t < to; t += 600_000)
+        evs.push(ev(t + 1000, 1, 5_500_000, 3000, 1, 1));
+      return new Response(encodeRfl(response(from, to, evs)).slice().buffer);
+    }) as never;
+  }
+  const CH = 60_000_000; // 1m-Abschnitt = 1 000 Bars
+  const c0 = Math.floor(T0 / CH);
+
+  it('422: Teilung am sichtbaren Bereich – das Sichtbare wird geladen, der Rest zurückgestellt (M5)', async () => {
     const urls: string[] = [];
-    let split = 0;
-    const layer = new RefillLayer(
-      host({ visibleTimeRange: () => [T0 / 1000 + 600, T0 / 1000 + 1200] }),
-      (async (u: string) => {
-        urls.push(u);
-        const p = new URL(u, 'http://x').searchParams;
-        const from = Number(p.get('from'));
-        const to = Number(p.get('to'));
-        if (to - from > 30 * 60_000 && split === 0) {
-          split = from + 30 * 60_000;
-          return new Response(
-            JSON.stringify({ error: 'zu groß', reason: 'source_rows_exceeded', suggestTo: split }),
-            { status: 422 },
-          );
-        }
-        return new Response(encodeRfl(response(from, to, [])).slice().buffer);
-      }) as never,
-    );
+    // sichtbar: die letzten 70–10 Minuten des Abschnitts; der Server schafft 200 Minuten je Anfrage
+    const end = (c0 + 1) * CH;
+    const vis: [number, number] = [(end - 70 * 60_000) / 1000, (end - 11 * 60_000) / 1000];
+    const layer = new RefillLayer(host({ visibleTimeRange: () => vis }), rowServer(10, 2000, urls));
     layer.enabled = true;
     layer.frame();
-    await tick(100);
-    expect(split).toBeGreaterThan(0);
-    expect(urls.some((u) => u.includes(`to=${split}`))).toBe(true);
-    expect(urls.some((u) => u.includes(`from=${split}`))).toBe(true);
+    await tick(200);
+    const ro = layer.readout();
+    expect(ro.error).toBe('');
+    expect(ro.loading).toBe(0);
+    // je 10 Minuten ein Kandidat im Sichtbaren: alle geladen
+    expect(ro.markers).toBe(6);
+    // der Teil davor ist zurückgestellt (Band), nicht endgültig abgelehnt
+    expect(layer.barNote((end - 300 * 60_000) / 1000)).toMatch(/Hineinscrollen/);
+    // nicht der ganze Abschnitt von vorn: wenige Anfragen
+    expect(urls.length).toBeLessThanOrEqual(10);
+    // Hineinscrollen weiter links: der zurückgestellte Teil wird dort geteilt und geladen
+    vis[0] -= 300 * 60;
+    vis[1] -= 300 * 60;
+    layer.frame();
+    await tick(200);
+    const r2 = layer.readout();
+    expect(r2.error).toBe('');
+    expect(r2.loading).toBe(0);
+    expect(r2.markers).toBe(6);
+    layer.destroy();
+  });
+
+  it('teilbares 422 im Nachbarabschnitt: zurückgestellt, beim Hineinscrollen sofort geladen (M4)', async () => {
+    const urls: string[] = [];
+    const vis: [number, number] = [
+      (c0 * CH + 300 * 60_000) / 1000,
+      (c0 * CH + 359 * 60_000) / 1000,
+    ];
+    const layer = new RefillLayer(host({ visibleTimeRange: () => vis }), rowServer(10, 6000, urls));
+    layer.enabled = true;
+    layer.frame();
+    await tick(200);
+    expect(layer.readout().markers).toBe(6);
+    // der sichtbare Abschnitt passte nicht (1 000 min > 600), die Nachbarn auch nicht: zurückgestellt, kein Fehler
     expect(layer.readout().error).toBe('');
+    // in den Nachbarabschnitt c0 + 1 springen (vorher abgelehnt): ohne 5-min-Sperre geladen
+    vis[0] = ((c0 + 1) * CH + 500 * 60_000) / 1000;
+    vis[1] = ((c0 + 1) * CH + 559 * 60_000) / 1000;
+    layer.frame();
+    await tick(200);
+    const ro = layer.readout();
+    expect(ro.error).toBe('');
+    expect(ro.loading).toBe(0);
+    expect(ro.markers).toBe(6);
+    expect(
+      urls.some((u) => Number(new URL(u, 'http://x').searchParams.get('from')) >= (c0 + 1) * CH),
+    ).toBe(true);
     layer.destroy();
   });
 
@@ -543,7 +602,7 @@ describe('RefillLayer mit gefälschter API', () => {
     expect(ro.coverageNote).toContain('nicht geladen');
     // höchstens RFL_MAX_PIECES Stücke im sichtbaren Abschnitt, Nachbarn ungeteilt (je eine Anfrage)
     expect(urls.length).toBeGreaterThan(RFL_MAX_PIECES);
-    expect(urls.length).toBeLessThanOrEqual(2 + 2 * RFL_MAX_PIECES);
+    expect(urls.length).toBeLessThanOrEqual(4 + 2 * RFL_MAX_PIECES);
     layer.destroy();
   });
 });

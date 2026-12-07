@@ -61,8 +61,11 @@ Unbekannte, doppelte oder leere Parameter: 400.
 **Kostenobergrenze** (öffentlicher Endpunkt): die Episoden-Abfrage liest höchstens `maxSourceRows` Zeilen (vorab
 exakt gezählt); der Ortsfilter liest 1-min-Bars und Tagesprofile **nur der gespeicherten Tage** (höchstens 14 Tage +
 4 h bzw. 15 Tagesprofile), unabhängig von Zeitrahmen und Abschnittslänge. Teuerster erlaubter Fall gemessen:
-s. Messung. Der Browser teilt bei 422 nur den sichtbaren Abschnitt in höchstens 6 Stücke (je 2 gleichzeitig);
-was nicht geladen werden kann, zeigt er als Band „nicht geladen".
+s. Messung. Der Browser teilt bei 422 **am sichtbaren Bereich**: zuerst an dessen Grenzen (das Sichtbare wird ein
+eigenes Stück), ein Stück ganz im Sichtbaren am `suggestTo`; Stücke außerhalb des Bildes werden nicht geteilt,
+sondern zurückgestellt (Band „nicht geladen – wird beim Hineinscrollen geladen") und beim Hineinscrollen erneut
+angefragt und geteilt. Höchstens 16 Stücke je Abschnitt, 2 Anfragen gleichzeitig; was trotzdem nicht passt
+(z. B. eine sichtbare Spanne über mehr als 16 · 2,5 Mio. Zeilen) bleibt als Band „nicht geladen – keine Aussage".
 Die Zeilenzahl wird vor der Abfrage exakt aus `refill_hour` bestimmt (je Stunde, ≈ 48 Zeilen je Tag und Symbol).
 
 ## Seitenbedeutung

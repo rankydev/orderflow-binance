@@ -332,6 +332,12 @@ Preis der Stufe, blau = Bid-Stufe (Käufer laden nach), orange = Ask-Stufe (Verk
 k größten (Antwort ≤ 10 000 Kandidaten), Bar-Summen über alle.
 
 **Nächste Schritte:** Kalibrierung in R2 (Quantile q95(G)/q90(N) je Stunde über 7 Vortage, Mindest-V0, X relativ zu
-A_d/ATR); Ortsfilter mit Sitzungsbeginn und TPO-Leveln aus dem Labor; eine Tagestabelle der Kandidaten für lange
-Zeiträume (heute begrenzt `maxSourceRows` = 2,5 Mio. gelesene Zeilen ≈ 2,5–5 Tage je Anfrage; der Browser teilt
-größere Abschnitte).
+A_d/ATR); Ortsfilter mit Sitzungsbeginn und TPO-Leveln aus dem Labor.
+
+**Nächster Schritt für lange Zeiträume (geplant, nicht gebaut): Tagestabelle der Kandidaten.** Heute liest jede
+Anfrage die Episoden selbst (`maxSourceRows` = 2,5 Mio. Zeilen ≈ 2,5–5 BTC-Tage); der Browser teilt am sichtbaren
+Bereich und lädt beim Scrollen nach, sodass das Sichtbare geladen wird, solange es in 16 Stücke passt. In 1h/4h/1d
+über Wochen und Monate reicht das nicht. Vorschlag: eine aus `refill_episode` neu rechenbare Verdichtung je
+(Symbol, Tag oder Stunde, Seite, Preiszeile) mit Anzahl, Σ G, Σ N und den größten Kandidaten je Regler-Stufe
+(bzw. die Kandidaten der Standardregel vorgerechnet), geschrieben vom Batch nach jedem Tag; die API läse für große
+Zeitrahmen nur diese Tabelle.

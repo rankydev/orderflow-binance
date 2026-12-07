@@ -52,7 +52,7 @@ export const REFILL_MAX_ROWS = 10_000;
  * Gemessen (docs/REFILL-API.md, Wegwerf-DB, Mac, ohne Parallelarbeiter, teuerster Fall = kleinste Schwellen):
  * ≈ 0,3–0,45 µs je Zeile, 2,5 Mio. also ≈ 0,8–1,1 s; mit der Reserve Faktor 2–3 für den VPS bleibt das unter
  * dem statement_timeout von 5 s. 2,5 Mio. ≈ 2,5 Extremtage bzw. ≈ 5 gewöhnliche Tage BTC. Darüber 422 mit
- * suggestTo (der Browser teilt den Abschnitt in höchstens RFL_MAX_PIECES Stücke).
+ * suggestTo (der Browser teilt am sichtbaren Bereich, höchstens RFL_MAX_PIECES Stücke je Abschnitt).
  */
 export const REFILL_MAX_SOURCE_ROWS = 2_500_000;
 /** Ortsfilter: halbe Bandbreite um ein Level in Basispunkten des Preises. */
