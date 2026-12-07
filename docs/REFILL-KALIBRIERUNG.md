@@ -1,6 +1,16 @@
 # Refill R2 – Kalibrierung: vorab festgelegte Auswertung (Präregistrierung)
 
-Fassung **`r2-prereg-3`**, festgelegt am 2026-12-07, **bevor irgendein Ergebnis der Zielgröße angesehen wurde**.
+Fassung **`r2-prereg-3`**, festgelegt am 2026-12-07, **eingefroren am 2026-12-08**, **bevor irgendein Ergebnis der
+Zielgröße angesehen wurde**.
+
+**Einfrierstand.** Prüfsumme aller Konstanten der Fassung (`calibConstantsJson`, sha256; steht in jedem Bericht und
+in `selection.json`): **`3960062b04efa3423aebe1d2425ee532502225426852e09d392c020d10b56a28`**. Rechenlogik = Commit
+**`00392fd`** auf `feat/refill-r2`. Der Einfrier-Commit selbst kann seinen eigenen Hash nicht enthalten; er ist der
+direkte Nachfolger von `00392fd` und ändert nur dieses Dokument und einen Code-Kommentar (keine Logik, keine
+Konstante – die Prüfsumme ist vor und nach ihm gleich). Zeigt ein Bericht eine andere Prüfsumme oder läuft das
+Werkzeug auf einem Stand mit anderer Rechenlogik als `00392fd` (bis auf Kommentare), ist es nicht diese Fassung.
+**Protokollort:** `$OF_RELEASE_DIR/state/…`, sonst `~/.cache/orderflow-binance/state/…` (§7.4) – alle Läufe
+deshalb **ohne gesetztes `OF_RELEASE_DIR`** ausführen, sonst entstünden zwei Protokolle.
 Alle Zahlen stehen als Konstanten in `packages/core/src/refill/calib.ts` (`CALIB_VERSION`, `CALIB`, `CALIB_GRID`,
 Tageslisten). Werkzeug: `node apps/refill/src/main.ts calib …` (§12). Die Fassungen `r2-prereg-1` und `-2` wurden nie
 eingefroren und nie benutzt; sie wurden nach unabhängigen Reviews vor dem Einfrieren ersetzt (Änderungsprotokoll §14).
@@ -117,8 +127,8 @@ Ein gültiges Ereignis mit Kontext ist in einer Einstellung (Zelle) ein **Refill
 **Woher die Werte kommen (offengelegt).** Nur anhand von **Anzahlen** im Blindlauf auf 3.12./6.12. (keine
 Zielgröße): Größe zuerst {0,01; 0,03; 0,1 %} (mehrere tausend Marker je Symbol-Tag), dann {0,1; 0,3; 1 %} (oberste
 Stufe fast leer), dann {0,1; 0,2; 0,4 %}; vorher sichtbar {10; 50 %} → {10; 30 %} (50 % mit k = 2 fast leer). Nach
-den Änderungen dieser Fassung (symmetrische Zielgröße, G ≥ V0, Erkennung + 61 s, keine Höchstdauer) wurde das
-Raster **nicht** mehr verändert; die neuen Anzahlen stehen in §13.
+den Änderungen von Fassung 2 (symmetrische Zielgröße, G ≥ V0, Erkennung = Ende + 30 s + 61 s, keine Höchstdauer) und
+Fassung 3 wurde das Raster **nicht** mehr verändert; die neuen Anzahlen stehen in §13.
 
 ## 5. Kontrollen – womit verglichen wird
 
@@ -145,7 +155,7 @@ Gemessen genauso (ab dem Kurs bei der Erkennung der Ziehung, d aus der ATR dort)
 zusammen einmal (Gewicht 1/Anzahl).
 
 **Warum so (Zukunftswissen vermeiden):** Jede Auswahl darf nur benutzen, was zum Messbeginn des jeweiligen Falls
-schon feststand. Drei naheliegende Varianten verstoßen dagegen und wurden im Placebo (§7.6) gemessen:
+schon feststand. Vier naheliegende Varianten verstoßen dagegen und wurden im Placebo (§7.6) gemessen:
 (1) Ziehungen wegen eines Ereignisses verwerfen, das erst **nach** ihrem Messbeginn als Refill-Ereignis erkannt wird
 (ob es eines wird, hängt vom Kurs danach ab) – im Placebo des Reviewers Δ_B bis +6 pp zugunsten „bestanden";
 (2) Ziehungen **vor** dem Ereignis – sie wissen, dass der Kurs später wieder bei P steht – Δ_B bei 60 min ≈ +4 pp;
@@ -153,9 +163,24 @@ schon feststand. Drei naheliegende Varianten verstoßen dagegen und wurden im Pl
 Berührungen und bevorzugt Kurse, die danach wegliefen: B-Quote bis ≈ 9 pp zu hoch (gegen „bestanden", aber
 verzerrt); (4) nur Ereignisse **mit** Ziehungen vergleichen – ob es später Berührungen gibt, hängt vom Ergebnis des
 Ereignisses ab – Δ_B ≈ −1 bis −2 pp. Die jetzige
-Regel zeigt im Placebo keine messbare Verzerrung (§7.6). Bleibende Eigenheit: B kommt nur von Ereignissen, zu deren
-Stufe der Kurs nach mehr als einer Stunde zurückkehrt (eher ruhigere Phasen); B ist deshalb eine Kontrolle „dieselbe
-Stufe, andere Zeit", keine zeitgleiche.
+Regel zeigt im Placebo keine messbare Verzerrung (§7.6).
+
+**Was B inhaltlich ist – und was nicht.** B ist ein **späterer Wiedertest derselben Stufe**, frühestens gut eine
+Stunde nach dem Ereignis, kein gleichzeitiger Vergleich. Das heißt im Einzelnen:
+- Die Berührungen liegen meist in aufeinanderfolgenden Sekunden; die bis zu drei Ziehungen eines Ereignisses fallen
+  deshalb praktisch auf **dieselbe Rückkehr** zur Stufe (der Münzwurf bewirkt wenig). B ist faktisch „die erste
+  Rückkehr zur Stufe frühestens gut eine Stunde später".
+- An der Stufe lag vorher **ein Refill-Ereignis dieser Zelle**. Haben verteidigte Stufen ein „Gedächtnis", liegt die
+  B-Quote selbst über 50 % und Δ_B wird kleiner; bricht der zweite Test eher, wird Δ_B größer – beides sagt nichts
+  über den Nachschub zum Ereigniszeitpunkt.
+- Die **Anlaufrichtung** ist nicht festgelegt: 1–6 h später kann der Kurs die Stufe von der anderen Seite erreichen.
+- Mehrere Ereignisse an derselben Stufe teilen sich dieselbe Rückkehr: die B-Fälle sind dann **nicht unabhängig**;
+  die Zahl „Ereignisse mit B" überschätzt die Information.
+- B wird über BTC und ETH zusammengefasst, **ohne** Umrechnung auf die Mischung der Ereignisse (anders als A).
+- B gibt es nur, wenn der Kurs zur Stufe zurückkehrt (eher ruhigere Phasen).
+
+Δ_B ist damit eher eine zweite, andersartige Hürde als „gleicher Ort, ähnliche Zeit". Gegen einen Fehlalarm schützt
+die Und-Verknüpfung mit Δ_A (§9); die Eigenheiten von B kosten vor allem Trennschärfe.
 
 ## 6. Tage
 
@@ -242,13 +267,15 @@ Für die gewählte bzw. geprüfte Zelle werden Δ_A und Δ_B bei 15 min zusätzl
 **unter 1 ATR** und **ab 1 ATR** berichtet (Schwelle vorab: ungefähr der Median der Anzahlen aus §13). Grund: Ein
 Kurs, der bis zur Erkennung schon weit weggelaufen ist, könnte im echten Markt selbst etwas vorhersagen. Diese
 Aufteilung hat **keinen Einfluss** auf Auswahl und Entscheidung; sie zeigt nur, ob ein Ergebnis an einer Hälfte hängt.
+**Bei einem Bestehen ist sie mitzulesen:** Im Gegen-Placebo des Reviewers (§9) entstand Δ_A ≈ +7 pp allein aus
+Kursschwung, wenn „nachgeladen" nur mit dem Startabstand zusammenhing.
 
 ### 7.6 Placebo: prüft die Methode selbst
 
 Rein synthetische Irrfahrt-Tage laufen durch den **echten** Ablauf (Ereignisbildung, Rollen, Entclusterung, Zielgröße,
 Kontrollen; `evaluateSymDay`). „Nachschub" wird zufällig zugeteilt, absichtlich abhängig vom Startabstand (der Fall,
 der in Fassung 1 zur Verzerrung führte). Ohne Vorhersagekraft müssen Δ_A und Δ_B in allen Horizonten bei 0 liegen.
-Voller Lauf: `node apps/refill/scripts/calib-placebo.ts` (1 500 Tage, 600 Episoden je Tag, ≈ 70 s); in der
+Voller Lauf: `node apps/refill/scripts/calib-placebo.ts` (1 500 Tage, 600 Episoden je Tag, ≈ 70–85 s); in der
 Unit-Suite eine verkleinerte Fassung (120 Tage, |Δ| ≤ 3 Standardfehler). Ergebnis des vollen Laufs (Fassung 3,
 Prozentpunkte ± Standardfehler über Tage):
 
@@ -274,14 +301,20 @@ nach §7.2:
 |---|---|---|---|---|
 | an den Mindestzahlen (20 / 10 / 10) | 1 % | 8 % | 16 % | 24 % |
 | mittel (50 / 35 / 25) | 1 % | 26 % | 44 % | 67 % |
-| hoch (90 / 50 / 35) | 1 % | 28 % | 64 % | 84 % |
+| hoch (90 / 50 / 35) – **nach §13 nicht erreichbar** | 1 % | 28 % | 64 % | 84 % |
 
-(Die Simulation nimmt die Nebenhorizonte wie den Hauptwert an – eher günstig; echte Werte liegen eher darunter.)
+Realistisch liegt die Fallzahl zwischen „an den Mindestzahlen" und „mittel" (nach §13 höchstens etwa 77 gezählte
+Ereignisse und 35 Ereignisse mit B je Symbol-Tag): bei einem echten Vorteil von 5–7 pp also **etwa 8–44 %** Chance
+zu bestehen. Die Simulation ist **eher günstig**: Nebenhorizonte wie der Hauptwert, B-Fälle unabhängig (tatsächlich
+teilen sich oft mehrere Ereignisse dieselbe Rückkehr, §5) und B neutral bei 50 % (unter Kursstruktur eher nicht,
+§9). Echte Werte liegen eher darunter.
 
 Bei reinem Zufall besteht die Regel in etwa 1 % der Fälle – sie schützt gut vor Fehlalarm. Dafür ist sie streng:
 **„kein Standard ableitbar" ist auch bei einem echten, mäßigen Unterschied (5–7 Prozentpunkte) das wahrscheinlichere
 Ergebnis**, erst recht bei wenigen Fällen. Die Mindestzahlen (20 Ereignisse, je 10 Kontrollfälle je Symbol-Tag) sind
-Untergrenzen, tragen allein aber kein Urteil über 5 pp.
+Untergrenzen, tragen allein aber kein Urteil über 5 pp. Nach den Anzahlen aus §13 erreichen nur Zellen am oberen
+Ende die Mindestzahl an B-Fällen: **„kein Standard" kann allein an zu wenigen Vergleichsfällen in B liegen** – das
+ist dann keine Aussage über den Nachschub.
 
 ### 7.8 Prüfung jeder Auswahlregel auf Zukunftswissen
 
@@ -341,6 +374,15 @@ deploy/bin/mask.sh ~/.cache/orderflow-binance/state/refill-export.log \
 - Geprüft ist **der erste Marker je Horizontlänge** an einem Coin (Entclusterung, §7), nicht jeder Marker: folgen
   im Chart mehrere Marker innerhalb von 15 min, sagt das Ergebnis über die späteren nichts.
 - Die Güte ist begrenzt (§7.7): „kein Standard" heißt nicht „kein Effekt".
+- **Die Haltquote allein sagt nichts, und Δ_A allein auch nicht.** Gegen-Placebo des Reviewers (synthetische Kurse
+  mit Struktur, echter Ablauf, je 300 Tage, Zelle s0.001-v0.1-k1-x0.5, 15 min; Skript `review-r2/counter.ts`, nicht
+  im Repo): Bei **Kursschwung** (langsam wechselnde Drift) liegt die Haltquote aller Gruppen bei ≈ 65 %, und wenn
+  „nachgeladen" nur mit dem Startabstand zusammenhängt, erreicht **Δ_A +7,2 ± 0,6 pp** ohne jede Wirkung des
+  Nachschubs (5/60 min: +8,6 / +6,8). Δ_B blieb in allen Szenarien ≤ 0 (bis −4,1 ± 0,7 pp bei Kursschwung,
+  −1,5 ± 0,5 bei Rückkehr zum Mittel); Schwankungs-Cluster und Trendtage verfälschten nichts (|Δ| ≤ 1,1 pp). Deshalb
+  zählen **nur beide Kontrollen zusammen**: die Und-Verknüpfung verhinderte dort den Fehlalarm. Δ_B ist unter
+  Struktur aber nicht neutral – das kostet Trennschärfe, nicht Sicherheit. Eine Struktur, die beide Δ fälschlich
+  positiv macht, wurde nicht gefunden, ist mit vier Szenarien aber nicht ausgeschlossen.
 
 ## 10. Durchgerechnetes Beispiel (auch als Test: `packages/core/test/refill-calib.test.ts`)
 
@@ -431,7 +473,14 @@ Besteht §7.2, kommt die Einstellung als **zusätzlicher, wählbarer Modus „ka
 manuellen Regler; **„manuell" bleibt Standard**. Ob „kalibriert" je Standard wird, ist eine spätere, ausdrückliche
 Entscheidung des Nutzers. Besteht §7.2 nicht, bleibt alles, wie es ist.
 
-**Änderungsprotokoll.** `r2-prereg-3` gegenüber `-2` (nach Nachreview): Kontrolle B sortiert nur noch wegen schon
+**Änderungsprotokoll.** Einfrieren am 2026-12-08 (nur Text, Fassung bleibt `r2-prereg-3`, Prüfsumme der Konstanten
+unverändert): Einfrierstand im Kopf; §5 Kontrolle B als späterer Wiedertest beschrieben (Gedächtnis der Stufe,
+Anlaufrichtung, geteilte Rückkehr, Pooling ohne Umrechnung, Wirkung des Münzwurfs); §7.7 realistische Spanne 8–44 %,
+Zeile „hoch" als nicht erreichbar, günstige Annahmen, „kein Standard" auch wegen zu weniger B-Fälle; §9/§7.5
+Gegen-Placebo (Δ_A allein aus Kursschwung, Und-Verknüpfung schützt); Protokollort und `OF_RELEASE_DIR`; drei
+Textkorrekturen (§4 Fassungsbezug, §5 „vier Varianten", §7.6 Laufzeit).
+
+`r2-prereg-3` gegenüber `-2` (nach Nachreview): Kontrolle B sortiert nur noch wegen schon
 erkannter Ereignisse aus, zieht nur Berührungen **nach** dem Messfenster des Ereignisses, in Zeitfolge mit eigenem
 Münzwurf (50 %, bis 6 h), und Δ_B vergleicht alle gezählten Ereignisse mit B (keine Paarung) – alles, um
 Zukunftswissen zu vermeiden (§5, §7.8); Placebo über den echten Ablauf mit Anforderung |Δ| ≤ 1,5 pp (§7.6);

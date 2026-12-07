@@ -61,7 +61,8 @@ function day(
   const eps: CalibEpisode[] = t0s.map((t0) => {
     const side = (rnd() < 0.5 ? 1 : 2) as 1 | 2;
     const px = bars.priceAt(t0);
-    // Kurs 5 s vor der Erkennung: im echten Ablauf hängt die Rolle (Nachschub) nie vom Kurs der Erkennungssekunde ab
+    // Kurs 5 s vor der Erkennung: der Nachschub (Rolle) kommt im echten Ablauf aus Buchwerten bis 1 s nach Episodenende,
+    // nicht vom Kurs der Erkennungssekunde (die Bedingung „Preis hält" schließt diese Sekunde ein; gemessen wird danach)
     const sDec = bars.priceAt(t0 + 1000 + CALIB.GAP_MS + CALIB.EPISODE_MAX_MS - 5000);
     const onHoldSide = side === 1 ? sDec > px : sDec < px;
     const refill = rnd() < (onHoldSide ? 0.8 : 0.2);
