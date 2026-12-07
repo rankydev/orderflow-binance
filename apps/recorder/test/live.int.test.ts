@@ -381,6 +381,12 @@ const RECORDER_READS_ONLY = [
   // Funding (0021): gehört dem funding-recorder (of_oi) bzw. dem Archivimport; of_recorder nur lesend
   'funding_rate',
   'funding_month',
+  // Refill R1 (0022): gehört der Nachrechnung (of_refill); of_recorder nur lesend (Standardrechte)
+  'refill_episode',
+  'refill_probe',
+  'refill_hour',
+  'refill_gap',
+  'refill_status',
 ];
 const ROLE_DAY = '2026-09-14';
 const H3_DAY = '2026-09-15';

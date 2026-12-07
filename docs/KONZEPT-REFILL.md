@@ -119,15 +119,34 @@ n_trades = angreifende Trades bei P in [τ, τ + 1 s]; Xmax ab τ.
 | q_G / q_N, „üblich" | 0,95 / 0,90; gleiche UTC-Stunde, 7 Vortage | änderbar, R2 [offen] |
 | Location-Kontext | Festlegung §4 | änderbar, **nicht in R1** (§7) |
 
-## 4. Mindestgröße F und Messlauf R0 [gebaut: `measure`, `decideMinNotional`]
+## 4. Mindestgröße F und Messlauf R0 [gebaut: `measure`, `decideMinNotional`; gemessen 2026-12-07]
 
 Entscheidungsregel (Nutzerentscheidung 1): F so niedrig wie möglich, sodass `refill_episode` + `refill_probe`
 komprimiert **≤ 30 MB je Tag** (beide Symbole) bleiben. Umsetzung: je Symbol der kleinste Kandidat aus {1 000, 2 000,
 5 000, 10 000, 20 000, 50 000, 100 000 USDT}, dessen Zeilen am aktivsten gemessenen Tag plus 8 640 Stichproben ·
-Bytes/Zeile in den halben Budgetanteil passen. Bytes/Zeile im Columnstore: **[Annahme] 70 B** bis zur Messung am
-echten Tag (Ladetest in der Wegwerf-DB). Der Messlauf (`refill-measure`) schreibt nichts in die DB und liefert je
+Bytes/Zeile in den halben Budgetanteil passen. Der Messlauf (`refill-measure`) schreibt nichts in die DB und liefert je
 Kandidat: Zeilen/Tag, geschätzte Größe, Anteil ungültiger Episoden, Klassenverteilung, Quantile von G, V0, N, C,
-Dauer; dazu Laufzeit und Speicher. Ergebnisse: Bericht R1.
+Dauer (Histogramme mit konstantem Speicher); dazu Laufzeit und Speicher.
+
+**Gemessen** (Export der Buch-Rohdaten BTC/ETH 2026-12-03 und 2026-12-06, Wegwerf-DB):
+
+| Größe | Wert |
+|---|---|
+| Bytes je Zeile `refill_episode` | roh 426 B, Columnstore **84 B** (2,55 Mio. Zeilen); Stichprobe 104 B |
+| Episoden je Tag (alle) | BTC 7,41 Mio. (12-03) / 4,12 Mio. (12-06); ETH 2,83 / 1,66 Mio. |
+| gespeichert bei F = 10 000 USDT | BTC 725 016 / 340 203; ETH 377 165 / 187 094 |
+| gespeichert bei F = 50 000 USDT | BTC 252 525 / 70 766; ETH 96 966 / 32 942 |
+| gespeichert bei F = 100 000 USDT | BTC 115 797 / 22 907; ETH 36 435 / 9 345 |
+| Regel (30 MB, 84 B, aktivster Tag) | **BTC 100 000 USDT, ETH 50 000 USDT** → ≈ 18,4 MB am 03.12. |
+
+Der Vorschlag der Festlegung (10 000 / 5 000 USDT) ergäbe am 03.12. ≈ 106 MB/Tag (≈ 61 + 44 MB), an einem ruhigen
+Tag ≈ 50 MB. **F ist eine Nutzerentscheidung** (Budget erhöhen oder F wie die Regel); im Code und in
+`compose.prod.yml` steht der Regelwert.
+
+**Befunde für R2** (Klassen sind änderbar, nicht eingebrannt): Mit X = 10 Ticks sind 94–97 % aller Episoden
+„Durchbruch" – bei BTC sind 10 Ticks 1 USDT (≈ 0,2 Bp), das handelt der Markt in 10 s fast immer. X muss in R2 neu
+kalibriert werden (z. B. relativ zu A_d oder zur Zeilenhöhe eines größeren Rasters). Gespeicherte Rohgrößen sind davon
+unberührt.
 
 ## 5. Tabellen (Migration 0022) [gebaut]
 
@@ -189,6 +208,13 @@ release.sh nach den Migrationen (SCRAM-Verifier, nie ausgegeben). `of_api` liest
    Status über `deploy/book.sh refill-status`.
 9. **Determinismus Nachrechnung ↔ live**: für Tag D unabhängig vom Startpunkt bis auf einen Sonderfall: ein
    ununterbrochener Angriff (Trades bei P im Abstand ≤ 1 s) über mehr als 35 min verschiebt die 60-s-Teilung.
+
+10. **Coverage (Festlegung §1.7) gilt nicht immer**: Die Festlegung nahm an, ±10 Bp um die Mitte lägen immer im
+    vollständig bekannten Bereich. Gemessen am 2026-12-03 (BTC zwischen ≈ 57 600 und ≈ 51 000 USDT): `bid_lo`/`ask_hi` der
+    gespeicherten Schnappschüsse folgen dem Preis nicht, 11 % der BTC- und 4 % der ETH-Episoden tragen deshalb
+    `coverage_out` (12-06: 5 % bzw. 3 %). Die Kennzeichnung ist richtig (Stufen außerhalb des bekannten Bereichs
+    können fehlen); ob der Book-Recorder den bekannten Bereich bei Preisbewegung erweitern soll, ist eine offene Frage
+    an den Book-Recorder (nicht Teil von R1, Recorder unverändert).
 
 ## 8. Grenzen der Aussage (unverändert aus der Festlegung)
 

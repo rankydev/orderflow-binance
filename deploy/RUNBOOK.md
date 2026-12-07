@@ -1081,8 +1081,8 @@ Zustandsdatei, Abbruchkriterien und Rückweg: Rollout-Plan (Scratch `refill-roll
 - **`install-server.sh`**: erzeugt `/etc/orderflow-binance/refill.env` (einmalig, 0600, nie ausgegeben) und
   `/var/lib/orderflow-binance/refill` (0700, UID 10001; Zwischendateien und ggf. nachgeladene Vision-Dateien);
   `harden-db.sql`/`verify-db.sql`/`export-roles.sql` kennen `of_refill`.
-- **`compose.prod.yml`**: Dienst `refill-batch` im Profil `ops` (startet nie von selbst; `run --rm`): 384 MB hart,
-  `cpus` 0.5, `oom_score_adj` 1000, `read_only`, Rohdaten `/var/lib/orderflow-binance/data/raw` nur lesend.
+- **`compose.prod.yml`**: Dienst `refill-batch` im Profil `ops` (startet nie von selbst; `run --rm`): 768 MB hart (gemessen anon ≤ 506 MB am Extremtag im schlimmsten Fall),
+  `cpus` 1.0, `oom_score_adj` 1000, `read_only`, Rohdaten `/var/lib/orderflow-binance/data/raw` nur lesend.
 - **Image**: zusätzlich `apps/refill`. Wie bei jedem Release erstellt `release.sh` die laufenden Recorder neu
   (Book-Recorder ≈ 10–20 s Lücke in `book_gap`; die Nachrechnung markiert Episoden ±30 s um solche Lücken).
 
