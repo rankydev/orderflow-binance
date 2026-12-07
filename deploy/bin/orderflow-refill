@@ -100,20 +100,21 @@ vision_has() {
   curl -fsSL -o /dev/null -I -m 20 --retry 2 "$VISION/$rel.CHECKSUM" 2>/dev/null
 }
 
-# Regelversion des Batches (REFILL_RULE_VERSION im Image des aktuellen Release). Zwischengespeichert je Release in
-# RV_CACHE („<release> <rv>"), damit der Monitor nicht alle 5 min einen Container startet.
+# Regelversion des Batches (REFILL_RULE_VERSION) und Ableitungsversion der Kandidaten-Tagestabelle (RFL_CAND_DV, R3b;
+# „-" bei einem Image ohne Tagestabelle) im Image des aktuellen Release: Ausgabe „<rv> <dv>". Zwischengespeichert je
+# Release in RV_CACHE („<release> <rv> <dv>"), damit der Monitor nicht alle 5 min einen Container startet.
 code_rv() {
   local rel c v
   rel=$(sed -n 's/^OF_RELEASE=//p' "$R/.env" 2>/dev/null)
   [ -n "$rel" ] || { echo "OF_RELEASE in $R/.env fehlt" >&2; return 1; }
   c=$(cat "$RV_CACHE" 2>/dev/null)
-  if [ "${c% *}" = "$rel" ] && grep -qE '^[0-9]{1,4}$' <<<"${c#* }"; then
+  if [ "${c%% *}" = "$rel" ] && grep -qE '^[0-9]{1,4} ([0-9]{1,4}|-)$' <<<"${c#* }"; then
     echo "${c#* }"
     return 0
   fi
   c=$("$CTL" refill-rv 2>&1)
   v=$(printf '%s\n' "$c" | tail -1)
-  grep -qE '^[0-9]{1,4}$' <<<"$v" || {
+  grep -qE '^[0-9]{1,4} ([0-9]{1,4}|-)$' <<<"$v" || {
     echo "Regelversion nicht ermittelbar (book-ctl.sh refill-rv: $(printf '%s' "$c" | tail -3 | tr '\n' ' '))" >&2
     return 1
   }
@@ -195,15 +196,41 @@ SQL
 # Ausgabe für den Monitor: höchstens eine Zeile „warn: …" (Hinweis im Journal / eigener healthchecks-Check) bzw.
 # „alarm: …" (Restzeit ≤ ALARM_LEFT oder Regelversion nicht ermittelbar). Eine nicht erreichbare DB ist nur ein
 # Hinweis – sie meldet der DB-Check des Monitors selbst.
+# Gespeicherte Tage (ok/tail_pending, Regelversion $1) ohne passende Ableitung in der Kandidaten-Tagestabelle (Ableitungs-
+# version $2; dieselbe Bedingung wie refill-status „cand=fehlt"). Ausgabe: Anzahl bzw. „-" ohne Tabelle (vor 0024).
+cand_missing() {
+  psql_admin -v rv="$1" -v dv="$2" <<'SQL'
+SELECT CASE WHEN to_regclass('public.refill_cand_day') IS NULL THEN '-' END \gset c_
+\if :{?c_case}
+SELECT '-';
+\else
+SELECT count(*) FROM refill_status r JOIN symbol s USING (sym_id)
+  LEFT JOIN refill_cand_day c ON c.sym_id = r.sym_id AND c.day = r.day AND c.rv = r.rv AND c.dv = :dv::int
+ WHERE r.rv = :rv::int AND r.state IN ('ok', 'tail_pending')
+   AND NOT coalesce(c.src_finished IS NOT DISTINCT FROM r.finished_at AND c.tick_ref = s.tick_ref_units
+                    AND c.units = s.price_unit * s.qty_unit, false);
+\endif
+SQL
+}
+
 check() {
-  local rv rows bad="" n=0 min_left="" level last err
+  local rv dv rvdv rows bad="" n=0 min_left="" level last err cm
   last=$(cat "$LAST_OK" 2>/dev/null)
   if ! grep -qE '^[0-9]{9,11}$' <<<"$last"; then
     echo "alarm: kein erfolgreicher Refill-Lauf aufgezeichnet ($LAST_OK fehlt; install-server.sh --enable-refill legt die Startmarke an)"
   elif [ $(($(date -u +%s) - last)) -gt $((STALE_H * 3600)) ]; then
     echo "alarm: seit $((($(date -u +%s) - last) / 3600)) h kein erfolgreicher Refill-Lauf (> $STALE_H h; journalctl -u orderflow-refill.service)"
   fi
-  rv=$(code_rv 2>&1) || { echo "alarm: Refill-Prüfung: $rv"; return 0; }
+  rvdv=$(code_rv 2>&1) || { echo "alarm: Refill-Prüfung: $rvdv"; return 0; }
+  read -r rv dv <<<"$rvdv"
+  # R3b: gespeicherte, aber nicht (passend) abgeleitete Tage zieht der Timer nicht nach → Hinweis (kein Alarm)
+  if [ "$dv" != - ]; then
+    cm=$(cand_missing "$rv" "$dv" 2>/dev/null) || cm=""
+    case "$cm" in
+      '' | - | 0) ;;
+      *) echo "warn: $cm gespeicherte Symbol-Tag(e) ohne passende Tagestabelle der Kandidaten (cand=fehlt) – deploy/book.sh refill-cand" ;;
+    esac
+  fi
   if ! rows=$(check_rows "$rv" 2>&1); then
     err=$(printf '%s' "$rows" | head -3 | tr '\n' ' ')
     if db_ok; then echo "alarm: Refill-Prüfabfrage scheitert bei erreichbarer DB: $err"; else echo "warn: Refill-Prüfung: DB nicht erreichbar"; fi
@@ -237,6 +264,7 @@ exec 9>"$LOCKFILE" || { say "Sperrdatei $LOCKFILE nicht beschreibbar"; exit 1; }
 flock -n 9 || { say "läuft bereits (Sperre $LOCKFILE) – nichts zu tun"; exit 0; }
 
 RV=$(code_rv 2>&1) || { say "$RV – Abbruch"; exit 1; }
+RV=${RV%% *}
 
 out="" rcf="" errf=""
 cleanup() { rm -f ${out:+"$out"} ${rcf:+"$rcf"} ${errf:+"$errf"}; }

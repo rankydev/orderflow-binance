@@ -1294,8 +1294,12 @@ healthchecks.io nur beim Zustandswechsel benachrichtigt. Daher:
   fällig oder nur Warten auf Vision-Dateien – nicht: vertagt oder Fehler; Zeitpunkt in
   `/var/lib/orderflow-binance/refill-timer.last-ok`, `install-server.sh --enable-refill` legt beim ersten Einschalten
   eine Startmarke an); wenn die Prüfabfrage bei erreichbarer DB scheitert; oder wenn die Regelversion nicht
-  ermittelbar ist. So fällt ein Timer, der systematisch nicht durchkommt, auch ohne `HC_REFILL_PING_URL` auf. Beispiel: `refill: 1 Symbol-Tag(e) nicht ok (rv 1), kürzeste Restzeit der
-Rohdaten ≈ 4 Tag(e) – danach unwiederbringlich …`.
+  ermittelbar ist. So fällt ein Timer, der systematisch nicht durchkommt, auch ohne `HC_REFILL_PING_URL` auf.
+  Beispiel: `refill: 1 Symbol-Tag(e) nicht ok (rv 1), kürzeste Restzeit der Rohdaten ≈ 4 Tag(e) – danach …`.
+- **Hinweis (R3b):** gespeicherte Tage ohne passende Kandidaten-Tagestabelle (`refill-status`: `cand=fehlt`). Der
+  Timer zieht sie **nicht** nach (sein Lauf leitet nur neu geschriebene Tage ab) → `deploy/book.sh refill-cand`.
+  `refill-check` zeigt die Zahl als `cand_missing|N|…`. Ein laufendes `refill-cand` ist ein `refill-batch`-Container
+  mit der Sperre 7042029: der Timer vertagt sich dann wie bei jedem anderen Handlauf.
 - **Optional früh:** eigener healthchecks-Check nur für den Refill – `HC_REFILL_PING_URL=https://hc-ping.com/<uuid>`
   zusätzlich in `/etc/orderflow-binance/healthcheck.env` (eigene UUID, vom Nutzer). Ohne die Variable wird nichts
   gesendet. Ping ohne Refill-Befund, sonst `/fail` mit den Befunden (schon bei Hinweisen).
@@ -1315,12 +1319,16 @@ rechnet ihn weder in der alten noch ungefragt in der neuen rv). Solche Tage glei
 **Einschalten mit Probelauf und Abbruchtest** (außerhalb 07:45–09:30 UTC; ≈ 45 min; nach dem 07.12. gibt es sofort
 fällige Tage, z. B. 06.12. `tail_pending` und 07.12. fehlend):
 
+**Zusammen mit R3b** (ein Stand, ein `install-server.sh`): Schritt 0 → R3b-Schritte 1–4 („Refill R3b" oben:
+`install-server.sh`, `release.sh "$ID" --migrate 0024`, `refill-cand`, Messung) → hier ab Schritt 2 (Schritt 1 ist mit
+R3b-1 erledigt). Der Timer bleibt dabei aus, bis Schritt 11 ihn einschaltet.
+
 | #   | Art     | Befehl (Mac)                                                                                                                                                                                                  | Erwartung / Abbruchkriterium                                                                                                                                                                                                                                                                                                                                                                                        |
 | --- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 0   | lesend  | „Vorbedingung" unter der Tabelle                                                                                                                                                                              | Arbeitskopie sauber, gleich gemergtem main und dem am Server aktiven Release; nur erwartete Unterschiede, sonst Abbruch                                                                                                                                                                                                                                                                                             |
 | 1   | ändernd | `deploy/install-server.sh`                                                                                                                                                                                    | installiert Skript, Units, Monitor; Timer bleibt **aus**                                                                                                                                                                                                                                                                                                                                                            |
 | 2   | lesend  | `ssh <host> 'systemd-analyze verify /etc/systemd/system/orderflow-refill.service /etc/systemd/system/orderflow-refill.timer; systemd-analyze calendar --iterations=3 "*-*-* 10,12,14,16,18,20,22:00:00 UTC"'` | keine Meldung zu den Units (Warnungen zu fremden Units ignorieren); nächste 3 Zeitpunkte in UTC                                                                                                                                                                                                                                                                                                                     |
-| 3   | lesend  | `deploy/book.sh refill-rv` und `deploy/book.sh refill-check`                                                                                                                                                  | `1`; `timer\|disabled`, `container\|keiner`, `lock\|7042029\|frei`, `sessions\|0`                                                                                                                                                                                                                                                                                                                                   |
+| 3   | lesend  | `deploy/book.sh refill-rv` und `deploy/book.sh refill-check`                                                                                                                                                  | `1 1` (rv, dv); `timer\|disabled`, `container\|keiner`, `lock\|7042029\|frei`, `sessions\|0`                                                                                                                                                                                                                                                                                                                        |
 | 4   | lesend  | `ssh <host> /opt/orderflow-binance/bin/orderflow-refill --check`                                                                                                                                              | leer oder `warn: …` mit den erwarteten offenen Tagen                                                                                                                                                                                                                                                                                                                                                                |
 | 5   | ändernd | `ssh <host> 'rm -f /run/orderflow-refill.rv && systemctl start --no-block orderflow-refill.service'` (ohne Cache ermittelt die gehärtete Unit die rv selbst)                                                  | startet den ersten Lauf (Härtung der Unit wird hier geprüft)                                                                                                                                                                                                                                                                                                                                                        |
 | 6   | lesend  | `ssh <host> 'journalctl -u orderflow-refill.service -n 40 --no-pager'` (nach ≈ 1–2 min, ggf. wiederholen)                                                                                                     | `… – fällig`, `Start BTCUSDT …`, laufende Batch-Zeilen. Abbruch bei `Regelversion nicht ermittelbar`, `permission denied` oder `read-only file system` (Ursache steht dahinter; Diagnose: `ssh <host> 'systemd-run --wait --pipe -p ProtectHome=read-only -p ProtectSystem=full -p PrivateTmp=yes /opt/orderflow-binance/bin/book-ctl.sh refill-rv'`; ggf. `ProtectHome=read-only` aus der Unit nehmen, neu prüfen) |
@@ -1334,21 +1342,22 @@ fällige Tage, z. B. 06.12. `tail_pending` und 07.12. fehlend):
 **Vorbedingung (Schritt 0, nur lesend):** `install-server.sh` überträgt `compose.prod.yml`, `sql/` und `bin/` aus dem
 **lokalen Arbeitsbaum** und führt `compose up -d --wait db` aus. Ein abweichender Stand würde Dateien am Server
 zurückdrehen, eine abweichende `compose.prod.yml` könnte den DB-Container neu erstellen. Deshalb nur aus einer
-sauberen Arbeitskopie des gemergten main, der dem am Server aktiven Release entspricht (bzw. direkt vor dem zugehörigen
-`release.sh`). Einen eigenen Wrapper für diesen Vergleich gibt es nicht (`release.sh` macht ihn nur im Rahmen eines
-Releases); von Hand:
+sauberen Arbeitskopie des gemergten main: entweder gleich dem am Server aktiven Release, oder genau der Commit, der
+direkt danach mit `release.sh` ausgerollt wird. Einen eigenen Wrapper für diesen Vergleich gibt es nicht (`release.sh`
+macht ihn nur im Rahmen eines Releases); von Hand:
 
 ```bash
 git status --short                      # leer
-git rev-parse --short=10 HEAD           # gleich dem Hash am Ende von OF_RELEASE:
-ssh <host> "sed -n 's/^OF_RELEASE=//p' /opt/orderflow-binance/.env"
+ssh <host> "sed -n 's/^OF_RELEASE=//p' /opt/orderflow-binance/.env"   # …-<SRV>: Commit des aktiven Release
 F="compose.prod.yml sql/*.sql bin/restore-db.sh bin/orderflow-monitor bin/hot-chunks.sh bin/recorder-ctl.sh bin/book-ctl.sh bin/lab-ctl.sh bin/orderflow-refill"
 diff <(cd deploy && shasum -a 256 $F) <(ssh <host> "cd /opt/orderflow-binance && sha256sum $F 2>&1")
+git diff --name-only <SRV> HEAD -- deploy/compose.prod.yml deploy/sql deploy/bin   # erwartete Unterschiede
 ```
 
-Erwartet: `compose.prod.yml` ohne Unterschied (dann erstellt `up -d --wait db` nichts neu) und nur die Dateien, die
-dieser Timer ändert (`bin/orderflow-refill` fehlt am Server, `bin/orderflow-monitor`, `bin/book-ctl.sh`). Jeder
-andere Unterschied → abbrechen und klären.
+Erwartet: Der `diff` zeigt genau die Dateien aus `git diff --name-only` (soweit installiert; neue wie
+`bin/orderflow-refill` fehlen am Server). Insbesondere `compose.prod.yml` ohne Unterschied, wenn sie dort nicht
+steht – dann erstellt `up -d --wait db` nichts neu. Jeder andere Unterschied (am Server von Hand geändert, oder ein
+Stand aus einem anderen Zweig) → abbrechen und klären.
 
 Am Server ändert das: `/opt/orderflow-binance/bin/{orderflow-refill,orderflow-monitor,book-ctl.sh}`,
 `/etc/systemd/system/orderflow-refill.{service,timer}` und `orderflow-monitor.service` (Zeitlimit 180 s),

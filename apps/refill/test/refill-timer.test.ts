@@ -54,6 +54,7 @@ case "$1" in
     esac
     case "$sql" in
       *pg_locks*) echo "\${FAKE_LOCK:-0}" ;;
+      *refill_cand_day*) echo "\${FAKE_CAND:-0}" ;;
       *drop_after*) cat "$FAKE_DIR/check-rows" 2>/dev/null ;;
       *) cat "$FAKE_DIR/rows" 2>/dev/null ;;
     esac ;;
@@ -72,7 +73,7 @@ grep -qx "$f" "$FAKE_DIR/vision" 2>/dev/null`,
     'ctl',
     `echo "ctl $*" >> "$FAKE_LOG"
 [ "$1" = refill-stop ] && exit 0
-[ "$1" = refill-rv ] && { [ -n "\${FAKE_RV-1}" ] && echo "\${FAKE_RV-1}" || echo "Unable to find image 'orderflow-api:rel-a' locally" >&2; exit 0; }
+[ "$1" = refill-rv ] && { [ -n "\${FAKE_RV-1}" ] && echo "\${FAKE_RV-1} \${FAKE_DV-1}" || echo "Unable to find image 'orderflow-api:rel-a' locally" >&2; exit 0; }
 n=$(grep -c '^ctl refill-backfill' "$FAKE_LOG")
 rc=$(sed -n "\${n}p" "$FAKE_DIR/rcs" 2>/dev/null); rc=\${rc:-0}
 case "$rc" in
@@ -395,6 +396,17 @@ describe('orderflow-refill --check (Monitor)', () => {
     expect(run(['--check']).out).toBe('');
     rmSync(join(dir, 'last-ok'));
     expect(run(['--check']).out).toMatch(/^alarm: kein erfolgreicher Refill-Lauf aufgezeichnet/);
+  });
+
+  it('R3b: gespeicherte Tage ohne Tagestabelle (cand=fehlt) → Hinweis, kein Alarm; ohne R3b-Image keine Abfrage', () => {
+    checkRows();
+    expect(run(['--check'], { FAKE_CAND: '3' }).out).toBe(
+      'warn: 3 gespeicherte Symbol-Tag(e) ohne passende Tagestabelle der Kandidaten (cand=fehlt) – deploy/book.sh refill-cand\n',
+    );
+    expect(run(['--check'], { FAKE_CAND: '-' }).out).toBe('');
+    rmSync(join(dir, 'rv'), { force: true });
+    writeFileSync(log, '');
+    expect(run(['--check'], { FAKE_CAND: '3', FAKE_DV: '-' }).out).toBe('');
   });
 
   it('Prüfabfrage scheitert bei erreichbarer DB: alarm (nicht nur Hinweis)', () => {

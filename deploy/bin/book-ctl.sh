@@ -70,8 +70,9 @@
 #                               (refill-status zeigt ihn als cand=fehlt). Ruhefenster/Importer-Sperre wie refill-day
 #                               (Exit 3, später erneut aufrufen; --force übergeht)
 #   refill-check     [liest]    Timer/Unit-Zustand, refill-batch-Container (auch beendete), Sperre 7042029, DB-Sitzungen
-#                               orderflow-refill*, refill_status der letzten 3 Tage (Probelauf/Abbruchtest)
-#   refill-rv        [liest]    Regelversion (REFILL_RULE_VERSION) des Images im aktuellen Release
+#                               orderflow-refill*, refill_status der letzten 3 Tage, cand_missing (Probelauf/Abbruchtest)
+#   refill-rv        [liest]    „<rv> <dv>": Regelversion (REFILL_RULE_VERSION) und Ableitungsversion der Kandidaten-
+#                               Tagestabelle (RFL_CAND_DV, „-" ohne R3b) des Images im aktuellen Release
 #   refill-stop      [schreibt] laufende refill-batch-Container beenden (SIGTERM, 30 s): die DB-Verbindung endet,
 #                               eine offene Schreibtransaktion wird zurückgerollt, die Sperre 7042029 fällt; der Tag
 #                               bleibt unverändert (Status run=running bis zum nächsten Lauf). Strg-C am Mac reicht
@@ -323,14 +324,14 @@ SQL
     exit $rc
     ;;
   refill-rv)
-    # Regelversion des Batches im aktuellen Release (dieselbe Quelle wie beim Rechnen: REFILL_RULE_VERSION im Image
+    # Regel- und Ableitungsversion des Batches im aktuellen Release (dieselbe Quelle wie beim Rechnen: Konstanten im Image
     # orderflow-api:$OF_RELEASE). Eigener Wegwerf-Container ohne Netz, Secrets und Schreibrechte – bewusst nicht der
     # Dienst refill-batch (dessen Container gelten dem Timer als „Lauf aktiv")
     rel=$(sed -n 's/^OF_RELEASE=//p' "$R/.env")
     grep -qE '^[A-Za-z0-9._-]+$' <<<"$rel" && [ "$rel" != none ] || { say "OF_RELEASE in $R/.env fehlt"; exit 1; }
     exec docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 256m \
       --entrypoint node "orderflow-api:$rel" -e \
-      "import('@orderflow/core/refill').then(m=>console.log(m.REFILL_RULE_VERSION),e=>{console.error(String(e));process.exit(1)})" </dev/null
+      "import('@orderflow/core/refill').then(m=>console.log(m.REFILL_RULE_VERSION+' '+(m.RFL_CAND_DV??'-')),e=>{console.error(String(e));process.exit(1)})" </dev/null
     ;;
   refill-check)
     # nur lesend: Tageslauf (Timer/Unit), refill-batch-Container (auch beendete), Sperre 7042029, DB-Sitzungen des
@@ -358,6 +359,37 @@ SELECT 'sessions|' || count(*) FROM pg_stat_activity WHERE application_name LIKE
 SELECT 'status|' || s.name || '|' || r.day || '|rv' || r.rv || '|' || r.state || '|run=' || r.run_state || '@' || r.run_started
        || '|' || left(coalesce(r.run_note, ''), 120)
   FROM refill_status r JOIN symbol s USING (sym_id) WHERE r.day >= current_date - 3 ORDER BY r.day, s.name, r.rv;
+SQL
+    # R3b: gespeicherte Tage ohne passende Kandidaten-Tagestabelle (wie refill-status „cand=fehlt", alle Tage). rv/dv aus
+    # dem Zwischenspeicher des Timers (/run/orderflow-refill.rv, vom aktuellen Release), sonst die jüngsten in der DB
+    rel=$(sed -n 's/^OF_RELEASE=//p' "$R/.env" 2>/dev/null)
+    rc=$(cat "${OF_REFILL_RV_CACHE:-/run/orderflow-refill.rv}" 2>/dev/null || true)
+    if [ -n "$rel" ] && [ "${rc%% *}" = "$rel" ] && grep -qE '^[^ ]+ [0-9]+ [0-9]+$' <<<"$rc"; then
+      # shellcheck disable=SC2086
+      set -- $rc
+      crv=$2 cdv=$3 csrc=cache
+    else
+      crv=0 cdv=0 csrc=db
+    fi
+    psql_admin -v rv="$crv" -v dv="$cdv" -v src="$csrc" <<'SQL'
+SELECT CASE WHEN to_regclass('public.refill_cand_day') IS NULL THEN 'x' END AS none \gset c_
+\if :{?c_none}
+SELECT 'cand_missing|-|Tagestabelle fehlt (vor Migration 0024)';
+\else
+WITH v AS (
+  SELECT CASE WHEN :rv::int > 0 THEN :rv::int ELSE (SELECT coalesce(max(rv), 1) FROM refill_status) END AS rv,
+         CASE WHEN :dv::int > 0 THEN :dv::int ELSE (SELECT coalesce(max(dv), 1) FROM refill_cand_day) END AS dv
+)
+SELECT 'cand_missing|' || count(r.*) || '|rv' || v.rv || '/dv' || v.dv || '(' || :'src' || ')'
+       || CASE WHEN count(r.*) > 0 THEN '|deploy/book.sh refill-cand' ELSE '' END
+  FROM v
+  LEFT JOIN refill_status r ON r.rv = v.rv AND r.state IN ('ok', 'tail_pending')
+   AND NOT EXISTS (SELECT 1 FROM refill_cand_day c JOIN symbol s ON s.sym_id = c.sym_id
+                    WHERE c.sym_id = r.sym_id AND c.day = r.day AND c.rv = r.rv AND c.dv = v.dv
+                      AND c.src_finished IS NOT DISTINCT FROM r.finished_at AND c.tick_ref = s.tick_ref_units
+                      AND c.units = s.price_unit * s.qty_unit)
+ GROUP BY v.rv, v.dv;
+\endif
 SQL
     ;;
   refill-stop)

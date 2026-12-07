@@ -67,7 +67,7 @@ suite('orderflow-refill gegen die DB', () => {
     exe('flock', 'exit 0'); // macOS hat kein flock
     exe(
       'ctl',
-      '[ "$1" = refill-rv ] && { echo 1; exit 0; }; echo "ctl $*" >> "$FAKE_LOG"; echo "{\\"state\\":\\"ok\\"}"',
+      '[ "$1" = refill-rv ] && { echo "1 1"; exit 0; }; echo "ctl $*" >> "$FAKE_LOG"; echo "{\\"state\\":\\"ok\\"}"',
     );
     writeFileSync(join(dir, '.env'), 'OF_RELEASE=test\n');
     await dropAndCreateDatabase(cfg);
@@ -127,9 +127,15 @@ suite('orderflow-refill gegen die DB', () => {
     expect(r.code).toBe(0);
     // BTC −10, −9, −8, −6 (−5 ok, −7 nur rv 9), −4 tail_pending, −3 failed; ETH −1 und BTC −1/−2 nicht überfällig;
     // Restzeit 3 Tage ≤ 5 → alarm
-    expect(r.out).toMatch(
+    const lines = r.out.trim().split('\n');
+    // R3b: rv-1-Tage ok/tail_pending ohne Tagestabelle (BTC −5, −4, −1; ETH −2) → Hinweis
+    expect(lines[0]).toBe(
+      'warn: 4 gespeicherte Symbol-Tag(e) ohne passende Tagestabelle der Kandidaten (cand=fehlt) – deploy/book.sh refill-cand',
+    );
+    expect(lines[1]).toMatch(
       /^alarm: 6 Symbol-Tag\(e\) nicht ok \(rv 1\), kürzeste Restzeit der Rohdaten ≈ 3 Tag\(e\)/,
     );
+    expect(lines).toHaveLength(2);
     expect(r.out).toContain(
       `BTCUSDT ${day(10)} missing/Lauf - (Rohdaten noch ≈ 3 d, bis ${day(-4)})`,
     );
@@ -150,6 +156,7 @@ suite('orderflow-refill gegen die DB', () => {
           OF_DB_CONTAINER: CONTAINER!,
           OF_DB_NAME: cfg.database,
           OF_COMPOSE_PROJECT: 'ofb-test-none',
+          OF_REFILL_RV_CACHE: join(dir, 'rv'), // vom Timer-Lauf oben geschrieben: „test 1 1“
         },
         encoding: 'utf8',
         timeout: 60_000,
@@ -158,6 +165,14 @@ suite('orderflow-refill gegen die DB', () => {
     expect(a.status).toBe(0);
     expect(a.stdout).toContain('container|keiner');
     expect(a.stdout).toContain('lock|7042029|frei');
+    expect(a.stdout).toContain('cand_missing|4|rv1/dv1(cache)|deploy/book.sh refill-cand');
+    // passende Ableitung für BTC −5 (ok) → einer weniger; Einheiten wie symbol, Quelle = finished_at (hier NULL)
+    await admin`
+      INSERT INTO refill_cand_day (sym_id, day, rv, dv, n, src_finished, tick_ref, units)
+      SELECT sym_id, ${day(5)}::date, 1, 1, 0, NULL, tick_ref_units, price_unit * qty_unit FROM symbol WHERE sym_id = ${BTC.symId}`;
+    expect(check().stdout).toContain('cand_missing|3|');
+    writeFileSync(join(dir, 'last-ok'), `${Math.floor(Date.now() / 1000)}\n`);
+    expect(run(['--check']).out).toContain('warn: 3 gespeicherte Symbol-Tag(e)');
     expect(a.stdout).toContain(`status|BTCUSDT|${day(3)}|rv1|none|run=failed@`);
     const c = await admin.reserve();
     try {
