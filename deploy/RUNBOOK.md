@@ -1066,6 +1066,58 @@ Rückweg: Laborseite `deploy/lab.sh off`; Release `deploy/release.sh --rollback`
 ignoriert Tabellen und `OF_LAB_*`); nginx-Block ist harmlos (bleibt). Lokal (Mac): nach dem Merge den Hauptcheckout
 auf `main` ziehen, sonst liest eine lokal gestartete API einen veralteten `setups/TRIALS-HEAD` („Kopf liegt zurück").
 
+## Refill R1 (Nachrechnung nachgeladener Liquidität, Migration 0022) – vorbereitet, nicht ausgeführt
+
+Konzept: `docs/KONZEPT-REFILL.md`. Termin: R1 spätestens **Do 2026-12-11** ausrollen; `book_diff` ab 2026-11-30 fällt
+ab 2026-12-14 täglich heraus (Aufbewahrung 14 Tage, wird nicht verlängert). Vollständige Befehlsfolge mit
+Zustandsdatei, Abbruchkriterien und Rückweg: Rollout-Plan (Scratch `refill-rollout-r1.md`); hier die Kurzfassung.
+
+**Was das Release mitbringt** (Wirkung auf dem Server):
+
+- **Migration 0022** (additiv, `lock_timeout` 5 s, nur neue Objekte und GRANTs): `refill_episode`, `refill_probe`
+  (Hypertables 1 Tag, Columnstore nach 4 Tagen, dauerhaft), `refill_hour`, `refill_gap`, `refill_status`, Funktion
+  `of_refill_open_day`, Rolle `of_refill` (liest `symbol`/`book_*`, schreibt nur `refill_*`, CONNECTION LIMIT 3,
+  `statement_timeout` 300 s). `release.sh "$ID" --migrate 0022` setzt danach das Passwort aus `refill.env`.
+- **`install-server.sh`**: erzeugt `/etc/orderflow-binance/refill.env` (einmalig, 0600, nie ausgegeben) und
+  `/var/lib/orderflow-binance/refill` (0700, UID 10001; Zwischendateien und ggf. nachgeladene Vision-Dateien);
+  `harden-db.sql`/`verify-db.sql`/`export-roles.sql` kennen `of_refill`.
+- **`compose.prod.yml`**: Dienst `refill-batch` im Profil `ops` (startet nie von selbst; `run --rm`): 384 MB hart,
+  `cpus` 0.5, `oom_score_adj` 1000, `read_only`, Rohdaten `/var/lib/orderflow-binance/data/raw` nur lesend.
+- **Image**: zusätzlich `apps/refill`. Wie bei jedem Release erstellt `release.sh` die laufenden Recorder neu
+  (Book-Recorder ≈ 10–20 s Lücke in `book_gap`; die Nachrechnung markiert Episoden ±30 s um solche Lücken).
+
+**Bedienung** (alle über `deploy/book.sh`, Ausgaben durch `deploy/bin/mask.sh`):
+
+| Befehl                                             | Wirkung                                                                                                                                                                                                                           |
+| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `refill-status [TAGE]`                             | nur lesend: Zustand je Symbol-Tag (`ok`, `tail_pending`, `failed`, `running`), Episoden, Laufzeit, RSS, Prüfwerte (Schnappschuss-/REST-Abweichungen, unentdeckte Lücken, Σ G gegen Σ Trades), Größen, Beginn der Rohdaten, Lücken |
+| `refill-measure TAG [SYM]`                         | Messlauf R0: Verteilungen je Mindestgröße-Kandidat als JSON (stdout), schreibt nichts in die DB                                                                                                                                   |
+| `refill-day TAG [SYM] [--force]`                   | einen Tag ersetzen (idempotent, eine Transaktion; komprimierte Chunks werden vorher entpackt)                                                                                                                                     |
+| `refill-backfill VON BIS [SYM] [--redo] [--force]` | Tage aufsteigend, je Tag beide Symbole; `ok`-Tage nur mit `--redo`                                                                                                                                                                |
+
+Schutz: kein Start 07:45–09:30 UTC und nicht, solange Importer/Finalisierung die Sperre 7042025 halten (`--force`
+übergeht beides – nur nach Prüfung); höchstens ein Lauf (Sperre 7042029); schreibende Befehle brechen unter 15 GB
+freiem Platz ab; `book_diff` wird stundenweise mit 500 ms Pause gelesen.
+
+**Wiederholung**: Ein Tag mit `failed` oder `tail_pending` (Vision-Datei des Folgetags fehlte) wird mit
+`refill-day TAG` bzw. `refill-backfill … --redo` ersetzt, solange seine Rohdaten noch da sind (`refill-status` zeigt
+`book_diff_from`). Ein abgebrochener Lauf hinterlässt `running` und die alten Zeilen des Tages (unverändert); einfach
+wiederholen. Zwischendateien liegen unter `/var/lib/orderflow-binance/refill` und werden am Laufende gelöscht; nach
+einem harten Abbruch (`refill-<SYM>-<TAG>-<pid>.*.tsv`) dürfen sie gelöscht werden.
+
+**Täglicher Lauf** (R4, noch nicht eingerichtet): Timer nach 09:30 UTC mit `refill-backfill <gestern> <gestern>` und
+für `tail_pending`-Tage des Vortags `refill-day <vorgestern>`.
+
+**Rückweg**:
+
+1. Daten eines Tages verwerfen und neu rechnen: `refill-day TAG` (ersetzt).
+2. Alle Refill-Daten leeren (behält Schema und Rolle; **nicht wiederherstellbar**, sobald die Rohdaten abgelaufen sind):
+   im ops-Container als `of_admin`
+   `TRUNCATE refill_episode, refill_probe, refill_hour, refill_gap, refill_status;`.
+3. Migration zurück: `… run --rm -T ops node packages/db/src/cli.ts down 1 --yes` (entfernt 0022 samt Daten und
+   Rechten; die Rolle bleibt ohne Rechte bestehen).
+4. Release zurück: `deploy/release.sh --rollback` – 0022 kann bleiben (das alte Image kennt die Tabellen nicht).
+
 ## Nach dem Rollout – wichtig
 
 - `deploy/recorder.sh report <name>` ist der **volle Prüfbericht** aus dem DB-Transfer (`sql/verify-db.sql`:
