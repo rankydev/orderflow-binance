@@ -258,8 +258,8 @@ release.sh nach den Migrationen (SCRAM-Verifier, nie ausgegeben). `of_api` liest
     Recorder sie kannte (`periodic`/`check`); `rest`-Zeilen enthalten nur den schon verglichenen Bereich – aus den
     gespeicherten Daten lässt sich nichts nachträglich erweitern (Stufen außerhalb, die sich nie geändert haben,
     bleiben unbekannt). Abhilfe im Book-Recorder: **Rand-Prüfung** (KONZEPT §13.2, `OF_BOOK_EDGE_BP`). Simuliert auf
-    12-03/12-06: P außerhalb des bekannten Bereichs BTC 9,8 → 2,2 % bzw. 3,9 → 0,8 %, ETH 3,7 → 0,2 % bzw.
-    1,2 → 0,1 %. Die Engine bleibt unverändert (keine neue Regelversion): Tage vor dem Rollout behalten ihre
+    12-03/12-06 (mit Budget-Gate, Backoff, Takt-Prüfungen und dem anderen Symbol): P außerhalb des bekannten Bereichs
+    BTC 9,8 → 2,5 % bzw. 3,9 → 1,1 %, ETH 3,7 → 0,4 % bzw. 1,2 → 0,1 %. Die Engine bleibt unverändert (keine neue Regelversion): Tage vor dem Rollout behalten ihre
     (richtigen) Kennzeichen; ab dem Rollout sinkt der Anteil. Auswertungen über beide Zeiträume müssen deshalb
     ohnehin nach Kennzeichen filtern (wie vorgesehen) und dürfen den Anteil `coverage_out` nicht als Marktgröße lesen.
 
