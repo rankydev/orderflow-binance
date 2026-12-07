@@ -57,6 +57,10 @@ const P1_TABLES = [
   'refill_hour',
   'refill_gap',
   'refill_status',
+  // Refill R3b (Migration 0024): Tagestabelle der Kandidaten
+  'refill_cand',
+  'refill_cand_hour',
+  'refill_cand_day',
 ];
 // KONZEPT §3.9: Chunk-Intervall und Columnstore-Frist je Hypertable
 // afterDays null = kein Columnstore (Jahres-Chunk-Tabellen, Migration 0006 / Review N5).
@@ -79,6 +83,7 @@ const HYPERTABLES: Record<string, { chunkDays: number; afterDays: number | null 
   // 0022: Refill-Episoden und Stichprobe, dauerhaft
   refill_episode: { chunkDays: 1, afterDays: 4 },
   refill_probe: { chunkDays: 1, afterDays: 4 },
+  refill_cand: { chunkDays: 1, afterDays: 4 },
   fp_1d_b100: { chunkDays: 365, afterDays: null },
   fp_1d_b1000: { chunkDays: 365, afterDays: null },
   bar_1h: { chunkDays: 365, afterDays: null },
@@ -190,6 +195,7 @@ describe('Migrationen', () => {
     const all = loadMigrations(MIGRATIONS_DIR);
     const i17 = all.findIndex((m) => m.version === '0017');
     expect(await migrateDown(sql, all.length - i17)).toEqual([
+      '0024_refill_cand',
       '0023_refill_api',
       '0022_refill',
       '0021_funding',
@@ -277,7 +283,8 @@ describe('Migrationen', () => {
     } else {
       await sql`SELECT of_recompress_chunk(${ch!.c as string}::regclass)`;
     }
-    expect(await migrateDown(sql, 7)).toEqual([
+    expect(await migrateDown(sql, 8)).toEqual([
+      '0024_refill_cand',
       '0023_refill_api',
       '0022_refill',
       '0021_funding',

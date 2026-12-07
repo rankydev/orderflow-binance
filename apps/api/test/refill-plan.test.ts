@@ -20,6 +20,7 @@ const day = (state: string, f: number | null = 10_000, fp = state): RefillDay =>
   fUsdt: f,
   rows: 1,
   fp,
+  derived: true,
 });
 
 function info(days: [number, RefillDay][], gaps: RefillInfo['gaps'] = []): RefillInfo {
@@ -151,7 +152,14 @@ describe('refillSql', () => {
     expect(params).toEqual([1]);
     expect(text).toContain('e.g * e.px::int8 >= 10000000000');
     expect(text).toContain('e.x10::int8 * 100000 < 2 * e.px::int8');
-    expect(text).toContain('(e.g - (e.v0 - e.v1_1)) * 100 >= 50 * e.g');
+    expect(text).toContain('(e.g - (e.v0 - e.v1)) * 100 >= 50 * e.g');
+    expect(text).toContain('FROM refill_cand e');
+    expect(text).toContain(
+      'e.ub >= least(15, greatest(0, floor(log(2::numeric, greatest((100000::numeric) / 10000, 1)))))',
+    );
+    expect(refillSql({ ...q, source: 'episode' }).text).toContain(
+      '(e.g - (e.v0 - e.v1_1)) * 100 >= 50 * e.g',
+    );
     expect(text).toContain('AND e.v0 > 0');
     expect(text).toContain('(e.flags & 33551) = 0');
     expect(text).not.toContain('bar_1m');
@@ -159,22 +167,31 @@ describe('refillSql', () => {
     expect(text).not.toContain('e.v0 * e.px');
     expect(refillSql({ ...q, v0MinUsdt: 5000 }).text).toContain('e.v0 * e.px::int8 >= 500000000');
     const lv = {
-      day: [20_701],
+      d0: 20_701,
       pdh: [5_600_000],
       pdl: [5_400_000],
       vah: [null],
       val: [null],
-      extFrom: D - 4 * 3_600_000,
-      extTo: D + DAY,
+      mFrom: D,
+      hi4: [5_520_000, null],
+      lo4: [5_480_000, null],
     };
     const l = refillSql({ ...q, levels: lv });
-    expect(l.text).toContain('bar_1m');
-    // 1-min-Bars nur im übergebenen Zeitraum (gespeicherte Tage), nicht über den ganzen Abschnitt
-    expect(l.text).toContain(`ts >= '${new Date(D - 4 * 3_600_000).toISOString()}'`);
-    expect(l.text).toContain(`ts < '${new Date(D + DAY).toISOString()}'`);
-    // Tageszuordnung abgerundet (23:59:59,5 gehört zum selben Tag)
-    expect(l.text).toContain('floor(extract(epoch FROM e.t0))::int8 / 86400');
-    expect(l.params).toEqual([1, '{20701}', '{5600000}', '{5400000}', '{NULL}', '{NULL}']);
+    // kein Verbund und keine Fensterfunktion in der Abfrage: Zugriff per Index in Feld-Parametern
+    expect(l.text).not.toContain('bar_1m');
+    expect(l.text).not.toContain('JOIN');
+    // Tageszuordnung abgerundet (23:59:59,5 gehört zum selben Tag), Minuten ebenso
+    expect(l.text).toContain('floor(extract(epoch FROM e.t0))::int8 / 86400 - 20701 + 1');
+    expect(l.text).toContain(`floor(extract(epoch FROM e.t0))::int8 / 60 - ${D / 60_000} + 1`);
+    expect(l.params).toEqual([
+      1,
+      '{5600000}',
+      '{5400000}',
+      '{NULL}',
+      '{NULL}',
+      '{5520000,NULL}',
+      '{5480000,NULL}',
+    ]);
   });
   it('wirft bei nicht ganzzahligen Werten (kein SQL aus Zeichenketten)', () => {
     expect(() => refillSql({ ...q, nPct: 1.5 })).toThrow();
@@ -182,13 +199,14 @@ describe('refillSql', () => {
       refillSql({
         ...q,
         levels: {
-          day: [1],
+          d0: 1,
           pdh: [Number.NaN],
           pdl: [1],
           vah: [1],
           val: [1],
-          extFrom: D,
-          extTo: D + DAY,
+          mFrom: D,
+          hi4: [],
+          lo4: [],
         },
       }),
     ).toThrow();

@@ -59,6 +59,30 @@ export const RFL_DEFAULT_N_PCT = 50;
 export const RFL_DEFAULT_X_BP = 2;
 export const RFL_X_BP_MAX = 50;
 
+/**
+ * Tagestabelle der Kandidaten (refill_cand, R3b): Version der Ableitung aus refill_episode. Abgeleitet wird die
+ * weiteste Menge, die bei JEDER Reglerstellung Kandidat sein kann: gültig (RFL_EXCLUDE_MASK frei, also auch keine
+ * Stichprobe unter F), V0/V1(1 s)/x10 bekannt, V1 > 0, N > 0, x10 · Tick < RFL_X_BP_MAX/10 000 · P. Größe (min ≥ F),
+ * Anteil N, xBp ≤ RFL_X_BP_MAX, pre, v0min und Ort filtert die Abfrage. Erhöhen, wenn sich diese Menge oder die
+ * Spalten ändern (der Batch bzw. `main.ts cand` leitet dann neu ab; die API zeigt nur Tage der aktuellen Version).
+ */
+export const RFL_CAND_DV = 1;
+
+/** Größenklasse ub = ⌊log2(G · P / 10 000 USDT)⌋ in 0…15 (refill_cand.ub). */
+export function rflSizeClass(usdt: number): number {
+  if (!(usdt > 0)) return 0;
+  return Math.max(0, Math.min(15, Math.floor(Math.log2(usdt / 10_000))));
+}
+
+/**
+ * SQL-Ausdruck der Größenklasse (refill_cand.ub) für ein Notional in USDT (numeric-Ausdruck): dieselbe Formel wie die
+ * Ableitung (core refill/cand-sql.ts). Weil ⌊log2(·)⌋ monoton ist, gilt für jede Zeile mit G · P ≥ minUsdt
+ * ub ≥ rflClassSql(minUsdt) – die Abfrage liest mit `ub >= rflClassSql(min)` genau die nötigen Klassen.
+ */
+export function rflClassSql(usdtNumeric: string): string {
+  return `least(15, greatest(0, floor(log(2::numeric, greatest((${usdtNumeric}) / 10000, 1)))))::smallint`;
+}
+
 /** Ortsfilter (zuschaltbar): nur Kandidaten nahe pdh/pdl, VAH/VAL des Vortags oder am neuen 4-h-Extrem. */
 export type RflLoc = 'all' | 'levels';
 

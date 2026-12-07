@@ -441,7 +441,8 @@ describe('OiStore (oi-recorder, Rolle of_oi)', () => {
 describe('Migration 0020', () => {
   it('down entfernt Tabellen und Rechte von of_oi, up stellt sie wieder her', async () => {
     // 0021 (Funding) baut auf 0020 auf (Rechte von of_oi) und wird mit zurückgerollt, 0022/0023 (Refill) liegen darüber
-    expect(await migrateDown(sql, 4)).toEqual([
+    expect(await migrateDown(sql, 5)).toEqual([
+      '0024_refill_cand',
       '0023_refill_api',
       '0022_refill',
       '0021_funding',
@@ -456,6 +457,7 @@ describe('Migration 0020', () => {
       '0021_funding',
       '0022_refill',
       '0023_refill_api',
+      '0024_refill_cand',
     ]);
     const [h] = await sql`
       SELECT has_table_privilege('of_oi', 'oi_5m', 'INSERT') AS i, has_table_privilege('of_api', 'oi_5m', 'SELECT') AS a,

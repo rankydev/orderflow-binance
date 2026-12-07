@@ -33,7 +33,14 @@ import { DAY_MS, SYMBOL_RE } from './params.ts';
 import { minuteCount } from './minutes.ts';
 import { BIG_LADDER_USDT } from './bigtrades-plan.ts';
 import { LZ_NX_SEC } from './liqzone-plan.ts';
-import { REFILL_RV, type RefillInfo } from './refill-plan.ts';
+import {
+  ms,
+  REFILL_CAND_JOIN_SQL,
+  REFILL_DAY_FP_SQL,
+  REFILL_DERIVED_SQL,
+  REFILL_RV,
+  type RefillInfo,
+} from './refill-plan.ts';
 
 /** Größte angebotene Zeilengröße einer Footprint-Kachel in Ticks (wie die Fixtures). */
 export const TILE_MAX_R = 10_000;
@@ -195,25 +202,23 @@ export interface SymbolState {
  */
 const REFILL_READABLE_SQL = `coalesce((SELECT bool_and(to_regclass(t) IS NOT NULL
                   AND has_table_privilege(current_user, to_regclass(t), 'SELECT'))
-             FROM unnest(ARRAY['public.refill_episode', 'public.refill_hour', 'public.refill_gap',
-                               'public.refill_status']) t), false)`;
+             FROM unnest(ARRAY['public.refill_gap', 'public.refill_status', 'public.refill_cand',
+                               'public.refill_cand_hour', 'public.refill_cand_day']) t), false)`;
 
 /**
  * Zustand je Symbol-Tag und Lücken der Refill-Nachrechnung in EINER Abfrage (klein: eine Zeile je Symbol-Tag
  * bzw. Lücke).
  */
 async function loadRefill(tx: ReadTx, byId: Map<number, SymbolState>): Promise<void> {
-  const ms = (c: string) => `(extract(epoch FROM ${c}) * 1000)::int8`;
   for (const s of byId.values()) s.refill = { days: new Map(), gaps: [] };
   for (const r of await tx.rows(
-    `SELECT 's'::text, sym_id::int8, (day - DATE '1970-01-01')::int8, NULL::int8, state, f_usdt::float8,
-            coalesce(n_episodes, 0)::int8 + coalesce(n_sampled, 0)::int8,
-            state || '|' || coalesce(${ms('finished_at')}::text, '') || '|' ||
-              coalesce(n_episodes::text, '') || '|' || coalesce(n_sampled::text, '') || '|' ||
-              coalesce(${ms('written_to')}::text, '')
-       FROM refill_status WHERE rv = ${REFILL_RV}
+    `SELECT 's'::text, s.sym_id::int8, (s.day - DATE '1970-01-01')::int8, NULL::int8, s.state, s.f_usdt::float8,
+            coalesce(s.n_episodes, 0)::int8 + coalesce(s.n_sampled, 0)::int8, ${REFILL_DAY_FP_SQL},
+            ${REFILL_DERIVED_SQL}
+       FROM refill_status s ${REFILL_CAND_JOIN_SQL} WHERE s.rv = ${REFILL_RV}
      UNION ALL
-     SELECT 'g'::text, sym_id::int8, ${ms('from_ts')}, ${ms('to_ts')}, reason, NULL::float8, NULL::int8, NULL::text
+     SELECT 'g'::text, sym_id::int8, ${ms('from_ts')}, ${ms('to_ts')}, reason, NULL::float8, NULL::int8, NULL::text,
+            NULL::bool
        FROM refill_gap WHERE rv = ${REFILL_RV}
      ORDER BY 1, 2, 3, 5`,
   )) {
@@ -225,6 +230,7 @@ async function loadRefill(tx: ReadTx, byId: Map<number, SymbolState>): Promise<v
         fUsdt: r[5] === null ? null : Number(r[5]),
         rows: int(r[6]),
         fp: String(r[7]),
+        derived: r[8] === true,
       });
     else x.gaps.push({ from: int(r[2]), to: int(r[3]), reason: String(r[4]) });
   }

@@ -264,18 +264,52 @@ describe('Nachrechnung eines Symbol-Tags', () => {
   });
 
   it('Wiederholung ersetzt den Tag bitgleich, auch wenn er schon komprimiert ist', async () => {
-    const h1 = await tableHash('refill_episode');
-    const p1 = await tableHash('refill_probe');
-    await admin`SELECT compress_chunk(c) FROM show_chunks('refill_episode') c`;
-    await admin`SELECT compress_chunk(c) FROM show_chunks('refill_probe') c`;
-    const r = await runDay(opts());
-    expect(r.state).toBe('ok');
-    expect(await tableHash('refill_episode')).toEqual(h1);
-    expect(await tableHash('refill_probe')).toEqual(p1);
-    const [c] =
-      await admin`SELECT count(*) FILTER (WHERE is_compressed)::int AS n FROM timescaledb_information.chunks
-                             WHERE hypertable_name IN ('refill_episode', 'refill_probe')`;
-    expect(c!.n).toBe(0);
+    // Die Columnstore-Policy (nach 4 Tagen) darf hier nicht dazwischenkommen: die Testtage sind alt, ein
+    // Policy-Lauf zwischen den Schritten verdichtete Chunks auf eigene Faust (einmal beobachtet: compress_chunk
+    // „already compressed"). Jobs für die Dauer des Tests anhalten, danach wieder einplanen.
+    const jobs = await admin<{ id: number }[]>`
+      SELECT job_id AS id FROM timescaledb_information.jobs
+       WHERE proc_name IN ('policy_compression', 'policy_columnstore')
+         AND hypertable_name IN ('refill_episode', 'refill_probe', 'refill_cand')`;
+    expect(jobs.length).toBe(3);
+    for (const j of jobs) await admin`SELECT alter_job(${j.id}, scheduled => false)`;
+    try {
+      const h1 = await tableHash('refill_episode');
+      const p1 = await tableHash('refill_probe');
+      const c1 = await tableHash('refill_cand');
+      // Die Tagestabelle ist für genau diesen Lauf abgeleitet (die Testepisoden erfüllen den Kandidatenfilter
+      // nicht alle – die Zeilenzahl selbst ist hier unerheblich, der Abgleich mit refill_status nicht).
+      const candDay = async () =>
+        admin`SELECT d.n, (SELECT count(*)::int FROM refill_cand) AS rows,
+                     d.src_finished = s.finished_at AS same_run
+                FROM refill_cand_day d JOIN refill_status s USING (sym_id, day, rv)`;
+      const cd1 = await candDay();
+      expect(cd1).toHaveLength(1);
+      expect(cd1[0]!.same_run).toBe(true);
+      expect(cd1[0]!.n).toBe(cd1[0]!.rows);
+      // alle Chunks (auch die der Tagestabelle) liegen vor der Wiederholung im Columnstore
+      for (const t of ['refill_episode', 'refill_probe', 'refill_cand'])
+        await admin.unsafe(
+          `SELECT compress_chunk(c, if_not_compressed => true) FROM show_chunks('${t}') c`,
+        );
+      const [b] =
+        await admin`SELECT count(*) FILTER (WHERE NOT is_compressed)::int AS n FROM timescaledb_information.chunks
+                     WHERE hypertable_name IN ('refill_episode', 'refill_probe', 'refill_cand')`;
+      expect(b!.n).toBe(0);
+      const r = await runDay(opts());
+      expect(r.state).toBe('ok');
+      expect(await tableHash('refill_episode')).toEqual(h1);
+      expect(await tableHash('refill_probe')).toEqual(p1);
+      expect(await tableHash('refill_cand')).toEqual(c1);
+      const cd2 = await candDay();
+      expect(cd2).toEqual(cd1);
+      const [c] =
+        await admin`SELECT count(*) FILTER (WHERE is_compressed)::int AS n FROM timescaledb_information.chunks
+                               WHERE hypertable_name IN ('refill_episode', 'refill_probe', 'refill_cand')`;
+      expect(c!.n).toBe(0);
+    } finally {
+      for (const j of jobs) await admin`SELECT alter_job(${j.id}, scheduled => true)`;
+    }
   });
 
   it('Messlauf schreibt nichts und liefert die Verteilung je Kandidat', async () => {
@@ -380,22 +414,40 @@ describe('Rolle of_refill', () => {
   it('Migration 0022 down entfernt Tabellen und Rechte, up stellt sie wieder her', async () => {
     await sql.end();
     await sqlRead.end();
-    // 0023 (Rechte der API, R3) liegt darüber und wird mit zurückgerollt
-    expect(await migrateDown(admin, 2)).toEqual(['0023_refill_api', '0022_refill']);
+    // 0023/0024 (Rechte der API, Tagestabelle) liegen darüber und werden mit zurückgerollt
+    expect(await migrateDown(admin, 3)).toEqual([
+      '0024_refill_cand',
+      '0023_refill_api',
+      '0022_refill',
+    ]);
     const [g] =
       await admin`SELECT to_regclass('refill_episode') AS a, has_table_privilege('of_refill', 'book_diff', 'SELECT') AS s`;
     expect(g).toEqual({ a: null, s: false });
-    expect(await migrateUp(admin)).toEqual(['0022_refill', '0023_refill_api']);
+    expect(await migrateUp(admin)).toEqual(['0022_refill', '0023_refill_api', '0024_refill_cand']);
     const [h] =
       await admin`SELECT has_table_privilege('of_refill', 'refill_episode', 'INSERT') AS i,
                                    has_table_privilege('of_api', 'refill_episode', 'SELECT') AS a,
                                    has_table_privilege('of_api', 'refill_probe', 'SELECT') AS p`;
     expect(h).toEqual({ i: true, a: true, p: false });
+    // 0024: Tagestabelle – of_refill schreibt, of_api liest; down entfernt sie und stellt of_refill_open_day her
+    const [k] = await admin`
+      SELECT has_table_privilege('of_refill', 'refill_cand', 'INSERT') AS w,
+             has_table_privilege('of_refill', 'refill_cand_day', 'UPDATE') AS u,
+             has_table_privilege('of_api', 'refill_cand_hour', 'SELECT') AS r,
+             has_table_privilege('of_api', 'refill_cand', 'INSERT') AS x,
+             pg_get_functiondef('of_refill_open_day(date)'::regprocedure) LIKE '%refill_cand%' AS f`;
+    expect(k).toEqual({ w: true, u: true, r: true, x: false, f: true });
+    expect(await migrateDown(admin, 1)).toEqual(['0024_refill_cand']);
+    const [z] = await admin`
+      SELECT to_regclass('refill_cand') AS t,
+             pg_get_functiondef('of_refill_open_day(date)'::regprocedure) LIKE '%refill_cand%' AS f,
+             has_function_privilege('of_refill', 'of_refill_open_day(date)', 'EXECUTE') AS e`;
+    expect(z).toEqual({ t: null, f: false, e: true });
     // 0023 down: Stand nach 0022 (refill_probe wieder lesbar), up entzieht es wieder
     expect(await migrateDown(admin, 1)).toEqual(['0023_refill_api']);
     const [d] = await admin`SELECT has_table_privilege('of_api', 'refill_probe', 'SELECT') AS p,
                                    has_table_privilege('of_api', 'refill_status', 'SELECT') AS s`;
     expect(d).toEqual({ p: true, s: true });
-    expect(await migrateUp(admin)).toEqual(['0023_refill_api']);
+    expect(await migrateUp(admin)).toEqual(['0023_refill_api', '0024_refill_cand']);
   });
 });

@@ -124,6 +124,10 @@ const API_READABLE = [
   'refill_gap',
   'refill_hour',
   'refill_status',
+  // Tagestabelle der Kandidaten (0024, R3b)
+  'refill_cand',
+  'refill_cand_hour',
+  'refill_cand_day',
 ];
 
 function apiCfg(over: Partial<ApiConfig> = {}): ApiConfig {

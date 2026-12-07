@@ -12,7 +12,9 @@
 import { createHash } from 'node:crypto';
 import {
   encodeRfl,
+  RFL_CAND_DV,
   RFL_EXCLUDE_MASK,
+  rflClassSql,
   RFL_DEFAULT_N_PCT,
   RFL_DEFAULT_X_BP,
   RFL_MAX_MIN_USDT,
@@ -35,7 +37,16 @@ import { badRequest, unprocessable } from '../errors.ts';
 import { makeResponse } from '../http.ts';
 import { checkRange, DAY_MS, HOUR_MS, MAX_TIME_MS, Params, SYMBOL_RE } from '../params.ts';
 import { tsLit } from '../queries.ts';
-import { REFILL_RV, refillPlan, refillSuggestTo, type RefillInfo } from '../refill-plan.ts';
+import {
+  ms,
+  REFILL_CAND_JOIN_SQL,
+  REFILL_DAY_FP_SQL,
+  REFILL_DERIVED_SQL,
+  REFILL_RV,
+  refillPlan,
+  refillSuggestTo,
+  type RefillInfo,
+} from '../refill-plan.ts';
 import { serveVersioned } from '../respond.ts';
 
 /** Höchstzahl Bars je Anfrage (der Browser fragt Abschnitte zu 1 000 Bars an). */
@@ -48,13 +59,15 @@ export const REFILL_MAX_SPAN_DAYS = 1_100;
 /** Höchstzahl Kandidaten je Antwort (≥ 2 · 2 · REFILL_MAX_BARS: k ≥ 2 bleibt immer möglich). */
 export const REFILL_MAX_ROWS = 10_000;
 /**
- * Höchstzahl gelesener Episoden je Anfrage (gespeicherte Zeilen laut refill_hour, inkl. Stichprobe unter F).
- * Gemessen (docs/REFILL-API.md, Wegwerf-DB, Mac, ohne Parallelarbeiter, teuerster Fall = kleinste Schwellen):
- * ≈ 0,3–0,45 µs je Zeile, 2,5 Mio. also ≈ 0,8–1,1 s; mit der Reserve Faktor 2–3 für den VPS bleibt das unter
- * dem statement_timeout von 5 s. 2,5 Mio. ≈ 2,5 Extremtage bzw. ≈ 5 gewöhnliche Tage BTC. Darüber 422 mit
- * suggestTo (der Browser teilt am sichtbaren Bereich, höchstens RFL_MAX_PIECES Stücke je Abschnitt).
+ * Höchstzahl zu lesender Kandidaten je Anfrage (refill_cand in den Größenklassen der Mindestgröße, vorab exakt aus
+ * refill_cand_hour gezählt). Gemessen (R3b, Mac, Wegwerf-DB, 34 BTC-Extremtage, ohne Parallelarbeiter): ≈ 0,2 µs je
+ * gelesener Zeile im Columnstore, ≈ 0,26 µs im Zeilenspeicher, dazu ≈ 1,2 µs je Kandidat nach der Regel (Sortierung,
+ * Rang, Summen); Standardschwellen ≈ 11 % Kandidaten → ≈ 0,33–0,4 µs je gelesener Zeile. 400 000 Zeilen ≈ 130–160 ms
+ * am Mac, mit Faktor 2 für den VPS ≈ 300 ms. Das sind bei Standardschwellen ≈ 12 Extremtage bzw. ≈ 50 gewöhnliche
+ * BTC-Tage je Anfrage, mit den kleinsten Schwellen ≈ 2,5 Extremtage. Darüber 422 mit suggestTo (der Browser teilt am
+ * sichtbaren Bereich).
  */
-export const REFILL_MAX_SOURCE_ROWS = 2_500_000;
+export const REFILL_MAX_SOURCE_ROWS = 400_000;
 /** Ortsfilter: halbe Bandbreite um ein Level in Basispunkten des Preises. */
 export const REFILL_LOC_TOL_BP = 5;
 /** Ortsfilter: Fenster des 4-h-Extrems. */
@@ -87,7 +100,7 @@ export function refillsInfo(s: SymbolState): {
   let a: number | null = null;
   let b: number | null = null;
   for (const [d, x] of r.days)
-    if (x.state === 'ok' || x.state === 'tail_pending') {
+    if ((x.state === 'ok' || x.state === 'tail_pending') && x.derived) {
       n++;
       a = Math.min(a ?? d, d);
       b = Math.max(b ?? d, d);
@@ -138,22 +151,28 @@ export interface RefillQuery {
   pre: boolean;
   /** V0 · P ≥ v0MinUsdt (0 = keine Bedingung) */
   v0MinUsdt: number;
+  /** Quelle der Zeilen: Tagestabelle (Standard) oder die Episoden (Referenz, Tests) */
+  source?: 'cand' | 'episode';
   maxRows: number;
-  /**
-   * Ortsfilter: je UTC-Tag (Tag seit der Epoche) die Level des Vortags (price_unit, null = fehlt) und der Zeitraum
-   * der 1-min-Bars für das 4-h-Extrem [extFrom, extTo) (nur die gespeicherten Tage); null = aus
-   */
+  /** Ortsfilter (nur über die gespeicherten Tage, s. RefillLevels); null = aus */
   levels: RefillLevels | null;
 }
 
+/**
+ * Ortsfilter als Felder für einen Zugriff per Index (kein Verbund, kein Fenster in der Abfrage – O(1) je Zeile,
+ * unabhängig von Statistik und Plan): Level je UTC-Tag ab d0 (Index Tag − d0), 4-h-Hoch/-Tief je Minute ab mFrom
+ * (Index Minute − mFrom; null = keine 1-min-Bar in dieser Minute bzw. keine in den 4 h davor).
+ */
 export interface RefillLevels {
-  day: number[];
+  d0: number;
   pdh: (number | null)[];
   pdl: (number | null)[];
   vah: (number | null)[];
   val: (number | null)[];
-  extFrom: number;
-  extTo: number;
+  /** erste Minute (ms) der Felder hi4/lo4 */
+  mFrom: number;
+  hi4: (number | null)[];
+  lo4: (number | null)[];
 }
 
 const arrLit = (a: readonly (number | null)[], what: string) =>
@@ -171,47 +190,51 @@ export function refillSql(q: RefillQuery): { text: string; params: (string | num
   if (!Number.isSafeInteger(minUnits)) throw new Error('Schwelle außerhalb');
   const v0Units = q.v0MinUsdt * U;
   if (!Number.isSafeInteger(v0Units)) throw new Error('V0-Schwelle außerhalb');
-  // je Zeile höchstens vier Level (pdh, pdl, VAH, VAL des Vortags) als Spalten eines kleinen Tagesverbunds – keine
-  // Unterabfrage je Zeile (gemessen: die frühere EXISTS-über-unnest-Fassung kostete im teuersten Fall ≈ 2,3 s)
+  // Ortsfilter: Level (pdh, pdl, VAH, VAL des Vortags) und 4-h-Extrem per Index in Feld-Parametern
+  const tol = lit(REFILL_LOC_TOL_BP, 'tol');
   const near = (c: string) =>
-    `(${c} IS NOT NULL AND abs(e.px::int8 - ${c}) * 10000 <= ${lit(REFILL_LOC_TOL_BP, 'tol')} * e.px::int8)`;
-  const loc = q.levels
-    ? `AND (${near('lv.pdh')} OR ${near('lv.pdl')} OR ${near('lv.vah')} OR ${near('lv.val')}
-            OR (e.side = 2 AND x.hi4 IS NOT NULL
-                AND (x.hi4::int8 - e.px::int8) * 10000 <= ${lit(REFILL_LOC_TOL_BP, 'tol')} * e.px::int8)
-            OR (e.side = 1 AND x.lo4 IS NOT NULL
-                AND (e.px::int8 - x.lo4::int8) * 10000 <= ${lit(REFILL_LOC_TOL_BP, 'tol')} * e.px::int8))`
-    : '';
-  // 4-h-Extrem vor der Minute von t0 (Hoch/Tief der 1-min-Bars in [Minute − 4 h, Minute))
-  const ext = q.levels
-    ? `ext AS (
-         SELECT ts, max(high_px) OVER w AS hi4, min(low_px) OVER w AS lo4
-           FROM bar_1m
-          WHERE sym_id = $1 AND ts >= ${tsLit(Math.max(0, q.levels.extFrom))} AND ts < ${tsLit(q.levels.extTo)}
-         WINDOW w AS (ORDER BY ts RANGE BETWEEN '4 hours'::interval PRECEDING AND '1 minute'::interval PRECEDING)),
-       lv AS (SELECT * FROM unnest($2::int8[], $3::int8[], $4::int8[], $5::int8[], $6::int8[])
-                AS t(day, pdh, pdl, vah, val)),`
-    : '';
-  const join = q.levels
-    ? `LEFT JOIN ext x ON x.ts = date_trunc('minute', e.t0)
-       LEFT JOIN lv ON lv.day = floor(extract(epoch FROM e.t0))::int8 / 86400`
+    `(${c} IS NOT NULL AND abs(e.px::int8 - ${c}) * 10000 <= ${tol} * e.px::int8)`;
+  let loc = '';
+  if (q.levels) {
+    const L = q.levels;
+    if (L.mFrom % 60_000 !== 0) throw new Error('mFrom nicht auf Minuten');
+    const iD = `(floor(extract(epoch FROM e.t0))::int8 / 86400 - ${lit(L.d0, 'd0')} + 1)::int`;
+    const iM = `(floor(extract(epoch FROM e.t0))::int8 / 60 - ${lit(L.mFrom / 60_000, 'mfrom')} + 1)::int`;
+    const hi = `($6::int8[])[${iM}]`;
+    const lo = `($7::int8[])[${iM}]`;
+    loc = `AND (${near(`($2::int8[])[${iD}]`)} OR ${near(`($3::int8[])[${iD}]`)}
+            OR ${near(`($4::int8[])[${iD}]`)} OR ${near(`($5::int8[])[${iD}]`)}
+            OR (e.side = 2 AND ${hi} IS NOT NULL AND (${hi} - e.px::int8) * 10000 <= ${tol} * e.px::int8)
+            OR (e.side = 1 AND ${lo} IS NOT NULL AND (e.px::int8 - ${lo}) * 10000 <= ${tol} * e.px::int8))`;
+  }
+  const join = '';
+  // Quelle: Tagestabelle der Kandidaten (Standard, R3b; nur die Größenklassen der Mindestgröße) oder – Referenz für
+  // den Vergleichstest – die Episoden selbst. Die Regel ist in beiden Fällen dieselbe vollständige Bedingung.
+  const cand = (q.source ?? 'cand') === 'cand';
+  const table = cand ? 'refill_cand' : 'refill_episode';
+  const V1 = cand ? 'e.v1' : 'e.v1_1';
+  const dur = cand
+    ? 'e.dur'
+    : '((extract(epoch FROM e.t_last) - extract(epoch FROM e.t0)) * 1000)::int4';
+  const srcCond = cand
+    ? ` AND e.dv = ${lit(RFL_CAND_DV, 'dv')} AND e.ub >= ${rflClassSql(`${lit(q.minUsdt, 'min')}::numeric`)}`
     : '';
   const text = `
-    WITH ${ext}
+    WITH
     c AS MATERIALIZED (
       SELECT *, row_number() OVER (PARTITION BY b, side ORDER BY gp DESC, ts, px) AS rk
         FROM (
           SELECT (extract(epoch FROM e.t0) * 1000)::int8 AS ts,
                  (extract(epoch FROM e.t0) * 1000)::int8 / ${lit(tfMs, 'tf')} AS b,
-                 ((extract(epoch FROM e.t_last) - extract(epoch FROM e.t0)) * 1000)::int4 AS dur,
-                 e.side, e.px, e.g, e.v0, e.v1_1 AS v1, e.g - (e.v0 - e.v1_1) AS nq,
-                 e.g * e.px::int8 AS gp, (e.g - (e.v0 - e.v1_1)) * e.px::int8 AS np,
+                 ${dur} AS dur,
+                 e.side, e.px, e.g, e.v0, ${V1} AS v1, e.g - (e.v0 - ${V1}) AS nq,
+                 e.g * e.px::int8 AS gp, (e.g - (e.v0 - ${V1})) * e.px::int8 AS np,
                  e.x10, e.n_trades, e.flags
-            FROM refill_episode e ${join}
-           WHERE e.sym_id = $1 AND e.rv = ${lit(REFILL_RV, 'rv')}
+            FROM ${table} e ${join}
+           WHERE e.sym_id = $1 AND e.rv = ${lit(REFILL_RV, 'rv')}${srcCond}
              AND e.t0 >= ${tsLit(q.from)} AND e.t0 < ${tsLit(q.to)}
              AND (e.flags & ${lit(RFL_EXCLUDE_MASK, 'mask')}) = 0
-             AND e.v0 IS NOT NULL AND e.x10 IS NOT NULL AND e.v1_1 > 0${q.pre ? ' AND e.v0 > 0' : ''}
+             AND e.v0 IS NOT NULL AND e.x10 IS NOT NULL AND ${V1} > 0${q.pre ? ' AND e.v0 > 0' : ''}
              AND e.g * e.px::int8 >= ${lit(minUnits, 'min')}${
                q.v0MinUsdt > 0
                  ? `
@@ -219,8 +242,8 @@ export function refillSql(q: RefillQuery): { text: string; params: (string | num
                  : ''
              }
              AND e.x10::int8 * ${lit(q.tickUnits * 10_000, 'tick')} < ${lit(q.xBp, 'xbp')} * e.px::int8
-             AND e.g - (e.v0 - e.v1_1) > 0
-             AND (e.g - (e.v0 - e.v1_1)) * 100 >= ${lit(q.nPct, 'npct')} * e.g
+             AND e.g - (e.v0 - ${V1}) > 0
+             AND (e.g - (e.v0 - ${V1})) * 100 >= ${lit(q.nPct, 'npct')} * e.g
              ${loc}) r),
     tot AS (SELECT count(*) AS n FROM c),
     kk AS (
@@ -242,11 +265,12 @@ export function refillSql(q: RefillQuery): { text: string; params: (string | num
   if (q.levels) {
     const L = q.levels;
     params.push(
-      arrLit(L.day, 'day'),
       arrLit(L.pdh, 'pdh'),
       arrLit(L.pdl, 'pdl'),
       arrLit(L.vah, 'vah'),
       arrLit(L.val, 'val'),
+      arrLit(L.hi4, 'hi4'),
+      arrLit(L.lo4, 'lo4'),
     );
   }
   return { text, params };
@@ -324,19 +348,24 @@ export async function queryRefills(tx: ReadTx, q: RefillQuery): Promise<RefillRe
   return { events, bars, total, k };
 }
 
-/** Gespeicherte Zeilen je Stunde im Bereich (refill_hour: gespeicherte Episoden + Stichprobe unter F). */
+/**
+ * Zu lesende Kandidaten je Stunde im Bereich (refill_cand_hour, nur die Größenklassen der Mindestgröße – genau die
+ * Zeilen, die die Abfrage liest).
+ */
 export async function queryRefillHours(
   tx: ReadTx,
   symId: number,
   from: number,
   to: number,
+  minUsdt: number,
 ): Promise<[number, number][]> {
   const a = Math.floor(from / HOUR_MS) * HOUR_MS;
   const rows = await tx.rows(
     `SELECT ((extract(epoch FROM day::timestamp) * 1000)::int8 + hour::int8 * ${HOUR_MS}) AS h,
-            sum(n_stored + n_sampled)::int8
-       FROM refill_hour
-      WHERE sym_id = $1 AND rv = ${lit(REFILL_RV, 'rv')}
+            sum(n)::int8
+       FROM refill_cand_hour
+      WHERE sym_id = $1 AND rv = ${lit(REFILL_RV, 'rv')} AND dv = ${lit(RFL_CAND_DV, 'dv')}
+        AND ub >= ${rflClassSql(`${lit(minUsdt, 'min')}::numeric`)}
         AND day >= (${tsLit(a)} AT TIME ZONE 'UTC')::date AND day <= (${tsLit(to)} AT TIME ZONE 'UTC')::date
       GROUP BY 1 ORDER BY 1`,
     [symId],
@@ -357,7 +386,14 @@ export async function queryRefillLevels(
   s: SymbolState,
   d0: number,
   d1: number,
-): Promise<Omit<RefillLevels, 'extFrom' | 'extTo'>> {
+): Promise<{
+  day: number[];
+  d0: number;
+  pdh: (number | null)[];
+  pdl: (number | null)[];
+  vah: (number | null)[];
+  val: (number | null)[];
+}> {
   if (d1 - d0 + 1 > REFILL_LOC_MAX_DAYS) throw new Error('Ortsfilter: zu viele Tage');
   const by = new Map<
     number,
@@ -403,13 +439,72 @@ export async function queryRefillLevels(
     y.val = Math.round(lv.val);
   }
   const days = [...by.keys()].filter((d) => d >= d0 && d <= d1).sort((a, b) => a - b);
+  const span = Array.from({ length: d1 - d0 + 1 }, (_, i) => d0 + i);
   return {
     day: days,
-    pdh: days.map((d) => by.get(d)!.pdh),
-    pdl: days.map((d) => by.get(d)!.pdl),
-    vah: days.map((d) => by.get(d)!.vah),
-    val: days.map((d) => by.get(d)!.val),
+    d0,
+    pdh: span.map((d) => by.get(d)?.pdh ?? null),
+    pdl: span.map((d) => by.get(d)?.pdl ?? null),
+    vah: span.map((d) => by.get(d)?.vah ?? null),
+    val: span.map((d) => by.get(d)?.val ?? null),
   };
+}
+
+/**
+ * 4-h-Extrem je Minute in [mFrom, mTo): Hoch bzw. Tief der 1-min-Bars in [Minute − 4 h, Minute − 1 min] – wie die
+ * Fensterfunktion `RANGE BETWEEN '4 hours' PRECEDING AND '1 minute' PRECEDING` über die vorhandenen Bars, gezählt nur
+ * an Minuten mit eigener Bar (eine Episode hat immer Trades in ihrer Minute). Gleitendes Maximum/Minimum in O(n)
+ * über höchstens REFILL_LOC_MAX_DAYS · 1 440 + 240 Bars.
+ */
+export async function queryRefillExtremes(
+  tx: ReadTx,
+  symId: number,
+  mFrom: number,
+  mTo: number,
+): Promise<{ hi4: (number | null)[]; lo4: (number | null)[] }> {
+  const M = 60_000;
+  const W = REFILL_LOC_EXT_MS / M;
+  const base = mFrom / M - W;
+  const n = (mTo - mFrom) / M;
+  if (!Number.isInteger(n) || n < 0 || n > (REFILL_LOC_MAX_DAYS + 1) * 1440)
+    throw new Error('4-h-Extrem: Bereich');
+  const len = n + W;
+  const hi = new Array<number | null>(len).fill(null);
+  const lo = new Array<number | null>(len).fill(null);
+  for (const r of await tx.rows(
+    `SELECT (extract(epoch FROM ts)::int8 / 60)::int8, high_px, low_px FROM bar_1m
+      WHERE sym_id = $1 AND ts >= ${tsLit(mFrom - REFILL_LOC_EXT_MS)} AND ts < ${tsLit(mTo)}`,
+    [symId],
+  )) {
+    const k = int(r[0]) - base;
+    if (k >= 0 && k < len) {
+      hi[k] = int(r[1]);
+      lo[k] = int(r[2]);
+    }
+  }
+  const hi4 = new Array<number | null>(n).fill(null);
+  const lo4 = new Array<number | null>(n).fill(null);
+  // gleitendes Fenster [k − W, k − 1] (monotone Deques über Indizes mit Bar)
+  const dh: number[] = [];
+  const dl: number[] = [];
+  let hh = 0;
+  let hl = 0;
+  for (let k = 1; k < len; k++) {
+    const add = k - 1;
+    if (hi[add] !== null) {
+      while (dh.length > hh && hi[dh[dh.length - 1]!]! <= hi[add]!) dh.pop();
+      dh.push(add);
+      while (dl.length > hl && lo[dl[dl.length - 1]!]! >= lo[add]!) dl.pop();
+      dl.push(add);
+    }
+    while (dh.length > hh && dh[hh]! < k - W) hh++;
+    while (dl.length > hl && dl[hl]! < k - W) hl++;
+    if (k >= W && hi[k] !== null) {
+      hi4[k - W] = dh.length > hh ? hi[dh[hh]!]! : null;
+      lo4[k - W] = dl.length > hl ? lo[dl[hl]!]! : null;
+    }
+  }
+  return { hi4, lo4 };
 }
 
 function versionOf(parts: unknown[], final: boolean, fp: string): string {
@@ -426,17 +521,14 @@ async function readRefillInfo(
   from: number,
   to: number,
 ): Promise<RefillInfo> {
-  const ms = (c: string) => `(extract(epoch FROM ${c}) * 1000)::int8`;
   const info: RefillInfo = { days: new Map(), gaps: [] };
   for (const r of await tx.rows(
-    `SELECT (day - DATE '1970-01-01')::int, state, f_usdt::float8,
-            coalesce(n_episodes, 0)::int8 + coalesce(n_sampled, 0)::int8,
-            state || '|' || coalesce(${ms('finished_at')}::text, '') || '|' ||
-              coalesce(n_episodes::text, '') || '|' || coalesce(n_sampled::text, '') || '|' ||
-              coalesce(${ms('written_to')}::text, '')
-       FROM refill_status
-      WHERE sym_id = $1 AND rv = ${lit(REFILL_RV, 'rv')}
-        AND day >= (${tsLit(from)} AT TIME ZONE 'UTC')::date AND day <= (${tsLit(to)} AT TIME ZONE 'UTC')::date`,
+    `SELECT (s.day - DATE '1970-01-01')::int, s.state, s.f_usdt::float8,
+            coalesce(s.n_episodes, 0)::int8 + coalesce(s.n_sampled, 0)::int8, ${REFILL_DAY_FP_SQL},
+            ${REFILL_DERIVED_SQL}
+       FROM refill_status s ${REFILL_CAND_JOIN_SQL}
+      WHERE s.sym_id = $1 AND s.rv = ${lit(REFILL_RV, 'rv')}
+        AND s.day >= (${tsLit(from)} AT TIME ZONE 'UTC')::date AND s.day <= (${tsLit(to)} AT TIME ZONE 'UTC')::date`,
     [symId],
   ))
     info.days.set(int(r[0]), {
@@ -444,6 +536,7 @@ async function readRefillInfo(
       fUsdt: r[2] === null ? null : Number(r[2]),
       rows: int(r[3]),
       fp: String(r[4]),
+      derived: r[5] === true,
     });
   for (const r of await tx.rows(
     `SELECT ${ms('from_ts')}, ${ms('to_ts')}, reason FROM refill_gap
@@ -509,7 +602,7 @@ export function registerRefillRoutes(app: FastifyInstance, deps: Deps): void {
       dataVersion: versionOf(parts, plan0.final, plan0.fingerprint),
       final: plan0.final,
     };
-    req.ctx.src = 'refill_episode';
+    req.ctx.src = 'refill_cand';
     const key = `rfl|${s.name}|${tf}|${from}|${to}|${minReq}|${nPct}|${xBp}|${preVis ? 1 : 0}|${v0Min}|${loc}`;
     const unitsPerUsdt = 10 ** (s.priceDecimals + s.qtyDecimals);
     return serveVersioned(deps, req, reply, key, pre, async (ctx) => {
@@ -518,12 +611,12 @@ export function registerRefillRoutes(app: FastifyInstance, deps: Deps): void {
         const plan = refillPlan(from, to, info, now);
         // F der gespeicherten Tage: darunter gibt es keine Zeilen (nur die Stichprobe, nie ein Ereignis)
         const minUsdt = Math.max(minReq, Math.ceil(plan.storedMinUsdt ?? 0));
-        const hours = await queryRefillHours(tx, s.symId, from, to);
+        const hours = await queryRefillHours(tx, s.symId, from, to, minUsdt);
         const scanned = hours.reduce((a, h) => a + h[1], 0);
         if (scanned > REFILL_MAX_SOURCE_ROWS) {
           const suggestTo = refillSuggestTo(hours, from, tfSec * 1000, REFILL_MAX_SOURCE_ROWS);
           throw unprocessable(
-            `Bereich zu groß (${scanned} gespeicherte Episoden > ${REFILL_MAX_SOURCE_ROWS}); kürzer anfragen`,
+            `Bereich zu groß (${scanned} zu lesende Kandidaten > ${REFILL_MAX_SOURCE_ROWS}); kürzer anfragen`,
             {
               reason: 'source_rows_exceeded',
               rows: scanned,
@@ -556,10 +649,18 @@ export function registerRefillRoutes(app: FastifyInstance, deps: Deps): void {
           const lv = await queryRefillLevels(tx, s, fd, ld);
           const have = new Set(lv.day);
           locMissingDays = plan.storedDays.filter((d) => !have.has(d)).length;
+          const mFrom = Math.max(from, fd * DAY_MS);
+          const mTo = Math.min(to, (ld + 1) * DAY_MS);
+          const ex = await queryRefillExtremes(tx, s.symId, mFrom, mTo);
           levels = {
-            ...lv,
-            extFrom: Math.max(from, fd * DAY_MS) - REFILL_LOC_EXT_MS,
-            extTo: Math.min(to, (ld + 1) * DAY_MS),
+            d0: lv.d0,
+            pdh: lv.pdh,
+            pdl: lv.pdl,
+            vah: lv.vah,
+            val: lv.val,
+            mFrom,
+            hi4: ex.hi4,
+            lo4: ex.lo4,
           };
         }
         const res = empty

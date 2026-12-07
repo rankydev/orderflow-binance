@@ -16,6 +16,7 @@ export * from './live/wire.ts';
 export * from './live/book-wire.ts';
 export * from './liq/codec.ts';
 export * from './refill/chart.ts';
+export * from './refill/cand-sql.ts';
 export * from './book/index.ts';
 export * from './oi/metrics.ts';
 export * from './funding/rate.ts';

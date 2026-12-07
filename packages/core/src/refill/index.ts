@@ -7,3 +7,4 @@ export * from './classify.ts';
 export * from './probe.ts';
 export * from './measure.ts';
 export * from './chart.ts';
+export * from './cand-sql.ts';

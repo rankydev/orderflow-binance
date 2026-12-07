@@ -192,6 +192,20 @@ suite('release.sh harden_check: Release mit Migration 0020 (neue Rolle of_oi)', 
     expect(harden('nach den Migrationen').out).toContain('HARDEN_OK');
   });
 
+  it('0024: Tagestabelle – of_api liest nur, of_refill schreibt; Abweichung → Abbruch mit Grund', async () => {
+    const ok = harden('nach den Migrationen');
+    expect(ok.out).toContain('refillcand|api_read=true|api_write=false|refill_write=true');
+    expect(ok.out).toContain('HARDEN_OK');
+    await sql`GRANT INSERT ON refill_cand TO of_api`;
+    const r = harden('nach den Migrationen');
+    expect(r.status).toBe(1);
+    expect(r.out).toMatch(
+      /Rechte auf refill_cand\* nicht wie nach Migration 0024 \(refillcand\|.*api_write=true/,
+    );
+    await sql`REVOKE INSERT ON refill_cand FROM of_api`;
+    expect(harden('nach den Migrationen').out).toContain('HARDEN_OK');
+  });
+
   it('dbq-Fehler und unerwartete Antworten brechen ausdrücklich ab', () => {
     const src = readFileSync(join(REPO, 'deploy/release.sh'), 'utf8');
     // dbq-Aufrufe der Funktion auf scheiternde bzw. unsinnig antwortende Varianten umlenken

@@ -12,11 +12,27 @@
 // (refill-backfill --redo) ersetzt; die Version enthält dafür den Fingerabdruck (Zustand, Ende des Laufs,
 // Zeilenzahl) jedes berührten Tages – eine ersetzte Fassung bekommt eine neue Version (der Browser
 // revalidiert finale Antworten nach höchstens einer Woche, FINAL_CACHE).
-import type { RflCoverageReason, RflCoverageSpan } from '@orderflow/core';
+import { RFL_CAND_DV, type RflCoverageReason, type RflCoverageSpan } from '@orderflow/core';
 import { DAY_MS } from './params.ts';
 
 /** Regelversion der gespeicherten Episoden, die die Ebene liest (KONZEPT-REFILL §2). */
 export const REFILL_RV = 1;
+
+export const ms = (c: string) => `(extract(epoch FROM ${c}) * 1000)::int8`;
+
+/**
+ * Gemeinsame SQL-Teile für Katalog und Antwort (gleicher Fingerabdruck → gleiche Version): refill_status als `s`,
+ * die Ableitung der Tagestabelle (R3b) als `c`. Ein Tag zählt nur als gespeichert, wenn er in der aktuellen
+ * Ableitungsversion aus GENAU diesem Lauf abgeleitet ist (src_finished = finished_at); eine Wiederholung ohne neue
+ * Ableitung erscheint bis dahin als „nicht berechnet".
+ */
+export const REFILL_CAND_JOIN_SQL = `LEFT JOIN refill_cand_day c ON c.sym_id = s.sym_id AND c.day = s.day
+                       AND c.rv = s.rv AND c.dv = ${RFL_CAND_DV}`;
+export const REFILL_DERIVED_SQL = `(c.sym_id IS NOT NULL AND c.src_finished IS NOT DISTINCT FROM s.finished_at)`;
+export const REFILL_DAY_FP_SQL = `s.state || '|' || coalesce(${ms('s.finished_at')}::text, '') || '|' ||
+              coalesce(s.n_episodes::text, '') || '|' || coalesce(s.n_sampled::text, '') || '|' ||
+              coalesce(${ms('s.written_to')}::text, '') || '|' || coalesce(c.n::text, '-') || '|' ||
+              coalesce(${ms('c.derived_at')}::text, '')`;
 
 export interface RefillDay {
   state: string;
@@ -24,8 +40,10 @@ export interface RefillDay {
   fUsdt: number | null;
   /** gespeicherte Zeilen (Episoden + Stichprobe unter F) */
   rows: number;
-  /** Fingerabdruck (Zustand, Ende des Laufs, Zähler) */
+  /** Fingerabdruck (Zustand, Ende des Laufs, Zähler, Ableitung) */
   fp: string;
+  /** Tagestabelle der Kandidaten für diesen Lauf in der aktuellen Version abgeleitet (R3b) */
+  derived: boolean;
 }
 
 /** Refill je Symbol (Migration 0022); null im Katalog = Tabellen fehlen oder nicht lesbar. */
@@ -46,7 +64,8 @@ export interface RefillPlan {
   storedDays: number[];
 }
 
-const stored = (d: RefillDay | undefined) => d?.state === 'ok' || d?.state === 'tail_pending';
+const stored = (d: RefillDay | undefined) =>
+  (d?.state === 'ok' || d?.state === 'tail_pending') && d.derived;
 
 export function refillPlan(
   from: number,

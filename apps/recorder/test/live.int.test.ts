@@ -387,6 +387,10 @@ const RECORDER_READS_ONLY = [
   'refill_hour',
   'refill_gap',
   'refill_status',
+  // Refill R3b (0024): Tagestabelle der Kandidaten, gehört der Nachrechnung (of_refill)
+  'refill_cand',
+  'refill_cand_hour',
+  'refill_cand_day',
 ];
 const ROLE_DAY = '2026-09-14';
 const H3_DAY = '2026-09-15';

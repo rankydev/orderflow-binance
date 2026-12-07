@@ -11,6 +11,10 @@
 //   main.ts measure  --symbol S[,S] --date D[,D] [--out DATEI]            Messlauf R0, schreibt NICHTS in die DB
 //   main.ts decide   DATEI…                                                Entscheidungsregel F aus Messergebnissen
 //   main.ts status   [--days 20]                                           Status, Größen, Lücken (nur lesend)
+//   main.ts cand     [--from D] [--to D] [--symbol S[,S]] [--all]          Tagestabelle der Kandidaten (R3b) aus den
+//                                                     gespeicherten Episoden nachfüllen (ohne Rohdaten): je fehlendem,
+//                                                     veraltetem oder nach einer Wiederholung nicht mehr passendem Tag;
+//                                                     --all leitet alle Tage im Bereich neu ab
 //
 // Schutz des laufenden Betriebs: kein Symbol-Tag beginnt im Ruhefenster (OF_REFILL_QUIET_*, Standard 07:45–09:30
 // UTC) oder solange Importer/Finalisierung die Sperre 7042025 halten (geprüft vor JEDEM Symbol-Tag; ein Backfill
@@ -27,6 +31,7 @@ import {
 } from '@orderflow/core/refill';
 import { connect, type Sql } from '@orderflow/db';
 import { inQuiet, parseRefillConfig, type RefillAppConfig } from './config.ts';
+import { backfillCand } from './cand.ts';
 import { cleanWork } from './work.ts';
 import {
   dayBounds,
@@ -170,7 +175,7 @@ async function status(sql: Sql, nDays: number): Promise<void> {
     SELECT h.hypertable_name AS t, pg_size_pretty(hypertable_size(format('%I', h.hypertable_name)::regclass)) AS total,
            (SELECT count(*) FROM timescaledb_information.chunks c WHERE c.hypertable_name = h.hypertable_name) AS chunks,
            (SELECT count(*) FROM timescaledb_information.chunks c WHERE c.hypertable_name = h.hypertable_name AND c.is_compressed) AS compressed
-      FROM timescaledb_information.hypertables h WHERE h.hypertable_name IN ('refill_episode', 'refill_probe') ORDER BY 1`;
+      FROM timescaledb_information.hypertables h WHERE h.hypertable_name IN ('refill_episode', 'refill_probe', 'refill_cand') ORDER BY 1`;
   for (const s of sizes)
     console.log(`size|${s.t}|${s.total}|chunks=${s.chunks}|columnstore=${s.compressed}`);
   const raw = await sql`
@@ -198,6 +203,7 @@ async function main(argv: string[]): Promise<number> {
       redo: { type: 'boolean' },
       'allow-degrade': { type: 'boolean' },
       force: { type: 'boolean' },
+      all: { type: 'boolean' },
       'row-bytes': { type: 'string' },
     },
   });
@@ -224,6 +230,22 @@ async function main(argv: string[]): Promise<number> {
     const syms = (v.symbol ?? 'BTCUSDT,ETHUSDT').split(',').map((s) => s.trim());
     for (const s of syms) getSymbol(s);
     await sqlRead`SET default_transaction_read_only = on`;
+    if (cmd === 'cand') {
+      // nur Ableitung aus refill_episode (keine Rohdaten); dieselbe Sperre wie die Nachrechnung
+      await takeLock(sql);
+      const r = await backfillCand(
+        sql,
+        syms.map((x) => getSymbol(x).symId),
+        v.from ?? '2000-01-01',
+        v.to ?? '2999-12-31',
+        REFILL_RULE_VERSION,
+        !!v.all,
+        log,
+      );
+      log(`cand: ${r.days} Symbol-Tage abgeleitet, ${r.rows} Kandidaten`);
+      console.log(JSON.stringify({ cand: r }));
+      return 0;
+    }
     if (cmd === 'measure' || cmd === 'day' || cmd === 'backfill') {
       await takeLock(sql);
       const n = cleanWork(cfg.workDir);
@@ -298,7 +320,7 @@ async function main(argv: string[]): Promise<number> {
       return rc;
     }
     console.error(
-      'Verwendung: main.ts day|backfill|measure|decide|status … (siehe Kopf der Datei)',
+      'Verwendung: main.ts day|backfill|cand|measure|decide|status … (siehe Kopf der Datei)',
     );
     return 2;
   } finally {

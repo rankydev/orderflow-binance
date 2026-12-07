@@ -255,12 +255,22 @@ describe('Rollen (0021)', () => {
 describe('Migration 0021', () => {
   it('down entfernt die Tabellen, up stellt sie samt Rechten wieder her', async () => {
     // 0022/0023 (Refill) liegen darüber und werden mit zurückgerollt
-    expect(await migrateDown(sql, 3)).toEqual(['0023_refill_api', '0022_refill', '0021_funding']);
+    expect(await migrateDown(sql, 4)).toEqual([
+      '0024_refill_cand',
+      '0023_refill_api',
+      '0022_refill',
+      '0021_funding',
+    ]);
     const [g] =
       await sql`SELECT to_regclass('funding_rate') AS a, to_regclass('funding_month') AS b,
                                  to_regclass('oi_5m') IS NOT NULL AS oi`;
     expect(g).toEqual({ a: null, b: null, oi: true });
-    expect(await migrateUp(sql)).toEqual(['0021_funding', '0022_refill', '0023_refill_api']);
+    expect(await migrateUp(sql)).toEqual([
+      '0021_funding',
+      '0022_refill',
+      '0023_refill_api',
+      '0024_refill_cand',
+    ]);
     const [h] = await sql`
       SELECT has_column_privilege('of_oi', 'funding_rate', 'rate', 'INSERT') AS i,
              has_table_privilege('of_oi', 'funding_rate', 'UPDATE') AS u,

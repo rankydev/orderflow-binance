@@ -10,7 +10,10 @@
 //  - /symbols kündigt die Ebene an (refills, limits.refills).
 import {
   decodeRfl,
+  candDeriveSql,
+  rflSizeClass,
   isRefillCandidate,
+  RFL_CAND_DV,
   parseConfig,
   RFL_RULE,
   type DbConfig,
@@ -22,7 +25,12 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { parseApiConfig, type ApiConfig } from '../src/config.ts';
 import { startApi, type RunningApi } from '../src/main.ts';
 import { refillThinK } from '../src/refill-plan.ts';
-import { REFILL_MAX_ROWS, REFILL_MAX_SOURCE_ROWS } from '../src/routes/refills.ts';
+import {
+  queryRefillExtremes,
+  REFILL_MAX_ROWS,
+  REFILL_MAX_SOURCE_ROWS,
+  refillSql,
+} from '../src/routes/refills.ts';
 import { mirrorApiRole } from './api-role.ts';
 
 const base = parseConfig(process.env).db;
@@ -106,6 +114,16 @@ async function insertEpisodes(eps: Ep[], symId = 1): Promise<void> {
   }));
   for (let i = 0; i < cols.length; i += 2000)
     await admin`INSERT INTO refill_episode ${admin(cols.slice(i, i + 2000))}`;
+  // Tagestabelle der Kandidaten (R3b) für die berührten Tage neu ableiten – wie der Batch nach dem Schreiben
+  for (const d of new Set(eps.map((e) => Math.floor(e.t / DAY) * DAY))) await derive(symId, d);
+}
+
+/** Ableitung eines Symbol-Tags (core candDeriveSql, wie apps/refill) in einer Transaktion. */
+async function derive(symId: number, dayMs: number): Promise<void> {
+  const day = new Date(dayMs).toISOString().slice(0, 10);
+  await admin.begin(async (tx) => {
+    for (const q of candDeriveSql(symId, day, 1)) await tx.unsafe(q);
+  });
 }
 
 /** Deterministischer Zufall (Mulberry32). */
@@ -263,6 +281,26 @@ beforeAll(async () => {
       q_trades: 0,
     });
   await admin`INSERT INTO refill_hour ${admin(hours)}`;
+  // ETH: je ein Kandidat an E10 und E30 (Ortsfilter-Grenze)
+  for (const t of [E10 + H, E30 + H])
+    await insertEpisodes(
+      [{ t, side: 1, px: 2_000_000, g: 100_000, v0: 1000, v1: 1000, x10: 0, flags: 0 }],
+      2,
+    );
+  // gespeicherte Tage ohne Episoden ableiten (Tageszeile n = 0), D3: synthetisch zu viele Kandidaten je Stunde
+  for (const d of [D3, D5]) await derive(1, d);
+  const ch: Record<string, unknown>[] = [];
+  for (let h = 0; h < 24; h++)
+    ch.push({
+      sym_id: 1,
+      day: new Date(D3).toISOString().slice(0, 10),
+      hour: h,
+      rv: 1,
+      dv: RFL_CAND_DV,
+      ub: 5,
+      n: 150_000,
+    });
+  await admin`INSERT INTO refill_cand_hour ${admin(ch)}`;
   // Ortsfilter: 1-min-Bars für D0 (Vortag von D1: Hoch 56 000, Tief 54 000) und D1 bis Stunde 12
   const bars: Record<string, unknown>[] = [];
   for (let m = 0; m < 24 * 60 + 12 * 60 + 30; m++) {
@@ -298,7 +336,7 @@ beforeAll(async () => {
   // Columnstore für D0 (wie nach 4 Tagen im Betrieb)
   const chunks = await admin<{ c: string; s: Date }[]>`
     SELECT format('%I.%I', chunk_schema, chunk_name) AS c, range_start AS s FROM timescaledb_information.chunks
-     WHERE hypertable_name = 'refill_episode'`;
+     WHERE hypertable_name IN ('refill_episode', 'refill_cand')`;
   for (const { c, s } of chunks)
     if (s.getTime() === D0) await admin.unsafe(`CALL convert_to_columnstore('${c}'::regclass)`);
   api = await startApi(apiCfg(), { logger: false });
@@ -317,6 +355,177 @@ afterAll(async () => {
 const key = (t: number, side: number, px: number) => `${t}|${side}|${px}`;
 const keysOf = (d: DecodedRfl) =>
   [...d.events.ts].map((t, i) => key(t, d.events.side[i]!, d.events.px[i]!)).sort();
+
+describe('Tagestabelle der Kandidaten (R3b)', () => {
+  const base = {
+    symId: 1,
+    tickUnits: TICK,
+    unitsPerUsdt: U,
+    maxRows: REFILL_MAX_ROWS,
+    levels: null,
+  };
+  const tx = {
+    rows: (t: string, p: unknown[] = []) => admin.unsafe(t, p as never[]).values(),
+  } as never;
+  const run = async (q: Parameters<typeof refillSql>[0]) => {
+    const { text, params } = refillSql(q);
+    const rows = await admin.unsafe(text, params as never[]).values();
+    return rows.map((r) => JSON.stringify(r)).sort();
+  };
+
+  it('Abfrage über refill_cand = Abfrage über refill_episode (Kandidaten, Ausdünnung, Bar-Summen, Ortsfilter)', async () => {
+    const cases = [
+      {
+        from: D0,
+        to: D1 + 12 * H,
+        tfSec: 300,
+        minUsdt: 10_000,
+        nPct: 50,
+        xBp: 2,
+        pre: true,
+        v0MinUsdt: 0,
+      },
+      {
+        from: D0,
+        to: D1 + 12 * H,
+        tfSec: 3600,
+        minUsdt: 10_000,
+        nPct: 0,
+        xBp: 50,
+        pre: false,
+        v0MinUsdt: 0,
+      },
+      {
+        from: D0,
+        to: D1 + 12 * H,
+        tfSec: 60,
+        minUsdt: 100_000,
+        nPct: 25,
+        xBp: 5,
+        pre: true,
+        v0MinUsdt: 50_000,
+      },
+      {
+        from: D0,
+        to: D0 + 2 * DAY,
+        tfSec: 86400,
+        minUsdt: 160_000,
+        nPct: 100,
+        xBp: 1,
+        pre: false,
+        v0MinUsdt: 0,
+      },
+      // Ausdünnung (12 000 Kandidaten in einer Bar)
+      {
+        from: D1 + 20 * H,
+        to: D1 + 21 * H,
+        tfSec: 3600,
+        minUsdt: 10_000,
+        nPct: 50,
+        xBp: 2,
+        pre: true,
+        v0MinUsdt: 0,
+      },
+    ];
+    for (const c of cases) {
+      const a = await run({ ...base, ...c, source: 'cand' });
+      const b = await run({ ...base, ...c, source: 'episode' });
+      expect(a.length).toBeGreaterThan(1);
+      expect(a).toEqual(b);
+    }
+    const ex = await queryRefillExtremes(tx, 1, D1, D1 + DAY);
+    const levels = {
+      d0: D1 / DAY,
+      pdh: [5_600_000],
+      pdl: [5_400_000],
+      vah: [5_500_500],
+      val: [5_500_500],
+      mFrom: D1,
+      hi4: ex.hi4,
+      lo4: ex.lo4,
+    };
+    const q = {
+      ...base,
+      from: D1,
+      to: D1 + DAY,
+      tfSec: 60,
+      minUsdt: 10_000,
+      nPct: 0,
+      xBp: 50,
+      pre: false,
+      v0MinUsdt: 0,
+      levels,
+    };
+    expect(await run({ ...q, source: 'cand' })).toEqual(await run({ ...q, source: 'episode' }));
+  });
+
+  it('4-h-Extrem in JS = Fensterfunktion RANGE 4 h … 1 min PRECEDING über bar_1m', async () => {
+    const ex = await queryRefillExtremes(tx, 1, D0 + 2 * H, D1 + 13 * H);
+    const rows = await admin.unsafe(
+      `SELECT (extract(epoch FROM ts)::int8 * 1000) AS t, max(high_px) OVER w AS h, min(low_px) OVER w AS l
+         FROM bar_1m WHERE sym_id = 1 AND ts >= $1 AND ts < $2
+       WINDOW w AS (ORDER BY ts RANGE BETWEEN '4 hours'::interval PRECEDING AND '1 minute'::interval PRECEDING)`,
+      [new Date(D0 - 2 * H), new Date(D1 + 13 * H)],
+    );
+    let n = 0;
+    for (const r of rows) {
+      const t = Number(r.t);
+      if (t < D0 + 2 * H) continue;
+      const k = (t - (D0 + 2 * H)) / 60_000;
+      expect([ex.hi4[k], ex.lo4[k]]).toEqual([r.h, r.l]);
+      n++;
+    }
+    expect(n).toBeGreaterThan(1000);
+    // Minuten ohne Bar (nach 12:30 an D1): null
+    expect(ex.hi4[ex.hi4.length - 1]).toBeNull();
+  });
+
+  it('Ableitung: nur mögliche Kandidaten, Größenklasse, Stundenzähler, wiederholbar', async () => {
+    const day = new Date(D0).toISOString().slice(0, 10);
+    const [x] = await admin`
+      SELECT (SELECT count(*)::int FROM refill_cand WHERE sym_id = 1 AND t0 >= ${new Date(D0)} AND t0 < ${new Date(D1)}) AS c,
+             (SELECT sum(n)::int FROM refill_cand_hour WHERE sym_id = 1 AND day = ${day}::date) AS h,
+             (SELECT n FROM refill_cand_day WHERE sym_id = 1 AND day = ${day}::date AND dv = ${RFL_CAND_DV}) AS d`;
+    const want = RANDOM.filter(
+      (e) =>
+        e.t < D1 &&
+        isRefillCandidate(e, { minUsdt: 0, nPct: 0, xBp: 50, pre: false, v0MinUsdt: 0 }, TICK, U),
+    ).length;
+    expect(x).toEqual({ c: want, h: want, d: want });
+    // Größenklasse = ⌊log2(G·P / 10 000 USDT)⌋
+    const rows = await admin<{ g: string; px: number; ub: number }[]>`
+      SELECT g, px, ub FROM refill_cand WHERE sym_id = 1 AND t0 >= ${new Date(D0)} AND t0 < ${new Date(D1)} LIMIT 300`;
+    for (const r of rows) expect(r.ub).toBe(rflSizeClass((Number(r.g) * r.px) / U));
+    // erneut ableiten (auch im Columnstore, D0): gleiches Ergebnis
+    await derive(1, D0);
+    const [y] = await admin`
+      SELECT count(*)::int AS c FROM refill_cand WHERE sym_id = 1 AND t0 >= ${new Date(D0)} AND t0 < ${new Date(D1)}`;
+    expect(y!.c).toBe(want);
+  });
+
+  it('nicht (oder nicht für diesen Lauf) abgeleiteter Tag erscheint als „nicht berechnet"', async () => {
+    const D7 = D0 + 7 * DAY;
+    const day = new Date(D7).toISOString().slice(0, 10);
+    await admin`INSERT INTO refill_status (sym_id, day, rv, state, f_usdt, written_to, finished_at, run_state)
+                VALUES (1, ${day}::date, 1, 'ok', 10000, ${new Date(D7 + DAY)}, ${new Date(D7 + DAY + H)}, 'done')`;
+    await insertEpisodes([
+      { t: D7 + H, side: 1, px: 5_500_000, g: 3000, v0: 2000, v1: 4000, x10: 0, flags: 0 },
+    ]);
+    const ok = (await get(url(D7, D7 + DAY, 'min=10000'))).decode();
+    expect(ok.meta.coverage).toEqual([{ from: D7, to: D7 + DAY, status: 'ok', reason: null }]);
+    expect(ok.events.ts.length).toBe(1);
+    // Wiederholung des Tages ohne neue Ableitung (anderes Laufende): bis zur Ableitung „nicht berechnet"
+    await admin`UPDATE refill_status SET finished_at = finished_at + interval '1 hour' WHERE sym_id = 1 AND day = ${day}::date`;
+    const stale = (await get(url(D7, D7 + DAY, 'min=10001'))).decode();
+    expect(stale.meta.coverage).toEqual([
+      { from: D7, to: D7 + DAY, status: 'none', reason: 'not_computed' },
+    ]);
+    expect(stale.events.ts.length).toBe(0);
+    await derive(1, D7);
+    const again = (await get(url(D7, D7 + DAY, 'min=10002'))).decode();
+    expect(again.events.ts.length).toBe(1);
+  });
+});
 
 describe('GET /api/v1/refills', () => {
   it('SQL-Regel = Referenz isRefillCandidate (zufällige Episoden, Columnstore und Zeilenspeicher)', async () => {
@@ -454,7 +663,7 @@ describe('GET /api/v1/refills', () => {
     const j = r.json();
     expect(j.reason).toBe('source_rows_exceeded');
     expect(j.limit).toBe(REFILL_MAX_SOURCE_ROWS);
-    // 1,2 Mio. je Stunde (beide Seiten): 2 Stunden passen in 2,5 Mio.
+    // 150 000 je Stunde: 2 Stunden passen in 400 000
     expect(j.suggestTo).toBe(D3 + 2 * H);
     expect(r.res.headers.get('cache-control')).toBe('no-store');
   });
@@ -543,7 +752,7 @@ describe('GET /api/v1/refills', () => {
     expect(j.limits.refills.rule).toBe(RFL_RULE);
     expect(j.limits.refills.provisional).toBe(true);
     const btc = j.symbols.find((s) => s.name === 'BTCUSDT')!;
-    expect(btc.refills).toEqual({ available: true, days: 4, from: D0, to: D5 + DAY });
+    expect(btc.refills).toEqual({ available: true, days: 5, from: D0, to: D0 + 8 * DAY });
     const eth = j.symbols.find((s) => s.name === 'ETHUSDT')!;
     expect(eth.refills).toEqual({ available: true, days: 2, from: E10, to: E30 + DAY });
     const sol = j.symbols.find((s) => s.name === 'SOLUSDT')!;

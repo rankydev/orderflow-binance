@@ -20,6 +20,7 @@ import {
 } from '@orderflow/core/refill';
 import type { Sql } from '@orderflow/db';
 import { bookEvents, dbBookStore, newBookStats, type BookSourceStats } from './book-source.ts';
+import { deriveCandDay } from './cand.ts';
 import { feed } from './merge-loop.ts';
 import {
   EPISODE_COLS,
@@ -365,6 +366,8 @@ async function writeDay(
         n_sampled = EXCLUDED.n_sampled, n_probes = EXCLUDED.n_probes, started_at = EXCLUDED.started_at,
         finished_at = EXCLUDED.finished_at, params = EXCLUDED.params, stats = EXCLUDED.stats,
         run_state = 'done', run_note = NULL`;
+    // Tagestabelle der Kandidaten (R3b) in derselben Transaktion: konsistent mit den Episoden und refill_status
+    await deriveCandDay(tx as unknown as Parameters<typeof deriveCandDay>[0], symId, day, rv);
   });
 }
 
