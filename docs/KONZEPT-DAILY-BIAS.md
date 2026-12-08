@@ -1515,8 +1515,7 @@ Bootstrap, `VB`) unverändert mit.
   - Der zweite Ausbruch bleibt **nicht** öfter draußen: gleich bedingt 21,3 % gegen 21,9 % (5 min VP), alle gegen alle
     26,3 % gegen 29,6 %. Der frühere Vergleich +4 bis +8 pp war ein Auswahl-Artefakt.
   - Nach Berührung der Gegenkante „Schluss jenseits 78 %" ist Geometrie (Schluss jenseits liegt viel näher als die Mitte);
-    gegen eine grobe Irrfahrt eher Abweisung, unsicher. Das exakte Berührungsrennen Mitte gegen halbe VA-Breite jenseits
-    liegt beim Zufallswert (5 min VP 49,2 % gegen p₀ 51,8 %, n 118).
+    das exakte Berührungsrennen Mitte gegen halbe VA-Breite jenseits liegt beim Zufallswert (5 min VP 49,2 % gegen p₀ 51,8 %, n 118).
   - **Fazit:** Ein Ausbruch per einzelnem Kerzenschluss ist fast immer kurz; meist folgt ein weiterer Schluss jenseits
     derselben Kante – so oft, wie es der Zufall bei dieser Lage erwarten lässt (Pendeln um die Kante, kein Signal). Warten
     auf Rückkehr und zweiten Ausbruch bringt nach diesen Daten keinen messbaren Vorteil gegenüber dem ersten Ausbruch;
@@ -1544,8 +1543,12 @@ Bootstrap, `VB`) unverändert mit.
   - Treffer-Skizze (ohne Kosten, Zufall 50 %): L 46–52,5 %, S 50–53 %. An Placebo-Bändern läuft der Kurs nach dem
     Durchbruch eher weiter (S dort ≈ 47 %), an der echten VA nicht – die echte Kante bremst also allenfalls leicht,
     ergibt aber keine Trefferquote über 50 %, die Kosten tragen würde.
-  - **Antwort auf die Nutzerfrage:** Weder das Warten auf eine echte Rückkehr mit erneutem Ausbruch (Long-Idee) noch der
-    Handel ab der 25-%-Marke Richtung Gegenkante (Short-Idee) zeigt auf diesen Daten einen Vorteil.
+  - **Antwort auf die Nutzerfrage: kein verwertbarer Vorteil.** Einziges Muster mit durchgehend gleichem Vorzeichen: S ab
+    T liegt in allen 8 Zellen über dem Placebo P2 (+2,5 bis +6,5 pp); am Placebo liegt S selbst bei ≈ 47 %, „Zufall 50 %"
+    gilt also nur näherungsweise, fairer Bezug ist echt − Placebo. L nach Z bei k = 6 liegt in allen 4 Zellen 3,7–6,1 pp
+    unter dem Placebo und unter 50 % (46–48 %; L nach T bei k = 6 ähnlich, uneinheitlich) – Long nach erneutem Ausbruch mit weitem Ziel eher schlechter als Zufall.
+    Ein Handelsvorteil folgt daraus nicht: absolute Quote ≤ 53 %, nach Kosten wären grob deutlich über 55 % nötig (grobe
+    Einordnung, nicht aus dem Lauf).
 
 ---
 

@@ -412,7 +412,7 @@ function tree(r: FuResult, tf: number, v: string): string[] {
     `   │  ├─ Schluss nach 60 min draußen: ${sh(Q('S3_b2out60'))} (erster Ausbruch derselben Fälle ${sh(Q('S3_e1out60'))}; ungleich bedingt, nur Beiwerk), Weite mit/gegen ${qd(d.b2Mfe, nf)} / ${qd(d.b2Mae, nf)} ATR (erster ${qd(d.e1Mfe, nf)} / ${qd(d.e1Mae, nf)})`,
     `   │  └─ kehrt erneut zurück: ${shr(Q('S3_ret'))} → danach dritter Ausbruch: ${shr(Q('S3_third'))}`,
     `   ├─ Gegenkante berührt zuerst: ${shr(Q('A_counter'))} · ${T('A_counter')}`,
-    `   │  ├─ Schluss jenseits der Gegenkante zuerst: ${shr(Q('X_break'))} – Geometrie: der Schluss jenseits liegt einen Kerzenschluss entfernt, die Mitte eine halbe VA-Breite; grobe Irrfahrt-Schätzung (Review 1) „Mitte zuerst" nur ≈ 6–12 % (5 min) bzw. 3–8 % (1 min) → gegen den Zufall gelesen eher Abweisung an der Gegenkante, aber grob und unsicher; kein Argument für einen Handel in Ausbruchsrichtung dort`,
+    `   │  ├─ Schluss jenseits der Gegenkante zuerst: ${shr(Q('X_break'))} – Geometrie: der Schluss jenseits liegt einen Kerzenschluss entfernt, die Mitte eine halbe VA-Breite; grobe Irrfahrt-Schätzung (Review 1) „Mitte zuerst" nur ≈ 6–12 % (5 min) bzw. 3–8 % (1 min); der Rohwert ist kein Argument für einen Handel in Ausbruchsrichtung dort – das exakte Berührungsrennen unten liegt beim Zufall`,
     `   │  ├─ zurück zur VA-Mitte zuerst: ${shr(Q('X_mid'))}`,
     `   │  ├─ weder noch: ${sh(Q('X_neither'))}`,
     `   │  └─ gleiche Messart mit p₀ (Berührung VA-Mitte gegen halbe VA-Breite jenseits der Gegenkante): Mitte zuerst ${shr(Q('Y_raw'))}, p₀ ${sh(Q('Y_p0'))}, Überschuss ${ex(Q('Y_ex'))}`,
@@ -687,6 +687,7 @@ export function runFu(o: { researchDir: string; outDir: string }): FuResult {
     'b2StaysOut',
     'retAfterB2',
     'third',
+    's2b',
   ] as const;
   const cond = (x: Stage2 | null, k: CondKey) => {
     const c = x?.cond[k];
@@ -726,6 +727,7 @@ export function runFu(o: { researchDir: string; outDir: string }): FuResult {
           x.b2 === null ? null : (ev(x.b2)?.staysOut ?? x.b2),
           x.s3?.ret ?? null,
           x.s3?.third ?? null,
+          x.s2b === null || x.s2b === 'ambig' ? x.s2b : [x.s2b.p0, x.s2b.res],
         ];
       }),
     }),

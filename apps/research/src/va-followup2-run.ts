@@ -401,6 +401,10 @@ export function render2(r: F2Result): string {
       }
   o.push(
     '',
+    '**Gesamtaussage: kein verwertbarer Vorteil.** Das einzige Muster mit durchgehend gleichem Vorzeichen: **S ab T** liegt in allen 8 Zellen über dem Placebo P2 (+2,5 bis +6,5 pp) – am Placebo-Band liegt S selbst bei ≈ 47 %, „Zufall 50 %" gilt also nur näherungsweise, der fairere Bezug ist echt − Placebo. **L nach Z bei k = 6** liegt in allen 4 Zellen 3,7–6,1 pp unter dem Placebo und unter 50 % (46–48 %; L nach T bei k = 6 ähnlich, aber uneinheitlich): Long nach erneutem Ausbruch mit weitem Ziel ist eher schlechter als Zufall. Ein Handelsvorteil folgt daraus nicht: die absolute Quote liegt höchstens bei ≈ 53 %; nach Kosten wären grob deutlich über 55 % nötig (grobe Einordnung, nicht aus diesem Lauf gerechnet).',
+  );
+  o.push(
+    '',
     '## 5. Stabilität (echt): Coins und Hälften',
     '',
     '| Zeitrahmen · VA | Scheibe | Überschuss T | Überschuss Z | T: echt − P2 | L3 nach T | L3 nach Z | S3 ab T | B(T) bleibt draußen / alle E1 |',
