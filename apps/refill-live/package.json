@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "Refill R4a: Live-Erkennung (Dienst refill-detector) – Buch-Automat und Spool-Leser für den unveränderten Refill-Kern, Wiedergabe und Vergleich mit der Nachrechnung (nur lokal, ohne DB-Tabellen)",
+  "description": "Refill R4a: Live-Erkennung (Dienst refill-detector) \u2013 Buch-Automat und Spool-Leser f\u00fcr den unver\u00e4nderten Refill-Kern, Wiedergabe und Vergleich mit der Nachrechnung (nur lokal, ohne DB-Tabellen)",
   "scripts": {
     "replay": "node src/replay/main.ts",
     "typecheck": "tsc -p tsconfig.json"
@@ -13,6 +13,8 @@
   },
   "dependencies": {
     "@orderflow/core": "0.0.0",
-    "@orderflow/importer": "0.0.0"
+    "@orderflow/importer": "0.0.0",
+    "@orderflow/db": "0.0.0",
+    "postgres": "4.1.1"
   }
 }

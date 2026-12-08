@@ -121,7 +121,7 @@ describe('SpoolReader', () => {
     expect(r.poll(H0).map((t) => t.a)).toEqual([3]);
   });
 
-  it('ersetzte Datei (kein Frame am Lesestand): neu ab 0', () => {
+  it('ersetzte Datei (kein Frame am Lesestand): defekte Stelle übersprungen und gemeldet, Sprung sichtbar', () => {
     const { dir, file } = setup();
     const f = file(H0);
     writeFileSync(f, frame([[1, H0 + 1]]));
@@ -137,8 +137,38 @@ describe('SpoolReader', () => {
         frame([[3, H0 + 3]]),
       ]),
     );
-    expect(r.poll(H0).map((t) => t.a)).toEqual([2, 3]);
-    expect(r.stats.rewinds).toBe(1);
+    expect(r.poll(H0).map((t) => t.a)).toEqual([3]);
+    expect(r.stats.corruptions).toBe(1);
+    expect(r.stats.jumps.at(-1)).toMatchObject({ aFrom: 1, aTo: 3 });
+  });
+
+  it('beschädigte Datei: Müll am Anfang, kaputte Zeile, Müll am Ende – kein Wurf, keine Rekursion, nicht neu gelesen', () => {
+    const { dir, file } = setup();
+    const f = file(H0);
+    writeFileSync(
+      f,
+      Buffer.concat([
+        Buffer.from('garbage-not-zstd'),
+        frame([[1, H0 + 1]]),
+        zstdCompressSync(Buffer.from('xx,yy\n' + line(3, H0 + 3) + '\n', 'latin1')),
+      ]),
+    );
+    const r = new SpoolReader({ dir, spec, startT: H0 });
+    expect(r.poll(H0).map((t) => t.a)).toEqual([1, 3]);
+    expect(r.stats.corruptions).toBe(1);
+    expect(r.stats.badLines).toBe(1);
+    const frames = r.stats.frames;
+    const corr = r.stats.corruptions;
+    // weitere Lesungen lesen nichts neu (Stand hinter allen Frames)
+    expect(r.poll(H0)).toEqual([]);
+    expect(r.poll(H0)).toEqual([]);
+    expect(r.stats.frames).toBe(frames);
+    // Müll am Ende, der nicht mit einem Frame beginnt: übersprungen, danach angehängte Frames gelesen
+    appendFileSync(f, Buffer.from('trailing-junk'));
+    appendFileSync(f, frame([[4, H0 + 4]]));
+    expect(r.poll(H0).map((t) => t.a)).toEqual([4]);
+    expect(r.stats.corruptions).toBe(corr + 1);
+    expect(r.stats.errors).toBe(0);
   });
 
   it('.rest-Bereiche werden mitgelesen (nur vollständige Zeilen)', () => {

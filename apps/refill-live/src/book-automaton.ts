@@ -82,6 +82,8 @@ export interface LiveBookStats {
   lateRestMismatches: number;
   probeLate: number;
   lateSnaps: number;
+  dupSnaps: number;
+  dupBlocks: number;
   lateGaps: number;
   /** größte Verspätung einer Probe (Buch-T der zuletzt verarbeiteten Nachricht − T der Probe) */
   maxRestLateMs: number;
@@ -95,6 +97,8 @@ export function newLiveBookStats(): LiveBookStats {
     lateRestMismatches: 0,
     probeLate: 0,
     lateSnaps: 0,
+    dupSnaps: 0,
+    dupBlocks: 0,
     lateGaps: 0,
     maxRestLateMs: 0,
     journalMax: 0,
@@ -181,6 +185,8 @@ export class LiveBook {
   private snapQ: Due[] = [];
   private pendingGaps: Due[] = [];
   private readonly seenGaps = new Set<string>();
+  private readonly seenSnapKeys = new Map<string, number>();
+  private readonly seenBlockKeys = new Map<string, number>();
   private readonly out: RefillBookEvent[] = [];
   /** u bzw. T der zuletzt in die Fälligkeitsprüfung gegangenen Nachricht */
   private maxSeenU = -Infinity;
@@ -221,6 +227,13 @@ export class LiveBook {
   addMeta(snaps: readonly SnapRowIn[], gaps: readonly GapRowIn[]): void {
     for (const r of snaps) {
       if (r.ts < this.t0 || r.ts >= this.to || r.u <= this.baseU) continue;
+      // Entdopplung (zweite Sicherung neben dem Leseprotokoll): dieselbe Zeile zweimal geliefert
+      const sk = `${r.ts}|${r.u}|${r.kind}`;
+      if (this.seenSnapKeys.has(sk)) {
+        this.live.dupSnaps++;
+        continue;
+      }
+      this.seenSnapKeys.set(sk, r.ts);
       const s = lazySnap(r.kind, r.u, r.data);
       if (r.u < this.maxSeenU) {
         // schon überholt: REST-Probe mit Rückschau, alles andere ist ein Fehler der Lesereihenfolge
@@ -269,7 +282,19 @@ export class LiveBook {
   addBlocks(blocks: readonly DecodedBlock[]): void {
     for (const b of blocks) {
       if (b.ts < this.firstBlockFrom || b.ts >= this.to) continue;
+      const bk = `${b.ts}|${b.msgs[0]?.u}`;
+      if (this.seenBlockKeys.has(bk)) {
+        this.live.dupBlocks++;
+        continue;
+      }
+      this.seenBlockKeys.set(bk, b.ts);
       for (const m of b.msgs) this.message(m);
+    }
+    // Entdopplungsmengen auf 30 min begrenzen
+    if (this.seenBlockKeys.size > 2_000 || this.seenSnapKeys.size > 2_000) {
+      const cut = this.curT - 30 * 60_000;
+      for (const [k, ts] of this.seenBlockKeys) if (ts < cut) this.seenBlockKeys.delete(k);
+      for (const [k, ts] of this.seenSnapKeys) if (ts < cut) this.seenSnapKeys.delete(k);
     }
   }
 
@@ -398,6 +423,8 @@ export class LiveBook {
       return;
     }
     if (this.valid) {
+      // spät gesehene Lücke (Beginn liegt hinter dem Verarbeiteten): schon ausgegebene Zeilen widerrufen
+      if (late) this.onLateGap(g.from, Math.max(this.curT, g.from), `${g.stream}:${g.reason}`);
       this.valid = false;
       this.stats.invalidations++;
       this.emit({ k: 'invalid', T: g.from, reason: `${g.stream}:${g.reason}` });

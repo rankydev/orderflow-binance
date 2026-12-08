@@ -121,6 +121,35 @@ describe('LiveBook', () => {
     expect(l.st.lastGoodT).toBe(b.st.lastGoodT);
   });
 
+  it('doppelt gelieferte Blöcke und Schnappschüsse werden im Automaten verworfen', async () => {
+    const b = await batchEvents(s, from, to);
+    let start: SnapRowIn | null = null;
+    for (const sn of s.x.snaps)
+      if (sn.kind !== 'rest' && sn.ts <= from && (!start || sn.ts >= start.ts)) start = sn;
+    const out: string[] = [];
+    const lb = new LiveBook({
+      from,
+      to,
+      start,
+      stats: newBookStats(),
+      emit: (e) => out.push(norm(e)),
+    });
+    const blocks = s.x.diffs.map((d) => decodeDiff({ ...d, data: s.x.block(d) }));
+    // Schnappschüsse mit ts ≤ Block-Ende zusammen mit dem Block liefern, jeden Block und Schnappschuss zweimal
+    let si = 0;
+    for (const bl of blocks) {
+      const lastT = bl.msgs[bl.msgs.length - 1]!.T;
+      const sn = [];
+      while (si < s.x.snaps.length && s.x.snaps[si]!.ts <= lastT) sn.push(s.x.snaps[si++]!);
+      lb.ingest(sn, s.x.gaps, [bl]);
+      lb.ingest(sn, s.x.gaps, [bl]);
+    }
+    lb.end();
+    expect(lb.live.dupBlocks).toBeGreaterThan(100);
+    expect(lb.live.dupSnaps).toBeGreaterThan(10);
+    expect(out).toEqual(b.out);
+  });
+
   it('später Schnappschuss anderer Art: nicht verwendet, Lücke snap_late', () => {
     const s3 = synth({ seed: 23, from: D0 - 40 * MIN, to: D0 - 20 * MIN });
     const x = s3.x;

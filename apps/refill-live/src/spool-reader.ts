@@ -24,6 +24,12 @@ import type { TradeIn } from '@orderflow/core/refill';
 import { zstdFrames } from '../../recorder/src/spool.ts';
 
 const HOUR = 3_600_000;
+const ZSTD_MAGIC = 0xfd2fb528;
+const ZSTD_MAGIC_BYTES = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
+/** höchstens so viel je Lesung und Datei */
+const MAX_READ = 64 << 20;
+/** ein Frame-Anfang, der nicht fertig wird, während die Datei um so viel wächst, gilt als defekt */
+const STUCK_GROWTH = 1 << 20;
 
 export interface SpoolJump {
   /** letzte aggId vor dem Sprung, erste danach */
@@ -46,8 +52,16 @@ export interface SpoolReaderStats {
   rewinds: number;
   /** am Ende einer Lesung unvollständige Frames (wird später fertig gelesen) */
   partialReads: number;
-  /** Frames, die nicht dekomprimierbar waren (Datei beschädigt) */
+  /** Frames, die nicht dekomprimierbar waren (Datei beschädigt, übersprungen) */
   badFrames: number;
+  /** defekte Stellen ohne Frame-Anfang (übersprungen) und deren Bytes */
+  corruptions: number;
+  corruptBytes: number;
+  /** nicht lesbare Zeilen */
+  badLines: number;
+  /** Ausnahmen beim Lesen (gefangen; poll() wirft nie) */
+  errors: number;
+  jumpCount: number;
   /** per REST nachgeholte aggId-Bereiche (aus .rest), nur Information */
   restRanges: [number, number][];
 }
@@ -64,6 +78,11 @@ export function newSpoolStats(): SpoolReaderStats {
     rewinds: 0,
     partialReads: 0,
     badFrames: 0,
+    corruptions: 0,
+    corruptBytes: 0,
+    badLines: 0,
+    errors: 0,
+    jumpCount: 0,
     restRanges: [],
   };
 }
@@ -74,6 +93,9 @@ interface OpenFile {
   restPath: string;
   off: number;
   restOff: number;
+  /** Position eines bisher unvollständigen Frames und Dateigröße beim ersten Sehen */
+  stuckAt: number;
+  stuckSize: number;
 }
 
 export interface SpoolReaderOptions {
@@ -119,6 +141,8 @@ export class SpoolReader {
       restPath: path.replace(/\.csv\.zst$/, '.rest'),
       off: 0,
       restOff: 0,
+      stuckAt: -1,
+      stuckSize: 0,
     });
     this.open.sort((a, b) => a.hourStart - b.hourStart);
     this.newest = Math.max(this.newest, h);
@@ -181,12 +205,16 @@ export class SpoolReader {
       }
     }
     const out: TradeIn[] = [];
-    for (;;) {
-      // älteste zuerst; unveränderte Dateien kosten nur ein stat
-      for (const f of this.open) this.readFile(f, out);
-      const before = this.newest;
-      this.advanceFiles(nowMs);
-      if (this.newest === before) break;
+    try {
+      for (;;) {
+        // älteste zuerst; unveränderte Dateien kosten nur ein stat
+        for (const f of this.open) this.readFile(f, out);
+        const before = this.newest;
+        this.advanceFiles(nowMs);
+        if (this.newest === before) break;
+      }
+    } catch {
+      this.stats.errors++;
     }
     return out;
   }
@@ -199,11 +227,13 @@ export class SpoolReader {
       return;
     }
     if (size < f.off) {
+      // kürzer als der Lesestand (Kürzen nach Absturz o. Ä.): einmal je Kürzung neu ab 0, Duplikate über die aggId
       this.stats.rewinds++;
       f.off = 0;
+      f.stuckAt = -1;
     }
     if (size > f.off) {
-      const len = size - f.off;
+      const len = Math.min(size - f.off, MAX_READ);
       const buf = Buffer.alloc(len);
       const fd = openSync(f.path, 'r');
       let got = 0;
@@ -216,28 +246,47 @@ export class SpoolReader {
       } finally {
         closeSync(fd);
       }
-      const { frames, rest } = zstdFrames(buf.subarray(0, got));
-      if (frames.length === 0 && got >= 4 && buf.readUInt32LE(0) !== 0xfd2fb528) {
-        // am Lesestand beginnt kein Frame (Datei ersetzt): neu ab 0, Duplikate fallen über die aggId weg
-        this.stats.rewinds++;
-        f.off = 0;
-        this.readFile(f, out);
-        return;
-      }
-      if (rest > 0) this.stats.partialReads++;
-      for (const fr of frames) {
-        let text: string;
-        try {
-          text = zstdDecompressSync(fr).toString('latin1');
-        } catch {
-          this.stats.badFrames++;
+      let p = 0;
+      while (p < got) {
+        const { frames, rest } = zstdFrames(buf.subarray(p, got));
+        for (const fr of frames) {
+          p += fr.length;
+          let text: string;
+          try {
+            text = zstdDecompressSync(fr).toString('latin1');
+          } catch {
+            // nicht entpackbar: überspringen und melden (blockiert die Datei nicht)
+            this.stats.badFrames++;
+            continue;
+          }
+          this.stats.frames++;
+          this.stats.bytes += fr.length;
+          this.parse(text, out);
+        }
+        if (rest === 0) break;
+        const magic = got - p >= 4 && buf.readUInt32LE(p) === ZSTD_MAGIC;
+        // Rest beginnt mit einem Frame: noch nicht fertig geschrieben – warten, außer er bleibt hängen, während die
+        // Datei weiter wächst (dann defekt)
+        if (
+          got - p < 4 ||
+          (magic && !(f.stuckAt === f.off + p && size - f.stuckSize > STUCK_GROWTH))
+        ) {
+          if (f.stuckAt !== f.off + p) {
+            f.stuckAt = f.off + p;
+            f.stuckSize = size;
+          }
+          this.stats.partialReads++;
           break;
         }
-        f.off += fr.length;
-        this.stats.frames++;
-        this.stats.bytes += fr.length;
-        this.parse(text, out);
+        // defekte Stelle: bis zum nächsten Frame-Anfang überspringen (gemeldet), sonst bis zum gelesenen Ende
+        const next = buf.indexOf(ZSTD_MAGIC_BYTES, p + 1);
+        const skip = (next < 0 || next >= got ? got : next) - p;
+        this.stats.corruptions++;
+        this.stats.corruptBytes += skip;
+        p += skip;
+        f.stuckAt = -1;
       }
+      f.off += p;
     }
     this.readRest(f);
   }
@@ -249,13 +298,21 @@ export class SpoolReader {
       let e = text.indexOf('\n', p);
       if (e < 0) e = text.length;
       if (e > p) {
-        parseAggTradeRange(text, p, e, this.spec, t);
+        try {
+          parseAggTradeRange(text, p, e, this.spec, t);
+        } catch {
+          // kaputte Zeile: zählen, nicht werfen (der aggId-Sprung danach wird zur Lücke)
+          this.stats.badLines++;
+          p = e + 1;
+          continue;
+        }
         this.stats.rows++;
         if (t.T < this.startT) this.stats.beforeStart++;
         else if (t.a <= this.lastA) this.stats.dups++;
         else {
-          if (this.lastA >= 0 && t.a !== this.lastA + 1)
+          if (this.lastA >= 0 && t.a !== this.lastA + 1 && this.stats.jumps.length < 1_000)
             this.stats.jumps.push({ aFrom: this.lastA, aTo: t.a, tFrom: this.lastT, tTo: t.T });
+          if (this.lastA >= 0 && t.a !== this.lastA + 1) this.stats.jumpCount++;
           this.lastA = t.a;
           this.lastT = Math.max(this.lastT, t.T);
           out.push({ a: t.a, px: t.px, q: t.q, T: t.T, m: t.m });

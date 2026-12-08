@@ -16,8 +16,9 @@ import {
   parsePgTs,
   type FlagUpdate,
 } from '../src/replay/compare.ts';
-import { SimBookSource, type BookVisModel, type SimClock } from '../src/replay/sim-book.ts';
-import { ArrayFeed } from '../src/replay/sim-trades.ts';
+import { SimBookTables, type BookVisModel, type SimClock } from '../src/replay/sim-book.ts';
+import { DbBookSource, type BookTables, type DbBookSourceOptions } from '../src/db-source.ts';
+import { ArrayFeed, SimHealth } from '../src/replay/sim-trades.ts';
 import type { Synth } from './synth.ts';
 
 export const SPEC = getSymbol('BTCUSDT');
@@ -110,11 +111,19 @@ export interface LiveOpts {
   lastDay?: string;
   vis?: Partial<BookVisModel>;
   tradeLag?: (t: TradeIn) => number;
-  /** Lebenszeichen ohne Blick auf den nächsten Trade (Spool „gesund", aber stockend) */
-  trustBook?: boolean;
+  /** sicherer Abstand des Lebenszeichens (Standard wie der Dienst) */
+  lifesignMs?: number;
+  /** Health: Zeiträume ohne Antwort bzw. „nicht gesund"; null = keine Health (nur Stillstand) */
+  health?: { down?: { from: number; to: number }[]; notOk?: { from: number; to: number }[] } | null;
+  stallMs?: number;
+  maxBuffered?: number;
   lookbackMs?: number;
   /** Ring des Detektors (Test des Nachlesens) */
   bookRingMs?: number;
+  /** Leseprotokoll (z. B. snapLookbackMs 0 = reiner Cursor, Gegenprobe) */
+  db?: DbBookSourceOptions;
+  /** Tabellenlesungen verändern (z. B. Zeilen doppelt liefern) */
+  wrapTables?: (t: BookTables) => BookTables;
 }
 
 export async function liveDays(
@@ -125,8 +134,14 @@ export async function liveDays(
   const dayStart = Date.parse(`${firstDay}T00:00:00Z`);
   const liveTo = o.liveTo ?? dayStart;
   const clock: SimClock = { now: 0 };
-  const book = new SimBookSource(s.x, clock, { seed: o.seed ?? 1, ...o.vis });
-  const feed = new ArrayFeed(s.trades, o.tradeLag, o.trustBook ?? false);
+  const tables = new SimBookTables(s.x, clock, { seed: o.seed ?? 1, ...o.vis });
+  const book = new DbBookSource(o.wrapTables ? o.wrapTables(tables) : tables, {
+    ...(o.vis?.maxDiffsPerPoll ? { maxDiffs: o.vis.maxDiffsPerPoll } : {}),
+    ...o.db,
+  });
+  const feed = new ArrayFeed(s.trades, o.tradeLag);
+  const health =
+    o.health === null ? null : new SimHealth(o.health?.down ?? [], o.health?.notOk ?? []);
   const sinks = new Map<string, MemSink>();
   const det = new Detector({
     spec: SPEC,
@@ -143,17 +158,26 @@ export async function liveDays(
     clock: () => clock.now,
     ...(o.lookbackMs !== undefined ? { lookbackMs: o.lookbackMs } : {}),
     ...(o.bookRingMs !== undefined ? { bookRingMs: o.bookRingMs } : {}),
+    ...(o.lifesignMs !== undefined ? { lifesignMs: o.lifesignMs } : {}),
+    ...(o.stallMs !== undefined ? { stallMs: o.stallMs } : {}),
+    ...(o.maxBuffered !== undefined ? { maxBuffered: o.maxBuffered } : {}),
+    health,
   });
   const from = liveTo - WARMUP_MS;
-  clock.now = Math.max(liveTo === dayStart ? -Infinity : liveTo, book.visAfter(from));
+  clock.now = Math.max(liveTo === dayStart ? -Infinity : liveTo, tables.visAfter(from));
   clock.now = Math.ceil(clock.now / 250) * 250;
-  const end = book.lastVis + 10 * 60_000;
+  const lastT = s.trades[s.trades.length - 1]!;
+  const end =
+    Math.max(tables.lastVis, lastT.T + (o.tradeLag ? o.tradeLag(lastT) : 300)) + 40 * 60_000;
+  let maxBuf = 0;
   for (let i = 0; clock.now <= end; i++) {
     if (i % 2 === 0) await det.pollBook();
     await det.pollTrades(clock.now);
+    maxBuf = Math.max(maxBuf, det.buffered);
     if (det.pipelines.length === 0 && det.results.length) break;
     clock.now += 250;
   }
+  det.stats.maxBuffered = Math.max(det.stats.maxBuffered, maxBuf);
   const days = new Map<string, DayOut & { r: DayResult }>();
   for (const r of det.results) {
     const ds = Date.parse(`${r.day}T00:00:00Z`);

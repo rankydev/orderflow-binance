@@ -38,7 +38,8 @@ const res = await Promise.all(
       out,
       compare: false,
       log: () => {},
-      lifesignMs: Number(process.env.OF_LIFESIGN_MS ?? 2000),
+      ...(process.env.OF_LIFESIGN_MS ? { lifesignMs: Number(process.env.OF_LIFESIGN_MS) } : {}),
+      nextDayCompare: false,
     }),
   ),
 );

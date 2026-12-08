@@ -4,7 +4,22 @@
 //
 // `exportBookStore` bildet die Abfragen von apps/refill/src/book-source.ts (dbBookStore) auf diese Dateien ab,
 // damit die unveränderte Nachrechnung (bookEvents) ohne Datenbank auf denselben Rohdaten läuft.
-import { closeSync, existsSync, openSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs';
+import {
+  decodeBookBlock,
+  encodeBookBlock,
+  packBook,
+  unpackBook,
+  type BookMsg,
+} from '@orderflow/core';
 import { join } from 'node:path';
 import { lazySnap, type BookStore, type GapIn } from '../../../refill/src/book-source.ts';
 import { pg, readAt, readPgCopy } from './pgcopy.ts';
@@ -149,6 +164,77 @@ export function exportBookStore(x: BookExport): BookStore {
           reason: g.reason,
           lastU: g.lastU,
         }));
+    },
+  };
+}
+
+/**
+ * Buch-Export in kürzere Blöcke umpacken (Test T6 / Etappe R4a-2s ohne Recorder-Änderung): Nachrichten in derselben
+ * Reihenfolge, neuer Block an jeder Rastergrenze `blockMs` (wie der Recorder: erste Nachricht mit T ≥ Blockbeginn +
+ * blockMs) und an jeder Grenze des Originals (dort schloss ein Schnappschuss bzw. Stopp den Block). Gepackt wie der
+ * Recorder (zstd Stufe 3), in eine Cache-Datei; Schnappschüsse und Lücken unverändert.
+ */
+export function reblockExport(
+  x: BookExport,
+  blockMs: number,
+  cachePath: string,
+  tickPx: number,
+): BookExport {
+  const idxPath = `${cachePath}.idx.json`;
+  let diffs: DiffRow[];
+  if (existsSync(idxPath) && existsSync(cachePath)) {
+    diffs = JSON.parse(readFileSync(idxPath, 'utf8')) as DiffRow[];
+  } else {
+    const tmp = `${cachePath}.tmp-${process.pid}`;
+    const out = openSync(tmp, 'w');
+    diffs = [];
+    let off = 0;
+    const flush = (msgs: BookMsg[]) => {
+      if (!msgs.length) return;
+      const data = packBook(encodeBookBlock(msgs, tickPx), true, 3);
+      writeSync(out, data);
+      diffs.push({
+        ts: msgs[0]!.T,
+        uFirst: msgs[0]!.u,
+        uLast: msgs[msgs.length - 1]!.u,
+        tLast: msgs[msgs.length - 1]!.T,
+        nMsg: msgs.length,
+        off,
+        len: data.length,
+      });
+      off += data.length;
+    };
+    try {
+      for (const d of x.diffs) {
+        const msgs = decodeBookBlock(unpackBook(x.block(d)));
+        let cur: BookMsg[] = [];
+        let start = -Infinity;
+        for (const m of msgs) {
+          if (cur.length && m.T >= start + blockMs) {
+            flush(cur);
+            cur = [];
+          }
+          if (!cur.length) start = m.T - (m.T % blockMs);
+          cur.push(m);
+        }
+        flush(cur);
+      }
+    } finally {
+      closeSync(out);
+    }
+    renameSync(tmp, cachePath);
+    writeFileSync(idxPath, JSON.stringify(diffs));
+  }
+  const fd = openSync(cachePath, 'r');
+  return {
+    symId: x.symId,
+    diffs,
+    snaps: x.snaps,
+    gaps: x.gaps,
+    block: (d) => readAt(fd, d.off, d.len),
+    close: () => {
+      closeSync(fd);
+      x.close();
     },
   };
 }

@@ -28,6 +28,7 @@ import {
 } from '../../../refill/src/trade-source.ts';
 import type { MissingRange } from '../../../refill/src/merge-loop.ts';
 import type { TradeFeed } from '../detector.ts';
+import type { HealthAnswer, HealthSource } from '../lifesign.ts';
 import type { SpoolReader } from '../spool-reader.ts';
 import { mulberry } from './sim-book.ts';
 
@@ -39,13 +40,11 @@ interface FrameRef {
   lastT: number;
   /** enthält per REST nachgeholte aggIds (.rest) */
   viaRest: boolean;
-  src: string;
-  dst: string;
+  /** Index in `paths` (je Stundendatei einmal; Speicher der Wiedergabe) */
+  file: number;
   off: number;
   len: number;
   vis: number;
-  restSrc: string;
-  restDst: string;
   firstOfFile: boolean;
 }
 
@@ -57,11 +56,12 @@ export interface SpoolVisModel {
 
 export class SimSpoolWriter {
   private readonly frames: FrameRef[] = [];
+  private readonly paths: { src: string; dst: string; restSrc: string; restDst: string }[] = [];
   private p = 0;
   readonly files: string[] = [];
   maxLagMs = 0;
-  /** Zeiträume (Serverzeit), in denen die Recorder-Health keine Freigabe gibt: offene Lücke (erster nachgeholter
-   * Trade bis zum Schreiben des nachgeholten Frames) bzw. stockender Recorder (Frame über > 1,5 s) */
+  /** Zeiträume (Serverzeit), in denen der Recorder neu startet bzw. eine Lücke nachholt: vom ersten per REST
+   * nachgeholten Trade bis zum Schreiben des nachgeholten Frames (das weiß der Recorder selbst) */
   readonly gapOpen: { from: number; to: number }[] = [];
   /** Frames, deren erster Trade mehr als 2 s vor dem Schreiben liegt (Spool-Verzug, Messgröße) */
   readonly lagHist = new Map<number, number>();
@@ -82,6 +82,12 @@ export class SimSpoolWriter {
       const src = join(srcDir, symbol, day, `${hh}.csv.zst`);
       if (!existsSync(src)) continue;
       this.files.push(src);
+      this.paths.push({
+        src,
+        dst: join(dstDir, symbol, day, `${hh}.csv.zst`),
+        restSrc: src.replace(/\.csv\.zst$/, '.rest'),
+        restDst: join(dstDir, symbol, day, `${hh}.rest`),
+      });
       const buf = readFileSync(src);
       const { frames } = zstdFrames(buf);
       const restPath = src.replace(/\.csv\.zst$/, '.rest');
@@ -107,13 +113,10 @@ export class SimSpoolWriter {
           firstT: Number(f0[5]),
           lastT: T,
           viaRest: rest.some(([x, y]) => a0 >= x && a0 <= y),
-          src,
-          dst: join(dstDir, symbol, day, `${hh}.csv.zst`),
+          file: this.paths.length - 1,
           off,
           len: f.length,
           vis,
-          restSrc: src.replace(/\.csv\.zst$/, '.rest'),
-          restDst: join(dstDir, symbol, day, `${hh}.rest`),
           firstOfFile: first,
         });
         first = false;
@@ -130,8 +133,6 @@ export class SimSpoolWriter {
       f.vis = Math.max(f.vis, prev);
       prev = f.vis;
       if (f.viaRest) this.gapOpen.push({ from: f.firstT, to: f.vis });
-      // Recorder stockt (Frame über > 1,5 s, z. B. blockierte Ereignisschleife): Health antwortet dann nicht
-      else if (f.lastT - f.firstT > 1_500) this.gapOpen.push({ from: f.firstT + 1_000, to: f.vis });
       const lagS = Math.floor((f.vis - f.firstT) / 1000);
       this.lagHist.set(lagS, (this.lagHist.get(lagS) ?? 0) + 1);
       this.maxLagMs = Math.max(this.maxLagMs, f.vis - f.firstT);
@@ -142,26 +143,23 @@ export class SimSpoolWriter {
     return this.p >= this.frames.length;
   }
 
-  /** Health des Trade-Recorders zur Serverzeit `now`: keine offene Lücke (gapOpen) */
-  healthyAt(now: number): boolean {
-    return !this.gapOpen.some((g) => now >= g.from && now < g.to);
-  }
-
   /** Alle bis `now` fälligen Frames anhängen. */
   step(now: number): number {
     let n = 0;
     while (this.p < this.frames.length && this.frames[this.p]!.vis <= now) {
       const f = this.frames[this.p++]!;
-      mkdirSync(join(f.dst, '..'), { recursive: true });
-      if (f.firstOfFile && existsSync(f.restSrc)) writeFileSync(f.restDst, readFileSync(f.restSrc));
+      const pth = this.paths[f.file]!;
+      mkdirSync(join(pth.dst, '..'), { recursive: true });
+      if (f.firstOfFile && existsSync(pth.restSrc))
+        writeFileSync(pth.restDst, readFileSync(pth.restSrc));
       const b = Buffer.alloc(f.len);
-      const fd = openSync(f.src, 'r');
+      const fd = openSync(pth.src, 'r');
       try {
         readSync(fd, b, 0, f.len, f.off);
       } finally {
         closeSync(fd);
       }
-      const out = openSync(f.dst, 'a');
+      const out = openSync(pth.dst, 'a');
       try {
         writeSync(out, b);
       } finally {
@@ -173,28 +171,48 @@ export class SimSpoolWriter {
   }
 }
 
-/**
- * TradeFeed über den SpoolReader; Lebenszeichen T(Buch) − marginMs (Konzept: 2 s), solange `healthy(now)`
- * (Recorder-Health: verbunden, keine offene Lücke, Spool an).
- */
+/** TradeFeed über den SpoolReader (das Lebenszeichen entscheidet der Detektor, `lifesign.ts`). */
 export class SpoolFeed implements TradeFeed {
   readonly reader: SpoolReader;
-  private readonly healthy: (now: number) => boolean;
-  readonly marginMs: number;
-  constructor(
-    reader: SpoolReader,
-    healthy: (now: number) => boolean = () => true,
-    marginMs = 2_000,
-  ) {
+  constructor(reader: SpoolReader) {
     this.reader = reader;
-    this.healthy = healthy;
-    this.marginMs = marginMs;
   }
   poll(now: number): TradeIn[] {
     return this.reader.poll(now);
   }
-  horizon(now: number, bookT: number): number {
-    return this.healthy(now) ? bookT - this.marginMs : -Infinity;
+}
+
+/**
+ * Recorder-Health im Modell – nur, was der Recorder selbst weiß: Während er neu startet bzw. eine Lücke nachholt
+ * (`down`: aus den per REST nachgeholten Bereichen der Spool, vom ersten verpassten Trade bis zum Schreiben der
+ * Nachholung) antwortet er nicht; in `notOk` antwortet er „nicht gesund" (z. B. Spool angehalten). Sonst „gesund" –
+ * auch während er stockt oder die Börse verspätet liefert (davon weiß er nichts; das deckt nur der Abstand ab).
+ * Antwortzeit `rttMs`.
+ */
+export class SimHealth implements HealthSource {
+  private readonly down: { from: number; to: number }[];
+  private readonly notOk: { from: number; to: number }[];
+  private readonly rttMs: number;
+  private answers: HealthAnswer[] = [];
+  constructor(
+    down: { from: number; to: number }[] = [],
+    notOk: { from: number; to: number }[] = [],
+    rttMs = 50,
+  ) {
+    this.down = down;
+    this.notOk = notOk;
+    this.rttMs = rttMs;
+  }
+  request(now: number): void {
+    if (this.down.some((g) => now >= g.from && now < g.to)) return;
+    const ok = !this.notOk.some((g) => now >= g.from && now < g.to);
+    this.answers.push({ receivedAt: now + this.rttMs, ok });
+    if (this.answers.length > 8) this.answers.shift();
+  }
+  latest(now: number): HealthAnswer | null {
+    let a: HealthAnswer | null = null;
+    for (const x of this.answers) if (x.receivedAt <= now) a = x;
+    return a;
   }
 }
 
@@ -221,7 +239,7 @@ export class VisionFeed implements TradeFeed {
   private it: AsyncIterator<TradeIn>;
   private buf: TradeIn[] = [];
   private bi = 0;
-  private ended = false;
+  private srcDone = false;
   private readonly rnd: () => number;
   readonly stats: TradeSourceStats = newTradeStats();
   private pending: Promise<void> | null = null;
@@ -239,12 +257,12 @@ export class VisionFeed implements TradeFeed {
   async prefetch(until: number): Promise<void> {
     if (this.pending) await this.pending;
     for (;;) {
-      if (this.ended) return;
+      if (this.srcDone) return;
       const last = this.buf[this.buf.length - 1];
       if (last && (last as TradeIn & { v: number }).v > until) return;
       const r = await this.it.next();
       if (r.done) {
-        this.ended = true;
+        this.srcDone = true;
         return;
       }
       const t = r.value as TradeIn & { v: number };
@@ -264,27 +282,19 @@ export class VisionFeed implements TradeFeed {
     return out;
   }
 
-  horizon(now: number, bookT: number): number {
-    if (this.ended && this.bi >= this.buf.length) return Infinity;
-    const next = this.buf[this.bi];
-    if (!next) return -Infinity; // nicht vorgelesen: keine Aussage
-    void now;
-    // wie die Spool: T(Buch) − 2 s, aber nie über den nächsten noch unsichtbaren Trade hinaus
-    return Math.min(bookT - 2_000, next.T);
+  get ended(): boolean {
+    return this.srcDone && this.bi >= this.buf.length;
   }
 }
 
-/** Trades aus einem Feld (Tests): sichtbar ab T + lag(T); Lebenszeichen wie VisionFeed. */
+/** Trades aus einem Feld (Tests): sichtbar ab T + lag(T), in aggId-Reihenfolge. */
 export class ArrayFeed implements TradeFeed {
   private i = 0;
   private readonly ts: readonly TradeIn[];
   private readonly lag: (t: TradeIn) => number;
-  /** trustBook: Lebenszeichen nur aus T(Buch) − 2 s (wie die Spool bei „gesund"), ohne Blick auf den nächsten Trade */
-  private readonly trustBook: boolean;
-  constructor(ts: readonly TradeIn[], lag: (t: TradeIn) => number = () => 300, trustBook = false) {
+  constructor(ts: readonly TradeIn[], lag: (t: TradeIn) => number = () => 300) {
     this.ts = ts;
     this.lag = lag;
-    this.trustBook = trustBook;
   }
   poll(now: number): TradeIn[] {
     const out: TradeIn[] = [];
@@ -292,9 +302,7 @@ export class ArrayFeed implements TradeFeed {
       out.push(this.ts[this.i++]!);
     return out;
   }
-  horizon(_now: number, bookT: number): number {
-    const next = this.ts[this.i];
-    if (!next) return Infinity;
-    return this.trustBook ? bookT - 2_000 : Math.min(bookT - 2_000, next.T);
+  get ended(): boolean {
+    return this.i >= this.ts.length;
   }
 }

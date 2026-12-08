@@ -15,7 +15,7 @@ import { createInterface } from 'node:readline';
 import { join } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
 import { formatDay, parseAggTradeRange, type AggTrade, type SymbolSpec } from '@orderflow/core';
-import { FLAG, INVALID_MASK, RULE, type HourRow } from '@orderflow/core/refill';
+import { FLAG, INVALID_MASK, RULE, type HourRow, type TradeIn } from '@orderflow/core/refill';
 import { EPISODE_COLS, PROBE_COLS } from '../../../refill/src/rows.ts';
 import {
   newTradeStats,
@@ -61,8 +61,14 @@ export function applyEpisodeFlags(
   const tl = parsePgTs(cols[IX.tLast]!);
   let flags = Number(cols[IX.flags]);
   const g = RULE.GAP_GUARD_MS;
+  const side = Number(cols[IX.side]);
+  const px = Number(cols[IX.px]);
   for (const r of u.revocations ?? []) {
-    if (r.from <= tl + g && r.to >= t0 - g) {
+    const hit =
+      r.px !== undefined
+        ? r.side === side && Math.abs(px - r.px) <= (r.ticks ?? 0) && t0 >= r.from && t0 <= r.to
+        : r.from <= tl + g && r.to >= t0 - g;
+    if (hit) {
       const before = flags;
       flags |= r.flag;
       if (
@@ -89,7 +95,8 @@ export function applyProbeFlags(cols: string[], u: FlagUpdate): void {
   let flags = Number(cols[PIX.flags]);
   // Widerruf wie eine Lücke der Engine (Stichprobe: t0 = t_last = τ)
   for (const r of u.revocations ?? [])
-    if (r.from <= ts + RULE.GAP_GUARD_MS && r.to >= ts - RULE.GAP_GUARD_MS) flags |= r.flag;
+    if (r.px === undefined && r.from <= ts + RULE.GAP_GUARD_MS && r.to >= ts - RULE.GAP_GUARD_MS)
+      flags |= r.flag;
   for (const r of u.badRanges) {
     const lo = r.from - RULE.GAP_GUARD_MS;
     const hi = r.to + RULE.GAP_GUARD_MS;
@@ -130,6 +137,8 @@ export interface CompareContext {
   /** Zeiträume mit live-eigenen Lücken/Widerrufen */
   liveLateRanges: { from: number; to: number }[];
   cmpFrom: number;
+  /** nur Zeilen mit t0 < cmpTo (Anfang des Folgetags) */
+  cmpTo?: number;
   /** Datenende der Nachrechnung (< dayEnd + 2 min: Vision-Datei D + 1 fehlt, Tag tail_pending) */
   batchDataEnd: number;
   batchTo: number;
@@ -141,6 +150,8 @@ export interface CompareResult {
     live: number;
     equal: number;
     diffs: number;
+    /** abweichend und live nicht gekennzeichnet bzw. nicht in einem gemeldeten Zeitraum (Ziel 0) */
+    silent: number;
     byCategory: Record<string, number>;
   };
   probes: { batch: number; live: number; equal: number; diffs: number };
@@ -197,8 +208,11 @@ export async function compareDay(o: {
   maxExamples?: number;
 }): Promise<CompareResult> {
   const maxEx = o.maxExamples ?? 200;
+  // sortierte Kopien je Vergleich (parallele Läufe mit derselben Batch-Datei stören sich nicht, Review S4)
+  const sorted = (b: string, k: string) =>
+    b === o.batchBase ? `${o.liveBase}.batch.${k}.sorted.tsv` : `${b}.${k}.sorted.tsv`;
   for (const b of [o.batchBase, o.liveBase])
-    for (const k of ['episodes', 'probes']) sortTsv(`${b}.${k}.tsv`, `${b}.${k}.sorted.tsv`);
+    for (const k of ['episodes', 'probes']) sortTsv(`${b}.${k}.tsv`, sorted(b, k));
   const liveHours = o.liveHours.map((h) => ({ ...h }));
   const liveInv = (hour: number, side: number) => {
     const h = liveHours.find((x) => x.hour === hour && x.side === side);
@@ -220,14 +234,27 @@ export async function compareDay(o: {
     counts[w].set(k, (counts[w].get(k) ?? 0) + 1);
   };
   const res: CompareResult = {
-    episodes: { batch: 0, live: 0, equal: 0, diffs: 0, byCategory: {} },
+    episodes: { batch: 0, live: 0, equal: 0, diffs: 0, silent: 0, byCategory: {} },
     probes: { batch: 0, live: 0, equal: 0, diffs: 0 },
     hours: { compared: 0, countersEqual: 0, hashEqual: 0, differing: [] },
     gapsEqual: JSON.stringify(o.batchGaps) === JSON.stringify(o.liveGaps),
     gaps: { batch: o.batchGaps, live: o.liveGaps },
     examples: [],
   };
+  const covered = (d: Diff) =>
+    o.ctx.liveLateRanges.some(
+      (r) => r.from <= d.tLast + RULE.GAP_GUARD_MS && r.to >= d.t0 - RULE.GAP_GUARD_MS,
+    );
   const addDiff = (d: Diff) => {
+    // „still" = abweichend, aber live weder gekennzeichnet noch in einem live gemeldeten Zeitraum
+    const lf = d.live ? Number(d.live.split('\t')[IX.flags]) : null;
+    if (lf !== null ? !(lf & INVALID_MASK) && !covered(d) : !covered(d)) {
+      if (
+        d.category !== 'batch_tail_open_vision_d1_missing' &&
+        d.category !== 'trades_spool_vs_vision'
+      )
+        res.episodes.silent++;
+    }
     res.episodes.diffs++;
     res.episodes.byCategory[d.category] = (res.episodes.byCategory[d.category] ?? 0) + 1;
     // je Kategorie höchstens maxEx/4 Beispiele (seltene Kategorien sollen sichtbar bleiben)
@@ -238,14 +265,15 @@ export async function compareDay(o: {
     [parsePgTs(c[IX.t0]!), Number(c[IX.side]), Number(c[IX.px])] as const;
   const cmpKey = (a: readonly number[], b: readonly number[]) =>
     a[0]! - b[0]! || a[1]! - b[1]! || a[2]! - b[2]!;
-  const bi = lines(`${o.batchBase}.episodes.sorted.tsv`)[Symbol.asyncIterator]();
-  const li = lines(`${o.liveBase}.episodes.sorted.tsv`)[Symbol.asyncIterator]();
+  const bi = lines(sorted(o.batchBase, 'episodes'))[Symbol.asyncIterator]();
+  const li = lines(sorted(o.liveBase, 'episodes'))[Symbol.asyncIterator]();
   const next = async (it: AsyncIterator<string>, upd: FlagUpdate, w: 'batch' | 'live') => {
     for (;;) {
       const r = await it.next();
       if (r.done) return null;
       const cols = r.value.split('\t');
-      if (parsePgTs(cols[IX.t0]!) < o.ctx.cmpFrom) continue;
+      const tt = parsePgTs(cols[IX.t0]!);
+      if (tt < o.ctx.cmpFrom || tt >= (o.ctx.cmpTo ?? Infinity)) continue;
       applyEpisodeFlags(cols, upd, w === 'live' ? liveInv : undefined);
       const line = cols.join('\t');
       addHash(w, cols, line, upd.dayStart);
@@ -305,15 +333,17 @@ export async function compareDay(o: {
   // Stichproben: zeilengleich nach der Kennzeichnung
   const pb: string[] = [];
   const pl: string[] = [];
-  for await (const x of lines(`${o.batchBase}.probes.sorted.tsv`)) {
+  for await (const x of lines(sorted(o.batchBase, 'probes'))) {
     const c = x.split('\t');
-    if (parsePgTs(c[PIX.ts]!) < o.ctx.cmpFrom) continue;
+    const tp = parsePgTs(c[PIX.ts]!);
+    if (tp < o.ctx.cmpFrom || tp >= (o.ctx.cmpTo ?? Infinity)) continue;
     applyProbeFlags(c, o.batchUpd);
     pb.push(c.join('\t'));
   }
-  for await (const x of lines(`${o.liveBase}.probes.sorted.tsv`)) {
+  for await (const x of lines(sorted(o.liveBase, 'probes'))) {
     const c = x.split('\t');
-    if (parsePgTs(c[PIX.ts]!) < o.ctx.cmpFrom) continue;
+    const tp = parsePgTs(c[PIX.ts]!);
+    if (tp < o.ctx.cmpFrom || tp >= (o.ctx.cmpTo ?? Infinity)) continue;
     applyProbeFlags(c, o.liveUpd);
     pl.push(c.join('\t'));
   }
@@ -324,7 +354,9 @@ export async function compareDay(o: {
   res.probes.diffs = pb.length + pl.length - 2 * res.probes.equal;
   // Stunden: Zähler wie refill_hour (nur volle Stunden nach cmpFrom) und Hash
   const cmpHour = Math.ceil((o.ctx.cmpFrom - o.batchUpd.dayStart) / 3_600_000);
-  for (let hour = Math.max(0, cmpHour); hour < 24; hour++)
+  const hourTo =
+    o.ctx.cmpTo === undefined ? 24 : Math.floor((o.ctx.cmpTo - o.batchUpd.dayStart) / 3_600_000);
+  for (let hour = Math.max(0, cmpHour); hour < Math.min(24, hourTo); hour++)
     for (const side of [1, 2]) {
       res.hours.compared++;
       const hb = o.batchHours.find((h) => h.hour === hour && h.side === side);
@@ -358,6 +390,23 @@ export interface TradeSourceDiff {
   examples: unknown[];
   /** aggIds in .rest-Bereichen (per REST nachgeholt) */
   restFilled: number;
+}
+
+/** Spool-Trades als Feld (aggId aufsteigend, ohne Duplikate) – Batch-Vergleich auf derselben Tradequelle */
+export function spoolTradeArray(
+  dir: string,
+  spec: SymbolSpec,
+  from: number,
+  to: number,
+): TradeIn[] {
+  const out: TradeIn[] = [];
+  let last = -1;
+  for (const t of spoolTrades(dir, spec, from, to))
+    if (t.a > last) {
+      out.push(t);
+      last = t.a;
+    }
+  return out;
 }
 
 function* spoolTrades(dir: string, spec: SymbolSpec, from: number, to: number) {

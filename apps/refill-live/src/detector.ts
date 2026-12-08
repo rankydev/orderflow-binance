@@ -18,6 +18,8 @@ import {
   type SnapRowIn,
 } from './book-automaton.ts';
 import { DayPipeline, type DayResult, type DaySink } from './pipeline.ts';
+import { Lifesign, type HealthSource, type LifesignStats } from './lifesign.ts';
+import { FLAG, RULE } from '@orderflow/core/refill';
 import type { MissingRange } from '../../refill/src/merge-loop.ts';
 
 const DAY = 86_400_000;
@@ -42,11 +44,8 @@ export interface TradeFeed {
   poll(now: number): TradeIn[];
   /** Wiedergabe: bis `until` sichtbare Trades asynchron vorlesen */
   prefetch?(until: number): Promise<void>;
-  /**
-   * Lebenszeichen: keine Trades mit T < Wert mehr zu erwarten (Spool: T(Buch) − 2 s, wenn die Recorder-Health
-   * bzw. das andere Symbol Fortschritt zeigt; Wiedergabe: aus dem Wiedergabemodell); −∞ = keine Aussage.
-   */
-  horizon(now: number, bookT: number): number;
+  /** Quelle endgültig zu Ende (nur Wiedergabe: Ende der aufgezeichneten Daten) */
+  readonly ended?: boolean;
 }
 
 export interface DetectorOptions {
@@ -70,11 +69,24 @@ export interface DetectorOptions {
   /** Ringpuffer Buch (ms) */
   bookRingMs?: number;
   tradeRingMs?: number;
+  /** Recorder-Health für das Lebenszeichen (ohne: nie Vorrücken, nur Stillstand nach 15 min) */
+  health?: HealthSource | null;
+  /** sicherer Abstand des Lebenszeichens (ms) */
+  lifesignMs?: number;
+  stallMs?: number;
+  /** Takt der Health-Anfragen bei Stille (Standard 5 s) */
+  healthEveryMs?: number;
+  /** Rückstau: ab so vielen gepufferten Ereignissen (Summe der Stränge) wird die Spool nicht weiter gelesen */
+  maxBuffered?: number;
 }
+
+/** Standard des sicheren Abstands (Messung R4a-Korrektur: 0 verpasste Trades an 3.12./6.12. ab 30 s; Reserve) */
+export const DEFAULT_LIFESIGN_MS = 45_000;
 
 interface Strand {
   p: DayPipeline;
   feed: TradeFeed | null;
+  life: Lifesign | null;
 }
 
 export interface DetectorStats {
@@ -88,6 +100,14 @@ export interface DetectorStats {
   trades: number;
   maxRingBlocks: number;
   maxRingTrades: number;
+  /** Lesungen der Spool, die wegen Rückstau ausgesetzt wurden */
+  backpressurePolls: number;
+  maxBuffered: number;
+  /** Trades, die erst nach Abschluss ihres Tages-Strangs kamen (nachgetragen, gekennzeichnet) */
+  lateAfterClose: number;
+  /** neuer Strang: Trades vor dem Ring fehlten (gekennzeichnet) */
+  rolloverTradeGaps: number;
+  lifesign: LifesignStats | null;
 }
 
 export class Detector {
@@ -101,6 +121,7 @@ export class Detector {
   private ringTrades: TradeIn[] = [];
   private maxBookTs = -Infinity;
   private bookT = -Infinity;
+  private lastTradeT = -Infinity;
   private nextDay: number;
   readonly stats: DetectorStats = {
     polls: 0,
@@ -113,13 +134,36 @@ export class Detector {
     trades: 0,
     maxRingBlocks: 0,
     maxRingTrades: 0,
+    backpressurePolls: 0,
+    maxBuffered: 0,
+    lateAfterClose: 0,
+    rolloverTradeGaps: 0,
+    lifesign: null,
   };
+  private life: Lifesign | null = null;
+  /** frühestes T, das aus dem Trade-Ring verworfen wurde (für die Lückenprüfung neuer Stränge) */
+  private ringDroppedTo = -Infinity;
   readonly results: DayResult[] = [];
   private started = false;
 
   constructor(o: DetectorOptions) {
     this.o = o;
     this.nextDay = Math.floor(o.liveTo / DAY) * DAY;
+    if (o.trades) {
+      this.life = this.newLife();
+      this.stats.lifesign = this.life.stats;
+    }
+  }
+
+  private newLife(): Lifesign {
+    return new Lifesign(
+      {
+        marginMs: this.o.lifesignMs ?? DEFAULT_LIFESIGN_MS,
+        ...(this.o.stallMs !== undefined ? { stallMs: this.o.stallMs } : {}),
+        ...(this.o.healthEveryMs !== undefined ? { healthEveryMs: this.o.healthEveryMs } : {}),
+      },
+      this.o.health ?? null,
+    );
   }
 
   get pipelines(): readonly DayPipeline[] {
@@ -164,12 +208,19 @@ export class Detector {
       ...(this.o.lookbackMs !== undefined ? { lookbackMs: this.o.lookbackMs } : {}),
     });
     p.start(snap);
-    this.strands.push({ p, feed });
+    this.strands.push({ p, feed, life: feed ? this.newLife() : null });
     if (seed) {
       const blocks = seed.diffs.filter((d) => d.ts >= p.firstBlockFrom).map(decodeDiff);
       p.ingest(seed.snaps, seed.gaps, blocks);
     }
-    if (!feed) p.trades(this.ringTrades.filter((t) => t.T >= from));
+    if (!feed) {
+      // Trades ab Beginn aus dem Ring; fehlt der Anfang (Ring schon weiter), nie still: Lücke kennzeichnen
+      if (this.ringDroppedTo >= from) {
+        this.stats.rolloverTradeGaps++;
+        p.tradesMissing(from, this.ringDroppedTo);
+      }
+      p.trades(this.ringTrades.filter((t) => t.T >= from));
+    }
     return p;
   }
 
@@ -275,37 +326,98 @@ export class Detector {
   /** Trades lesen und verteilen; Lebenszeichen. */
   async pollTrades(now: number): Promise<void> {
     this.stats.tradePolls++;
+    const buffered = this.buffered;
+    this.stats.maxBuffered = Math.max(this.stats.maxBuffered, buffered);
     if (this.o.trades) {
+      // Rückstau (Buch hängt zurück, Trades > 60 s voraus): Spool nicht weiter lesen – sie liegt auf der Platte
+      const tradesAhead = this.lastTradeT > this.bookT + 60_000;
+      if (buffered > (this.o.maxBuffered ?? 1_000_000) && tradesAhead) {
+        this.stats.backpressurePolls++;
+        return;
+      }
       await this.o.trades.prefetch?.(now);
       const ts = this.o.trades.poll(now);
       this.stats.trades += ts.length;
+      this.life!.onTrades(now, ts.length ? ts[ts.length - 1]!.T : null);
+      if (ts.length) this.lastTradeT = Math.max(this.lastTradeT, ts[ts.length - 1]!.T);
       if (ts.length) {
         for (const t of ts) this.ringTrades.push(t);
-        const cut = ts[ts.length - 1]!.T - (this.o.tradeRingMs ?? 2 * 60_000);
+        // Ring: 2 min, aber nie Trades ab Beginn des nächsten Strangs verwerfen, solange es ihn nicht gibt
+        const nextFrom = this.nextStrandFrom();
+        let cut = ts[ts.length - 1]!.T - (this.o.tradeRingMs ?? 2 * 60_000);
+        if (nextFrom !== null) cut = Math.min(cut, nextFrom - 1);
         if (this.ringTrades[0]!.T < cut) {
           let i = 0;
           while (i < this.ringTrades.length && this.ringTrades[i]!.T < cut) i++;
+          this.ringDroppedTo = Math.max(this.ringDroppedTo, this.ringTrades[i - 1]!.T);
           this.ringTrades = this.ringTrades.slice(i);
         }
         this.stats.maxRingTrades = Math.max(this.stats.maxRingTrades, this.ringTrades.length);
+        this.lateAfterClose(ts);
       }
-      const h = this.o.trades.horizon(now, this.bookT);
-      for (const s of this.strands) {
-        if (ts.length) s.p.trades(ts);
-        if (h > -Infinity) s.p.advanceTrades(h);
-      }
+      for (const s of this.strands) if (ts.length) s.p.trades(ts);
+      this.applyLife(this.life!, this.o.trades, this.strands, now);
     } else {
       for (const s of this.strands) {
         if (!s.feed) continue;
         await s.feed.prefetch?.(now);
         const ts = s.feed.poll(now);
         this.stats.trades += ts.length;
+        s.life!.onTrades(now, ts.length ? ts[ts.length - 1]!.T : null);
         if (ts.length) s.p.trades(ts);
-        const h = s.feed.horizon(now, this.bookT);
-        if (h > -Infinity) s.p.advanceTrades(h);
+        this.applyLife(s.life!, s.feed, [s], now);
       }
     }
     this.reap();
+  }
+
+  private applyLife(life: Lifesign, feed: TradeFeed, strands: Strand[], now: number): void {
+    if (feed.ended) {
+      for (const s of strands) s.p.advanceTrades(Infinity);
+      return;
+    }
+    const d = life.decide(now, this.bookT);
+    for (const s of strands) {
+      if (d.k === 'advance') s.p.advanceTrades(d.horizon);
+      else if (d.k === 'stall') s.p.stall(d.from, d.to);
+    }
+  }
+
+  /** Beginn des nächsten noch nicht angelegten Strangs (oder null) */
+  private nextStrandFrom(): number | null {
+    if (!this.started) return this.o.liveTo - WARMUP_MS;
+    if (this.o.lastDay && this.nextDay > Date.parse(`${this.o.lastDay}T00:00:00Z`)) return null;
+    return this.nextDay - WARMUP_MS;
+  }
+
+  /** Trades, deren Tag schon abgeschlossen ist: nachträglich als verpasst kennzeichnen (nie still). */
+  private lateAfterClose(ts: readonly TradeIn[]): void {
+    for (const r of this.results.slice(-3))
+      for (const t of ts) {
+        if (t.a <= r.live.lastTradeA || t.T < r.from || t.T >= r.dataEnd) continue;
+        r.live.lateAfterClose++;
+        r.live.lateTrades++;
+        this.stats.lateAfterClose++;
+        r.revocations.push(
+          {
+            from: t.T - 30_000,
+            to: t.T + 30_000,
+            flag: FLAG.GAP_DETECTOR,
+            reason: 'late_after_close',
+            engineLike: false,
+          },
+          {
+            from: t.T,
+            to: t.T + RULE.SMALL_LOOKBACK_MS + RULE.MAX_DUR_MS,
+            flag: FLAG.GAP_DETECTOR,
+            reason: 'late_level',
+            engineLike: false,
+            side: t.m ? 1 : 2,
+            px: t.px,
+            ticks: RULE.CHAIN_TICKS * this.o.spec.tickRefUnits,
+          },
+        );
+      }
   }
 
   private reap(): void {

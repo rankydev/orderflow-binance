@@ -1,7 +1,7 @@
 # Konzept „Refill R4 – Live-Erkennung"
 
-Stand 2026-12-08 (3. Fassung nach Review und Nachreview), Grundlage `main` = `5f52d42`. **Nur Konzept, kein
-Produktivcode.** Begriffe wie in `docs/KONZEPT-REFILL.md`: „Refill" bzw. „nachgeladen", nie „Iceberg" oder „versteckte
+Stand 2026-12-08 (4. Fassung nach R4a-lokal und dessen Review; vorher 3. Fassung), Grundlage `main` = `5f52d42`;
+R4a-lokal liegt in `apps/refill-live` (Branch `feat/refill-r4a`). Begriffe wie in `docs/KONZEPT-REFILL.md`: „Refill" bzw. „nachgeladen", nie „Iceberg" oder „versteckte
 Order". Kennzeichnung: **[belegt]** = im Code bzw. in Dokumenten nachgesehen, **[gemessen]** = lokal an vorhandenen
 Exporten gemessen (nur Größen, keine Zielgröße), **[Annahme]** = Schätzung bis zur Messung, **[Vorschlag]** = Entwurf.
 
@@ -9,56 +9,48 @@ Exporten gemessen (nur Größen, keine Zielgröße), **[Annahme]** = Schätzung 
 
 ## Kurzfassung für den Nutzer
 
-**Was du bekommst.** Refill-Marker erscheinen schon während des Handelstags, zuerst **vorläufig** („Preis hält"),
-dann **bestätigt**. Die Nachrechnung am Folgetag bleibt die Wahrheit und ersetzt die Live-Marker; wie oft beide
-übereinstimmen, steht täglich in der Legende.
+**Was du bekommst.** Refill-Marker erscheinen schon während des Handelstags: zuerst **„Preis hält"** (vorläufig),
+dann **„bestätigt"**. Die Nachrechnung am Folgetag bleibt die Wahrheit und ersetzt die Live-Marker; wie oft beide
+übereinstimmen, steht täglich in der Legende. Einen „frühen Hinweis" gleich nach dem Angriff gibt es **nicht** – die
+Auszählung hat gezeigt, dass 50–73 % davon zehn Sekunden später wieder verschwinden würden (du hast zugestimmt).
 
-**Wie es gebaut wird.** Ein eigener kleiner Dienst liest **dieselben gespeicherten Daten** wie die Nachrechnung
+**Wie es gebaut ist.** Ein eigener kleiner Dienst liest **dieselben gespeicherten Daten** wie die Nachrechnung
 (Orderbuch aus der Datenbank, Trades aus der Spool-Datei des Trade-Recorders) und rechnet mit **demselben Kern**. Er
-spricht nicht mit Binance und ändert nichts am Code der Recorder. Gemeinsam bleiben Datenbank und Server – dafür feste
-Grenzen (Speicher, CPU mit niedrigem Vorrang, höchstens 2 DB-Verbindungen, gedrosseltes Lesen), und die Abnahme prüft,
-dass die Aufzeichnung unverändert läuft.
+spricht nicht mit Binance und ändert **nichts** an den Aufzeichnungsdiensten. Lokal an vier aufgezeichneten Tagen
+geprüft (BTC und ETH, 3.12. und 6.12.): Der Live-Weg liefert **dieselben Episoden wie die Nachrechnung** (100 %, auch
+mit simulierten Datenbank-Ausfällen, Neustarts und Tageswechsel).
 
-**Wann du einen Marker siehst** – Beispiel: der Angriff an einer Stufe endet um 10:00:00, Buch-Blöcke 2 s (ab der
-stummen Phase, s. u.):
+**Wann du einen Marker siehst** – Beispiel: der Angriff an einer Stufe endet um 10:00:00.
 
-| Zustand | erscheint | kann noch verschwinden? | ab Etappe |
+| Zustand | erscheint (übliche Minuten) | in sehr ruhigen Minuten (keine Trades) | kann noch verschwinden? |
 |---|---|---|---|
-| „Preis hält (10 s)" – vorläufig | 10:00:10 … 10:00:14 | selten, nur bei einer Datenlücke | **R4b, die erste sichtbare** |
-| „bestätigt (live)" | 10:00:30 … 10:00:34 | sehr selten (spätere Buchprüfung) | R4b |
-| früher Hinweis (zuschaltbar, Standard aus) | 10:00:01,5 … 10:00:05 | **oft** (ob der Preis hält, ist noch offen) | R4c |
-| nachgerechnet | Folgetag | nein | wie heute |
+| „Preis hält" – vorläufig | 10:00:11 … 10:00:22 (im Mittel ≈ 10:00:16) | spätestens ≈ 10:01:00 | selten (nur bei einer Datenlücke) |
+| „bestätigt" | 10:00:31 … 10:00:42 (im Mittel ≈ 10:00:36) | spätestens ≈ 10:01:20 | sehr selten (spätere Buchprüfung) |
+| nachgerechnet | Folgetag | – | nein |
 
-Fachlich festgelegt sind 1,1 s, 10 s und 30 s nach dem Ende; dazu kommt der Weg durch Datenbank und Spool, im Mittel
-≈ 2 s. Mit den heutigen 10-s-Blöcken wären es im Mittel ≈ 6 s, bis 12 s, und die Marker kämen im 10-s-Takt gebündelt.
-Die 2-s-Blöcke kosten laut Messung an deinen gespeicherten Tagen ≈ 1–1,4 % mehr Speicher für die Buch-Rohdaten
-(geschätzt ≈ 2,5 % mit Datenbank-Verwaltung); die Aufbewahrung bleibt 14 Tage. Nebeneffekt: bei einem Absturz des
-Buch-Recorders gehen höchstens 2 s statt 10 s verloren. Einen „Angriff läuft"-Marker gibt es nicht (≈ 95–97 % würden
-wieder verschwinden). „Kalibriert" (nur wenn R2 besteht) steht erst 91 s nach dem letzten Angriff fest.
+Warum diese Zeiten: fachlich stehen „Preis hält" 10 s und „bestätigt" 30 s nach dem Ende fest. Dazu kommt der Weg der
+Orderbuch-Daten in die Datenbank (sie werden in 10-Sekunden-Paketen geschrieben, im Mittel ≈ 6 s Verzug). Wenn
+gerade **keine** Trades kommen, wartet der Dienst zusätzlich einen **Sicherheitsabstand von 45 s**, damit er nie
+einen verspätet geschriebenen Trade übersieht – das ist an den Testtagen nicht vorgekommen (BTC und ETH handeln fast
+ununterbrochen), aber so ist der Marker auch im ungünstigsten Fall nach gut einer Minute da und nie falsch.
 
-**Ehrlichkeit.** Wo der Dienst nichts sicher sagen kann (Neustart, Release, Lücke, Rückstau), zeigt der Chart ein Band
-„Live: keine Aussage" mit Grund. Jedes Release startet Recorder und Dienst neu – das gibt jeweils ein kurzes Band.
+**Kürzere Orderbuch-Pakete (2 s statt 10 s)** würden die üblichen Zeiten um ≈ 4 s verkürzen. Weil dir 25–45 s
+reichen, **lassen wir das weg** (optional für später) – damit bleibt der Buch-Recorder unverändert.
+
+**Ehrlichkeit.** Wo der Dienst nichts sicher sagen kann (Neustart, Release, Lücke, Rückstau, Trades stocken länger als
+15 min), zeigt der Chart ein Band „Live: keine Aussage" mit Grund, und betroffene Marker werden zurückgenommen.
+Verpasste oder verspätete Daten werden nie still übergangen.
+
+**Speicher und Rechenzeit.** Gemessen (BTC und ETH zusammen, lebhafter Tag 3.12. mit Mitternacht): dauerhaft
+belegt ≈ 0,35 GB, der ganze Prozess bis ≈ 1,1 GB; vorgesehen sind **1,6 GB als Grenze**. Rechenzeit in Echtzeit ≈ 1–2 %
+eines Prozessorkerns (Details §7).
 
 **Zeitplan (grob).**
-- bis ≈ 20.12.: Dienst lokal bauen, an 3.12./6.12. prüfen (Live-Weg = Nachrechnung), Bedarf messen;
-- ab ≈ 23.12.: Dienst läuft **stumm** auf dem Server und vergleicht nur; darin, nach ≈ 1 Woche, Umstellung auf
-  2-s-Blöcke (vorher geprüft);
-- ≈ Mitte Januar: erste sichtbare Marker („Preis hält", „bestätigt");
-- danach frühe Hinweise; „kalibriert" live nur nach bestandener R2; Benachrichtigungen später.
+- erledigt: Dienst lokal gebaut und an 3.12./6.12. geprüft;
+- ab ≈ 23.12.: Dienst läuft **stumm** auf dem Server und vergleicht nur (≥ 5 Tage);
+- danach (≈ Januar): sichtbare Marker „Preis hält" und „bestätigt"; „kalibriert" live nur nach bestandener R2.
 
-**Bitte ausdrücklich bestätigen – Release-Pause bis ≈ 23.12.** Die Nachmessung der Kalibrierung (8.–21.12.) ist die
-unberührte Prüfung. Bis sie gespeichert ist, kein Release, das die Nachrechnung oder den Buch-Recorder ändert (Bezug:
-der heute ausgerollte Stand 74bc338). Für andere Vorhaben heißt das: Änderungen an Refill-Kern, Nachrechnung oder
-Buch-Recorder warten. Weiter möglich: reine Deploy-Skripte ohne neues Image (z. B. der Spool-Export) und lokale Arbeit.
-Web/API-Releases gehen technisch auch, aber jedes neue Image startet den Buch-Recorder neu (Lücke von Sekunden auf
-einem Nachmesstag) – deshalb nur, wenn nötig.
-
-**Deine Entscheidungen** (Details §12):
-1. Eigener Dienst, der mitliest – *Empfehlung: ja.*
-2. Testdaten (Trade-Spool 2.12. 23 Uhr bis 9.12.) sichern, heute und morgen; Befehle sind fertig – *Empfehlung: ja.*
-3. Buch-Blöcke 2 s statt 10 s, in der stummen Phase – *Empfehlung: ja.*
-4. Anzeige: „Preis hält" und „bestätigt" an, frühe Hinweise aus – *Empfehlung: so.*
-5. Release-Pause bis ≈ 23.12. wie oben – *Empfehlung: ja.*
+**Release-Pause bis ≈ 23.12.** (bestätigt): kein Release, das die Nachrechnung oder den Buch-Recorder ändert.
 
 ---
 
@@ -139,17 +131,19 @@ Bei DB-Störung: Minuten (Backoff, Rückstau) – dann Band „verzögert".
   `blockMs` 2 000 (heute durchweg 10 000); nach der Umstellung `book-check verify` über die ersten Stunden und K1 über
   die Umstellung.
 - **Nachmessung 8.–21.12.**: Die Umstellung braucht einen Neustart des Book-Recorders (neue Umgebung → Buchlücke von
-  Sekunden). Deshalb **erst nach ≈ 23.12.**, als eigener Schritt in der stummen Phase (R4a-2s, §10) – gemessen,
+  Sekunden). Deshalb **erst nach ≈ 23.12.**, als eigener Schritt in der stummen Phase (R4a-2s, §10; 4. Fassung:
+  gestrichen, §2.4) – gemessen,
   bevor etwas im Chart erscheint.
 
 ### 2.4 Empfehlung
 
-**V2a, Start mit 10-s-Blöcken (R4a-Server), Umstellung auf 2-s-Blöcke noch in der stummen Phase (R4a-2s), erste
-sichtbare Marker danach (R4b); Zapfstelle (V2b) nur, falls 2 s im Gebrauch nicht reichen** (nicht erwartet). Begründung: V2a ist die einzige Variante ohne Code in den Recordern, mit demselben
-Eingang wie der Batch und mit Nachholen nach Ausfällen. 2-s-Blöcke holen den größten Teil des Verzugs ohne Code im
-Recorder (≈ 2 s statt ≈ 6 s im Mittel) für ≈ 2,5 % Speicher; 1 s brächte nur ≈ 0,6 s mehr für den doppelten Aufwand.
-Der Buch-Automat wird von Anfang an quellenneutral (Ordnung nach u) gebaut, damit eine Zapfstelle später nur eine
-zweite Quelle wäre.
+**V2a mit den heutigen 10-s-Blöcken; die Umstellung auf 2-s-Blöcke (R4a-2s) ist gestrichen bzw. optional für später**
+(4. Fassung). Begründung: V2a ist die einzige Variante ohne Code in den Recordern, mit demselben Eingang wie der Batch
+und mit Nachholen nach Ausfällen. 2-s-Blöcke kürzten den üblichen Verzug nur um ≈ 4 s (Mittel ≈ 6 s → ≈ 2 s); der
+Nutzer ist mit „Preis hält" nach 25–45 s zufrieden, und die verbleibende Obergrenze in ruhigen Minuten bestimmt der
+sichere Abstand des Lebenszeichens (§3.3, 45 s), nicht die Blocklänge. Weniger Änderungen am Aufzeichnungsdienst
+(kein Neustart, keine neue Umgebung, keine Recorder-Tests mit 2 000 ms) wiegen schwerer. Test T6 (Nachrechnung auf
+umgepackten 2-s-Blöcken bytegleich) ist trotzdem grün (R4a-lokal), falls die Umstellung später gewünscht wird.
 
 ## 3. Datenfluss und Zeitabgleich
 
@@ -170,6 +164,16 @@ Gerechnet wird nur in **Börsenzeit T**, Ordnung (T, Buch vor Trade, u bzw. aggI
 Serverzeit dienen nur Wasserstand und Anzeige.
 
 ### 3.2 Leseprotokoll Buch (Review B1)
+
+**Umgesetzt in R4a-lokal (4. Fassung, Review B2):** Ein reiner Cursor „u > letztes u" verlöre eine REST-Probe, die
+erst nach späteren Schnappschüssen festgeschrieben wird (Gegenprobe im Test: 33 abweichende, ungekennzeichnete Zeilen).
+Deshalb liest `DbBookSource` (`apps/refill-live/src/db-source.ts`) je Lesung mit **Rückschau** – `book_diff`
+ab Cursor − 60 s, `book_snap` ab Cursor − 10 min, `book_gap` offen bzw. ab Lesebeginn – und filtert über Mengen
+„gesehen" (Blöcke nach (ts, u_first), Schnappschüsse nach (ts, u, kind), Lücken nach (stream, from_ts) mit to_ts);
+der Buch-Automat entdoppelt zusätzlich. Neue Blöcke höchstens 60 je Lesung (Nachholen in Stücken). Geprüft mit einer
+simulierten DB, die späte Zeilen außerhalb der Schreibreihenfolge sichtbar macht, und gegen eine echte Wegwerf-DB
+(getrennte Transaktionen, späte REST-Probe, rückwirkende Lücke offen → geschlossen). Punkt 1 unten ist damit
+präzisiert: „u > letztes u" gilt nicht für `book_snap`.
 
 1. **Ein Schnappschuss je Abfrage**: `book_status` (Wasserstand des Recorders), neue `book_diff` (u_first > letztes u **und**
    `ts` ≥ letztes T − 1 min, damit Primärschlüssel und Chunk-Ausschluss greifen), neue `book_snap` (u > letztes u,
@@ -203,16 +207,32 @@ Serverzeit dienen nur Wasserstand und Anzeige.
 - **Bekannte Löcher ohne Markierung in der Datei**: Spool bei Plattenmangel angehalten (`spoolEnabled = false`),
   beim Start per REST gefüllte Lücken nicht nachgetragen, aufgegebene Lücken. Erkennung: aggId-Sprung bzw. Stillstand;
   Darstellung als Lücke.
-- **Lebenszeichen**: Kommen keine Trades, gilt „keine Trades vor T(Buch) − 2 s" (`advanceTrades`) nur, wenn (a) die
-  Spool des **anderen Symbols** derselben Verbindung weiterläuft oder (b) die Recorder-Health (höchstens alle 5 s und
-  nur bei Stille abgefragt) `wsConnected`, kein `gapOpen` und `spoolEnabled` meldet. Sonst warten, nach 15 min Lücke
-  `trades_stall`. Ein danach doch noch kommender älterer Trade ist **verspätet**: nicht verarbeiten, ±30 s Lücke
-  `late`, Zähler. Erwartung 0 – das ist eine **Messgröße** von R4a.
+- **Lebenszeichen (4. Fassung, Review B1)**: Kommen keine Trades, rückt der Wasserstand der Trades nur vor, wenn eine
+  **frische** Antwort der Recorder-Health „gesund" meldet (verbunden, kein `gapOpen`, `spoolEnabled`): höchstens alle
+  5 s und nur bei Stille angefragt, gültig erst, wenn sie mindestens einen Flush-Takt (1 s) nach Beginn der Stille
+  empfangen wurde, und höchstens 5 s lang. Wasserstand = min(T(Buch), Empfangszeit − **sicherer Abstand 45 s**). Der
+  Abstand deckt Verzug vor und im Recorder (Börse liefert spät, blockierte Ereignisschleife – die Spool zeigt an jedem
+  Tag Frames über 2–5 s, beim Release bis 21 s), von dem die Health nichts weiß; er hängt nicht von der Blocklänge ab.
+  Release/Neustart des Recorders: keine Antwort → kein Vorrücken. Gemessen (R4a-lokal, BTC/ETH 3.12./6.12., Modell der
+  Health ohne Vorwissen über Stockungen): **0 verpasste Trades** schon ab 5 s Abstand; ohne Health-Information
+  (Review: „immer gesund") erst ab 30 s. 45 s = Reserve. Kosten: nur in Minuten ohne Trades (dann Marker bis ≈ 45 s
+  später); an den Testtagen nie eingetreten (Verzug unverändert).
+- **Stillstand**: ohne Lebenszeichen nach 15 min Lücke `trades_stall` und Vorrücken auf T(Buch) („keine Aussage"
+  statt unbegrenzt puffern). **Rückstau**: liegen die Trades > 60 s vor dem Buch und puffert der Strang mehr als
+  1 Mio. Ereignisse, wird die Spool nicht weiter gelesen (sie liegt auf der Platte).
+- **Verspätete Trades** (hinter dem zugesagten Wasserstand, auch nach Abschluss des Tages-Strangs): nicht verarbeiten,
+  Lücke `late` ±30 s und **zusätzlich** die Stufe ±2 Ticks für 31 min (`g_small_between`/`prev_stored_dt_ms` und die
+  Kette hängen vom fehlenden Trade ab) – nie still. Zähler als Messgröße am Server, im Vergleich K1 ausweisen.
+- **Optional später: Spool-Wasserstand in der Recorder-Health** (`SpoolWriter.oldestUnflushed` gibt es schon):
+  „alle Trades bis T geschrieben" würde den Abstand auf ≈ 1–2 s senken – nur in ruhigen Minuten spürbar. Nicht
+  eingeplant (Recorder-Änderung, Nutzen gering).
 
 ### 3.4 Tageswechsel, Start, Nachholen
 
 - Je UTC-Tag eine Engine wie im Batch (Start am letzten Schnappschuss ≤ Tag − 35 min, Ende Tag + 2 min); ≈ 37 min je Tag
-  laufen zwei Engines je Symbol.
+  laufen zwei Engines je Symbol. Der Strang D + 1 entsteht, sobald Buchdaten nach D + 1 − 35 min sichtbar sind; der
+  Trade-Ring hält bis dahin alle Trades ab D + 1 − 35 min (Review B3: sonst verlöre ein DB-Ausfall über 23:25 Trades);
+  fehlt dennoch ein Anfang, wird er als Lücke `trades_missing` gekennzeichnet.
 - Start/Neustart: ab Schnappschuss ≤ `live_to` − 35 min, geschrieben wird nur t0 ≥ `live_to`. **Nachholen höchstens ab
   Beginn des Vortags** (älteres bleibt dem Batch), stundenweise mit Pause wie der Batch.
 - Release: Jedes Release erstellt Book-Recorder und Detektor neu → je Release Buchlücke (Resync, `GAP_BOOK` ±30 s) und
@@ -227,7 +247,7 @@ Serverzeit dienen nur Wasserstand und Anzeige.
 | Buch-Automat (push, quellenneutral, Proben, Rückschau) | neu | **sofort**, als neuer Code in `apps/refill-live`; die Batch-Datei `book-source.ts` bleibt unverändert; Gleichheit per T1 gegen den unveränderten Batch |
 | Spool-Leser | neu | sofort (`apps/refill-live`) |
 | Rückmeldung `onCheckpoint(W)` (für S3 „Preis hält") | Engine-Änderung (klein, additiv) | **nach ≈ 23.12.** (Engine liegt im Batch-Pfad), mit T1-Nachweis; Teil von R4b |
-| Rückmeldung `onMeasured` bei t_last + 1,1 s (für S2) | Engine-Änderung (additiv) | nach ≈ 23.12., Teil von R4c |
+| ~~Rückmeldung `onMeasured` bei t_last + 1,1 s (für S2)~~ | entfällt (früher Hinweis gestrichen) | – |
 | Zusammenführung Batch/Live auf einen Buch-Automaten | Umbau Batch | nach ≈ 23.12., nur mit T1/T6 bytegleich |
 | Ereignisse live (kalibriert) | 61-s-Rückhalt vor `buildEvents` | nach R2-Ergebnis |
 
@@ -241,20 +261,20 @@ Zeiten in Börsenzeit, dazu der Verzug aus §2.2 [belegt: Ende t_last + 1 s, V1(
 | Zustand | Zeitpunkt | sicher bekannt | noch offen | Anzeige |
 |---|---|---|---|---|
 | S1 Handel an der Stufe | Trade, mit dem G · P ≥ `min` | Seite, P, G bisher, V0, V0-Bedingungen | alles andere | **kein Marker** (≈ 95–97 % fielen weg) |
-| S2 Episode gemessen | t_last + 1,1 … 1,2 s | G, V0, V1(1 s), N, Xmax bis jetzt; schon gescheitert → nie gezeigt | x10, Lücken bis + 30 s | „früher Hinweis", gestrichelter Umriss; **Standard aus**; ab R4c |
-| S3 Preis hält (10 s) | erstes Ereignis > t_last + 10 s | alle Bedingungen der Regel | Lücken in (+10, +30 s], späte Proben | durchgezogener Umriss, „vorläufig"; **ab R4b** (erste sichtbare Etappe) |
-| S4 bestätigt (live) | erstes Ereignis > t_last + 30 s, **nach dem Schreiben in die DB** | komplette Episodenzeile | späte Proben (meist ≤ 60 s, ungünstig ≤ 5 min) | gefüllte Raute mit hellem Mittelpunkt; ab R4b |
+| ~~S2 Episode gemessen~~ | ~~t_last + 1,1 s~~ | – | – | **gestrichen** (4. Fassung): Auszählung 3.12./6.12. – 50–73 % der frühen Hinweise verschwänden 10 s später (§4.3) |
+| S3 Preis hält (10 s) | erstes Ereignis > t_last + 10 s; sichtbar meist t_last + 11 … 22 s (Mittel ≈ 16 s), in Minuten ohne Trades bis ≈ t_last + 60 s | alle Bedingungen der Regel | Lücken in (+10, +30 s], späte Proben | durchgezogener Umriss, „vorläufig"; **ab R4b** (erste sichtbare Etappe) |
+| S4 bestätigt (live) | erstes Ereignis > t_last + 30 s, **nach dem Schreiben in die DB**; sichtbar meist t_last + 31 … 42 s (gemessen: Mittel + 5,5 s, p95 + 10 s), ohne Trades bis ≈ t_last + 80 s | komplette Episodenzeile | späte Proben (meist ≤ 60 s, ungünstig ≤ 5 min) | gefüllte Raute mit hellem Mittelpunkt; ab R4b |
 | S5 geprüft (live) | nächste bestandene Probe mit T ≥ t_last + 30 s (Wasserstand `checked_to`) | Buch bestätigt | nur Spool ≠ Vision | wie S4, Tooltip „Buch geprüft" |
 | S6 nachgerechnet | Batch-Tag gespeichert | Wahrheit | – | Raute wie heute |
-| verworfen | ab S2 | Grund (Preis hielt nicht / Lücke / Buchprüfung / Nachrechnung anders) | – | blendet aus, Zähler in der Legende |
+| verworfen | ab S3 | Grund (Preis hielt nicht / Lücke / Buchprüfung / Nachrechnung anders) | – | blendet aus, Zähler in der Legende |
 
 Kein Flackern: Bedingungen nur zu festen Prüfzeitpunkten, Zustände monoton, ein verworfener Schlüssel kommt nie
 wieder; Zeichnen ≤ 4 Hz. Regler: Der Server sendet die Obermenge (wie `refill_cand`), der Browser filtert mit
-`isRefillCandidate` (bei S2 mit „Xmax bis jetzt").
+`isRefillCandidate`.
 
 ### 4.2 Modus „kalibriert" (Ereignis nach `r2-prereg-3`, nur nach bestandener R2)
 
-E1 „Ereignis offen" (erste Episode in S2, nur mit frühen Hinweisen) → E2 „Ereignis bestätigt" bei **spätestes Ende
+(E1 „Ereignis offen" entfällt mit dem frühen Hinweis.) E2 „Ereignis bestätigt" bei **spätestes Ende
 + 30 s + 61 s** → E3 geprüft/nachgerechnet. „Geprüft" trägt nur der erste Marker je 15 min (kausale Entclusterung);
 der Tooltip sagt, dass Live- und spätere Marker von der Prüfung nicht gedeckt sind. Befund ohne Eingriff in die
 Präregistrierung: Die Gültigkeit eines Ereignisses steht zur Erkennung fest, außer bei späten Probe-Ergebnissen
@@ -263,13 +283,19 @@ betrifft nur Datengültigkeit, nicht den Kurs.
 
 ### 4.3 Fehlalarme – Messvorschlag vor dem Bau
 
+**Ergebnis der Auszählung (R4a-lokal, 4. Fassung):** früher Hinweis (Bedingungen G, V0, V1(1 s), N bei t_last + 1,1 s)
+→ 10 s später „Preis hält" verfehlt: BTC 3.12. 63 %, BTC 6.12. 58 %, ETH 3.12. 67 %, ETH 6.12. 64 % (Standard-Regler);
+min 500k: 65–100 %; v0min 50k: 50–61 %. Gezählt je fertiger Episode – live gäbe es Hinweise auch auf Zwischenständen,
+der Anteil wäre eher höher (Review). Von „Preis hält" wurde fast alles bestätigt (6 737 von 6 738). → S2/R4c
+gestrichen; S3 bleibt der erste sichtbare Zustand.
+
 „Fehlalarm" = vorläufig gezeigt, später verworfen; **nicht** „Kurs hielt nicht" (Zielgröße, wird nicht berechnet).
 Überschlag aus dokumentierten Zahlen: Episoden ≥ 100 000 USDT → Standard-Kandidaten 3,0–4,9 % (zwei Tage, Nenner
 inkl. ungültiger) → S1 ≈ 95–97 % Fehlalarm. Messung nur an den **Einstelltagen** (30.11., 1.12., 3.12., 6.12.), nur
 gespeicherte Eingangsgrößen, außerhalb von `calib`, kein Protokolleintrag: `p2` = Kandidaten / (S2-Bedingungen mit
 x2 < xbp als Näherung), `p3` = Ausfälle durch Lücken in (+10, +30 s] und späte Proben (aus `refill_gap`,
-`stats.badRanges`). Ab R4b (S3) bzw. R4c (S2) misst der Detektor die tatsächlichen Quoten (K4). Regel: im Standard nur Zustände mit
-≥ 90 % Bestätigung (erwartet: S3–S5 ja, S2 nein).
+`stats.badRanges`). Ab R4b (S3) misst der Detektor die tatsächlichen Quoten (K4). Regel: im Standard nur Zustände mit ≥ 90 %
+Bestätigung (S3–S5).
 
 ## 5. Verhältnis Live ↔ Batch
 
@@ -340,7 +366,10 @@ Depth-Nachrichten bzw. der Health].
   mit t0 ≥ `liveTo` − 30 s, **gedeckelt auf 128 KiB**; reicht das nicht, nur die vorläufigen und `truncated: true` →
   der Browser holt die bestätigten per HTTP), `rupd` (`[key, state, t0, dur, side, px, g, v0, v1, nq, x, flags]`,
   `rseq` lückenlos; Sprung → neu verbinden).
-- Bandbreite [Annahme bis zur Wiedergabe-Messung]: Spitze ≈ 100 Episoden/s der Obermenge × 3 Nachrichten ≈ 27 kB/s je
+- Bandbreite **[gemessen, R4a-lokal, 4. Fassung]**: Spitzen sind Bündel je 10-s-Buchblock – BTC 3.12. je Sekunde
+  Serverzeit bei `rmin` 10 000: 3 390 Episoden (≈ 0,9 MB/s), 100 000: 598 (≈ 160 kB/s), 500 000: 69 (≈ 18 kB/s); ETH
+  3.12. bei 100 000: 281 (≈ 75 kB/s). Folge für R4b: Hub glättet Bündel (Versand über die nächsten Sekunden verteilt)
+  bzw. Grenze je Client größer als 256 KiB. Frühere Annahme: Spitze ≈ 100 Episoden/s der Obermenge × 3 Nachrichten ≈ 27 kB/s je
   Symbol bei Untergrenze 10 000; bei 100 000 ≈ 4–5 kB/s; Mittel < 1 kB/s. Die Grenze 256 KiB Rückstand je Client
   entspricht ≈ 10 s Spitze bei voller Obermenge.
 - Verträglichkeit: alter Browser fragt `rfl`/`live=1` nicht an; neuer Browser fragt nur, wenn `/symbols` es meldet;
@@ -367,8 +396,9 @@ Depth-Nachrichten bzw. der Health].
 | aggTrades BTC | bis ≈ 10,2 Mio./Tag (≈ 120/s im Mittel) [belegt]; Vision 3.12. lokal 10 137 009 Zeilen [gemessen] |
 | Buchnachrichten | ≈ 876 000/Tag je Symbol, ≈ 10/s [gemessen] |
 | Episoden | BTC bis 7,41 Mio./Tag alle, 725 016 ≥ F [belegt] |
-| Engine | eine Engine, Batch BTC-Extremtag: Heap ≤ 162 MB, anon ≤ 506 MB unter Emulation [belegt]; Detektor: 2 Symbole, um Mitternacht 2 Engines je Symbol – **nicht gemessen** |
-| CPU | Batch ≈ 180-fache Echtzeit bei 1 CPU; Spitzen beider Symbole fallen zusammen – 0,5 CPU könnten in Crash-Minuten knapp werden [Annahme] |
+| Engine | eine Engine, Batch BTC-Extremtag: Heap ≤ 162 MB, anon ≤ 506 MB unter Emulation [belegt] |
+| Detektor Speicher [gemessen, R4a-lokal, Mac] | BTC + ETH 3.12. in einem Prozess inkl. Mitternacht (2 Engines je Symbol), Spool-Eingang, `--max-old-space-size=768`: Heap nach voller GC ≤ 353 MB, Heap-Spitze 637 MB, RSS-Spitze 1,09 GB, kein Abbruch. Heap-Abbild BTC (15:00, 305 MB gehalten): ≈ 70 MB Spaltenpuffer der Engine-Historie (Kern), Rest Engine-Zustand, Merger-Puffer ≈ 9 MB; der Wiedergabe-Überbau (Exporte, Frame-Index) ist mitgezählt. Neustart BTC mitten am Tag mit 512 MB Heap-Grenze: siehe Bericht R4a-Korrektur |
+| CPU [gemessen] | Höchstgeschwindigkeit beide Symbole 3.12.: 491 s CPU für den Tag; Echtzeit-Ausschnitt BTC 14:25–14:35 (lebhaft): 0,36–0,99 s CPU je Minute (0,6–1,7 % eines Kerns), Nachholen von 35 min beim Neustart ≈ 12 s CPU |
 
 ### 7.2 Messplan statt Annahme (R4a-lokal)
 
@@ -378,6 +408,10 @@ Puffergrößen; dazu Bandbreite des Kanals `rfl` je Untergrenze und `rsnap`-Grö
 danach festlegen**; Startwerte: `mem_limit` = 1,5 × gemessene Spitze (mindestens 768 MB), `--max-old-space-size` =
 gemessene Heap-Spitze × 1,5, `cpus: 1.0` mit **`cpu_shares: 256`** (niedriges Gewicht, bei Engpass zuerst gebremst),
 `oom_score_adj: 1000`.
+
+**Ergebnis (4. Fassung):** `--max-old-space-size=768` (geprüft: läuft, ≈ 2,2 × Heap nach GC), **`mem_limit: 1600m`**
+(≈ 1,5 × RSS-Spitze 1,09 GB), `cpus: 1.0`, `cpu_shares: 256`, `oom_score_adj: 1000`. Vor R4a-Server einmal im
+Container mit diesen Grenzen auf einem lebhaften Tag wiederholen (Mac ≠ VPS).
 
 ### 7.3 Kopplung über DB und Host
 
@@ -391,10 +425,10 @@ gemessene Heap-Spitze × 1,5, `cpus: 1.0` mit **`cpu_shares: 256`** (niedriges G
 
 ### 7.4 Platte und Limitsumme
 
-Platte [Annahme]: `refill_live_*` ≈ 0,4 GB (10 Tage), Episodendateien ≈ 0,2–0,3 GB (3 Tage), 2-s-Blöcke ≈ +0,3 GB
-`book_diff` → **≈ 1 GB**. Limitsumme: dauerhaft 9,5 GB / 4,7 CPU [belegt]; mit Detektor (Startwert 1 GB / 1 CPU)
-≈ 10,5 GB / 5,7 CPU; Spitze mit `ops` (0,5 GB), Importer (1,2 GB) und refill-batch (0,77 GB) gleichzeitig
-≈ **13 GB / 7,7 CPU** von 16 GB / 4 Kernen. Verbrauch der fremden Dienste unbekannt [offen].
+Platte [Annahme]: `refill_live_*` ≈ 0,4 GB (10 Tage), Episodendateien ≈ 0,2–0,3 GB (3 Tage) → **≈ 0,7 GB** (ohne
+2-s-Blöcke). Limitsumme: dauerhaft 9,5 GB / 4,7 CPU [belegt]; mit Detektor (1,6 GB / 1 CPU) ≈ 11,1 GB / 5,7 CPU;
+Spitze mit `ops` (0,5 GB), Importer (1,2 GB) und refill-batch (0,77 GB) gleichzeitig ≈ **13,6 GB / 7,7 CPU** von
+16 GB / 4 Kernen (Grenzen, nicht Verbrauch). Verbrauch der fremden Dienste unbekannt [offen].
 
 ## 8. Betrieb
 
@@ -444,11 +478,11 @@ Code-Stand in `refill_live_run`.
 | Etappe | Inhalt | frühestens | Abnahme |
 |---|---|---|---|
 | **R4-0** | Spool-Export 2.12. 23 Uhr … 9.12. (≈ 0,9–1,1 GB); optional Buch 4./5.12. bis ≈ 17.12. | 9.12. | Prüfsummen Server = Mac |
-| **R4a-lokal** | `apps/refill-live`: Buch-Automat, Spool-Leser, Merger + Engine (unverändert), Tageswechsel, Tabellen nur lokal; Tests T1–T4 und T6; Messplan §7.2 | sofort, ≈ 20.12. fertig | T1–T4, T6 grün; Grenzen aus Messung |
-| **R4a-Server** | Migration 0025, Rolle, Dienst stumm (10-s-Blöcke), Vergleich im Timer, Befehle, Monitor | ≈ 23.12. | ≥ 5 vergleichbare Tage: K1 = 100 % in vergleichbaren Stunden oder jede Abweichung erklärt; Verzug im Mittel ≤ 8 s; Grenzen eingehalten; Recorder unverändert (§7.3); Neustart-Test |
-| **R4a-2s** | Umstellung `OF_BOOK_BLOCK_MS` 10 000 → 2 000, weiterhin stumm | ≈ Anfang Januar | vorher: T6 grün, Recorder-Tests mit 2 000; danach: `book-check verify` über die ersten Stunden gleich, K1 über die Umstellung = 100 %, Recorder-Health/Warteschlange unauffällig, Verzug im Mittel ≤ 3 s; zusammen mit R4a-Server ≥ 9 Kalendertage |
+| **R4a-lokal** ✓ | `apps/refill-live`: Buch-Automat, Leseprotokoll (`DbBookSource`), Spool-Leser, Lebenszeichen, Merger + Engine (unverändert), Tageswechsel, Wiedergabe + Vergleich; Tests T1–T4 und T6; Messplan §7.2 | erledigt (8.12., Branch `feat/refill-r4a`) | T1/T2/T3 (20 Starts)/T6 grün auf 3.12./6.12.; T4 auf künstlichen Tagen; Grenzen §7 |
+| **R4a-Server** | Migration 0025, Rolle, `PgBookTables` (gebaut, gegen Wegwerf-DB geprüft), Recorder-Health-Abfrage, Dienst stumm (10-s-Blöcke), Vergleich im Timer, Befehle, Monitor | ≈ 23.12. | ≥ 5 vergleichbare Tage (zusammen ≥ 9 Kalendertage): K1 = 100 % in vergleichbaren Stunden oder jede Abweichung erklärt; verpasste Trades = 0 bzw. jeder gekennzeichnet; Verzug im Mittel ≤ 8 s; Grenzen eingehalten; Recorder unverändert (§7.3); Neustart-Test; einmal im Container mit den Grenzen aus §7 |
+| ~~R4a-2s~~ (optional) | Umstellung `OF_BOOK_BLOCK_MS` 10 000 → 2 000 – **gestrichen** (4. Fassung, §2.4); nur falls später gewünscht | – | vorher: T6 grün, Recorder-Tests mit 2 000; danach: `book-check verify` über die ersten Stunden gleich, K1 über die Umstellung = 100 %, Recorder-Health/Warteschlange unauffällig, Verzug im Mittel ≤ 3 s; zusammen mit R4a-Server ≥ 9 Kalendertage |
 | **R4b** | Engine-Rückmeldung `onCheckpoint` (T1-Nachweis), API `live=1`, `RflHub`/`rfl` mit `rmin`, **„Preis hält" (S3) und „bestätigt" (S4/S5)**, „verworfen" für S3, Bänder, Legende | ≈ Mitte Januar | Naht-Tests, Verträglichkeitsmatrix, Spitzenlast aus Wiedergabe (`rsnap` ≤ 128 KiB, kein Trennen bei 256 KiB), Verwerfungsquote S3 ≤ 10 %, K3 ≤ 0,5 % über ≥ 9 Tage, kein Flackern |
-| **R4c** | Rückmeldung `onMeasured`, frühe Hinweise (S2, Standard aus), K4 vollständig | nach R4b | Verwerfungsquoten ± Faktor 2 der Vorab-Schätzung; T5 |
+| ~~R4c~~ | frühe Hinweise (S2) – **gestrichen** (4. Fassung, §4.3) | – | – |
 | **R4d** | kalibriert live | nach R2-Ergebnis | Ereignisse live = Kalibrier-Bausteine auf demselben Tag |
 
 Tests:
@@ -461,9 +495,9 @@ Tests:
 - **T3 Startpunkt**: 20 zufällige Starts; ab Start + 35 min bytegleich.
 - **T4 Störungen**: Spool-Verzug, Duplikate und rückläufige IDs, gekürzte Datei, angehaltene Spool, Trades-Stillstand,
   DB-Abbruch mit anschließendem Schub, Resync, Abbruch mitten im Block.
-- **T5 Zwischenstände** (S3 ab R4b, S2 ab R4c): Werte bei S2/S3 = fertige Zeile; Zustände monoton.
-- **T6 Blocklänge**: Exporte in 2-s-Blöcke umgepackt → Batch-Ausgabe bytegleich zur 10-s-Fassung; dazu die Tests
-  des Book-Recorders mit `blockMs` 2 000 und nach der Umstellung `book-check verify` (prüft den Recorder selbst).
+- **T5 Zwischenstände** (S3 ab R4b): Werte bei S3 = fertige Zeile; Zustände monoton.
+- **T6 Blocklänge**: Exporte in 2-s-Blöcke umgepackt → Batch-Ausgabe bytegleich zur 10-s-Fassung (R4a-lokal: grün an
+  allen vier Symbol-Tagen). Die Tests des Book-Recorders mit `blockMs` 2 000 entfallen mit R4a-2s.
 - Rohdaten: Buch 3.12./6.12. liegen lokal vor (D−1 23:20 … D+1 00:10, reicht für Vorlauf 35 min und Nachlauf);
   Spool über R4-0; Vision 2.–6.12. lokal.
 
@@ -477,7 +511,7 @@ Tests:
 | Erstbild/Spitzen trennen Browser | `rmin`, Deckel 128 KiB, Spitzenlast-Abnahme |
 | Nachmessung wird berührt | Festlegung §9 |
 | Speicher/CPU zu knapp | Messplan §7.2 vor dem Festlegen |
-| Nutzer liest vorläufige Marker als Signal | Zustände sichtbar verschieden, S2 aus, Bestätigungsquote in der Legende |
+| Nutzer liest vorläufige Marker als Signal | Zustände sichtbar verschieden, kein früher Hinweis, Bestätigungsquote in der Legende |
 
 ## 12. Offene Entscheidungen für den Nutzer
 
@@ -486,21 +520,29 @@ Tests:
 2. **Testdaten sichern** (Trade-Spool beider Coins, 2.12. 23 Uhr bis 9.12., ≈ 1 GB auf dem Mac): heute 3.–7.12.,
    morgen 8.12.; die Befehle liegen bereit. *Empfehlung: ja* – die erste Stunde verschwindet am 10.12. kurz nach
    Mitternacht (UTC).
-3. **Buch-Blöcke 2 s statt 10 s**, als eigener Schritt in der stummen Phase (nach ≈ 23.12.). *Empfehlung: ja* –
-   Marker im Mittel ≈ 4 s früher und nicht im 10-s-Takt gebündelt, für ≈ 2,5 % mehr Speicher.
-4. **Anzeige**: „Preis hält" und „bestätigt" an, frühe Hinweise aus, kein „Angriff läuft". *Empfehlung: so.*
+3. ~~Buch-Blöcke 2 s statt 10 s~~ – **entschieden: nein** (4. Fassung); „Preis hält" nach 25–45 s genügt.
+4. **Anzeige**: „Preis hält" und „bestätigt" an, **keine** frühen Hinweise, kein „Angriff läuft". *Entschieden.*
 5. **Release-Pause bis ≈ 23.12.** für alles, was Nachrechnung oder Buch-Recorder ändert (Bezug ausgerollter Stand
-   `74bc338`), und sparsame Releases überhaupt (§9). *Empfehlung: ja* – sonst ist die Nachmessung nicht mehr
-   unberührt.
+   `74bc338`), und sparsame Releases überhaupt (§9). *Bestätigt.*
+6. **Sicherer Abstand des Lebenszeichens 45 s** (§3.3): Verlässlichkeit vor Tempo, kostet nur in Minuten ohne Trades.
+   *Entschieden (Nutzer: 25–45 s sind in Ordnung).*
 
 ## 13. Was angenommen ist
 
-Speicher/CPU des Detektors (Messplan §7.2), Zeilenaufwand kürzerer Blöcke (≈ 150–200 B je Zeile), DB-Last der
+Speicher/CPU des Detektors am Server (lokal gemessen, §7), Zeilenaufwand kürzerer Blöcke (≈ 150–200 B je Zeile), DB-Last der
 Schreibtransaktionen, Bandbreite des Kanals, Platte des Detektors, Spool = Vision im heutigen Regime, Verbrauch der
 fremden Dienste, tatsächliche DB-Verbindungen zur Spitzenzeit, Uhrabweichung VPS ↔ Börse, Verzugswerte (aus dem Code
-abgeleitet, nicht am Server gemessen), Bytegleichheit des Batch bei 2-s-Blöcken (Test T6 steht aus).
+abgeleitet und lokal simuliert, nicht am Server gemessen), Verhalten der Recorder-Health während eines Stockens
+(R4a-lokal: als „gesund" angenommen – deshalb der große Abstand).
 
 ## 14. Änderungen
+
+**4. Fassung (nach R4a-lokal und dessen Review, Nutzerentscheidungen):** früher Hinweis (S2/R4c) gestrichen (§4.1,
+§4.3); 2-s-Blöcke (R4a-2s) gestrichen bzw. optional (§2.4, §10, §12); Lebenszeichen neu: frische Health, sicherer
+Abstand 45 s, Stillstand, Rückstau, verspätete Trades nie still (§3.3); Leseprotokoll mit Rückschau statt reinem
+Cursor, gebaut und gegen Wegwerf-DB geprüft (§3.2); Tageswechsel ohne Trade-Verlust (§3.4); Zeiten „wann sieht der
+Nutzer was" aus der Messung (Kurzfassung, §4.1); Speicher und Grenzen gemessen (§7); Spool-Wasserstand im Recorder nur
+noch optional (§3.3).
 
 **3. Fassung (Nachreview):** N1 Recorder-Tests mit 2 000 ms, `book-check verify`, Rückstau ≈ 4,4× INSERTs, Vorteil
 ≤ 2 s Verlust (§2.3, §10); N2 Festlegung mit `apps/book-recorder`, Bezug ausgerollte Revision `74bc338`, Releases

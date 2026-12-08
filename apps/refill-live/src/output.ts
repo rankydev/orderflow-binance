@@ -47,7 +47,12 @@ export class FileSink implements DaySink {
   readonly latency: LatencyStats = { n: 0, sumMs: 0, maxMs: 0, hist: new Array(61).fill(0) };
   /** Episoden je Sekunde Serverzeit (Spitzenlast des späteren Kanals), nur ≥ F */
   readonly perSecond = new Map<number, number>();
-  constructor(base: string) {
+  /** je Untergrenze rmin (USDT) die Episoden je Sekunde Serverzeit (Kanal `rfl`, §6.2) */
+  readonly rminClasses = [10_000, 100_000, 500_000];
+  readonly perSecondClass = new Map<number, number[]>();
+  private readonly unitsPerUsdt: number;
+  constructor(base: string, unitsPerUsdt = 1e5) {
+    this.unitsPerUsdt = unitsPerUsdt;
     this.ep = new Lines(`${base}.episodes.tsv`);
     this.pr = new Lines(`${base}.probes.tsv`);
   }
@@ -63,6 +68,12 @@ export class FileSink implements DaySink {
     }
     const s = Math.floor(emittedAt / 1000);
     this.perSecond.set(s, (this.perSecond.get(s) ?? 0) + 1);
+    const usdt = (r.g * r.px) / this.unitsPerUsdt;
+    let c = this.perSecondClass.get(s);
+    if (!c) this.perSecondClass.set(s, (c = this.rminClasses.map(() => 0)));
+    this.rminClasses.forEach((m, i) => {
+      if (usdt >= m) c[i]!++;
+    });
   }
   probe(r: ProbeRow): void {
     this.pr.add(probeText(r));

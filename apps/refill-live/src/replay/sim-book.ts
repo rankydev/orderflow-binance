@@ -5,7 +5,12 @@
 // Optional: DB-Ausfälle (danach Schub), zufällige Phase des Schreibtakts, späte REST-Proben. Eine Lesung liefert alle
 // bis `now` sichtbaren, noch nicht gelieferten Zeilen – wie eine REPEATABLE-READ-Transaktion.
 import type { BookRows, DiffIn, GapRowIn, SnapRowIn } from '../book-automaton.ts';
-import type { BookSource } from '../detector.ts';
+import {
+  DbBookSource,
+  type BookTables,
+  type BookTablesQuery,
+  type DbBookSourceOptions,
+} from '../db-source.ts';
 import type { BookExport, DiffRow, GapRow, SnapRow } from './export-data.ts';
 
 export function mulberry(seed: number): () => number {
@@ -59,21 +64,24 @@ export interface SimBookStats {
   maxVisLagMs: number;
 }
 
-export class SimBookSource implements BookSource {
+/**
+ * Simulierte Tabellen: jede Zeile wird zu ihrem Sichtbarkeitszeitpunkt „festgeschrieben"; eine Lesung sieht alle bis
+ * `now` festgeschriebenen Zeilen, die die Abfrage trifft – in Tabellenordnung, NICHT in Schreibreihenfolge (eine späte
+ * REST-Probe steht zwischen älteren Schnappschüssen, eine rückwirkende Lücke mit Beginn in der Vergangenheit).
+ */
+export class SimBookTables implements BookTables {
   private readonly x: BookExport;
   private readonly clock: SimClock;
   private readonly rows: Row[];
-  private p = 0;
-  private openTs = -Infinity;
-  private delivered: Row[] = [];
+  private readonly diffVis: number[];
+  private readonly snapVis: number[];
+  private readonly gapRows: Row[];
   readonly sim: SimBookStats = { rows: 0, restLate: 0, maxVisLagMs: 0 };
-  private readonly maxDiffs: number;
 
   constructor(x: BookExport, clock: SimClock, model: Partial<BookVisModel> = {}) {
     const m = { ...DEFAULT_BOOK_VIS, ...model };
     this.x = x;
     this.clock = clock;
-    this.maxDiffs = m.maxDiffsPerPoll;
     const rnd = mulberry(m.seed);
     const phase = Math.floor(rnd() * m.writeTickMs);
     const nonRest = x.snaps.filter((s) => s.kind !== 'rest').sort((a, b) => a.u - b.u);
@@ -126,13 +134,28 @@ export class SimBookSource implements BookSource {
     }
     this.rows = rows;
     this.sim.rows = rows.length;
+    // Sichtbarkeit je Tabellenzeile (Export-Reihenfolge: diffs nach ts, u_first; snaps nach ts, u, kind)
+    const dv = new Map<DiffRow, number>();
+    const sv = new Map<SnapRow, number>();
+    for (const r of rows) {
+      if (r.k === 'diff') dv.set(r.d, r.vis);
+      else if (r.k === 'snap') sv.set(r.s, r.vis);
+    }
+    this.diffVis = x.diffs.map((d) => dv.get(d)!);
+    this.snapVis = x.snaps.map((sn) => sv.get(sn)!);
+    this.gapRows = rows.filter((r) => r.k === 'gap');
   }
 
   get exhausted(): boolean {
-    return this.p >= this.rows.length;
+    return this.clock.now >= this.lastVis;
   }
 
-  /** frühester Sichtbarkeitszeitpunkt einer Zeile mit ts ≥ t (für den Beginn der Wiedergabe) */
+  /** Sichtbarkeit des letzten Blocks (Ende der Buchdaten des Exports) */
+  get lastDiffVis(): number {
+    return this.diffVis.length ? this.diffVis[this.diffVis.length - 1]! : -Infinity;
+  }
+
+  /** frühester Sichtbarkeitszeitpunkt einer Zeile mit ts > t (für den Beginn der Wiedergabe) */
   visAfter(t: number): number {
     let v = Infinity;
     for (const r of this.rows) if (r.ts > t) v = Math.min(v, r.vis);
@@ -141,6 +164,18 @@ export class SimBookSource implements BookSource {
 
   get lastVis(): number {
     return this.rows.length ? this.rows[this.rows.length - 1]!.vis : -Infinity;
+  }
+
+  async writeMark(): Promise<number> {
+    // Anzahl festgeschriebener Zeilen (Zeilen sind nach Sichtbarkeit geordnet)
+    let lo = 0;
+    let hi = this.rows.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.rows[mid]!.vis <= this.clock.now) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
   }
 
   private diffIn(d: DiffRow): DiffIn {
@@ -155,55 +190,79 @@ export class SimBookSource implements BookSource {
     return { stream: g.stream, from: g.from, to: g.to, reason: g.reason, lastU: g.lastU };
   }
 
+  private static lowerBound<T>(a: readonly T[], t: number, key: (x: T) => number): number {
+    let lo = 0;
+    let hi = a.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (key(a[mid]!) < t) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
   async snapBefore(t: number): Promise<SnapRowIn | null> {
     let best: SnapRow | null = null;
-    for (const r of this.rows) {
-      if (r.vis > this.clock.now) break;
-      if (r.k !== 'snap') continue;
-      const s = r.s;
-      if (s.kind === 'rest' || s.ts > t || s.ts <= t - 6 * 3_600_000) continue;
+    const now = this.clock.now;
+    this.x.snaps.forEach((s, i) => {
+      if (this.snapVis[i]! > now) return;
+      if (s.kind === 'rest' || s.ts > t || s.ts <= t - 6 * 3_600_000) return;
       if (!best || s.ts > best.ts || (s.ts === best.ts && s.u > best.u)) best = s;
-    }
-    return best ? SimBookSource.snapIn(best) : null;
+    });
+    return best ? SimBookTables.snapIn(best) : null;
   }
 
-  async open(fromTs: number): Promise<void> {
-    this.openTs = fromTs;
-    this.p = 0;
-  }
-
-  async poll(): Promise<BookRows | null> {
+  async read(q: BookTablesQuery): Promise<BookRows> {
+    const now = this.clock.now;
     const out: BookRows = { diffs: [], snaps: [], gaps: [] };
-    let n = 0;
-    while (this.p < this.rows.length && this.rows[this.p]!.vis <= this.clock.now) {
-      const r = this.rows[this.p]!;
-      if (r.k === 'diff' && this.maxDiffs > 0 && out.diffs.length >= this.maxDiffs) break;
-      this.p++;
-      if (r.k === 'gap') {
-        if (r.g.to === null || r.g.to >= this.openTs) out.gaps.push(SimBookSource.gapIn(r.g));
-        this.delivered.push(r);
-        continue;
-      }
-      if (r.ts < this.openTs) continue;
-      this.delivered.push(r);
-      if (r.k === 'diff') out.diffs.push(this.diffIn(r.d));
-      else out.snaps.push(SimBookSource.snapIn(r.s));
-      n++;
+    for (
+      let i = SimBookTables.lowerBound(this.x.diffs, q.diffFrom, (d) => d.ts);
+      i < this.x.diffs.length && out.diffs.length < q.diffLimit;
+      i++
+    ) {
+      if (this.diffVis[i]! > now) continue;
+      out.diffs.push(this.diffIn(this.x.diffs[i]!));
     }
-    // gelieferte Zeilen nur für history() merken (Ring: 1 Stunde)
-    if (this.delivered.length > 20_000) this.delivered = this.delivered.slice(-10_000);
-    return n || out.gaps.length ? out : null;
-  }
-
-  async history(fromTs: number): Promise<BookRows> {
-    const out: BookRows = { diffs: [], snaps: [], gaps: [] };
-    for (const r of this.delivered) {
-      if (r.k === 'gap') out.gaps.push(SimBookSource.gapIn(r.g));
-      else if (r.ts >= fromTs) {
-        if (r.k === 'diff') out.diffs.push(this.diffIn(r.d));
-        else out.snaps.push(SimBookSource.snapIn(r.s));
-      }
+    for (
+      let i = SimBookTables.lowerBound(this.x.snaps, q.snapFrom, (s) => s.ts);
+      i < this.x.snaps.length;
+      i++
+    )
+      if (this.snapVis[i]! <= now) out.snaps.push(SimBookTables.snapIn(this.x.snaps[i]!));
+    for (const r of this.gapRows) {
+      if (r.vis > now || r.k !== 'gap') continue;
+      const g = r.g;
+      // offene Lücke: bis zum Schließen ohne to_ts sichtbar (Schreiben öffnet, später UPDATE)
+      if (g.to === null || g.to >= q.gapFrom || g.from >= q.gapFrom)
+        out.gaps.push(SimBookTables.gapIn(g));
     }
     return out;
+  }
+}
+
+/** Simulierte DB + Leseprotokoll des Servers (DbBookSource) – das, was Detector und Tests benutzen. */
+export class SimBookSource extends DbBookSource {
+  readonly simTables: SimBookTables;
+  constructor(
+    x: BookExport,
+    clock: SimClock,
+    model: Partial<BookVisModel> = {},
+    o: DbBookSourceOptions = {},
+  ) {
+    const t = new SimBookTables(x, clock, model);
+    super(t, { ...o, ...(model.maxDiffsPerPoll ? { maxDiffs: model.maxDiffsPerPoll } : {}) });
+    this.simTables = t;
+  }
+  get sim(): SimBookStats {
+    return this.simTables.sim;
+  }
+  visAfter(t: number): number {
+    return this.simTables.visAfter(t);
+  }
+  get lastVis(): number {
+    return this.simTables.lastVis;
+  }
+  get lastDiffVis(): number {
+    return this.simTables.lastDiffVis;
   }
 }

@@ -4,8 +4,7 @@
 // Trade. Erwartung: Episoden, Stichproben, Stunden und Lücken bytegleich – außer in den dokumentierten Fällen (späte
 // abweichende Probe, Probe außerhalb der Rückschau, verspäteter Trade), dort nur im betroffenen Zeitraum.
 import { describe, expect, it } from 'vitest';
-import { FLAG } from '@orderflow/core/refill';
-import { EPISODE_COLS } from '../../refill/src/rows.ts';
+import { FLAG, INVALID_MASK } from '@orderflow/core/refill';
 import { batchDay, hoursFrom, liveDays } from './harness.ts';
 import { synth } from './synth.ts';
 
@@ -177,30 +176,28 @@ describe('Live-Pfad = Nachrechnung', () => {
     const stall = (t: { T: number }) => t.T >= D0 + 10 * MIN && t.T < D0 + 10 * MIN + 5_000;
     const { days } = await liveDays(s, D, {
       seed: 11,
-      trustBook: true,
+      lifesignMs: 2_000,
       tradeLag: (t) => (stall(t) ? 20_000 : 300),
     });
     const l = days.get(D)!;
     expect(l.r.live.lateTrades).toBeGreaterThan(0);
     const late = l.r.revocations.filter((r) => r.reason === 'late');
-    expect(late.length).toBe(l.r.live.lateTrades);
+    expect(late.length).toBeGreaterThan(0);
+    // je verworfenem Trade auch die Stufe (30-min-Rückblick, Kette) gekennzeichnet – nie still
+    expect(l.r.revocations.some((r) => r.reason === 'late_level')).toBe(true);
     const lo = Math.min(...late.map((r) => r.from));
-    const hi = Math.max(...late.map((r) => r.to));
     const t0 = (x: string) => Date.parse(x.split('\t')[1]!.replace(' ', 'T').replace('+00', 'Z'));
-    // vorher bytegleich; danach gleich bis auf g_small_between/prev_stored_dt_ms (die verworfenen Trades fehlen im
-    // 30-min-Rückblick kleiner Episoden derselben Stufe)
+    // vorher bytegleich; danach: jede abweichende Zeile ist gekennzeichnet (nie still)
     const before = (x: string) => t0(x) < lo - 2 * MIN;
     expect(l.episodes.filter(before)).toEqual(b.episodes.filter(before));
-    const after = (x: string) => t0(x) > hi + 2 * MIN;
-    const strip = (x: string) => {
-      const c = x.split('\t');
-      c.splice(EPISODE_COLS.indexOf('g_small_between'), 2);
-      return c.join('\t');
-    };
-    expect(l.episodes.filter(after).map(strip)).toEqual(b.episodes.filter(after).map(strip));
-    // im Zeitraum: keine ungekennzeichnete Zeile
-    for (const x of l.episodes)
-      if (t0(x) >= lo + 30_000 && t0(x) <= hi - 30_000)
-        expect(Number(x.split('\t').at(-2)) & FLAG.GAP_DETECTOR).toBeTruthy();
+    const key = (x: string) => x.split('\t').slice(1, 4).join('|');
+    const bm = new Map(b.episodes.map((x) => [key(x), x]));
+    let flagged = 0;
+    for (const x of l.episodes) {
+      if (bm.get(key(x)) === x) continue;
+      expect(Number(x.split('\t').at(-2)) & INVALID_MASK, x).toBeTruthy();
+      flagged++;
+    }
+    expect(flagged).toBeGreaterThan(0);
   }, 60_000);
 });

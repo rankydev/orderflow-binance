@@ -11,6 +11,7 @@ import {
   bookEventT,
   FLAG,
   RefillEngine,
+  RULE,
   RefillMerger,
   TAIL_MS,
   WARMUP_MS,
@@ -49,6 +50,10 @@ export interface Revocation {
   reason: string;
   /** wie eine Lücke, die die Engine rechtzeitig gesehen hätte: auch die Stundenzähler (n_stored_invalid) */
   engineLike: boolean;
+  /** nur Zeilen dieser Seite und Stufe (± ticks Preiseinheiten) mit t0 in [from, to] */
+  side?: 1 | 2;
+  px?: number;
+  ticks?: number;
 }
 
 export interface DayResult {
@@ -66,6 +71,10 @@ export interface DayResult {
   book: BookSourceStats;
   live: LiveBookStats & {
     lateTrades: number;
+    /** nach Abschluss des Strangs eingetroffen (vom Detektor nachgetragen) */
+    lateAfterClose: number;
+    lastTradeA: number;
+    stalls: number;
     tradesBeforeFrom: number;
     tradesAfterEnd: number;
     lookaheadEvents: number;
@@ -123,6 +132,7 @@ export class DayPipeline {
   private lateBad: { from: number; to: number; reason: string }[] = [];
   private readonly revocations: Revocation[] = [];
   private lateTrades = 0;
+  private stalls = 0;
   private tradesBeforeFrom = 0;
   private tradesAfterEnd = 0;
   private lookaheadEvents = 0;
@@ -189,7 +199,7 @@ export class DayPipeline {
       emit: (ev) => this.onBookEvent(ev),
       ...(this.lookbackMs !== undefined ? { lookbackMs: this.lookbackMs } : {}),
       onLateGap: (from, to, reason) =>
-        this.revocations.push({ from, to, flag: FLAG.GAP_BOOK, reason, engineLike: true }),
+        this.revoke({ from, to, flag: FLAG.GAP_BOOK, reason, engineLike: true }),
     });
   }
 
@@ -272,47 +282,114 @@ export class DayPipeline {
 
   /** Neue Trades (aufsteigend nach aggId). */
   trades(ts: readonly TradeIn[]): void {
-    if (this.tradesDone) return;
     for (const t of ts) {
       if (t.T < this.from) {
         this.tradesBeforeFrom++;
         continue;
       }
+      if (t.a <= this.lastTradeA) continue;
+      if (this.tradesDone) {
+        // nach dem Datenende des Strangs: nur ein Trade mit T < Datenende ist ein Fall (verpasst) – nie still
+        if (t.T < this.dataEnd && t.T < this.tradeHorizon) this.late(t);
+        else this.tradesAfterEnd++;
+        continue;
+      }
       if (t.T >= this.to) {
         this.tradesAfterEnd++;
         this.tradeReachedEnd(t.T);
-        return;
+        continue;
       }
-      if (t.a <= this.lastTradeA) continue;
       // verspätet: hinter dem schon zugesagten Wasserstand (Lebenszeichen) → nicht verarbeiten, Lücke ±30 s
       if (t.T < this.tradeHorizon) {
-        this.lateTrades++;
-        this.merger.pushBook({
-          k: 'gap',
-          from: t.T - 30_000,
-          to: t.T + 30_000,
-          reason: 'late',
-          book: false,
-        });
-        this.revocations.push({
-          from: t.T - 30_000,
-          to: t.T + 30_000,
-          flag: FLAG.GAP_DETECTOR,
-          reason: 'late',
-          engineLike: true,
-        });
+        this.late(t);
         continue;
       }
       const T = Math.max(this.tradeClamp, t.T);
       if (T >= this.dataEnd) {
         this.tradeReachedEnd(T);
-        return;
+        continue;
       }
       this.tradeClamp = T;
       this.lastTradeA = t.a;
       this.merger.pushTrade(t);
     }
     this.maybeFinish();
+  }
+
+  /** Verspäteter Trade: verworfen, Lücke `late` ±30 s (Engine, solange offen) und Widerruf; dazu die Stufe ±2 Ticks
+   * für 31 min (g_small_between/prev_stored_dt_ms und Kette hängen von diesem Trade ab). */
+  private late(t: TradeIn): void {
+    this.lateTrades++;
+    this.lastTradeA = Math.max(this.lastTradeA, t.a);
+    if (!this.engineDone)
+      this.merger.pushBook({
+        k: 'gap',
+        from: t.T - 30_000,
+        to: t.T + 30_000,
+        reason: 'late',
+        book: false,
+      });
+    this.revoke({
+      from: t.T - 30_000,
+      to: t.T + 30_000,
+      flag: FLAG.GAP_DETECTOR,
+      reason: 'late',
+      engineLike: !this.engineDone,
+    });
+    this.revoke({
+      from: t.T,
+      to: t.T + RULE.SMALL_LOOKBACK_MS + RULE.MAX_DUR_MS,
+      flag: FLAG.GAP_DETECTOR,
+      reason: 'late_level',
+      engineLike: false,
+      side: t.m ? 1 : 2,
+      px: t.px,
+      ticks: RULE.CHAIN_TICKS * this.spec.tickRefUnits,
+    });
+  }
+
+  /** Widerruf eintragen; überlappende gleicher Art zusammenfassen. */
+  private revoke(r: Revocation): void {
+    for (let i = this.revocations.length - 1; i >= Math.max(0, this.revocations.length - 50); i--) {
+      const x = this.revocations[i]!;
+      if (
+        x.reason === r.reason &&
+        x.flag === r.flag &&
+        x.engineLike === r.engineLike &&
+        x.side === r.side &&
+        x.px === r.px &&
+        r.from <= x.to &&
+        r.to >= x.from
+      ) {
+        x.from = Math.min(x.from, r.from);
+        x.to = Math.max(x.to, r.to);
+        return;
+      }
+    }
+    this.revocations.push(r);
+  }
+
+  /** Trades in [from, to] fehlen (z. B. neuer Strang, Ring schon weiter): Lücke, nie still. */
+  tradesMissing(from: number, to: number): void {
+    if (this.engineDone) return;
+    this.merger.pushBook({ k: 'gap', from, to, reason: 'trades_missing', book: false });
+    this.revoke({ from, to, flag: FLAG.GAP_DETECTOR, reason: 'trades_missing', engineLike: true });
+  }
+
+  /** Trades-Stillstand ohne Lebenszeichen (Lifesign `stall`): Zeitraum kennzeichnen, Wasserstand vorrücken. */
+  stall(from: number, to: number): void {
+    if (this.tradesDone || to <= this.tradeHorizon) return;
+    this.stalls++;
+    if (!this.engineDone)
+      this.merger.pushBook({ k: 'gap', from, to, reason: 'trades_stall', book: false });
+    this.revoke({
+      from,
+      to,
+      flag: FLAG.GAP_DETECTOR,
+      reason: 'trades_stall',
+      engineLike: !this.engineDone,
+    });
+    this.advanceTrades(to);
   }
 
   private tradeReachedEnd(T: number): void {
@@ -375,6 +452,9 @@ export class DayPipeline {
       live: {
         ...this.lstats,
         lateTrades: this.lateTrades,
+        lateAfterClose: 0,
+        lastTradeA: this.lastTradeA,
+        stalls: this.stalls,
         tradesBeforeFrom: this.tradesBeforeFrom,
         tradesAfterEnd: this.tradesAfterEnd,
         lookaheadEvents: this.lookaheadEvents,
@@ -395,6 +475,15 @@ export class DayPipeline {
       buffered: this.merger.buffered,
       lastGood: iso(this.bstats.lastGoodT),
     };
+  }
+
+  /** Widerrufe und Probe-Zeiträume bis jetzt (Strang noch offen, z. B. Folgetag in der Wiedergabe) */
+  revocationsNow(): Revocation[] {
+    return [...this.revocations];
+  }
+
+  badRangesNow(): { from: number; to: number; reason: string }[] {
+    return [...this.bstats.badRanges];
   }
 
   get buffered(): number {
