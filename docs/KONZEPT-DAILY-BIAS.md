@@ -1466,6 +1466,8 @@ Werkzeug `apps/research/src/va-breakout.ts` (Rechenkern, Konstanten `VB`) und `v
 - **Einordnung:** erkundend, nicht bestätigt. Die Entwicklung ist für Reaktionen an VAH/VAL schon benutzt (`va-edge-*`,
   §13); ein auffälliges Ergebnis hier wäre ein Kandidat für eine spätere, vorab festgelegte Prüfung, kein Befund.
 - Ergebnisse liegen außerhalb des Repos (Bericht + JSON im per `--out` genannten Ordner).
+- **Lauf:** einmal am 2026-12-09 mit Konstanten-Commit `ccb0a5f` (37 665 ausgewertete Ausbrüche, davon ≈ 5 000 erste je
+  Tag/Kante über 4 Varianten; Laufzeit 9 s).
 
 ---
 
