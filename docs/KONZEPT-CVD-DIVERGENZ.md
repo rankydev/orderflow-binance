@@ -263,7 +263,7 @@ festgeschriebene Prüfung (M2) mit Kontrollen. Nur Binance USDT-M, nur dieser Ko
 | Startwerte | `DIV_DEFAULTS` (§7): Band 5 Bp, q 5 %, „klar weg" 1 ATR, Durchbruch statt Test 1 ATR, ε 0,25 ATR, k 3, Mindestabstand 15 min, Höchstabstand 240 min, Ablauf 60 min, ATR 60 min / 30 Kerzen, 4-h-Fenster 240 min, 4-h-Mindestalter 60 min, Levels pdh/pdl/vah/val |
 | Prüfsumme | sha256 über `divConstantsJson()` = **`5a34ca4e45490fce999e7573b3cb3006b218dce2a7e916292c5bfe60f3d07ff9`** (festgehalten in `packages/core/test/cvd-div.test.ts`; jede Änderung einer Konstante lässt den Test scheitern) |
 | Rechenlogik | `packages/core/src/cvd-div/` im Commit der Festschreibung (Teil 1 von Schritt 2) |
-| Stichtag | **[wird beim Rollout eingetragen: Tag des ersten Server-Releases mit sichtbaren Markern]** |
+| Stichtag | **2026-12-08 (UTC)**: erster Server-Release mit sichtbaren Markern. Die Vorwärtsprüfung zählt Tage **ab 2026-12-09** (erster vollständiger UTC-Tag nach dem Rollout), Regelversion `cvd-div-1`, Prüfsumme `5a34ca4e45490fce999e7573b3cb3006b218dce2a7e916292c5bfe60f3d07ff9` |
 
 Regeln:
 - **Nur vorwärts prüfen:** Eine Prüfung der Aussagekraft benutzt ausschließlich Tage **nach** dem Stichtag. Zielgröße,
