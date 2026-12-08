@@ -1452,6 +1452,21 @@ Zusatzbefund (behoben): Die beiden alten `va-edge-touch`-Versuche (`lab-2a.1`, `
 Feldmengen aller vier Revisionen; eine Fehlergrenze hält die Seite bedienbar (geprüft mit einer absichtlich kaputten
 Antwort).
 
+## 17. Beschreibende Auswertung außerhalb des Labors: VA-Ausbruch (2026-12-09, Branch `feat/va-breakout-stats`)
+
+Nutzerfrage: Bleibt der Kurs nach einem Ausbruch aus der Vortags-VA (Volumen bzw. TPO) mit erhöhtem Volumen (≥ 1,5 ×
+Median der 20 Kerzen davor) eher draußen als ohne? Zusatz: Delta der Ausbruchskerze. 1 min und 5 min, BTC/ETH.
+Werkzeug `apps/research/src/va-breakout.ts` (Rechenkern, Konstanten `VB`) und `va-breakout-run.ts` (Laden, Bericht).
+
+- **Kein Labor-Versuch:** keine Zeile in `trials.jsonl`, `N` unverändert (§3.3 zählt nur `lab run`). Dieser Eintrag ist
+  das Protokoll: **ein** Lauf mit den vorher committeten Konstanten; Definitionen danach nicht geändert.
+- **Sperre:** nur Entwicklung 2025-03-02 … 2026-08-31; gelesen über `loadLabData` ohne Öffnung (Tage ab 2026-09-01 nie),
+  zusätzlich verweigert `assertDevRange` ein späteres Ende; das 60-min-Fenster läuft nie in gesperrte Tage. Keine Öffnung
+  verbraucht.
+- **Einordnung:** erkundend, nicht bestätigt. Die Entwicklung ist für Reaktionen an VAH/VAL schon benutzt (`va-edge-*`,
+  §13); ein auffälliges Ergebnis hier wäre ein Kandidat für eine spätere, vorab festgelegte Prüfung, kein Befund.
+- Ergebnisse liegen außerhalb des Repos (Bericht + JSON im per `--out` genannten Ordner).
+
 ---
 
 # Anhang
