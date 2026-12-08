@@ -2,7 +2,15 @@
 // Spiegelung, Fenstergrenzen, Sperre, Zwischenmarken und p₀ an handgebauten 1-min-Reihen.
 import { describe, expect, it } from 'vitest';
 import { detectBreakouts, type MinuteSeries, type Va } from '../src/va-breakout.ts';
-import { followUp, posFn, ruinP0, type FuRecord, type Stage2 } from '../src/va-followup.ts';
+import {
+  counterRace,
+  followUp,
+  posFn,
+  pxOf,
+  ruinP0,
+  type FuRecord,
+  type Stage2,
+} from '../src/va-followup.ts';
 
 const VA: Va = { val: 90, vah: 110 };
 const D1 = 1440;
@@ -194,5 +202,36 @@ describe('p₀', () => {
     expect(ruinP0(-0.2)).toBe(0);
     expect(ruinP0(1.4)).toBe(1);
     expect(posFn(VA, 'up')(104)).toBeCloseTo(0.7);
+  });
+});
+
+describe('5-min-Raster und Stufe 2b als Berührungsrennen', () => {
+  it('5 min: nur Kerzenschlüsse auf dem Raster zählen; zweiter Ausbruch = Kerze 115–119', () => {
+    const s = series();
+    set(s, D1 + 104, 112); // E1: Kerze 100–104
+    set(s, D1 + 109, 108); // Rückkehr: Kerze 105–109
+    set(s, D1 + 112, 113); // Minute mitten in der Kerze 110–114 – kein Kerzenschluss
+    set(s, D1 + 114, 105);
+    set(s, D1 + 119, 112); // Kerze 115–119 schließt jenseits
+    const e1 = detectBreakouts(s, 1, VA, 5).find((b) => b.rep === 0)!;
+    expect(e1.bar.start).toBe(D1 + 100);
+    const r = followUp(s, e1, VA, 5, meta, '24h') as FuRecord;
+    expect(r.s1).toMatchObject({ ret: true, rStart: D1 + 105, rEnd: D1 + 110, retMin: 5 });
+    const x = r.s2 as Stage2;
+    expect([x.race, x.b2]).toEqual(['second', { start: D1 + 115 }]);
+    expect(r.s2b).toBeNull();
+  });
+
+  it('Mitte (x 0,5) gegen x −0,5 ab Schluss der Berührungsminute; p₀ = x + 0,5; ambig', () => {
+    const s = series();
+    const at = D1 + 500;
+    for (let i = at; i < at + 3; i++) set(s, i, 90); // an der Gegenkante (x 0), Spanne ± 1 → kein Rand erreicht
+    set(s, at + 3, 101); // Hoch 102 → x 0,6
+    const px = pxOf(s, VA, 'up');
+    expect(counterRace(px, at, at + 100)).toEqual({ p0: 0.5, res: 1 });
+    set(s, at + 2, 85, 86, 79); // Tief 79 → x −0,55 zuerst
+    expect(counterRace(px, at, at + 100)).toEqual({ p0: 0.5, res: 0 });
+    set(s, at, 90, 101, 89); // Berührungsminute reicht selbst bis zur Mitte
+    expect(counterRace(px, at, at + 100)).toBe('ambig');
   });
 });

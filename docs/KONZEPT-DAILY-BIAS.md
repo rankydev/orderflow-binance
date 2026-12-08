@@ -1508,9 +1508,19 @@ Bootstrap, `VB`) unverändert mit.
   (Median 15 bzw. 3 min, 9–18 % der VA-Breite jenseits). Danach folgt fast immer zuerst ein zweiter Ausbruch auf derselben
   Seite (86–94 %), die Gegenkante zuerst nur in 6–12 %, Balance ≈ 0–1 %. Das ist weitgehend Geometrie: die Rückkehr
   endet knapp innerhalb (VA-Breite median ≈ 23 ATR), das Berührungsrennen ab dort liegt beim Zufallswert p₀ (Überschuss
-  −1 bis +0,3 pp). Bedingte Rennen ab 25/50/75 % Eindringtiefe bzw. POC: nur 5 min Volumen-VA zeigt +4 bis +7 pp zugunsten
-  der Ausbruchskante; TPO und 1 min nicht, Hälften und Richtungen uneinheitlich (abwärts positiv, aufwärts nicht).
-  Zweiter Ausbruch bleibt bei 5 min etwas öfter 60 min draußen als der erste (+4 bis +8 pp), bei 1 min kaum.
+  −1 bis +0,3 pp). Bedingte Rennen ab 25/50/75 % Eindringtiefe bzw. POC (fast dieselben Fälle, also **ein** Befund): nur
+  5 min Volumen-VA zeigt +4 bis +7 pp zugunsten der Ausbruchskante; TPO und 1 min nicht; je Coin × Richtung +8,3 / +2,1 /
+  −2,7 / +13,9 pp bei Standardfehlern ≈ 4–7 pp – mit Rauschen vereinbar, Drift erklärt die Asymmetrie nicht.
+- **Korrekturen nach Review 1 (gleicher Lauf, Kennzahlen nachweislich identisch, nur Bericht ergänzt):**
+  - Der zweite Ausbruch bleibt **nicht** öfter draußen: gleich bedingt 21,3 % gegen 21,9 % (5 min VP), alle gegen alle
+    26,3 % gegen 29,6 %. Der frühere Vergleich +4 bis +8 pp war ein Auswahl-Artefakt.
+  - Nach Berührung der Gegenkante „Schluss jenseits 78 %" ist Geometrie (Schluss jenseits liegt viel näher als die Mitte);
+    gegen eine grobe Irrfahrt eher Abweisung, unsicher. Das exakte Berührungsrennen Mitte gegen halbe VA-Breite jenseits
+    liegt beim Zufallswert (5 min VP 49,2 % gegen p₀ 51,8 %, n 118).
+  - **Fazit:** Ein Ausbruch per einzelnem Kerzenschluss ist fast immer kurz; meist folgt ein weiterer Schluss jenseits
+    derselben Kante – so oft, wie es der Zufall bei dieser Lage erwarten lässt (Pendeln um die Kante, kein Signal). Warten
+    auf Rückkehr und zweiten Ausbruch bringt nach diesen Daten keinen messbaren Vorteil gegenüber dem ersten Ausbruch;
+    für einen Handel Richtung Gegenkante gibt es keinen Beleg.
 - **Zweifel an der Definition (notiert, nicht geändert):** „Balance" (24 h weder Kante noch Ausbruch) kommt praktisch
   nicht vor – für die Nutzerfrage wäre „bleibt X Stunden innerhalb" ein sinnvolleres Maß; die Rückkehr per einzelnem
   Schluss knapp innerhalb macht den „zweiten Ausbruch" zum Regelfall.

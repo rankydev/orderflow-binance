@@ -169,6 +169,28 @@ function qDefs(): QDef[] {
     (r) => !!r.s3?.ret,
     (r) => +r.s3!.third,
   );
+  // Review 1 (H1): faire Vergleiche erster/zweiter Ausbruch – alle gegen alle, und gleich bedingt (kehrt im Fenster zurück)
+  add(
+    'S3_e1stays_all',
+    (r) => !!ev(r.e1),
+    (r) => +ev(r.e1)!.staysOut,
+  );
+  add(
+    'S3_b2stays_all',
+    (r) => !!ev(r.b2),
+    (r) => +ev(r.b2)!.staysOut,
+  );
+  add(
+    'S3_b2stays_cond',
+    (r) => !!ev(r.b2) && !!r.s3?.ret,
+    (r) => +ev(r.b2)!.staysOut,
+  );
+  // Review 1 (H2): Stufe 2b als Berührungsrennen mit p₀ (Mitte gegen halbe VA-Breite jenseits der Gegenkante)
+  const yr = (r: FuRecord) => !!r.s2b && r.s2b !== 'ambig' && r.s2b.res !== null;
+  const yv = (r: FuRecord) => r.s2b as { p0: number; res: number };
+  add('Y_raw', yr, (r) => yv(r).res);
+  add('Y_p0', yr, (r) => yv(r).p0);
+  add('Y_ex', yr, (r) => yv(r).res - yv(r).p0);
   const ctr = (r: FuRecord) => ok(r) && s2(r)!.race === 'counter';
   for (const o of ['break', 'mid', 'neither'] as const)
     add(`X_${o}`, ctr, (r) => +(s2(r)!.after === o));
@@ -205,6 +227,8 @@ const DIFFS_FU: [string, string][] = [
   ['A_counter_q', 'A_counter_s'],
   ['S3_b2stays', 'S3_e1stays'],
   ['S3_b2out60', 'S3_e1out60'],
+  ['S3_b2stays_cond', 'S3_e1stays'],
+  ['S3_b2stays_all', 'S3_e1stays_all'],
 ];
 
 /** Größen der Neben-Scheiben (Coins, Hälften, Richtung) */
@@ -224,6 +248,9 @@ const SUBSET = [
   'poc_ex',
   'S3_e1stays',
   'S3_b2stays',
+  'S3_b2stays_cond',
+  'S3_e1stays_all',
+  'S3_b2stays_all',
 ];
 
 export interface QStat {
@@ -381,16 +408,18 @@ function tree(r: FuResult, tf: number, v: string): string[] {
     `├─ läuft weg, keine Rückkehr: ${shr(Q('away'))} · ${T('away')} · Weite jenseits der Kante Median ${qd(d.awayExcW, pcw)} der VA-Breite = ${qd(d.awayExcAtr, nf)} ATR`,
     `└─ Rückkehr in die VA: ${shr(Q('ret'))} · ${T('ret')} · Zeit bis Rückkehr ${qd(d.retMin, (x) => nf(x, 0))} min · vorher jenseits ${qd(d.retExcW, pcw)} der VA-Breite = ${qd(d.retExcAtr, nf)} ATR · binnen ${VF.quickReturnMin} min: ${sh(Q('quick'))}`,
     `   ├─ zweiter Ausbruch zuerst: ${shr(Q('A_second'))} · ${T('A_second')} · größte Eindringtiefe davor ${qd(d.depthBefore2, pcw)}`,
-    `   │  ├─ bleibt 60 min draußen: ${shr(Q('S3_b2stays'))} – derselbe Tag beim ersten Ausbruch: ${sh(Q('S3_e1stays'))}, Unterschied ${df(m, 'S3_b2stays-S3_e1stays')}`,
-    `   │  ├─ Schluss nach 60 min draußen: ${sh(Q('S3_b2out60'))} (erster Ausbruch ${sh(Q('S3_e1out60'))}), Weite mit/gegen ${qd(d.b2Mfe, nf)} / ${qd(d.b2Mae, nf)} ATR (erster ${qd(d.e1Mfe, nf)} / ${qd(d.e1Mae, nf)})`,
+    `   │  ├─ bleibt 60 min draußen: ${shr(Q('S3_b2stays'))}. Fairer Vergleich mit dem ersten Ausbruch: gleich bedingt (beide kehren im Fenster zurück) ${sh(Q('S3_b2stays_cond'))} gegen ${sh(Q('S3_e1stays'))}, ${df(m, 'S3_b2stays_cond-S3_e1stays')}; alle gegen alle ${sh(Q('S3_b2stays_all'))} gegen ${sh(Q('S3_e1stays_all'))}, ${df(m, 'S3_b2stays_all-S3_e1stays_all')} → kein Vorteil des zweiten Ausbruchs`,
+    `   │  ├─ Schluss nach 60 min draußen: ${sh(Q('S3_b2out60'))} (erster Ausbruch derselben Fälle ${sh(Q('S3_e1out60'))}; ungleich bedingt, nur Beiwerk), Weite mit/gegen ${qd(d.b2Mfe, nf)} / ${qd(d.b2Mae, nf)} ATR (erster ${qd(d.e1Mfe, nf)} / ${qd(d.e1Mae, nf)})`,
     `   │  └─ kehrt erneut zurück: ${shr(Q('S3_ret'))} → danach dritter Ausbruch: ${shr(Q('S3_third'))}`,
     `   ├─ Gegenkante berührt zuerst: ${shr(Q('A_counter'))} · ${T('A_counter')}`,
-    `   │  ├─ Schluss jenseits der Gegenkante zuerst: ${shr(Q('X_break'))}`,
+    `   │  ├─ Schluss jenseits der Gegenkante zuerst: ${shr(Q('X_break'))} – Geometrie: der Schluss jenseits liegt einen Kerzenschluss entfernt, die Mitte eine halbe VA-Breite; grobe Irrfahrt-Schätzung (Review 1) „Mitte zuerst" nur ≈ 6–12 % (5 min) bzw. 3–8 % (1 min) → gegen den Zufall gelesen eher Abweisung an der Gegenkante, aber grob und unsicher; kein Argument für einen Handel in Ausbruchsrichtung dort`,
     `   │  ├─ zurück zur VA-Mitte zuerst: ${shr(Q('X_mid'))}`,
-    `   │  └─ weder noch: ${sh(Q('X_neither'))}`,
+    `   │  ├─ weder noch: ${sh(Q('X_neither'))}`,
+    `   │  └─ gleiche Messart mit p₀ (Berührung VA-Mitte gegen halbe VA-Breite jenseits der Gegenkante): Mitte zuerst ${shr(Q('Y_raw'))}, p₀ ${sh(Q('Y_p0'))}, Überschuss ${ex(Q('Y_ex'))}`,
     `   └─ weder noch (Balance bis Fensterende): ${shr(Q('A_neither'))} · ${T('A_neither')}`,
     `   Variante Gegenkante per Schluss jenseits: zweiter Ausbruch ${sh(Q('B_second'))} / Ausbruch auf der Gegenseite ${sh(Q('B_counterBreak'))} / weder ${sh(Q('B_neither'))}`,
     `   Geometrie (Berührungsrennen ab Schluss der Rückkehr): Ausbruchskante zuerst ${sh(Q('T_raw'))}, Zufall p₀ ${sh(Q('T_p0'))}, Überschuss ${ex(Q('T_ex'))}`,
+    `   ⚠ Rückkehr → zweiter Ausbruch → erneute Rückkehr → dritter Ausbruch ist Pendeln um die Kante (größte Eindringtiefe vor dem zweiten Ausbruch im Median ${qd(d.depthBefore2, pcw)} der VA-Breite); ohne p₀ nicht als Signal lesbar – mit p₀ kein Überschuss.`,
   ];
 }
 
@@ -407,6 +436,8 @@ export function renderFu(r: FuResult): string {
       'Rückkehr = erster Kerzenschluss wieder auf der VA-Seite der Ausbruchskante. Zweiter Ausbruch = Schluss wieder jenseits der Ausbruchskante; Gegenkante = Berührung (Docht). ' +
       `Fenster: Stufe 1 ab Schluss E1, Stufe 2 ab Schluss der Rückkehr, je ${VF.windowMin / 60} h (VA bleibt die des E1-Tages) bzw. nur bis Ende des UTC-Tages von E1. ` +
       'Bereiche 90 %, Block-Bootstrap über Tage (wie va-breakout). p₀ = Zufallswert einer driftlosen Irrfahrt (Ruin-Formel): Abstand zur Gegenkante ÷ VA-Breite am Startkurs.',
+    '',
+    `**Fazit (Review 1):** Ein Ausbruch per einzelnem Kerzenschluss aus der Vortags-VA ist fast immer kurz; meist folgt ein weiterer Schluss jenseits derselben Kante – so oft, wie es der Zufall bei dieser Lage erwarten lässt. Rückkehr und zweiter Ausbruch sind meist Pendeln um die Kante, kein Signal. Nach diesen Daten bringt das Warten auf Rückkehr und zweiten Ausbruch keinen messbaren Vorteil gegenüber dem ersten Ausbruch; für einen Handel Richtung Gegenkante gibt es keinen Beleg.`,
     '',
     `Die Volumen-Aufteilung bei ${nf(VF.volHigh, 1)} folgt aus dem ersten Lauf von \`va-breakout\` (dort lag der Rohvorteil in der Stufe ≥ 2,5) – sie ist also nicht unabhängig von diesen Daten gewählt.`,
     '',
@@ -443,6 +474,28 @@ export function renderFu(r: FuResult): string {
 
   o.push(
     '',
+    '**Einordnung der Überschüsse:** Die Marken 25/50/75 % und POC sind fast dieselben Fälle (wer 75 % erreicht, hat auch 50 % erreicht) – das ist **ein** Befund, nicht vier. Er zeigt sich nur bei 5 min Volumen-VA. Je Coin und Richtung (ab VA-Mitte, 24 h; Standardfehler ≈ halbe Breite des 90-%-Bereichs ÷ 1,645):',
+    '',
+    '| Zeitrahmen · VA | Coin · Richtung | n | Überschuss ab VA-Mitte | ≈ Standardfehler |',
+    '|---|---|---:|---|---|',
+  );
+  for (const tf of VB.tfs)
+    for (const v of VB.variants)
+      for (const coins of ['BTCUSDT', 'ETHUSDT'])
+        for (const dir of ['up', 'down']) {
+          const x = r.slices[key(tf, v, '24h', coins, 'gesamt', dir)]?.q.d50_ex;
+          if (!x) continue;
+          const se = x.range ? (x.range.hi - x.range.lo) / 2 / 1.645 : NaN;
+          o.push(
+            `| ${tf} min ${v.toUpperCase()} | ${coins} ${dir === 'up' ? 'aufwärts' : 'abwärts'} | ${x.n} | ${ex(x)} | ${nf(se * 100, 1)} pp |`,
+          );
+        }
+  o.push(
+    '',
+    'Drift erklärt die Richtungsasymmetrie nicht (BTC fiel, ETH stieg im Zeitraum, die Asymmetrie verläuft quer dazu; ein Jahrestrend verschiebt p₀ bei Rennen von Stunden um höchstens ≈ 2 pp). Die Werte sind mit Rauschen vereinbar.',
+  );
+  o.push(
+    '',
     '## Aufteilungen (24 h, BTC+ETH)',
     '',
     `| Zeitrahmen · VA | Gruppe | Rückkehr | zweiter Ausbruch zuerst | Gegenkante zuerst | weder noch |`,
@@ -468,8 +521,8 @@ export function renderFu(r: FuResult): string {
     '',
     '## Stabilität: Coins, Hälften, Richtung (24 h)',
     '',
-    '| Zeitrahmen · VA | Scheibe | Rückkehr | zweiter Ausbruch zuerst | Gegenkante zuerst | weder | Überschuss ab Rückkehr | Überschuss ab VA-Mitte | bleibt draußen: zweiter / erster |',
-    '|---|---|---|---|---|---|---|---|---|',
+    '| Zeitrahmen · VA | Scheibe | Rückkehr | zweiter Ausbruch zuerst | Gegenkante zuerst | weder | Überschuss ab Rückkehr | Überschuss ab VA-Mitte | bleibt draußen gleich bedingt: zweiter / erster | alle: zweiter / erster |',
+    '|---|---|---|---|---|---|---|---|---|---|',
   );
   for (const tf of VB.tfs)
     for (const v of VB.variants) {
@@ -482,7 +535,7 @@ export function renderFu(r: FuResult): string {
       for (const [lbl, k] of sl) {
         const m = r.slices[k]!;
         o.push(
-          `| ${tf} min ${v.toUpperCase()} | ${lbl} | ${shr(m.q.ret)} | ${shr(m.q.A_second)} | ${shr(m.q.A_counter)} | ${sh(m.q.A_neither)} | ${ex(m.q.T_ex)} | ${ex(m.q.d50_ex)} | ${sh(m.q.S3_b2stays)} / ${sh(m.q.S3_e1stays)} |`,
+          `| ${tf} min ${v.toUpperCase()} | ${lbl} | ${shr(m.q.ret)} | ${shr(m.q.A_second)} | ${shr(m.q.A_counter)} | ${sh(m.q.A_neither)} | ${ex(m.q.T_ex)} | ${ex(m.q.d50_ex)} | ${sh(m.q.S3_b2stays_cond)} / ${sh(m.q.S3_e1stays)} | ${sh(m.q.S3_b2stays_all)} / ${sh(m.q.S3_e1stays_all)} |`,
         );
       }
     }
@@ -514,7 +567,8 @@ export function renderFu(r: FuResult): string {
     '',
     '- Beschreibend, viele Zellen, keine Fehlerkontrolle; einzelne Bereiche ohne 0 sind zu erwarten.',
     '- Zweiter Ausbruch liegt mechanisch näher als die Gegenkante (Start knapp innerhalb der Ausbruchskante) – deshalb p₀ und die bedingten Rennen. p₀ unterstellt eine driftlose Irrfahrt; Trend über den Tag hebt den Überschuss für beide Richtungen nicht auf, kann ihn aber je Richtung verschieben.',
-    '- Im 24-h-Fenster gilt weiter die VA des E1-Tages, obwohl ab 00:00 eine neue VA gilt; die Variante „Tag" vermeidet das, hat aber kürzere Fenster (späte Ausbrüche haben kaum Zeit).',
+    '- Im 24-h-Fenster gilt weiter die VA des E1-Tages, obwohl ab 00:00 eine neue VA gilt; die Variante „Tag" vermeidet das, hat aber kürzere Fenster. Liegt E1 in der letzten Kerze des Tages, ist ihr Fenster leer und der Fall zählt als „läuft weg" (5 min VP: 9 Fälle); späte Rückkehrer erhöhen dort „weder noch" – die 24-h-Zahlen sind die Hauptzahlen.',
+    '- „Zweiter Ausbruch bleibt öfter draußen" ist im gepaarten Vergleich ein Auswahl-Artefakt (die erste Menge verliert die Weglaufer, die zweite nicht); maßgeblich sind die fairen Vergleiche im Baum.',
     '- „Rückkehr" = Schluss auf der VA-Seite der Ausbruchskante; ein Schluss, der in einer Kerze bis jenseits der Gegenkante durchschlägt, zählt ebenfalls als Rückkehr (praktisch bedeutungslos).',
     '- Fehlt eine Minute im Fenster oder liefe es in gesperrte Tage, fällt der Fall (bzw. seine Stufe 2) heraus; Zählung oben.',
     '- Erste Ausbrüche liegen oft kurz nach 00:00 UTC; keine Aufteilung nach Tageszeit.',
@@ -576,13 +630,22 @@ export function runFu(o: { researchDir: string; outDir: string }): FuResult {
               coins === 'beide' && per === 'gesamt',
             );
         }
-        for (const dir of ['up', 'down'] as const)
+        for (const dir of ['up', 'down'] as const) {
           slices[key(tf, v, w, 'beide', 'gesamt', dir)] = fuSlice(
             rs.filter((r) => r.edge === dir),
             from,
             to,
             false,
           );
+          if (w === '24h')
+            for (const coins of ['BTCUSDT', 'ETHUSDT'])
+              slices[key(tf, v, w, coins, 'gesamt', dir)] = fuSlice(
+                rs.filter((r) => r.edge === dir && r.sym === coins),
+                from,
+                to,
+                false,
+              );
+        }
       }
   const r: FuResult = {
     constants: { VB, VF },

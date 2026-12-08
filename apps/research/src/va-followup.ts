@@ -69,14 +69,14 @@ export function windowCheck(
   return 'ok';
 }
 
-interface Px {
+export interface Px {
   /** Lage des Schlusses, des Extrems Richtung Ausbruchskante (hi) und Richtung Gegenkante (lo) der Minute i */
   c(i: number): number;
   hi(i: number): number;
   lo(i: number): number;
 }
 
-function pxOf(s: MinuteSeries, va: Va, edge: Edge): Px {
+export function pxOf(s: MinuteSeries, va: Va, edge: Edge): Px {
   const x = posFn(va, edge);
   const up = edge === 'up';
   return {
@@ -136,6 +136,22 @@ export interface Stage2 {
   counterAt: number | null;
   /** Stufe 2b: nach Berührung der Gegenkante */
   after: 'break' | 'mid' | 'neither' | null;
+}
+
+/** Stufe 2b als Berührungsrennen VA-Mitte (x = 0,5) gegen x = −0,5 ab dem Schluss der Minute `at` (s. FuRecord.s2b). */
+export function counterRace(
+  px: Px,
+  at: number,
+  wEnd: number,
+): { p0: number; res: RaceRes } | 'ambig' {
+  if (px.hi(at) >= VF.midX || px.lo(at) <= VF.midX - 1) return 'ambig';
+  const p0 = Math.min(1, Math.max(0, px.c(at) + 1 - VF.midX));
+  for (let i = at + 1; i < wEnd; i++) {
+    const a = px.hi(i) >= VF.midX;
+    const b = px.lo(i) <= VF.midX - 1;
+    if (a || b) return { p0, res: a && b ? 0.5 : a ? 1 : 0 };
+  }
+  return { p0, res: null };
 }
 
 const race1 = (hi: number, lo: number): RaceRes =>
@@ -280,6 +296,12 @@ export interface FuRecord {
   b2: VbEvent | string | null;
   /** nach dem zweiten Ausbruch */
   s3: { ret: boolean; third: boolean } | null;
+  /**
+   * Stufe 2b als Berührungsrennen (Review 1, H2; nachträglich, ändert keine bisherige Größe): ab dem Schluss der Minute
+   * der ersten Berührung der Gegenkante, VA-Mitte (x = 0,5) gegen eine halbe VA-Breite jenseits der Gegenkante
+   * (x = −0,5); res 1 = Mitte zuerst, p₀ = (x + 0,5) / 1. „ambig": die Berührungsminute selbst erreicht eine Schranke.
+   */
+  s2b: { p0: number; res: RaceRes } | 'ambig' | null;
 }
 
 export type FuDrop =
@@ -331,6 +353,7 @@ export function followUp(
     e1: ev(e1),
     b2: null,
     s3: null,
+    s2b: null,
   };
   if (!s1.ret) return rec;
   const w2 = windowEnd(s, window, s1.rEnd, e1.day);
@@ -342,6 +365,7 @@ export function followUp(
   const pocX = meta.poc === null ? null : posFn(va, e1.edge)(meta.poc);
   const s2 = stage2(px, s1.rStart, s1.rEnd, w2, tf, pocX);
   rec.s2 = s2;
+  if (s2.counterAt !== null) rec.s2b = counterRace(px, s2.counterAt, w2);
   if (s2.b2) {
     const bar: Bar = barOf(s, s2.b2.start, tf);
     rec.b2 = ev({ day: e1.day, edge: e1.edge, rep: 1, bar });
