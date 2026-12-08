@@ -1525,6 +1525,15 @@ Bootstrap, `VB`) unverändert mit.
   nicht vor – für die Nutzerfrage wäre „bleibt X Stunden innerhalb" ein sinnvolleres Maß; die Rückkehr per einzelnem
   Schluss knapp innerhalb macht den „zweiten Ausbruch" zum Regelfall.
 
+- **Teil B – strengere Folge-Auswertung `va-followup2` (Konstanten `VF2`, vor dem Lauf committet):** echte Rückkehr ab
+  Schluss E1 binnen 24 h in zwei Varianten – T: Berührung der 25-%-Marke; Z: 3 aufeinanderfolgende 5-min- bzw. 15
+  1-min-Schlüsse innerhalb. Ab dem tatsächlichen Kurs: Berührungsrennen Ausbruchskante gegen Gegenkante mit p₀,
+  erneuter Schluss jenseits (B) mit Kennzahlen wie §17 gegen alle ersten Ausbrüche und gleich bedingt, grobe
+  Treffer-Skizze ohne Kosten (L: Einstieg bei B in Ausbruchsrichtung; S: Einstieg an der 25-%-Marke Richtung Gegenkante;
+  Ziel/Stopp ± 3 bzw. 6 × 1-min-ATR). Placebo: P1 = VA von vor zwei Tagen, P2 = Band ± eine VA-Breite verschoben (beide
+  zusammen), gleiche Rechnung inklusive der bedingten Rennen 25/50/75 %/POC aus Teil A. Ablage
+  `<Hauptrepo>/data/research/studies/va-followup2-2026-12-09/`.
+
 ---
 
 # Anhang
