@@ -38,12 +38,12 @@ export type DivLevelKind = (typeof DIV_LEVEL_KINDS)[number];
 export type DivSide = 'up' | 'down';
 
 /**
- * Art der Divergenz (beschreibend, keine Deutung):
+ * Art der Divergenz (beschreibend, keine Deutung). Version 1 kennt nur
  *  A „Preis wieder dort, CVD dagegen" – up: Preis gleich hoch/höher, CVD tiefer; down: Preis gleich tief/tiefer, CVD höher.
- *  B „CVD weiter, Preis nicht" – up: CVD höher, Preis bleibt unter dem alten Hoch; down gespiegelt.
- *    (Überschneidet sich inhaltlich mit Refill/Absorption – getrennt geführt.)
+ * Art B „CVD weiter, Preis nicht" ist bewusst zurückgestellt (überschneidet sich mit Refill/Absorption und war bei der
+ * ersten Berührung des Bandes fast immer erfüllt; Konzept §4.7).
  */
-export type DivArt = 'A' | 'B';
+export type DivArt = 'A';
 
 export type DivMarkerState =
   | 'vorlaeufig'
@@ -53,24 +53,27 @@ export type DivMarkerState =
   /** Datenlücke, bevor eine Entscheidung fiel */
   | 'keine_aussage';
 
-export type DivDropReason = 'durchbruch' | 'bedingung' | 'luecke' | 'kein_atr';
+export type DivDropReason = 'durchbruch' | 'luecke';
 
 export interface DivParams {
   /** halbe Bandbreite um ein Level in Basispunkten des Levels */
   readonly bandBp: number;
-  /** Mindestanteil |ΔC| / V (0,03 = 3 %) */
+  /** Mindestanteil |ΔC| / V (0,08 = 8 %) */
   readonly q: number;
-  /** Abschluss eines Tests / Scharfschalten: Schluss mindestens so viele ATR jenseits des Bandes */
+  /** „klar weg": Abschluss eines Tests / Scharfschalten, Schluss so viele ATR jenseits des Bandes */
   readonly sepAtr: number;
-  /** bestätigt: Schluss so viele ATR vom Extrem des Zweittests zurück */
-  readonly confirmAtr: number;
-  /** verworfen (Durchbruch): Schluss so viele ATR jenseits von max(P₁, Bandkante) */
+  /** festes Level: Test-Extrem mehr als Band + breakAtr·ATR jenseits des Levels = Durchbruch statt Test */
   readonly breakAtr: number;
   /** Toleranz „gleich hoch" in ATR */
   readonly epsAtr: number;
+  /**
+   * k: Entscheidungsabstand in ATR, eingefroren beim „vorläufig" (Schlusskurs c₀, ATR₀): bestätigt = erster Schluss
+   * um k·ATR₀ in Umkehrrichtung, verworfen = erster Schluss um k·ATR₀ in Durchbruchrichtung.
+   */
+  readonly decideAtr: number;
   /** Mindestabstand Extrem des ersten Tests → Beginn des Zweittests (min) */
   readonly minSepMin: number;
-  /** Höchstabstand Extrem des ersten Tests → Extrem des Zweittests (min) */
+  /** Höchstabstand Extrem des ersten Tests → Extrem des Zweittests (min); höchstens extWindowMin */
   readonly maxAgeMin: number;
   /** „abgelaufen" so viele Minuten nach „vorläufig" ohne Entscheidung */
   readonly expireMin: number;
@@ -79,27 +82,46 @@ export interface DivParams {
   readonly atrMinBars: number;
   /** Fenster des gleitenden Extrems (min) */
   readonly extWindowMin: number;
-  /** verwendete Level-Arten */
+  /**
+   * 4-h-Gruppe: Zweittest nur, wenn das Extrem beim Beginn des Zweittests mindestens so alt ist (min) und nicht im
+   * ersten Test desselben Vergleichs gesetzt wurde.
+   */
+  readonly extMinAgeMin: number;
+  /** verwendete Level-Arten (Gruppe „Vortag": pdh, pdl, vah, val; Gruppe „4 h": hi4, lo4) */
   readonly levels: readonly DivLevelKind[];
 }
 
+/** Vortags-Level (Standard) und die abschaltbare 4-h-Gruppe */
+export const DIV_DAY_LEVELS = [
+  'pdh',
+  'pdl',
+  'vah',
+  'val',
+] as const satisfies readonly DivLevelKind[];
+export const DIV_EXT_LEVELS = ['hi4', 'lo4'] as const satisfies readonly DivLevelKind[];
+
+/** Startwerte (Begründung: docs/KONZEPT-CVD-DIVERGENZ.md §7). */
 export const DIV_DEFAULTS: DivParams = {
   bandBp: 5,
-  q: 0.03,
+  q: 0.05,
   sepAtr: 1,
-  confirmAtr: 1,
   breakAtr: 1,
   epsAtr: 0.25,
-  minSepMin: 5,
+  decideAtr: 3,
+  minSepMin: 15,
   maxAgeMin: 240,
-  expireMin: 30,
+  expireMin: 60,
   atrWindowMin: 60,
   atrMinBars: 30,
   extWindowMin: 240,
-  levels: DIV_LEVEL_KINDS,
+  extMinAgeMin: 60,
+  levels: DIV_DAY_LEVELS,
 };
 
-/** Ein Divergenz-Marker (Momentaufnahme; jede Zustandsänderung erzeugt ein Ereignis mit Kopie). */
+/**
+ * Ein Divergenz-Marker. Alle Messgrößen sind beim „vorläufig" eingefroren; danach ändern sich nur Zustand,
+ * Entscheidungszeitpunkt und Grund (jede Änderung erzeugt ein Ereignis mit Kopie).
+ */
 export interface DivMarker {
   readonly id: number;
   readonly kind: DivLevelKind;
@@ -113,13 +135,17 @@ export interface DivMarker {
   readonly e1: number;
   /** Beginn (ms) der ersten Kerze des Zweittests */
   readonly start2: number;
-  /** laufendes Extrem des Zweittests und seine Kerze */
-  p2: number;
-  e2: number;
+  /** Extrem des Zweittests und seine Kerze beim „vorläufig" */
+  readonly p2: number;
+  readonly e2: number;
   /** Σ Delta und Σ Volumen über die Kerzen (e1, e2]; r = dC / vol */
-  dC: number;
-  vol: number;
-  r: number;
+  readonly dC: number;
+  readonly vol: number;
+  readonly r: number;
+  /** eingefroren beim „vorläufig": Schlusskurs, ATR und Entscheidungsabstand x = decideAtr · atr0 */
+  readonly c0: number;
+  readonly atr0: number;
+  readonly x: number;
   state: DivMarkerState;
   /** Zeitpunkt (ms, Kerzenschluss), zu dem „vorläufig" bekannt wurde */
   readonly tProv: number;
@@ -154,6 +180,6 @@ export type DivEvent =
       e: number;
       broken: boolean;
     }
-  /** Test durch Tagesgrenze (neue Vortags-Level) oder Lücke abgebrochen, ohne Abschluss */
+  /** Test durch Tagesgrenze (alle Tracker beginnen 00:00 UTC neu) oder Lücke abgebrochen, ohne Abschluss */
   | { type: 'test_cut'; t: number; kind: DivLevelKind; side: DivSide; why: 'tag' | 'luecke' }
   | { type: 'marker'; t: number; marker: DivMarker };

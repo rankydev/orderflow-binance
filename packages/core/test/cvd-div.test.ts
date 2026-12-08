@@ -1,20 +1,22 @@
-// CVD-Divergenz am Level (docs/KONZEPT-CVD-DIVERGENZ.md): durchgerechnete Fälle, Spiegelung, Lücke, Tageswechsel,
-// mehrere Level, Test ohne Abschluss, Kausalität und Stückelung.
+// CVD-Divergenz am Level (docs/KONZEPT-CVD-DIVERGENZ.md): durchgerechnete Fälle, eingefrorene Entscheidung,
+// Spiegelung, Lücke, Tageswechsel, mehrere Level, 4-h-Gruppe (hi4/lo4, Zulässigkeit, Scharfschalten), Test ohne
+// Abschluss, Kausalität, fester Startpunkt, Stückelung, JSON-Rundlauf.
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import {
   DIV_DEFAULTS,
   DivergenceRunner,
   dayLevelsFromPrev,
+  divCalcStart,
   initDivState,
   runDivergence,
   stepDivergence,
   type DayLevels,
   type DivCandle,
   type DivEvent,
-  type DivLevelKind,
   type DivMarker,
   type DivParams,
+  type DivState,
 } from '../src/cvd-div/index.ts';
 
 const MIN = 60_000;
@@ -45,38 +47,40 @@ const lv = (day: number, x: Partial<Omit<DayLevels, 'day'>>): DayLevels => ({
 const markers = (ev: readonly DivEvent[]): DivMarker[] =>
   ev.flatMap((e) => (e.type === 'marker' ? [e.marker] : []));
 const tests = (ev: readonly DivEvent[]) => ev.filter((e) => e.type === 'test');
+const seconds = (ev: readonly DivEvent[]) =>
+  ev.flatMap((e) => (e.type === 'test' ? [e.second] : []));
 
 /**
- * Grundfall (Konzept §5, Beispiel): pdh = 100 000, ATR 20. Erster Test 00:60 (Hoch 100 010, stark gekauft), Abschluss
- * 00:61, Zweittest 00:70 mit Hoch 100 015 und Verkäufen. Σ Delta über (e1, e2] = −10 + 0 − 50 = −60, Volumen 220,
- * r = −27,3 % → Art A vorläufig zum Schluss von 00:70.
+ * Grundfall (Konzept §5): pdh = 100 000, ATR 20, q 5 %, k = 3. Erster Test 00:60 (Hoch 100 010, gekauft), Abschluss
+ * 00:61, Zweittest 00:80 (20 min nach dem ersten Hoch) mit Hoch 100 015 und Verkäufen. Σ Delta über (e1, e2] =
+ * −10 + 18·0 − 50 = −60, Volumen 10 + 18·20 + 50 = 420, r = −14,3 % → Art A vorläufig zum Schluss von 00:80.
+ * Eingefroren: c₀ = 100 000, ATR₀ = 20, x = 60 → bestätigt bei Schluss ≤ 99 940, verworfen bei Schluss ≥ 100 060.
  */
-function base(after: DivCandle[] = [], at70: Partial<DivCandle> = {}): DivCandle[] {
+function base(after: DivCandle[] = [], at80: Partial<DivCandle> = {}): DivCandle[] {
   const xs: DivCandle[] = [];
   for (let m = 0; m < 60; m++) xs.push(k(m, 99_500, 99_490));
   xs.push(k(60, 100_010, 100_000, 100, 0)); // erster Test (Extrem P1 = 100 010)
   xs.push(k(61, 99_920, 99_905, 0, 10)); // klar weg: Schluss ≤ L − w − ATR = 99 930 → Abschluss
-  for (let m = 62; m < 70; m++) xs.push(k(m, 99_920, 99_910));
-  xs.push({ ...k(70, 100_015, 100_000, 0, 50), ...at70 }); // Zweittest
+  for (let m = 62; m < 80; m++) xs.push(k(m, 99_920, 99_910));
+  xs.push({ ...k(80, 100_015, 100_000, 0, 50), ...at80 }); // Zweittest
   return [...xs, ...after];
 }
 const pdhOnly = P({ levels: ['pdh'] });
 const levelsPdh = (d: number) => lv(d, { pdh: L });
 
 describe('CVD-Divergenz – Grundfall Widerstand (Art A)', () => {
-  it('vorläufig zum Minutenschluss, bestätigt beim Rücksetzer um 1 ATR', () => {
-    const ev = runDivergence(pdhOnly, base([k(71, 100_000, 99_990)]), levelsPdh);
+  it('vorläufig zum Minutenschluss mit eingefrorenem c₀/ATR₀/x; bestätigt bei Schluss ≤ c₀ − 3·ATR₀', () => {
+    const ev = runDivergence(pdhOnly, base([k(81, 99_960, 99_940)]), levelsPdh);
     const t = tests(ev);
     expect(t).toHaveLength(2);
     expect(t[0]).toMatchObject({ kind: 'pdh', side: 'up', second: false, start: D0 + 60 * MIN });
-    expect(t[1]).toMatchObject({ second: true, e1: D0 + 60 * MIN, start: D0 + 70 * MIN });
+    expect(t[1]).toMatchObject({ second: true, e1: D0 + 60 * MIN, start: D0 + 80 * MIN });
     const ms = markers(ev);
     expect(ms.map((m) => [m.state, m.art])).toEqual([
       ['vorlaeufig', 'A'],
       ['bestaetigt', 'A'],
     ]);
-    const [prov, conf] = ms;
-    expect(prov).toMatchObject({
+    expect(ms[0]).toMatchObject({
       kind: 'pdh',
       side: 'up',
       level: L,
@@ -84,75 +88,108 @@ describe('CVD-Divergenz – Grundfall Widerstand (Art A)', () => {
       p1: 100_010,
       e1: D0 + 60 * MIN,
       p2: 100_015,
-      e2: D0 + 70 * MIN,
+      e2: D0 + 80 * MIN,
       dC: -60,
-      vol: 220,
-      tProv: D0 + 71 * MIN,
+      vol: 420,
+      c0: 100_000,
+      atr0: 20,
+      x: 60,
+      tProv: D0 + 81 * MIN,
     });
-    expect(prov!.r).toBeCloseTo(-60 / 220, 12);
-    expect(conf).toMatchObject({ tDecided: D0 + 72 * MIN, reason: null });
+    expect(ms[0]!.r).toBeCloseTo(-60 / 420, 12);
+    expect(ms[1]).toMatchObject({ tDecided: D0 + 82 * MIN, reason: null });
   });
 
-  it('verworfen bei Durchbruch: Schluss > max(P1, L + w) + 1 ATR = 100 070', () => {
-    const ms = markers(runDivergence(pdhOnly, base([k(71, 100_100, 100_095)]), levelsPdh));
+  it('verworfen bei Schluss ≥ c₀ + 3·ATR₀ (Durchbruchrichtung)', () => {
+    const ms = markers(runDivergence(pdhOnly, base([k(81, 100_070, 100_060)]), levelsPdh));
     expect(ms.at(-1)).toMatchObject({
       state: 'verworfen',
       reason: 'durchbruch',
-      tDecided: D0 + 72 * MIN,
+      tDecided: D0 + 82 * MIN,
     });
   });
 
-  it('verworfen, wenn die Bedingung am neuen Extrem nicht mehr gilt (CVD holt auf)', () => {
-    // 00:71 neues Hoch 100 030 mit 500 Kauf: ΔC = −60 + 500 > 0 → Art A gilt nicht mehr; kein Durchbruch (100 015 ≤ 100 070)
-    const ms = markers(runDivergence(pdhOnly, base([k(71, 100_030, 100_015, 500, 0)]), levelsPdh));
-    expect(ms.map((m) => [m.art, m.state, m.reason])).toEqual([
-      ['A', 'vorlaeufig', null],
-      ['A', 'verworfen', 'bedingung'],
-    ]);
-    expect(ms[1]).toMatchObject({ p2: 100_030, e2: D0 + 71 * MIN, dC: 440, vol: 720 });
+  it('nur der Schluss zählt: Docht über beide Schranken in derselben Minute entscheidet nichts', () => {
+    const wide: DivCandle = {
+      t: D0 + 81 * MIN,
+      h: 100_200,
+      l: 99_800,
+      c: 100_000,
+      buy: 10,
+      sell: 10,
+    };
+    const ms = markers(runDivergence(pdhOnly, base([wide]), levelsPdh));
+    expect(ms.map((m) => m.state)).toEqual(['vorlaeufig']);
   });
 
-  it('abgelaufen 30 min nach „vorläufig" ohne Entscheidung', () => {
+  it('Schranken bleiben eingefroren, auch wenn die ATR danach wächst', () => {
+    const wide = (m: number): DivCandle => ({
+      t: D0 + m * MIN,
+      h: 100_050,
+      l: 99_960,
+      c: 100_000,
+      buy: 10,
+      sell: 10,
+    });
+    const ms = markers(
+      runDivergence(
+        pdhOnly,
+        base([wide(81), wide(82), wide(83), k(84, 99_960, 99_940)]),
+        levelsPdh,
+      ),
+    );
+    expect(ms.at(-1)).toMatchObject({ state: 'bestaetigt', x: 60, tDecided: D0 + 85 * MIN });
+  });
+
+  it('nach „vorläufig" wird nichts nachgezogen: neues Hoch mit Kauf ändert den Marker nicht', () => {
+    const ms = markers(
+      runDivergence(
+        pdhOnly,
+        base([k(81, 100_030, 100_015, 500, 0), k(82, 99_960, 99_940)]),
+        levelsPdh,
+      ),
+    );
+    expect(ms.map((m) => m.state)).toEqual(['vorlaeufig', 'bestaetigt']);
+    expect(ms[1]).toMatchObject({ p2: 100_015, dC: -60, vol: 420 });
+  });
+
+  it('abgelaufen 60 min nach „vorläufig" ohne Entscheidung', () => {
     const after: DivCandle[] = [];
-    for (let m = 71; m <= 110; m++) after.push(k(m, 100_010, 100_000));
+    for (let m = 81; m <= 150; m++) after.push(k(m, 100_010, 100_000));
     const ms = markers(runDivergence(pdhOnly, base(after), levelsPdh));
-    expect(ms.at(-1)).toMatchObject({ state: 'abgelaufen', tDecided: D0 + 101 * MIN });
+    expect(ms.at(-1)).toMatchObject({ state: 'abgelaufen', tDecided: D0 + 141 * MIN });
     expect(ms).toHaveLength(2);
   });
 
-  it('Art B: CVD höher, Preis bleibt unter dem alten Hoch (P2 < P1 − ε)', () => {
-    // Zweittest mit Hoch 99 990 (im Band, < 100 010 − 5) und 100 Kauf: ΔC = −10 + 100 = 90, V = 270
+  it('kein Marker unter der Schwelle q; der Zweittest zählt trotzdem', () => {
+    const ev = runDivergence(P({ levels: ['pdh'], q: 0.2 }), base(), levelsPdh);
+    expect(markers(ev)).toHaveLength(0);
+    expect(seconds(ev)).toEqual([false, true]);
+  });
+
+  it('keine Art B: CVD höher, Preis unter dem alten Hoch → kein Marker', () => {
     const ev = runDivergence(
       pdhOnly,
-      base([], { h: 99_990, l: 99_970, c: 99_980, buy: 100, sell: 0 }),
+      base([], { h: 99_990, l: 99_970, c: 99_980, buy: 200, sell: 0 }),
       levelsPdh,
     );
-    const ms = markers(ev);
-    expect(ms[0]).toMatchObject({ art: 'B', state: 'vorlaeufig', p2: 99_990, dC: 90, vol: 270 });
-  });
-
-  it('kein Marker unter der Schwelle q', () => {
-    // r = −60/220 = −27 % → mit q = 30 % kein Marker, der Zweittest zählt trotzdem
-    const ev = runDivergence(P({ levels: ['pdh'], q: 0.3 }), base(), levelsPdh);
     expect(markers(ev)).toHaveLength(0);
-    expect(tests(ev).filter((e) => e.type === 'test' && e.second)).toHaveLength(1);
   });
 
-  it('Zweittest zu kurz nach dem ersten Extrem (< 5 min) hat keinen Vergleichspunkt', () => {
-    // erster Test 00:60, Abschluss 00:61, Wiederanlauf schon 00:63 (3 min nach dem Extrem)
+  it('Mindestabstand 15 min: Wiederanlauf 14 min nach dem ersten Extrem hat keinen Vergleichspunkt', () => {
     const ys = base()
       .slice(0, 62)
-      .concat([k(62, 99_920, 99_910), k(63, 100_015, 100_000, 0, 50)]);
+      .concat(Array.from({ length: 12 }, (_, i) => k(62 + i, 99_920, 99_910)))
+      .concat([k(74, 100_015, 100_000, 0, 50)]);
     const ev = runDivergence(pdhOnly, ys, levelsPdh);
-    expect(tests(ev).map((e) => e.type === 'test' && e.second)).toEqual([false, false]);
+    expect(seconds(ev)).toEqual([false, false]);
     expect(markers(ev)).toHaveLength(0);
   });
 
-  it('Durchbruch statt Test: Extrem > L + w + 1 ATR (100 070) ist kein Vergleichspunkt und liefert keine Marker', () => {
-    // erster Anlauf schießt bis 100 200 → Durchbruch; der Zweittest hat keinen Vergleich
+  it('Durchbruch statt Test: Extrem > L + w + 1 ATR (100 070) ist kein Vergleichspunkt, liefert keinen Marker', () => {
     const a = runDivergence(
       pdhOnly,
-      base([], {}).map((c) => (c.t === D0 + 60 * MIN ? k(60, 100_200, 100_190, 100, 0) : c)),
+      base().map((c) => (c.t === D0 + 60 * MIN ? k(60, 100_200, 100_190, 100, 0) : c)),
       levelsPdh,
     );
     expect(a.find((e) => e.type === 'test_end')).toMatchObject({ broken: true, p: 100_200 });
@@ -161,9 +198,8 @@ describe('CVD-Divergenz – Grundfall Widerstand (Art A)', () => {
       tests(a).flatMap((e) => (e.type === 'test' && e.side === 'up' ? [e.second] : [])),
     ).toEqual([false, false]);
     expect(markers(a)).toHaveLength(0);
-    // Zweittest schießt bis 100 080 (> 100 070) → kein Marker, obwohl r ≤ −q
     const b = runDivergence(pdhOnly, base([], { h: 100_080, l: 100_060, c: 100_060 }), levelsPdh);
-    expect(tests(b).map((e) => e.type === 'test' && e.second)).toEqual([false, true]);
+    expect(seconds(b)).toEqual([false, true]);
     expect(markers(b)).toHaveLength(0);
   });
 
@@ -171,7 +207,7 @@ describe('CVD-Divergenz – Grundfall Widerstand (Art A)', () => {
     const xs: DivCandle[] = [];
     for (let m = 0; m < 60; m++) xs.push(k(m, 99_500, 99_490));
     xs.push(k(60, 100_010, 100_000, 100, 0));
-    for (let m = 61; m < 120; m++) xs.push(k(m, 99_990, 99_975, 0, 30)); // bleibt im/am Band (Schluss > 99 930)
+    for (let m = 61; m < 120; m++) xs.push(k(m, 99_990, 99_975, 0, 30)); // Schluss > 99 930
     xs.push(k(120, 100_020, 100_010, 0, 50));
     const ev = runDivergence(pdhOnly, xs, levelsPdh);
     expect(tests(ev)).toHaveLength(1);
@@ -180,136 +216,224 @@ describe('CVD-Divergenz – Grundfall Widerstand (Art A)', () => {
   });
 
   it('ohne ATR (zu wenig Kerzen) keine Tests', () => {
-    const xs = base().slice(40); // erst ab 00:40 → ATR ab 00:70 (30 Kerzen), erster Test 00:60 ungezählt
+    const xs = base().slice(50); // erst ab 00:50 → ATR ab 01:20, erster Test 00:60 ungezählt
     const ev = runDivergence(pdhOnly, xs, levelsPdh);
-    expect(tests(ev).every((e) => e.type === 'test' && !e.second)).toBe(true);
+    expect(seconds(ev).every((x) => !x)).toBe(true);
     expect(markers(ev)).toHaveLength(0);
+  });
+
+  it('Parameter: Höchstabstand größer als das Fenster des gleitenden Extrems wird abgelehnt', () => {
+    expect(() => initDivState(P({ maxAgeMin: 300 }))).toThrow();
+    expect(() => initDivState(P({ decideAtr: 0 }))).toThrow();
   });
 });
 
+/** Spiegelung um a: Preis p → 2a − p, Hoch ↔ Tief, Kauf ↔ Verkauf. */
+const mirror = (c: DivCandle, a = L): DivCandle => ({
+  t: c.t,
+  h: 2 * a - c.l,
+  l: 2 * a - c.h,
+  c: 2 * a - c.c,
+  buy: c.sell,
+  sell: c.buy,
+});
+const shape = (m: DivMarker) => [m.state, m.reason, m.tProv, m.tDecided, m.vol, m.x];
+
 describe('CVD-Divergenz – Spiegelung (Unterstützung)', () => {
-  /** Spiegelung um L: Preis p → 2L − p, Hoch ↔ Tief, Kauf ↔ Verkauf; pdh → pdl. */
-  const mirror = (c: DivCandle): DivCandle => ({
-    t: c.t,
-    h: 2 * L - c.l,
-    l: 2 * L - c.h,
-    c: 2 * L - c.c,
-    buy: c.sell,
-    sell: c.buy,
-  });
   const cases: [string, DivCandle[]][] = [
-    ['bestätigt', base([k(71, 100_000, 99_990)])],
-    ['Durchbruch', base([k(71, 100_100, 100_095)])],
-    ['Bedingung', base([k(71, 100_030, 100_015, 500, 0)])],
-    ['Art B', base([], { h: 99_990, l: 99_970, c: 99_980, buy: 100, sell: 0 })],
+    ['bestätigt', base([k(81, 99_960, 99_940)])],
+    ['verworfen', base([k(81, 100_070, 100_060)])],
+    ['abgelaufen', base(Array.from({ length: 70 }, (_, i) => k(81 + i, 100_010, 100_000)))],
   ];
   for (const [name, xs] of cases)
-    it(`${name}: gespiegelt gleiche Zustände, Seite down, r mit umgekehrtem Vorzeichen`, () => {
+    it(`${name}: gespiegelt gleiche Zustände, Seite down, ΔC mit umgekehrtem Vorzeichen`, () => {
       const up = markers(runDivergence(pdhOnly, xs, levelsPdh));
       const dn = markers(
-        runDivergence(P({ levels: ['pdl'] }), xs.map(mirror), (d) => lv(d, { pdl: L })),
+        runDivergence(
+          P({ levels: ['pdl'] }),
+          xs.map((c) => mirror(c)),
+          (d) => lv(d, { pdl: L }),
+        ),
       );
       expect(up.length).toBeGreaterThan(0);
-      expect(dn.map((m) => [m.art, m.state, m.reason, m.tProv, m.tDecided, m.dC, m.vol])).toEqual(
-        up.map((m) => [m.art, m.state, m.reason, m.tProv, m.tDecided, -m.dC, m.vol]),
-      );
+      expect(dn.map(shape)).toEqual(up.map(shape));
+      expect(dn.map((m) => m.dC)).toEqual(up.map((m) => -m.dC));
       expect(dn.every((m) => m.side === 'down' && m.kind === 'pdl')).toBe(true);
-      expect(dn.map((m) => [m.p1, m.p2])).toEqual(up.map((m) => [2 * L - m.p1, 2 * L - m.p2]));
+      expect(dn.map((m) => [m.p1, m.p2, m.c0])).toEqual(
+        up.map((m) => [2 * L - m.p1, 2 * L - m.p2, 2 * L - m.c0]),
+      );
     });
 });
 
 describe('CVD-Divergenz – Lücken, Tageswechsel, mehrere Level', () => {
   it('Datenlücke: offener Marker → keine Aussage, Vergleichstests vergessen', () => {
-    const xs = base([k(73, 100_000, 99_990), k(74, 99_920, 99_905)]); // 00:71, 00:72 fehlen
+    const xs = base([k(83, 100_000, 99_990), k(84, 99_920, 99_905)]); // 00:81, 00:82 fehlen
     const ev = runDivergence(pdhOnly, xs, levelsPdh);
-    expect(ev.find((e) => e.type === 'gap')).toMatchObject({ t: D0 + 73 * MIN, missingMin: 2 });
+    expect(ev.find((e) => e.type === 'gap')).toMatchObject({ t: D0 + 83 * MIN, missingMin: 2 });
     expect(markers(ev).at(-1)).toMatchObject({
       state: 'keine_aussage',
       reason: 'luecke',
-      tDecided: D0 + 73 * MIN,
+      tDecided: D0 + 83 * MIN,
     });
     expect(ev.filter((e) => e.type === 'test_cut')).toHaveLength(1);
   });
 
   it('nach einer Lücke erst wieder Tests, wenn ATR (30 Kerzen) und Scharfschalten neu erfüllt sind', () => {
-    const xs = base().slice(0, 61); // bis zum ersten Test
-    const t1 = 100;
-    for (let m = t1; m < t1 + 29; m++) xs.push(k(m, 99_500, 99_490));
-    xs.push(k(t1 + 29, 100_010, 100_000)); // 29 Kerzen nach der Lücke → kein ATR → kein Test
-    const ev = runDivergence(pdhOnly, xs, levelsPdh);
-    expect(tests(ev)).toHaveLength(1);
+    const xs = base().slice(0, 61);
+    for (let m = 100; m < 129; m++) xs.push(k(m, 99_500, 99_490));
+    xs.push(k(129, 100_010, 100_000)); // 29 Kerzen nach der Lücke → kein ATR → kein Test
+    expect(tests(runDivergence(pdhOnly, xs, levelsPdh))).toHaveLength(1);
   });
 
-  it('Tageswechsel: Vortags-Level neu, Test vom Vortag ist kein Vergleich; offene Marker laufen weiter', () => {
-    // erster Test 23:40, Abschluss 23:41, Zweittest 23:50 → vorläufig; Bestätigung erst 00:01 des Folgetags
-    const t0 = D0 + 22 * 60 * MIN;
+  it('Tageswechsel: alle Tracker neu, Test vom Vortag ist kein Vergleich; offene Marker laufen weiter', () => {
+    // erster Test 22:40, Zweittest 23:00 → vorläufig 23:01; Entscheidung erst 00:00-Kerze des Folgetags
+    const t0 = D0 + 21 * 60 * MIN;
     const xs: DivCandle[] = [];
-    for (let m = 0; m < 100; m++) xs.push(k(m, 99_500, 99_490, 10, 10, t0)); // 22:00 … 23:39
-    xs.push(k(100, 100_010, 100_000, 100, 0, t0)); // 23:40
+    for (let m = 0; m < 100; m++) xs.push(k(m, 99_500, 99_490, 10, 10, t0)); // 21:00 … 22:39
+    xs.push(k(100, 100_010, 100_000, 100, 0, t0)); // 22:40
     xs.push(k(101, 99_920, 99_905, 0, 10, t0));
-    for (let m = 102; m < 110; m++) xs.push(k(m, 99_920, 99_910, 10, 10, t0));
-    xs.push(k(110, 100_015, 100_000, 0, 50, t0)); // 23:50 Zweittest → vorläufig
-    for (let m = 111; m < 120; m++) xs.push(k(m, 100_010, 100_000, 10, 10, t0)); // bis 23:59
-    xs.push(k(120, 100_000, 99_990, 10, 10, t0)); // 00:00 Folgetag: Schluss ≤ 99 995 → bestätigt
-    xs.push(k(121, 99_920, 99_905, 10, 10, t0));
-    for (let m = 122; m < 130; m++) xs.push(k(m, 99_920, 99_910, 10, 10, t0));
-    xs.push(k(130, 100_015, 100_000, 0, 50, t0)); // 00:10 am neuen pdh (gleicher Preis): erster Test des Tages
+    for (let m = 102; m < 120; m++) xs.push(k(m, 99_920, 99_910, 10, 10, t0));
+    xs.push(k(120, 100_015, 100_000, 0, 50, t0)); // 23:00 Zweittest → vorläufig
+    for (let m = 121; m < 180; m++) xs.push(k(m, 100_010, 100_000, 10, 10, t0)); // bis 23:59
+    xs.push(k(180, 99_960, 99_940, 10, 10, t0)); // 00:00 Folgetag: Schluss ≤ 99 940 → bestätigt
+    xs.push(k(181, 99_920, 99_905, 10, 10, t0)); // scharf am neuen pdh
+    for (let m = 182; m < 200; m++) xs.push(k(m, 99_920, 99_910, 10, 10, t0));
+    xs.push(k(200, 100_015, 100_000, 0, 50, t0)); // 00:20 am neuen pdh: erster Test des Tages
     const ev = runDivergence(pdhOnly, xs, (d) => lv(d, { pdh: L }));
     const ms = markers(ev);
     expect(ms.map((m) => m.state)).toEqual(['vorlaeufig', 'bestaetigt']);
     expect(ms[1]!.tDecided).toBe(D0 + DAY + MIN);
-    const t = tests(ev);
-    expect(t.map((e) => e.type === 'test' && e.second)).toEqual([false, true, false]);
+    expect(seconds(ev)).toEqual([false, true, false]);
     expect(ev.find((e) => e.type === 'test_cut')).toMatchObject({ why: 'tag', t: D0 + DAY });
   });
 
-  it('ohne Vortags-Level (null) an dem Tag keine Tests an pdh', () => {
-    const ev = runDivergence(pdhOnly, base(), (d) => lv(d, {}));
-    expect(tests(ev)).toHaveLength(0);
+  it('ohne Vortags-Level (null) keine Tests an pdh; Level eines anderen Tages werden ignoriert', () => {
+    expect(tests(runDivergence(pdhOnly, base(), (d) => lv(d, {})))).toHaveLength(0);
+    expect(tests(runDivergence(pdhOnly, base(), (d) => lv(d - 1, { pdh: L })))).toHaveLength(0);
   });
 
-  it('Level eines anderen Tages werden ignoriert', () => {
-    const ev = runDivergence(pdhOnly, base(), (d) => lv(d - 1, { pdh: L }));
-    expect(tests(ev)).toHaveLength(0);
-  });
-
-  it('mehrere Level gleichzeitig: pdh und VAH im selben Band → je ein Marker (Konfluenz im Zählwerkzeug)', () => {
-    const ev = runDivergence(P({ levels: ['pdh', 'vah'] }), base([k(71, 100_000, 99_990)]), (d) =>
+  it('mehrere Level gleichzeitig: pdh und VAH im selben Band → je ein Marker zur selben Minute', () => {
+    const ev = runDivergence(P({ levels: ['pdh', 'vah'] }), base([k(81, 99_960, 99_940)]), (d) =>
       lv(d, { pdh: L, vah: L + 20 }),
     );
     const prov = markers(ev).filter((m) => m.state === 'vorlaeufig');
     expect(prov.map((m) => m.kind).sort()).toEqual(['pdh', 'vah']);
     expect(new Set(prov.map((m) => m.tProv)).size).toBe(1);
-    // VAH-Unterstützungsseite ist nie scharf (Kurs nie klar über VAH + w + ATR)
     expect(tests(ev).every((e) => e.type === 'test' && e.side === 'up')).toBe(true);
   });
 
-  it('gleitendes 4-h-Hoch: Doppeltest am eigenen Extrem', () => {
-    // 0..239 ruhig bei 99 000 außer 00:100 (Hoch 99 600) → 4-h-Hoch 99 600 ab 04:00
-    const xs: DivCandle[] = [];
-    for (let m = 0; m < 250; m++) xs.push(m === 100 ? k(m, 99_600, 99_590) : k(m, 99_010, 99_000));
-    xs.push(k(250, 99_620, 99_610, 100, 0)); // Test 1 (Band 99 600 − 49,8)
-    xs.push(k(251, 99_010, 99_000, 0, 10)); // Abschluss: Schluss ≤ 99 620 − 49,81 − 20
-    for (let m = 252; m < 260; m++) xs.push(k(m, 99_010, 99_000));
-    xs.push(k(260, 99_625, 99_615, 0, 50)); // Zweittest am neuen 4-h-Hoch 99 620
-    const ev = runDivergence(P({ levels: ['hi4'] }), xs, () => null);
-    const t = tests(ev);
-    expect(t.map((e) => e.type === 'test' && [e.kind, e.level, e.second])).toEqual([
-      ['hi4', 99_600, false],
-      ['hi4', 99_620, true],
-    ]);
-    expect(markers(ev)[0]).toMatchObject({ art: 'A', p1: 99_620, p2: 99_625, dC: -60, vol: 220 });
-  });
-
-  it('gleitendes Extrem: fällt das alte Hoch aus dem Fenster, wird nicht ohne Abstand scharf', () => {
-    // Hoch 99 600 bei 00:00 fällt um 04:01 aus dem Fenster; danach liegt der Kurs direkt am neuen 4-h-Hoch
-    const xs: DivCandle[] = [];
-    for (let m = 0; m < 300; m++) xs.push(m === 0 ? k(m, 99_600, 99_590) : k(m, 99_010, 99_000));
-    expect(tests(runDivergence(P({ levels: ['hi4'] }), xs, () => null))).toHaveLength(0);
+  it('Standard: nur Vortags-Level (4-h-Gruppe aus)', () => {
+    expect(DIV_DEFAULTS.levels).toEqual(['pdh', 'pdl', 'vah', 'val']);
   });
 });
 
-describe('CVD-Divergenz – Kausalität, Reinheit, Stückelung', () => {
+describe('CVD-Divergenz – 4-h-Gruppe', () => {
+  const hi4 = P({ levels: ['hi4'] });
+  /**
+   * 0..249 ruhig bei 99 000 (Hoch 99 010), außer Minute `hm` mit Hoch 99 600 (das 4-h-Hoch). Test 1 an Minute 250
+   * (Hoch `h1`), Abschluss 251, ruhig bis 269, Zweittest 270 (Hoch `h2`, Verkäufe).
+   */
+  function ext(hm: number, h1: number, h2: number): DivCandle[] {
+    const xs: DivCandle[] = [];
+    for (let m = 0; m < 250; m++) xs.push(m === hm ? k(m, 99_600, 99_590) : k(m, 99_010, 99_000));
+    xs.push(k(250, h1, h1 - 10, 100, 0));
+    xs.push(k(251, 99_010, 99_000, 0, 10));
+    for (let m = 252; m < 270; m++) xs.push(k(m, 99_010, 99_000));
+    xs.push(k(270, h2, h2 - 10, 0, 50));
+    return xs;
+  }
+
+  it('zulässig: altes 4-h-Hoch (170 min alt, nicht vom ersten Test gesetzt) → Zweittest und Marker', () => {
+    const ev = runDivergence(hi4, ext(100, 99_590, 99_595), () => null);
+    expect(tests(ev).map((e) => e.type === 'test' && [e.kind, e.level, e.second])).toEqual([
+      ['hi4', 99_600, false],
+      ['hi4', 99_600, true],
+    ]);
+    expect(markers(ev)[0]).toMatchObject({
+      kind: 'hi4',
+      p1: 99_590,
+      p2: 99_595,
+      dC: -60,
+      vol: 420,
+    });
+  });
+
+  it('unzulässig: erster Test setzt das 4-h-Hoch selbst (gewöhnliches Doppelhoch)', () => {
+    const ev = runDivergence(hi4, ext(100, 99_620, 99_625), () => null);
+    expect(seconds(ev)).toEqual([false, false]);
+    expect(markers(ev)).toHaveLength(0);
+  });
+
+  it('unzulässig: 4-h-Hoch beim Zweittest jünger als 60 min', () => {
+    const ev = runDivergence(hi4, ext(230, 99_590, 99_595), () => null);
+    expect(seconds(ev)).toEqual([false, false]);
+  });
+
+  it('lo4 gespiegelt: gleiche Tests und Marker', () => {
+    const up = runDivergence(hi4, ext(100, 99_590, 99_595), () => null);
+    const dn = runDivergence(
+      P({ levels: ['lo4'] }),
+      ext(100, 99_590, 99_595).map((c) => mirror(c, 99_000)),
+      () => null,
+    );
+    expect(seconds(dn)).toEqual(seconds(up));
+    expect(markers(dn).map(shape)).toEqual(markers(up).map(shape));
+    expect(markers(dn)[0]).toMatchObject({ kind: 'lo4', side: 'down', p1: 2 * 99_000 - 99_590 });
+  });
+
+  it('fällt das alte Hoch aus dem Fenster und liegt der Kurs dann direkt am Level: nicht mehr scharf', () => {
+    const xs: DivCandle[] = [];
+    for (let m = 0; m < 300; m++) xs.push(m === 0 ? k(m, 99_600, 99_590) : k(m, 99_010, 99_000));
+    expect(tests(runDivergence(hi4, xs, () => null))).toHaveLength(0);
+  });
+
+  it('fällt das alte Hoch aus dem Fenster, bleibt der Kurs aber klar darunter: bleibt scharf', () => {
+    // 00:00 Hoch 99 600, 00:50 Hoch 99 300; ab 04:01 ist 99 300 das Level, Schluss 99 000 ist klar darunter
+    const xs: DivCandle[] = [];
+    for (let m = 0; m < 245; m++)
+      xs.push(
+        m === 0 ? k(m, 99_600, 99_590) : m === 50 ? k(m, 99_300, 99_290) : k(m, 99_010, 99_000),
+      );
+    xs.push(k(245, 99_290, 99_280)); // Anlauf an 99 300 − 49,65
+    const ev = runDivergence(hi4, xs, () => null);
+    expect(tests(ev)).toHaveLength(1);
+    expect(tests(ev)[0]).toMatchObject({ level: 99_300 });
+  });
+});
+
+// ------------------------------------------------------------------------------------------------ Eigenschaften
+
+/** einfacher, fester Zufallsgenerator (LCG) für lange Pfade */
+function lcg(seed: number) {
+  let x = seed >>> 0;
+  return () => (x = (Math.imul(x, 1_664_525) + 1_013_904_223) >>> 0) / 2 ** 32;
+}
+/** Pfad um L über `days` Tage mit seltenen Lücken */
+function path(seed: number, days: number): DivCandle[] {
+  const rnd = lcg(seed);
+  const out: DivCandle[] = [];
+  let px = L;
+  for (let t = D0; t < D0 + days * DAY; t += MIN) {
+    if (rnd() < 0.0007) continue;
+    px = Math.max(L - 1500, Math.min(L + 1500, px + Math.round((rnd() - 0.5) * 70)));
+    const rng = Math.round(rnd() * 60);
+    const h = px + Math.round(rnd() * rng);
+    out.push({
+      t,
+      h,
+      l: h - rng,
+      c: Math.max(h - rng, Math.min(h, px)),
+      buy: Math.round(rnd() * 200),
+      sell: Math.round(rnd() * 200),
+    });
+  }
+  return out;
+}
+const params = P({ q: 0.02, levels: ['pdh', 'pdl', 'vah', 'val', 'hi4', 'lo4'] });
+const levelsOf = (d: number) => lv(d, { pdh: L + 200, pdl: L - 400, vah: L - 100, val: L - 800 });
+const strip = (m: DivMarker) => ({ ...m, id: 0 });
+
+describe('CVD-Divergenz – Kausalität, Reinheit, Stückelung, fester Startpunkt', () => {
   /** zufälliger Pfad um L mit gelegentlichen Lücken und einem Tageswechsel */
   const arbPath = fc
     .array(
@@ -336,24 +460,21 @@ describe('CVD-Divergenz – Kausalität, Reinheit, Stückelung', () => {
       }
       return out;
     });
-  const params = P({ q: 0.02 });
-  const levelsOf = (d: number) => lv(d, { pdh: L, pdl: L - 400, vah: L - 100, val: L - 800 });
 
-  it('Ergebnis bis t ändert sich nicht durch angehängte Kerzen; Ereignisse nur mit t ≥ Kerzenbeginn', () => {
+  it('Ergebnis bis t ändert sich nicht durch angehängte Kerzen', () => {
     fc.assert(
       fc.property(arbPath, fc.nat(), (xs, cut) => {
         const m = 1 + (cut % (xs.length - 1));
         const full = runDivergence(params, xs, levelsOf);
         const part = runDivergence(params, xs.slice(0, m), levelsOf);
-        const tEnd = xs[m - 1]!.t + MIN;
-        expect(full.filter((e) => e.t <= tEnd)).toEqual(part);
+        expect(full.filter((e) => e.t <= xs[m - 1]!.t + MIN)).toEqual(part);
         expect(full.slice(0, part.length)).toEqual(part);
       }),
       { numRuns: 60 },
     );
   });
 
-  it('stepDivergence verändert den Eingabezustand nicht und stimmt mit dem Runner überein; Stückelung egal', () => {
+  it('stepDivergence verändert den Eingabezustand nicht; Runner, Stückelung und JSON-Rundlauf ergeben dasselbe', () => {
     fc.assert(
       fc.property(arbPath, fc.nat(), (xs, cut) => {
         const m = cut % xs.length;
@@ -367,11 +488,11 @@ describe('CVD-Divergenz – Kausalität, Reinheit, Stückelung', () => {
           evStep.push(...r.events);
         }
         expect(evStep).toEqual(runDivergence(params, xs, levelsOf));
-        // Unterbrechen, Zustand kopieren, weiterrechnen
+        // Unterbrechen, Zustand als JSON hin und zurück (Naht API/Browser), weiterrechnen
         const r1 = new DivergenceRunner(params);
         const ev1: DivEvent[] = [];
         for (const c of xs.slice(0, m)) ev1.push(...r1.push(c, levelsOf(Math.floor(c.t / DAY))));
-        let s2 = r1.snapshot();
+        let s2 = JSON.parse(JSON.stringify(r1.snapshot())) as DivState;
         for (const c of xs.slice(m)) {
           const r = stepDivergence(s2, c, levelsOf(Math.floor(c.t / DAY)));
           s2 = r.state;
@@ -383,24 +504,55 @@ describe('CVD-Divergenz – Kausalität, Reinheit, Stückelung', () => {
     );
   });
 
-  it('Zustände monoton: je Marker genau ein vorläufig, höchstens eine Entscheidung, danach nichts mehr', () => {
-    fc.assert(
-      fc.property(arbPath, (xs) => {
-        const seen = new Map<number, string[]>();
-        for (const e of runDivergence(params, xs, levelsOf))
-          if (e.type === 'marker') {
-            const a = seen.get(e.marker.id) ?? [];
-            a.push(e.marker.state);
-            seen.set(e.marker.id, a);
-          }
-        for (const a of seen.values()) {
-          expect(a[0]).toBe('vorlaeufig');
-          expect(a.length).toBeLessThanOrEqual(2);
-          if (a.length === 2) expect(a[1]).not.toBe('vorlaeufig');
+  it('Zustände monoton: je Marker ein vorläufig, höchstens eine Entscheidung, frühestens eine Minute später', () => {
+    for (const seed of [1, 2, 3, 4, 5]) {
+      const seen = new Map<number, DivMarker[]>();
+      for (const e of runDivergence(params, path(seed, 3), levelsOf))
+        if (e.type === 'marker')
+          seen.set(e.marker.id, [...(seen.get(e.marker.id) ?? []), e.marker]);
+      expect(seen.size).toBeGreaterThan(0);
+      for (const a of seen.values()) {
+        expect(a[0]!.state).toBe('vorlaeufig');
+        expect(a.length).toBeLessThanOrEqual(2);
+        if (a.length === 2) {
+          expect(a[1]!.state).not.toBe('vorlaeufig');
+          if (a[1]!.state !== 'keine_aussage')
+            expect(a[1]!.tDecided! - a[0]!.tProv).toBeGreaterThanOrEqual(MIN);
         }
-      }),
-      { numRuns: 60 },
-    );
+      }
+    }
+  });
+
+  it('fester Startpunkt: Rechnung ab divCalcStart(Tag) oder früher liefert für den Tag dieselben Marker', () => {
+    const ofDay = (ev: DivEvent[], day: number) => {
+      const ms = markers(ev);
+      const ids = new Set(
+        ms.filter((m) => m.tProv > day * DAY && m.tProv <= (day + 1) * DAY).map((m) => m.id),
+      );
+      return ms.filter((m) => ids.has(m.id)).map(strip);
+    };
+    let total = 0;
+    for (const seed of [11, 12, 13, 14, 15, 16]) {
+      const xs = path(seed, 3);
+      const full = runDivergence(params, xs, levelsOf);
+      for (const day of [20_601, 20_602]) {
+        const want = ofDay(full, day);
+        total += want.length;
+        for (const start of [
+          divCalcStart(day, params),
+          divCalcStart(day, params) - 7 * 60 * MIN,
+          (day - 1) * DAY,
+        ]) {
+          const part = runDivergence(
+            params,
+            xs.filter((c) => c.t >= start),
+            levelsOf,
+          );
+          expect(ofDay(part, day)).toEqual(want);
+        }
+      }
+    }
+    expect(total).toBeGreaterThan(0);
   });
 
   it('wirft bei nicht aufsteigenden Kerzen oder ungültiger Kerze', () => {
@@ -423,7 +575,6 @@ describe('Vortags-Level', () => {
       { rowPx: 10, px: [80, 90, 100, 110], buy: [1, 5, 50, 2], sell: [1, 5, 40, 2] },
     );
     expect(x).toMatchObject({ day: 7, pdh: 110, pdl: 95 });
-    expect(x.vah).not.toBeNull();
     expect(x.val! <= 105 && x.vah! >= 105).toBe(true);
     expect(dayLevelsFromPrev(7, [], null)).toEqual({
       day: 7,
@@ -434,7 +585,3 @@ describe('Vortags-Level', () => {
     });
   });
 });
-
-// Typ-Kontrolle: alle Level-Arten sind abgedeckt
-const _kinds: DivLevelKind[] = ['pdh', 'pdl', 'vah', 'val', 'hi4', 'lo4'];
-void _kinds;
