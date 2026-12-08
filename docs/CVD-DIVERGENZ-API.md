@@ -43,7 +43,7 @@ Unbekannte Parameter: 400. Die Antwort hängt **nicht** vom Zeitrahmen des Chart
   "rule": "cvd-div-1", "constantsSha256": "5a34ca4e…",
   "params": { "q": 5, "ext": false, "frozen": true },
   "priceDecimals": 2, "qtyDecimals": 3,
-  "days": [{ "day": 20700, "levels": { "pdh": 0, "pdl": 0, "vah": 0, "val": 0 }, "data": true, "final": true }],
+  "days": [{ "day": 20700, "levels": { "pdh": 0, "pdl": 0, "vah": 0, "val": 0 }, "data": true, "final": true, "immutable": true }],
   "markers": [{
     "day": 20700, "kind": "pdh", "side": "up", "level": 0, "band": 0,
     "t1": 0, "p1": 0, "start2": 0, "t2": 0, "p2": 0,
@@ -60,6 +60,7 @@ Unbekannte Parameter: 400. Die Antwort hängt **nicht** vom Zeitrahmen des Chart
 | `days[].levels` | Vortags-Level (price_unit) oder `null` (kein Vortag → an dem Tag keine Aussage) |
 | `days[].data` | der Tag hat 1-min-Bars |
 | `days[].final` | Vortag, Tag und Folgetag unveränderlich (`data_day.immutable`). Nicht finale Tage (live geschrieben) werden nach dem Tagesimport neu gerechnet; ihre Marker können sich dann noch ändern |
+| `days[].immutable` | der Tag selbst ist endgültig importiert (`data_day.immutable`); `false` = live geschrieben, der Tagesimport steht aus (Anzeige: „vorläufig") |
 | `markers[].kind`, `side` | Level-Art (`pdh`, `pdl`, `vah`, `val`, `hi4`, `lo4`); `up` = von unten angelaufen (Hochs), `down` = von oben (Tiefs) |
 | `level`, `band` | Level und halbe Bandbreite beim Beginn des Zweittests (price_unit) |
 | `t1`, `p1` | Extremkerze (Beginn, ms) und Extrem des ersten Tests |

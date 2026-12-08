@@ -237,7 +237,9 @@ describe('Zahlenformat', () => {
     expect(dvPx(345_678, 3)).toBe('345.678');
     expect(dvQty(809_854, 3)).toBe('809.9');
     expect(dvQty(1_234_449, 3)).toBe('1\u202f234.4');
-    expect(dvQty(40, 3)).toBe('0.0');
+    expect(dvQty(40, 3)).toBe('0.040');
+    expect(dvQty(999, 3)).toBe('0.999');
+    expect(dvQty(1_000, 3)).toBe('1.0');
     expect(dvQty(12, 0)).toBe('12');
     expect(dvPct(-0.1789)).toBe('17.9 %');
   });
@@ -278,9 +280,12 @@ describe('vorläufige Tage', () => {
         { day: D, levels: null, data: true, final: true },
         { day: D + 1, levels: null, data: true, final: false },
         { day: D + 2, levels: null, data: false, final: false },
+        // endgültig importiert, nur der Nachbartag offen → nicht „vorläufig"
+        { day: D + 3, levels: null, data: true, final: false, immutable: true },
+        { day: D + 4, levels: null, data: true, final: false, immutable: false },
       ],
     } as unknown as DvBody;
-    expect(dvProvisionalDays([b], T, T + 3 * DAY_MS)).toEqual([D + 1]);
+    expect(dvProvisionalDays([b], T, T + 5 * DAY_MS)).toEqual([D + 1, D + 4]);
     expect(dvProvisionalDays([b], T, T + DAY_MS)).toEqual([]);
   });
 });

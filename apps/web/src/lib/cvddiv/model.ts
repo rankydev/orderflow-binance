@@ -101,6 +101,8 @@ export interface DvBody {
     levels: Record<string, number | null> | null;
     data: boolean;
     final: boolean;
+    /** der Tag selbst endgültig importiert (fehlt bei älteren Antworten → aus `final`) */
+    immutable?: boolean;
   }[];
   markers: DvMarker[];
   gaps: { from: number; to: number }[];
@@ -244,6 +246,8 @@ export const DV_STATE_TEXT: Readonly<Record<DvState, string>> = {
 export const dvPx = (v: number, pd: number): string => exactDecimal(v, pd);
 export function dvQty(lots: number, qd: number): string {
   if (qd <= 0) return groupDecimal(exactDecimal(lots, 0));
+  // unter einer ganzen Einheit alle Stellen („0.040"), sonst würde daraus „0.0"
+  if (Math.abs(lots) < 10 ** qd) return exactDecimal(lots, qd);
   const tenths = Math.round(lots / 10 ** (qd - 1));
   return groupDecimal(exactDecimal(tenths, 1));
 }
@@ -336,11 +340,15 @@ export function dvCvdSegment(
 
 // ---------------------------------------------------------------- vorläufige Tage
 
-/** Tage im Bereich [a, z) mit Daten, die (noch) nicht final sind – Tagesimport kann Minuten ersetzen. */
+/**
+ * Tage im Bereich [a, z) mit Daten, die selbst noch nicht endgültig importiert sind (live geschrieben – der
+ * Tagesimport kann Minuten ersetzen). Nicht gemeint: endgültige Tage, deren Nachbartag noch offen ist.
+ */
 export function dvProvisionalDays(bodies: readonly DvBody[], a: number, z: number): number[] {
   const out = new Set<number>();
   for (const b of bodies)
     for (const d of b.days)
-      if (d.data && !d.final && (d.day + 1) * DAY_MS > a && d.day * DAY_MS < z) out.add(d.day);
+      if (d.data && !(d.immutable ?? d.final) && (d.day + 1) * DAY_MS > a && d.day * DAY_MS < z)
+        out.add(d.day);
   return [...out].sort((x, y) => x - y);
 }

@@ -295,11 +295,11 @@ describe('GET /api/v1/cvd-div', () => {
     const b = o.json();
     expect(b.final).toBe(false);
     expect(o.res.headers.get('cache-control')).toBe('no-cache');
-    expect(b.days[0]).toMatchObject({ day: OPEN, final: false, data: true });
+    expect(b.days[0]).toMatchObject({ day: OPEN, final: false, data: true, immutable: false });
     expect(b.computedTo).toBe(OPEN_UNTIL);
     // Tag F + 4 hängt am nicht finalen Folgetag: nicht final, aber dieselben Marker
     const d4 = (await get(url(LAST_FINAL, LAST_FINAL))).json();
-    expect(d4.days[0]!.final).toBe(false);
+    expect(d4.days[0]).toMatchObject({ final: false, immutable: true });
     expect(d4.markers).toEqual(reference(LAST_FINAL));
   });
 

@@ -274,9 +274,14 @@ Regeln:
   Minuten), bis der Tagesimport sie ersetzt. Weichen dabei Minuten ab, rechnet die API den Tag neu (neue
   Datenversion) – ein live gesehener Marker kann dann verschwinden, sich verschieben oder neu entstehen. Das ist die
   einzige Stelle, an der sich Gezeigtes nachträglich ändern kann (der Rechenkern selbst repaintet nicht). Für die
-  Vorwärtsprüfung zählen deshalb **nur Tage mit endgültigem Datenstand** (`data_day.immutable`, in der API
-  `days[].final`), gerechnet mit der eingefrorenen Regel auf diesem Stand – nicht die live gesehenen Marker.
-  Die Anzeige kennzeichnet vorläufige Tage dezent in der Legende („n Tage vorläufig", Tooltip mit Grund).
+  Vorwärtsprüfung zählen deshalb **nur Tage mit endgültigem Datenstand**, gerechnet mit der eingefrorenen Regel
+  auf diesem Stand – nicht die live gesehenen Marker. **Festlegung „endgültig":** Ein Tag D zählt nur, wenn D,
+  sein Vortag D − 1 (liefert die Level) und sein Folgetag D + 1 (liefert die Entscheidungen offener Marker bis
+  01:00) endgültig importiert sind – in der API `days[].final`. Bewusst in Kauf genommen: Tage neben einem fehlenden
+  oder dauerhaft nicht endgültigen Tag fallen damit für immer aus der Prüfung (ihre Marker hängen an genau diesem
+  Nachbartag); ihre Zahl wird im Prüfbericht genannt. Die Anzeige kennzeichnet dezent nur Tage, die **selbst** noch
+  live geschrieben sind (`days[].immutable` = false: „n Tage vorläufig", Tooltip mit Grund) – ein endgültiger Tag,
+  dessen Nachbartag noch offen ist, gilt dort nicht als vorläufig.
 - **Rechenlogik eingefroren:** Neben der Prüfsumme der Konstanten hält ein Festwert-Test die Ereignisse eines festen
   synthetischen Pfads (4 Tage, mit Lücken; Startwerte sowie q 3 % mit 4-h-Gruppe) als Hash fest
   (`packages/core/test/cvd-div.test.ts`, „Festwert der Rechenlogik"). Scheitert er, hat sich das Verhalten geändert:

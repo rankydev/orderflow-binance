@@ -67,6 +67,8 @@ export interface CvdDivDayOut {
   data: boolean;
   /** Tag vollständig gerechnet und unveränderlich (Vortag, Tag, Folgetag final) */
   final: boolean;
+  /** der Tag selbst ist endgültig importiert (data_day.immutable); false = live geschrieben, Import steht aus */
+  immutable: boolean;
 }
 
 export interface CvdDivMarkerOut {
@@ -174,6 +176,7 @@ export function computeCvdDivDay(
   candles: readonly DivCandle[],
   levels: DayLevels | null,
   final: boolean,
+  immutable: boolean,
 ): DayResult {
   const r = divergenceDays(params, candles, (d) => (d === day ? levels : null), day, day);
   const lo = day * DAY_MS;
@@ -187,6 +190,7 @@ export function computeCvdDivDay(
         : null,
       data,
       final,
+      immutable,
     },
     markers: r.markers.map((m) => markerOut(m, day)),
     gaps: r.gaps,
@@ -346,7 +350,14 @@ export function registerCvdDivRoutes(app: FastifyInstance, deps: Deps): void {
             lowerBound(divCalcStart(d, params)),
             lowerBound((d + 1) * DAY_MS + params.expireMin * MINUTE_MS),
           );
-          const res = computeCvdDivDay(params, d, slice, r.levels.get(d) ?? null, v.final);
+          const res = computeCvdDivDay(
+            params,
+            d,
+            slice,
+            r.levels.get(d) ?? null,
+            v.final,
+            r.days.get(d)?.immutable === true,
+          );
           results.set(d, res);
           if (v.final) {
             cache.set(`${s.name}|${d}|${qPct}|${ext ? 1 : 0}|${v.dataVersion}`, res);

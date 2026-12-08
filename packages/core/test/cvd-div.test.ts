@@ -12,6 +12,7 @@ import {
   divMarkerDay,
   DivergenceRunner,
   dayLevelsFromPrev,
+  divArtAHolds,
   divCalcStart,
   initDivState,
   runDivergence,
@@ -659,5 +660,21 @@ describe('Festwert der Rechenlogik (cvd-div-1)', () => {
       ),
     ).toBe(true);
     expect(hashOf(p)).toBe('007b6a788711888e88c09f3d679aa6cbd7160364ddb32848a301e86e490c5371');
+  });
+});
+
+describe('Grenze der Art-Bedingung (divArtAHolds, eingefroren)', () => {
+  it('Seite up: P₂ = P₁ und P₂ = P₁ − ε gelten noch („≥"), knapp darunter nicht; r = −q gilt noch („≤")', () => {
+    // P₁ 100 000, ε 5, q 5 %
+    expect(divArtAHolds('up', 100_000, 100_000, -0.05, 0.05, 5)).toBe(true);
+    expect(divArtAHolds('up', 100_000, 99_995, -0.06, 0.05, 5)).toBe(true);
+    expect(divArtAHolds('up', 100_000, 99_994, -0.06, 0.05, 5)).toBe(false);
+    expect(divArtAHolds('up', 100_000, 100_000, -0.049, 0.05, 5)).toBe(false);
+  });
+  it('Seite down gespiegelt: P₂ = P₁ und P₂ = P₁ + ε gelten noch („≤"), r = +q gilt noch („≥")', () => {
+    expect(divArtAHolds('down', 100_000, 100_000, 0.05, 0.05, 5)).toBe(true);
+    expect(divArtAHolds('down', 100_000, 100_005, 0.06, 0.05, 5)).toBe(true);
+    expect(divArtAHolds('down', 100_000, 100_006, 0.06, 0.05, 5)).toBe(false);
+    expect(divArtAHolds('down', 100_000, 100_000, 0.049, 0.05, 5)).toBe(false);
   });
 });
