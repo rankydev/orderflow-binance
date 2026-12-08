@@ -223,7 +223,7 @@ describe('URL-Zustand Footprint/Stats', () => {
   });
   it('liest/schreibt alle Felder; Ungültiges → Standard', () => {
     const q =
-      'type=deltavol&fm=profile&poc=0&dpoc=1&bva=1&imb=1&imbr=250&imbd=500&imbz=1&imbh=1&imbs=4&sg=1&sgr=delta,cvd,trades';
+      'type=deltavol&fm=profile&poc=0&dpoc=1&bva=1&imb=1&imbr=250&imbd=500&imbz=1&imbh=1&imbs=4&sg=1&sgr=delta,cvd,trades&vb=0';
     const o = parseFootprintParams(new URLSearchParams(q));
     expect(o).toEqual({
       footprint: true,
@@ -236,6 +236,7 @@ describe('URL-Zustand Footprint/Stats', () => {
       imb: { ratio: 250, minDiff: 500, includeZero: true, horizontal: true, stack: 4 },
       stats: true,
       statsRows: ['delta', 'cvd', 'trades'],
+      volBars: false,
     });
     expect(footprintParamsQuery(o)).toBe(`&${q.replace('type=deltavol&', '')}`);
     const bad = parseFootprintParams(new URLSearchParams('type=x&imbr=50&imbs=99&sgr=nope'));

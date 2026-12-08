@@ -2,7 +2,7 @@
   Werkzeugleiste eines Panels (Etappe 2, UX-Review „Vorschlag neue Menüstruktur", P1-3, P2-2):
   Zeile 1: Symbol · Live-Preis · Zeitrahmen · Ansicht [Chart | TPO] · rechts Zeitzone ▾, „?", „⋯".
   Zeile 2 (Chart): DARSTELLUNG [Kerzen | Delta | Bid×Ask | Volumen | Δ+Vol] · Zeile ▾ · ⚙ Footprint-Marken ·
-  EBENEN [Imbalance ▾] [Profil ▾] [Big Trades ▾] [Liquidationen ▾] [Tiefe ▾] [Stats ▾] · WERKZEUG ⟷ Bereichsprofil.
+  EBENEN [Imbalance ▾] [Profil ▾] [Big Trades ▾] [Liquidationen ▾] [Tiefe ▾] [Volumenbalken] [Stats ▾] · WERKZEUG ⟷ Bereichsprofil.
   Zeile 2 (TPO): DARSTELLUNG [Buchstaben | Blöcke] [Split] · EBENEN [Volumen] · TPO ▾.
   Beide Zeilen haben eine feste Höhe (kein Umbruch): die Chart-Höhe hängt nie vom Inhalt ab. Unter
   ~1100 px Panelbreite klappt EBENEN in „Ebenen ▾", unter ~700 px auch DARSTELLUNG.
@@ -702,7 +702,7 @@
     {#if layersCollapsed}
       <Popover
         label="Ebenen"
-        title="Ebenen: Imbalance, Profil, Big Trades, Liquidationen, Refill, Tiefe, Stats"
+        title="Ebenen: Imbalance, Profil, Big Trades, Liquidationen, Refill, Tiefe, Volumenbalken, Stats"
         testid="layers-menu"
       >
         {#snippet trigger()}Ebenen ({[
@@ -712,6 +712,7 @@
             ps.lqOn || ps.lqz.on,
             ps.rf.on,
             ps.dp.on,
+            fpo.volBars,
             fpo.stats,
           ].filter(Boolean).length}) ▾{/snippet}
         <span class="sec">Ebenen</span>
@@ -1590,6 +1591,14 @@
     </div>
     <span class="hint-small">{DEPTH_NOTE}; zeigt immer den aktuellen Stand (keine Historie).</span>
   </SplitButton>
+  <Toggle
+    on={fpo.volBars}
+    label="Volumenbalken"
+    testid="layer-volbars"
+    cls={inline ? 'layer-inline' : ''}
+    title="Volumenbalken unter dem Kurs: je Kerze das Volumen (Bid + Ask, Basiswährung), grün = Schluss ≥ Eröffnung, sonst rot; eigene Skala rechts; Höhe am Trenner ziehen (je Gerät gemerkt)"
+    onclick={() => act.setFp({ volBars: !fpo.volBars })}
+  />
   <SplitButton
     label="Stats"
     on={fpo.stats}
@@ -1635,6 +1644,10 @@
 {/snippet}
 
 <style>
+  /* Ebene ohne Einstellungen im Menü „Ebenen ▾": linksbündig wie die Split-Buttons darüber */
+  :global(.toggle.layer-inline) {
+    text-align: left;
+  }
   /* feste Zeilenhöhe, kein Umbruch: die Chart-Höhe hängt nie vom Inhalt der Leiste ab */
   .tb-row {
     box-sizing: border-box;

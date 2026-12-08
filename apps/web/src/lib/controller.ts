@@ -89,6 +89,7 @@ import {
   ratioNotes,
   clampStatsHeight,
   LIQ_STAT_ROWS,
+  statsDefaultHeight,
   statsDragResult,
   StatsContext,
   statsPaneHeight,
@@ -97,7 +98,23 @@ import {
   type StatRow,
   type StatsItem,
 } from './stats-grid.ts';
-import { loadStatsHeight, storeStatsHeight } from './ui-state.ts';
+import {
+  loadStatsHeight,
+  loadVolumeHeight,
+  STATS_HEIGHT_KEY,
+  storeStatsHeight,
+  storeVolumeHeight,
+  VOLUME_HEIGHT_KEY,
+} from './ui-state.ts';
+import {
+  clampVolumeWant,
+  fmtVolumeCompact,
+  paneLayout,
+  volumeDefaultHeight,
+  volumeHoverText,
+  VolumeSeriesView,
+  type VolumeItem,
+} from './volume-pane.ts';
 import { RequestQueue, type FetchFn, type Want } from './request-queue.ts';
 import { panelFetch, queueFetch, standaloneServices, type PanelServices } from './services.ts';
 import type { LiveSub } from './live-hub.ts';
@@ -248,6 +265,12 @@ export class ChartController {
   /** Profil-Grenzen aus /symbols (limits.profile) */
   private profileLimits: { maxRows: number; maxR: number; maxRangeDays: number } | null = null;
   private statsSeries: ISeriesApi<'Custom', Time, StatsItem | WhitespaceData<Time>> | null = null;
+  /** Volumenbalken: Custom Series (volume-pane.ts) in eigener Pane unter der Hauptpane (null = aus) */
+  private volSeries: ISeriesApi<'Custom', Time, VolumeItem | WhitespaceData<Time>> | null = null;
+  /** Ansicht der Volumen-Serie (je Einschalten neu, wie die Serie) */
+  private volView = new VolumeSeriesView();
+  /** Chart-Container (Höhe vor dem ersten Layout der Bibliothek) */
+  private readonly container: HTMLElement;
   /** Volume-Profile (Tages- und Bereichsprofil), als Pane-Primitive unter den Serien. */
   readonly profile: ProfileLayer;
   /** Big Trades (P5): Marker je Order als Pane-Primitive über den Kerzen/Zellen. */
@@ -416,6 +439,7 @@ export class ChartController {
 
   constructor(container: HTMLElement, api = new ApiClient(), svc?: PanelServices) {
     this.api = api;
+    this.container = container;
     this.svc = svc ?? standaloneServices(api);
     this.statsKey = this.svc.statsKey;
     this.live = this.svc.live.subscribe((k, m) => this.onLive(k, m));
@@ -712,7 +736,7 @@ export class ChartController {
       // von der Zeichenbedienung übernommen (Zeichnen, Griff ziehen): kein Pannen, keine Geste
       if (this.drawClaimed?.()) return;
       g.pointerDown();
-      this.statsPointer(true);
+      this.panePointer(true);
     });
     // auch außerhalb des Charts weiterziehen (z. B. Preisachse bis in die Werkzeugleiste)
     on(window, 'pointermove', (e) => {
@@ -720,15 +744,15 @@ export class ChartController {
     });
     on(window, 'pointerup', () => {
       g.pointerUp();
-      this.statsPointer(false);
+      this.panePointer(false);
     });
     on(window, 'pointercancel', () => {
       g.pointerUp();
-      this.statsDragFrom = null;
+      this.paneDragFrom = null;
     });
     on(window, 'blur', () => {
       g.pointerUp();
-      this.statsDragFrom = null;
+      this.paneDragFrom = null;
     });
     on(container, 'contextmenu', () => g.pointerUp());
     on(container, 'lostpointercapture', () => g.pointerUp());
@@ -746,7 +770,7 @@ export class ChartController {
     this.listeners.push(() => document.removeEventListener('visibilitychange', onVis));
     const ro = new ResizeObserver(() => {
       g.resize();
-      if (this.statsSeries) this.keepStatsHeight();
+      if (this.statsSeries || this.volSeries) this.keepPaneHeights();
     });
     ro.observe(container);
     this.listeners.push(() => ro.disconnect());
@@ -811,8 +835,15 @@ export class ChartController {
       return '';
     }
     const time = `${fmtShown(p.t * 1000)} ${zoneLabel(p.t * 1000, displayZone())}`;
-    // Stats-Grid (zweite Pane, y relativ zur Pane): Zeile und exakter Wert des Bars
-    if (p.pane === 1 && this.statsSeries) {
+    // Volumenbalken (eigene Pane): Volumen der Kerze unter dem Zeiger, Einheit benannt
+    if (this.volSeries && p.pane === this.volSeries.getPane().paneIndex()) {
+      this.bigTrades.hoverText(Number.NaN, Number.NaN);
+      const it = this.items[indexAtOrBefore(this.items, p.t)];
+      if (!it || it.time !== p.t) return time;
+      return `${volumeHoverText(it, this.sym.qtyDecimals, this.sym.name.replace(/USDT$/, ''))} · ${time}`;
+    }
+    // Stats-Grid (eigene Pane unter Kurs/Volumen, y relativ zur Pane): Zeile und exakter Wert des Bars
+    if (this.statsSeries && p.pane === this.statsSeries.getPane().paneIndex()) {
       this.bigTrades.hoverText(Number.NaN, Number.NaN);
       const i = indexAtOrBefore(this.items, p.t);
       const it = this.items[i];
@@ -1337,6 +1368,8 @@ export class ChartController {
     rc.vaPct = vaPct;
     rc.imbalance = o.imbalance ? { ...o.imb } : null;
     if (o.type !== rc.type) this.setType(o.type);
+    // Volumen vor den Stats: die Volumen-Pane liegt direkt unter der Hauptpane, das Grid darunter
+    this.setVolBars(o.volBars);
     this.setStats(o.stats, o.statsRows);
     this.redraw();
   }
@@ -1359,22 +1392,25 @@ export class ChartController {
     if (created) {
       // Preisachse der Pane bleibt (eine unsichtbare rechte Achse in nur einer Pane bringt
       // lightweight-charts 5.3 zum Absturz), zeigt aber nichts: leere Beschriftung, keine Striche
+      // immer als unterste Pane (unter Kurs und Volumen)
       this.statsSeries = this.chart.addCustomSeries(
         new StatsSeriesView(this.statsCtx),
         { priceFormat: { type: 'custom', formatter: () => '', minMove: 1 } },
-        1,
+        this.chart.panes().length,
       );
       this.statsSeries.priceScale().applyOptions({ ticksVisible: false, borderVisible: false });
       this.statsSeries.setData(this.items);
       this.refreshStats();
     } else if (!on && this.statsSeries) {
-      this.chart.removeSeries(this.statsSeries);
+      // Gesamthöhe vor dem Entfernen: die Bibliothek meldet die neuen Höhen erst nach ihrem Layout
+      const total = this.paneTotal();
+      this.removeSubPane(this.statsSeries);
       this.statsSeries = null;
-      if (this.chart.panes().length > 1) this.chart.removePane(1);
+      this.layoutPanes(total, true);
     }
     // Höhe nur beim Einschalten bzw. bei geänderter Zeilenzahl setzen; die vom Nutzer gezogene Höhe
     // (je Gerät gemerkt) bleibt bei allen anderen Optionen und nach dem Neuladen erhalten
-    const pane = this.chart.panes()[1];
+    const pane = this.statsSeries?.getPane();
     if (pane && on) {
       const h = statsPaneHeight({
         created,
@@ -1390,64 +1426,165 @@ export class ChartController {
   }
 
   private statsRowCount = 0;
-  /** Höhe der Stats-Pane beim Zeigerdruck (Erkennung „Trenner gezogen"), sonst null */
-  private statsDragFrom: number | null = null;
+  /** Höhen der Unterflächen beim Zeigerdruck (Erkennung „Trenner gezogen"), sonst null */
+  private paneDragFrom: { vol: number | null; stats: number | null } | null = null;
 
   /**
-   * Stats-Pane auf h CSS-px setzen. Die Bibliothek rechnet die Höhe in Streckfaktoren der aktuellen
-   * Pane-Höhen um; direkt nach dem Anlegen (Pane noch ohne Höhe) stimmt das nicht – einmal im nächsten
-   * Frame nachziehen.
+   * Volumenbalken an/aus: eigene Pane direkt unter der Hauptpane (über einem Stats-Grid). Die Gesamthöhe
+   * des Charts bleibt, die Hauptpane gibt die Höhe ab (layoutPanes). Keine eigene Abfrage: die Werte
+   * stehen in den Bars des Fensters.
+   */
+  setVolBars(on: boolean): void {
+    if (on === (this.volSeries !== null)) return;
+    // Gesamthöhe vor dem Ändern: die Bibliothek meldet die neuen Höhen erst nach ihrem Layout – so gilt
+    // die neue Aufteilung schon im nächsten Frame (kein Zwischenbild mit falschen Höhen)
+    const total = this.paneTotal();
+    if (on) {
+      const idx = this.chart.panes().length;
+      this.volView = new VolumeSeriesView();
+      this.volView.qtyDecimals = this.sym?.qtyDecimals ?? 3;
+      const s = this.chart.addCustomSeries(
+        this.volView,
+        { priceFormat: this.volPriceFormat() },
+        idx,
+      );
+      // ein Stats-Grid bleibt die unterste Pane
+      if (idx > 1) s.getPane().moveTo(1);
+      s.priceScale().applyOptions({ scaleMargins: { top: 0.12, bottom: 0 } });
+      this.volSeries = s;
+      if (this.sym) s.setData(this.items);
+    } else if (this.volSeries) {
+      this.removeSubPane(this.volSeries);
+      this.volSeries = null;
+    }
+    this.layoutPanes(total, true);
+    this.keepPaneHeights();
+  }
+
+  /** Volumenachse: kompakte Zahlen; kleinster Schritt = eine Mengeneinheit des Symbols. */
+  private volPriceFormat() {
+    const qd = this.sym?.qtyDecimals ?? 3;
+    return { type: 'custom' as const, formatter: fmtVolumeCompact, minMove: 1 / 10 ** qd };
+  }
+
+  /** Serie einer Unterfläche entfernen und deren (dann leere) Pane mit. */
+  private removeSubPane(s: Parameters<IChartApi['removeSeries']>[0]): void {
+    const idx = s.getPane().paneIndex();
+    this.chart.removeSeries(s);
+    const p = this.chart.panes()[idx];
+    if (idx > 0 && p && p.getSeries().length === 0) this.chart.removePane(idx);
+  }
+
+  /** Schlüssel der gemerkten Volumenhöhe: je Seite wie die Stats-Höhe (…height bzw. …height.b). */
+  private volKey(): string {
+    return VOLUME_HEIGHT_KEY + this.statsKey.slice(STATS_HEIGHT_KEY.length);
+  }
+
+  /**
+   * Stats-Pane auf h CSS-px setzen (gewünschte Höhe; begrenzt und verteilt in layoutPanes). Direkt nach
+   * dem Anlegen (Pane noch ohne Höhe) einmal im nächsten Frame nachziehen.
    */
   private applyStatsHeight(h: number): void {
     this.statsWantPx = h;
-    this.chart.panes()[1]?.setHeight(this.statsHeightFor(h));
-    this.keepStatsHeight();
-  }
-
-  /** Gewünschte Höhe → anzuwendende (alle Zeilen passen, höchstens 60 % der Chart-Höhe). */
-  private statsHeightFor(h: number): number {
-    const total = this.chart.panes().reduce((a, p) => a + p.getHeight(), 0);
-    return clampStatsHeight(h, this.statsCtx.rows.length, total);
+    this.layoutPanes(undefined, true);
+    this.keepPaneHeights();
   }
 
   /** Gewünschte Höhe der Stats-Pane (CSS-px): gesetzt oder vom Nutzer gezogen; 0 = keine */
   private statsWantPx = 0;
 
-  /**
-   * Stats-Pane im nächsten Frame wieder auf die gewünschte Höhe (die Bibliothek verteilt Höhen als
-   * Streckfaktoren: nach dem Anlegen oder einer Größenänderung des Charts wiche sie sonst ab).
-   */
-  private keepStatsHeight(): void {
-    requestAnimationFrame(() => {
-      const p = this.destroyed || !this.statsSeries ? undefined : this.chart.panes()[1];
-      if (!p || this.statsWantPx <= 0) return;
-      const h = this.statsHeightFor(this.statsWantPx);
-      if (Math.abs(p.getHeight() - h) > 1) p.setHeight(h);
-    });
+  /** Summe der Pane-Höhen (CSS-px); vor dem ersten Layout aus dem Container geschätzt (ohne Zeitachse). */
+  private paneTotal(): number {
+    const t = this.chart.panes().reduce((a, p) => a + p.getHeight(), 0);
+    return t > 0 ? t : Math.max(0, this.container.clientHeight - 28);
   }
 
-  /** Zeiger gedrückt/losgelassen: hat sich die Stats-Pane dabei verändert, war es der Trenner – merken. */
-  private statsPointer(down: boolean): void {
-    const p = this.statsSeries ? this.chart.panes()[1] : undefined;
-    if (down) {
-      this.statsDragFrom = p ? p.getHeight() : null;
+  /**
+   * Höhen aller Panes setzen (volume-pane.ts paneLayout): die Gesamthöhe bleibt fest, die Hauptpane gibt
+   * ab. Gesetzt als Streckfaktoren in Pixeln – die Aufteilung gilt so schon im ersten Frame (kein Sprung)
+   * und skaliert bei Größenänderungen mit, bis keepPaneHeights die Pixelgrenzen nachzieht.
+   */
+  private layoutPanes(totalPx?: number, force = false): void {
+    if (this.destroyed) return;
+    const main = this.chart.panes()[0];
+    const vp = this.volSeries?.getPane();
+    const sp = this.statsSeries?.getPane();
+    if (!vp && !sp) {
+      // letzte Unterfläche entfernt: die Hauptpane hat wieder die ganze Höhe
+      if (force) main?.setStretchFactor(1);
       return;
     }
-    const from = this.statsDragFrom;
-    this.statsDragFrom = null;
-    if (!p || from === null) return;
+    const total = totalPx ?? this.paneTotal();
+    if (!(total > 0)) return;
+    const volWant = vp
+      ? (loadVolumeHeight(undefined, this.volKey()) ?? volumeDefaultHeight(total))
+      : null;
+    const volPx = paneLayout(total, volWant, null).vol;
+    const rows = this.statsCtx.rows.length;
+    const statsPx = sp
+      ? clampStatsHeight(this.statsWantPx || statsDefaultHeight(rows), rows, total, volPx)
+      : null;
+    const L = paneLayout(total, volWant, statsPx);
+    if (!main) return;
+    const off = (p: { getHeight(): number } | undefined, h: number) =>
+      !!p && Math.abs(p.getHeight() - h) > 1;
+    if (!force && !off(main, L.main) && !off(vp, L.vol) && !off(sp, L.stats)) return;
+    main.setStretchFactor(L.main);
+    vp?.setStretchFactor(L.vol);
+    sp?.setStretchFactor(L.stats);
+  }
+
+  /**
+   * Pane-Höhen im nächsten Frame nachziehen (nach dem Anlegen oder einer Größenänderung des Charts
+   * verteilt die Bibliothek nach Streckfaktoren – Mindest-/Höchsthöhen gelten erst danach wieder).
+   */
+  private keepPaneHeights(): void {
+    requestAnimationFrame(() => this.layoutPanes());
+  }
+
+  /**
+   * Zeiger gedrückt/losgelassen: hat sich eine Unterfläche dabei verändert, war es ein Trenner – deren
+   * neue Höhe merken (je Gerät und Seite). Ein Trenner ändert nur die beiden angrenzenden Panes.
+   */
+  private panePointer(down: boolean): void {
+    const vp = this.volSeries?.getPane();
+    const sp = this.statsSeries?.getPane();
+    if (down) {
+      this.paneDragFrom =
+        vp || sp ? { vol: vp?.getHeight() ?? null, stats: sp?.getHeight() ?? null } : null;
+      return;
+    }
+    const from = this.paneDragFrom;
+    this.paneDragFrom = null;
+    if (!from) return;
     // Pane-Höhen setzt die Bibliothek erst in ihrem Layout-Frame: danach lesen
     requestAnimationFrame(() => {
-      if (this.destroyed || !this.statsSeries) return;
-      const h = this.chart.panes()[1]?.getHeight() ?? from;
+      if (this.destroyed) return;
       const total = this.chart.panes().reduce((a, q) => a + q.getHeight(), 0);
-      const r = statsDragResult(from, h, this.statsCtx.rows.length, total);
-      if (r === null) return;
-      storeStatsHeight(r.keep, undefined, this.statsKey);
-      // sofort begrenzen (nicht erst bei der nächsten Größenänderung): über Zeilen × 40 + 8 hinaus
-      // gezogen bzw. so weit, dass die Hauptpane unter max(200 px, 40 %) fiele → zurück auf die Grenze
-      if (r.apply !== null) this.applyStatsHeight(r.keep);
-      else this.statsWantPx = r.keep;
+      const v = this.volSeries?.getPane();
+      const st = this.statsSeries?.getPane();
+      let changed = false;
+      if (v && from.vol !== null && Math.abs(v.getHeight() - from.vol) >= 2) {
+        storeVolumeHeight(clampVolumeWant(v.getHeight(), total), undefined, this.volKey());
+        changed = true;
+      }
+      if (st && from.stats !== null) {
+        const r = statsDragResult(
+          from.stats,
+          st.getHeight(),
+          this.statsCtx.rows.length,
+          total,
+          v?.getHeight() ?? 0,
+        );
+        if (r !== null) {
+          storeStatsHeight(r.keep, undefined, this.statsKey);
+          this.statsWantPx = r.keep;
+          changed = true;
+        }
+      }
+      // sofort begrenzen (nicht erst bei der nächsten Größenänderung): zu weit gezogen → zurück auf die
+      // Grenze; die Hauptpane behält immer max(200 px, 40 %)
+      if (changed) this.layoutPanes();
     });
   }
 
@@ -1655,6 +1792,9 @@ export class ChartController {
     };
     this.candle.setData([]);
     this.fp.setData([]);
+    this.volView.qtyDecimals = s.qtyDecimals;
+    this.volSeries?.setData([]);
+    this.volSeries?.applyOptions({ priceFormat: this.volPriceFormat() });
     // H-1: Stats-Pane gehört zur alten Serie
     this.statsSeries?.setData([]);
     this.statsCtx.reset();
@@ -1775,6 +1915,7 @@ export class ChartController {
     this.barsRev++;
     this.win = run;
     this.candle.setData(items);
+    this.volSeries?.setData(items);
     if (this.statsSeries) {
       this.statsSeries.setData(items);
       this.refreshStats();
@@ -2821,6 +2962,7 @@ export class ChartController {
         } else {
           for (const u of res.updates) {
             this.candle.update(u.item, u.historical);
+            this.volSeries?.update(u.item, u.historical);
             if (this.mode === 'footprint') this.fp.update(u.item, u.historical);
           }
           if (res.updates.length > 0) this.barsRev++;
@@ -3006,6 +3148,7 @@ export class ChartController {
     }
     for (const u of res.updates) {
       this.candle.update(u.item, u.historical);
+      this.volSeries?.update(u.item, u.historical);
       if (this.mode === 'footprint') this.fp.update(u.item, u.historical);
     }
     if (res.updates.length > 0) this.barsRev++;

@@ -214,6 +214,7 @@ describe('buildSearch gegen die alte syncUrl-Formel', () => {
         },
         stats: bool(),
         statsRows: rows.length ? rows : ['vol'],
+        volBars: bool(),
       };
       const mode = pick(['off', 'daily', 'range', 'both'] as const);
       const prof: ProfileParams = {
