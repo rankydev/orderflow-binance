@@ -1,0 +1,18 @@
+{
+  "name": "@orderflow/refill-live",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Refill R4a: Live-Erkennung (Dienst refill-detector) – Buch-Automat und Spool-Leser für den unveränderten Refill-Kern, Wiedergabe und Vergleich mit der Nachrechnung (nur lokal, ohne DB-Tabellen)",
+  "scripts": {
+    "replay": "node src/replay/main.ts",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2"
+  },
+  "dependencies": {
+    "@orderflow/core": "0.0.0",
+    "@orderflow/importer": "0.0.0"
+  }
+}
