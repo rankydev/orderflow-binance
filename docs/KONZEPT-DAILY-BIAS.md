@@ -1484,6 +1484,24 @@ Werkzeug `apps/research/src/va-breakout.ts` (Rechenkern, Konstanten `VB`) und `v
     vergleichbar. Delta misst nur das Vorzeichen der Ausbruchskerze; die Reaktion der Gegenseite danach ist nicht
     beantwortet.
 
+## 18. Beschreibende Auswertung außerhalb des Labors: VA-Ausbruch – Folgeverlauf (2026-12-09, Branch `feat/va-followup`)
+
+Nutzerfrage: Was passiert nach einem Ausbruch aus der Vortags-VA – läuft er weiter, oder kommt er zurück, und dann:
+zweiter Ausbruch auf derselben Seite, Lauf zur Gegenkante oder Balance? Werkzeug `apps/research/src/va-followup.ts`
+(Rechenkern, Konstanten `VF`) und `va-followup-run.ts` (Laden, Bericht); nutzt `va-breakout` (Kerzen, Erkennung, Kennzahlen,
+Bootstrap, `VB`) unverändert mit.
+
+- **Festlegungen (vor dem Lauf committet):** E1 = erster Ausbruch je Tag und Kante wie §17. Stufe 1: Rückkehr = erster
+  Schluss wieder auf der VA-Seite der Ausbruchskante, sonst „läuft weg". Stufe 2 ab Schluss der Rückkehr: zweiter Ausbruch
+  (Schluss jenseits der Ausbruchskante) gegen Gegenkante (Berührung; Variante Schluss jenseits) gegen weder noch.
+  Zwischenmarken Eindringtiefe 25/50/75 % der VA-Breite und Vortags-POC mit Berührungsrennen Ausbruchs- gegen Gegenkante
+  und p₀ = Abstand zur Gegenkante ÷ VA-Breite am Startkurs (Ruin-Formel). Stufe 3: Kennzahlen des zweiten Ausbruchs wie
+  §17, Rückkehr erneut, dritter Ausbruch gezählt. Stufe 2b: nach Berührung der Gegenkante Schluss jenseits gegen VA-Mitte.
+  Fenster 24 h ab Stufenbeginn (VA des E1-Tages) und Variante bis Ende des UTC-Tages. Aufteilungen: Volumen-Quotient E1
+  ≥ 2,5 (Schwelle aus dem Lauf §17, also nicht unabhängig) und Rückkehr binnen 15 min.
+- **Kein Labor-Versuch,** keine Öffnung; Sperre wie §17 (`loadLabData` ohne Öffnung, `assertDevRange`, Fenster in
+  gesperrte Tage → Ausfall).
+
 ---
 
 # Anhang

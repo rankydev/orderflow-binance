@@ -92,6 +92,8 @@ export interface DayVa {
   vp: Va | null;
   tpo: Va | null;
   tail: boolean;
+  /** POC des Vortags je Variante (vp_poc entfällt an Tail-Tagen, Labor-Regel); nur für va-followup */
+  poc: { vp: number | null; tpo: number | null };
 }
 
 /** VAH/VAL des Vortags je Tag, genau wie im Labor (sessionLevels, Sicht mit asOf = 00:00 des Tages). */
@@ -109,6 +111,7 @@ export function vaByDay(data: LabData, sym: string, from: number, to: number): M
       vp: vah && val ? { vah: vah.price, val: val.price } : null,
       tpo: th && tl ? { vah: th.price, val: tl.price } : null,
       tail: !!vah?.tail,
+      poc: { vp: p('vp_poc')?.price ?? null, tpo: p('tpo_poc')?.price ?? null },
     });
   }
   return out;
@@ -354,16 +357,17 @@ export function sliceStats(
 
 // ------------------------------------------------------------------------------------------- Bericht
 
-const pc = (x: number | undefined) =>
+export const pc = (x: number | undefined) =>
   x === undefined || !Number.isFinite(x)
     ? '–'
     : (Math.round(x * 1000) / 10).toFixed(1).replace('.', ',');
-const pp = (x: number | undefined) =>
+export const pp = (x: number | undefined) =>
   x === undefined || !Number.isFinite(x)
     ? '–'
     : `${x >= 0 ? '+' : '−'}${(Math.round(Math.abs(x) * 1000) / 10).toFixed(1).replace('.', ',')}`;
-const nf = (x: number, d = 2) => (Number.isFinite(x) ? x.toFixed(d).replace('.', ',') : '–');
-const rg = (r: Interval | null | undefined, f = pc) => (r ? `[${f(r.lo)}; ${f(r.hi)}]` : '[–]');
+export const nf = (x: number, d = 2) => (Number.isFinite(x) ? x.toFixed(d).replace('.', ',') : '–');
+export const rg = (r: Interval | null | undefined, f = pc) =>
+  r ? `[${f(r.lo)}; ${f(r.hi)}]` : '[–]';
 const few = (g: GroupStat) => (g.few ? ' ⚠ zu wenige Fälle' : '');
 const share = (g: GroupStat, m: Metric = 'stays') =>
   `${pc(g.share[m])} % ${rg(g.range[m])}${few(g)}`;
