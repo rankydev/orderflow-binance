@@ -9,6 +9,7 @@ import type { ColorMode, ColorScope } from '../types.ts';
 import type { DepthParams } from '../depth/model.ts';
 import type { LqzParams } from '../liqzone/model.ts';
 import type { RflParams } from '../refill/model.ts';
+import type { SubPaneToggles } from '../sub-panes.ts';
 
 export interface PanelActions {
   chooseSym(v: string): void;
@@ -18,6 +19,8 @@ export interface PanelActions {
   chooseR(v: string): void;
   setFp(patch: Partial<FootprintOptions>): void;
   setImb(patch: Partial<FootprintOptions['imb']>): void;
+  /** Unterfläche unter dem Kurs an/aus (sub-panes.ts SUB_PANE_TOGGLES) */
+  setPane(id: keyof SubPaneToggles, on: boolean): void;
   toggleStatRow(r: StatRow): void;
   setColorMode(m: ColorMode): void;
   setColorScope(s: ColorScope): void;

@@ -1,16 +1,18 @@
 import { describe, expect, it } from 'vitest';
+// ausgelieferter Code der Bibliothek (npm workspaces: im Wurzel-node_modules) als Text
+import libSrc from '../../../node_modules/lightweight-charts/dist/lightweight-charts.development.mjs?raw';
 import type { UTCTimestamp } from 'lightweight-charts';
 import {
+  candleBodyWidth,
   clampVolumeWant,
+  columnLeft,
   fmtVolumeCompact,
-  paneLayout,
+  mergeVolumeItems,
   VOLUME_DEFAULT_MAX_PX,
   VOLUME_DOWN_COLOR,
   VOLUME_MIN_PX,
   VOLUME_UP_COLOR,
-  candleBodyWidth,
   volumeColor,
-  volumeColumn,
   volumeDefaultHeight,
   volumeHoverText,
   VolumeSeriesView,
@@ -19,17 +21,10 @@ import {
   type VolumeItem,
 } from '../src/lib/volume-pane.ts';
 import { DOWN_COLOR, UP_COLOR } from '../src/lib/footprint-series.ts';
-import {
-  FOOTPRINT_DEFAULTS,
-  footprintParamsQuery,
-  parseFootprintParams,
-} from '../src/lib/footprint-options.ts';
-import { panelQuery, parsePanelUrl } from '../src/lib/url-state.ts';
-import { clampStatsHeight, MAIN_MIN_PX, statsDragResult } from '../src/lib/stats-grid.ts';
-import { loadVolumeHeight, storeVolumeHeight, VOLUME_HEIGHT_KEY } from '../src/lib/ui-state.ts';
+import { baseAsset } from '../src/lib/format.ts';
 import type { BarItem } from '../src/lib/types.ts';
 
-function bar(t: number, o: number, c: number, v: number, live = false): BarItem {
+function bar(t: number, o: number, c: number, v: number, live = false): VolumeItem {
   const h = Math.max(o, c) + 1;
   const l = Math.min(o, c) - 1;
   return {
@@ -65,7 +60,7 @@ describe('Volumenbalken: Farbe', () => {
   });
 });
 
-describe('Volumenbalken: Daten und Ausrichtung', () => {
+describe('Volumenbalken: Daten', () => {
   it('Wert in Basiswährung (Lots / 10^qtyDecimals)', () => {
     expect(volumeValue(bar(60, 10, 12, 1500), 3)).toBe(1.5);
     expect(volumeValue(bar(60, 10, 12, 7), 0)).toBe(7);
@@ -73,34 +68,175 @@ describe('Volumenbalken: Daten und Ausrichtung', () => {
   it('Autoskalierung über [0, Volumen]; Bars ohne Volumenfeld sind Lücken (nichts erfunden)', () => {
     const v = new VolumeSeriesView();
     v.qtyDecimals = 3;
-    const it = bar(60, 10, 12, 2500) as VolumeItem;
+    const it = bar(60, 10, 12, 2500);
     expect(v.priceValueBuilder(it)).toEqual([0, 2.5]);
     expect(v.isWhitespace(it)).toBe(false);
     expect(v.isWhitespace({ time: 120 as UTCTimestamp })).toBe(true);
   });
-  it('Balken so breit wie der Kerzenkörper der Bibliothek', () => {
-    // Werte der Formel optimalCandlestickWidth (lightweight-charts 5.3)
-    expect(candleBodyWidth(3, 1)).toBe(3);
+  it('Zusammenfassen wie die Kerzen: Volumen summiert, Eröffnung vom ersten, Schluss vom letzten', () => {
+    const a = bar(60, 100, 90, 1000); // fallend
+    const b = bar(120, 90, 105, 500); // steigend
+    const m = mergeVolumeItems(a, b);
+    expect(m.v).toBe(1500);
+    expect(m.b + m.s).toBe(1500);
+    expect(m.o).toBe(100);
+    expect(m.c).toBe(105);
+    expect(m.time).toBe(60);
+    expect(volumeColor(m)).toBe(VOLUME_UP_COLOR); // 100 → 105: wie die zusammengefasste Kerze
+    expect(m.h).toBe(106);
+    expect(m.l).toBe(89);
+    expect(m.live).toBeUndefined();
+    expect(mergeVolumeItems(a, bar(120, 90, 80, 1, true)).live).toBe(true);
+    // a und b bleiben unverändert (die Bibliothek hält die Originale)
+    expect(a.v).toBe(1000);
+    // der Reducer der Serie nutzt genau diese Zusammenfassung
+    const view = new VolumeSeriesView();
+    const ctx = (d: VolumeItem) => ({
+      data: d,
+      index: 0,
+      originalTime: d.time,
+      time: d.time,
+      priceValues: [0, d.v],
+    });
+    expect(view.conflationReducer(ctx(a), ctx(b))).toEqual(m);
+  });
+});
+
+// Kerzenbreite der Bibliothek: Funktion optimalCandlestickWidth aus dem ausgelieferten Code (keine Kopie)
+// plus die Paritätskorrektur des Kerzen-Renderers, deren Vorhandensein ebenfalls im Code geprüft wird.
+function libCandleWidth(bs: number, pr: number): number {
+  const m = /function optimalCandlestickWidth\(barSpacing, pixelRatio\) \{[\s\S]*?\n\}\n/.exec(
+    libSrc,
+  );
+  if (!m) throw new Error('optimalCandlestickWidth nicht gefunden');
+  const f = new Function(`${m[0]}; return optimalCandlestickWidth;`)() as (
+    a: number,
+    b: number,
+  ) => number;
+  let w = f(bs, pr);
+  const wick = Math.floor(pr);
+  if (w >= 2 && wick % 2 !== w % 2) w--;
+  return w;
+}
+
+describe('Volumenbalken: Breite und Lage wie die Kerzenkörper', () => {
+  it('der Kerzen-Renderer der Bibliothek korrigiert die Parität (Voraussetzung des Vergleichs)', () => {
+    expect(libSrc).toContain('if ((wickWidth % 2) !== (this._private__barWidth % 2))');
+  });
+  it('gleich breit wie die Kerze der Bibliothek über alle Zoomstufen, DPR 1 / 1.5 / 2 / 3', () => {
+    for (const pr of [1, 1.25, 1.5, 2, 3]) {
+      for (let bs = 0.1; bs <= 120; bs += 0.37) {
+        expect(candleBodyWidth(bs, pr), `bs ${bs} pr ${pr}`).toBe(libCandleWidth(bs, pr));
+      }
+    }
+  });
+  it('bekannte Werte (Review S3): 46 px bei DPR 1 → 35, 20 px → 15', () => {
+    expect(candleBodyWidth(46, 1)).toBe(35);
+    expect(candleBodyWidth(20, 1)).toBe(15);
     expect(candleBodyWidth(3, 2)).toBe(6);
     expect(candleBodyWidth(6, 1)).toBe(5);
-    expect(candleBodyWidth(20, 1)).toBe(16);
-    expect(candleBodyWidth(0.5, 2)).toBe(2);
+    expect(candleBodyWidth(46, 2)).toBe(72);
     expect(candleBodyWidth(1, 1)).toBe(1);
   });
-  it('Spalte zentriert auf der Bar-Mitte (gleiche Rundung wie die Kerzen)', () => {
-    for (const [x, bs, pr] of [
-      [100, 20, 1],
-      [100.4, 7, 2],
-      [55.5, 3, 1.5],
-      [10, 0.6, 2],
-    ] as const) {
-      const [l, r] = volumeColumn(x, bs, pr);
-      expect(r - l).toBe(candleBodyWidth(bs, pr));
-      const mid = Math.round(x * pr);
-      expect(l).toBe(mid - Math.floor((r - l) / 2));
-      expect(l).toBeLessThanOrEqual(mid);
-      expect(r).toBeGreaterThan(mid);
-    }
+  it('linker Rand wie bei den Kerzen: round(x · pr) − ⌊w / 2⌋', () => {
+    expect(columnLeft(100, 35, 1)).toBe(83);
+    expect(columnLeft(100.4, 6, 2)).toBe(198);
+    expect(columnLeft(55.5, 3, 1.5)).toBe(82);
+  });
+});
+
+/** Attrappe des Zeichenkontexts: protokolliert fillRect mit der jeweils gesetzten Farbe. */
+function mockTarget(hpr = 1, vpr = 1) {
+  const rects: { color: string; x: number; y: number; w: number; h: number }[] = [];
+  let colorSets = 0;
+  const ctx = {
+    _fill: '',
+    set fillStyle(v: string) {
+      this._fill = v;
+      colorSets++;
+    },
+    get fillStyle() {
+      return this._fill;
+    },
+    fillRect(x: number, y: number, w: number, h: number) {
+      rects.push({ color: this._fill, x, y, w, h });
+    },
+  };
+  const target = {
+    useBitmapCoordinateSpace(cb: (s: unknown) => void) {
+      cb({
+        context: ctx,
+        horizontalPixelRatio: hpr,
+        verticalPixelRatio: vpr,
+        bitmapSize: { width: 1000, height: 100 },
+        mediaSize: { width: 1000 / hpr, height: 100 / vpr },
+      });
+    },
+    useMediaCoordinateSpace() {},
+  };
+  return { rects, target, colorSets: () => colorSets };
+}
+
+/** Preis → y: Grundlinie 0 bei y = 100, 1 Einheit = 10 px. */
+const priceToY = (p: number) => 100 - p * 10;
+
+function draw(view: VolumeSeriesView, items: VolumeItem[], from = 0, to = items.length, bs = 10) {
+  view.update({
+    bars: items.map((it, i) => ({
+      x: 5 + i * bs,
+      time: it.time as never,
+      originalData: it,
+      barColor: '',
+    })),
+    barSpacing: bs,
+    visibleRange: { from, to },
+    conflationFactor: 1,
+  } as never);
+  const m = mockTarget();
+  view.renderer().draw(m.target as never, priceToY as never, true);
+  return m;
+}
+
+describe('Volumenbalken: Zeichnen (Renderer mit Attrappen-Kontext)', () => {
+  const view = new VolumeSeriesView();
+  view.qtyDecimals = 0;
+  it('Grundlinie bei 0, Höhe = Volumen, Breite und Lage wie der Kerzenkörper', () => {
+    const { rects } = draw(view, [bar(60, 10, 12, 3)]);
+    const w = candleBodyWidth(10, 1);
+    expect(rects).toEqual([{ color: VOLUME_UP_COLOR, x: 5 - Math.floor(w / 2), y: 70, w, h: 30 }]);
+  });
+  it('Volumen 0 wird übersprungen; kleinstes Volumen mindestens 1 px hoch', () => {
+    const { rects } = draw(view, [bar(60, 10, 12, 0), bar(120, 10, 9, 0.001 as never)]);
+    expect(rects).toHaveLength(1);
+    expect(rects[0]!.h).toBe(1);
+    expect(rects[0]!.y).toBe(99);
+    expect(rects[0]!.color).toBe(VOLUME_DOWN_COLOR);
+  });
+  it('nur der sichtbare Bereich', () => {
+    const items = [1, 2, 3, 4, 5].map((v, i) => bar(60 * (i + 1), 10, 12, v));
+    expect(draw(view, items, 1, 3).rects.map((r) => r.h)).toEqual([20, 30]);
+    // Bereich über das Datenende hinaus wird begrenzt
+    expect(draw(view, items, 3, 99).rects.map((r) => r.h)).toEqual([40, 50]);
+  });
+  it('S2: ein Durchgang in Zeitfolge, Farbe nur bei Wechsel – keine Farbe wird zuletzt bevorzugt', () => {
+    const items = [bar(60, 10, 12, 1), bar(120, 12, 9, 1), bar(180, 9, 11, 1), bar(240, 11, 13, 1)];
+    const m = draw(view, items, 0, 4, 0.5);
+    expect(m.rects.map((r) => r.color)).toEqual([
+      VOLUME_UP_COLOR,
+      VOLUME_DOWN_COLOR,
+      VOLUME_UP_COLOR,
+      VOLUME_UP_COLOR,
+    ]);
+    expect(m.colorSets()).toBe(3);
+  });
+  it('ohne Daten oder ohne sichtbaren Bereich: nichts', () => {
+    const v = new VolumeSeriesView();
+    const m = mockTarget();
+    v.renderer().draw(m.target as never, priceToY as never, true);
+    expect(m.rects).toHaveLength(0);
+    v.update({ bars: [], barSpacing: 6, visibleRange: null, conflationFactor: 1 } as never);
+    v.renderer().draw(m.target as never, priceToY as never, true);
+    expect(m.rects).toHaveLength(0);
   });
 });
 
@@ -129,23 +265,32 @@ describe('Volumenbalken: kompakte Achsenwerte', () => {
   });
   it('typische Achsenschritte bleiben unterscheidbar', () => {
     const ticks = [0, 250, 500, 750, 1000, 1250, 1500, 1750, 2000, 2500, 5000, 7500, 10_000];
-    const labels = ticks.map(fmtVolumeCompact);
-    expect(new Set(labels).size).toBe(ticks.length);
+    expect(new Set(ticks.map(fmtVolumeCompact)).size).toBe(ticks.length);
   });
 });
 
-describe('Volumenbalken: Tooltip', () => {
+describe('Volumenbalken: Tooltip und Einheit', () => {
   it('exakter Wert mit Einheit (Basiswährung), Richtung, live gekennzeichnet', () => {
-    expect(volumeHoverText(bar(60, 10, 12, 1234567), 3, 'BTC')).toBe(
+    expect(volumeHoverText(bar(60, 10, 12, 1234567) as BarItem, 3, 'BTC')).toBe(
       'Volumen 1 234.567 BTC (Bid + Ask) · Kerze steigend',
     );
-    expect(volumeHoverText(bar(60, 12, 10, 5, true), 3, 'ETH')).toBe(
+    expect(volumeHoverText(bar(60, 12, 10, 5, true) as BarItem, 3, 'ETH')).toBe(
       'Volumen 0.005 ETH (Bid + Ask) · Kerze fallend · vorläufig (live)',
     );
   });
+  it('Basiswährung: Metadaten vor Name; Quote und Testzusatz entfallen', () => {
+    expect(baseAsset({ name: 'BTCUSDT' })).toBe('BTC');
+    expect(baseAsset({ name: '1000PEPEUSDT' })).toBe('1000PEPE');
+    expect(baseAsset({ name: 'ETHUSDC' })).toBe('ETH');
+    expect(baseAsset({ name: 'BTCUSDT-SYN90' })).toBe('BTC');
+    expect(baseAsset({ name: 'BTCFDUSD' })).toBe('BTC');
+    expect(baseAsset({ name: 'XYZ' })).toBe('XYZ');
+    expect(baseAsset({ name: 'USDT' })).toBe('USDT');
+    expect(baseAsset({ name: 'BTCUSDT', baseAsset: 'XBT' })).toBe('XBT');
+  });
 });
 
-describe('Volumenbalken: Höhe und Aufteilung', () => {
+describe('Volumenbalken: Höhe', () => {
   it('Standard ≈ 18 % der Chart-Höhe, begrenzt', () => {
     expect(volumeDefaultHeight(600)).toBe(108);
     expect(volumeDefaultHeight(200)).toBe(VOLUME_MIN_PX);
@@ -155,99 +300,5 @@ describe('Volumenbalken: Höhe und Aufteilung', () => {
     expect(clampVolumeWant(10, 800)).toBe(VOLUME_MIN_PX);
     expect(clampVolumeWant(500, 800)).toBe(360);
     expect(clampVolumeWant(200, 800)).toBe(200);
-  });
-  it('Gesamthöhe bleibt konstant; die Hauptpane gibt ab', () => {
-    for (const total of [300, 520, 800, 1400]) {
-      for (const stats of [null, 60, 300]) {
-        for (const vol of [null, 48, 108, 400]) {
-          const L = paneLayout(total, vol, stats);
-          expect(L.main + L.vol + L.stats).toBe(total);
-          if (vol === null) expect(L.vol).toBe(0);
-          if (stats === null) expect(L.stats).toBe(0);
-        }
-      }
-    }
-  });
-  it('Hauptpane behält mindestens max(200 px, 40 %)', () => {
-    const L = paneLayout(800, 360, 400);
-    expect(L).toEqual({ main: 320, vol: 360, stats: 120 });
-    expect(L.main).toBeGreaterThanOrEqual(MAIN_MIN_PX);
-    const small = paneLayout(300, 108, null);
-    expect(small.main).toBe(200);
-    expect(small.vol).toBe(100);
-  });
-  it('Stats-Grid berücksichtigt die Volumenhöhe (reserviert)', () => {
-    // 1000 px: Hauptpane ≥ 400; ohne Volumen höchstens 600, mit 150 px Volumen höchstens 450
-    expect(clampStatsHeight(2000, 20, 1000)).toBe(600);
-    expect(clampStatsHeight(2000, 20, 1000, 150)).toBe(450);
-    // alte Aufrufe ohne reserviert unverändert
-    expect(clampStatsHeight(88, 4, 1000)).toBe(clampStatsHeight(88, 4, 1000, 0));
-    expect(statsDragResult(88, 500, 20, 1000, 150)).toEqual({ keep: 500, apply: 450 });
-  });
-});
-
-describe('Volumenbalken: URL-Zustand', () => {
-  it('Standard an; alte Links ohne vb bleiben unverändert (an, nichts geschrieben)', () => {
-    expect(FOOTPRINT_DEFAULTS.volBars).toBe(true);
-    const old = new URLSearchParams('sym=BTCUSDT&tf=1h&type=delta&r=auto&sg=1');
-    const u = parsePanelUrl(old);
-    expect(u.fpo.volBars).toBe(true);
-    expect(footprintParamsQuery(u.fpo)).toBe('&sg=1');
-  });
-  it('vb=0 = aus, Rundreise; vb=1 und Unsinn = Standard (an)', () => {
-    const off = parseFootprintParams(new URLSearchParams('vb=0'));
-    expect(off.volBars).toBe(false);
-    expect(footprintParamsQuery(off)).toBe('&vb=0');
-    expect(parseFootprintParams(new URLSearchParams(footprintParamsQuery(off))).volBars).toBe(
-      false,
-    );
-    expect(parseFootprintParams(new URLSearchParams('vb=1')).volBars).toBe(true);
-    expect(parseFootprintParams(new URLSearchParams('vb=x')).volBars).toBe(true);
-  });
-  it('je Panel: zweites Panel mit Präfix b., Panels unabhängig', () => {
-    const q = new URLSearchParams('sym=BTCUSDT&tf=1m&b.sym=ETHUSDT&b.tf=5m&b.vb=0');
-    const a = parsePanelUrl(q, '');
-    const b = parsePanelUrl(q, 'b.');
-    expect(a.fpo.volBars).toBe(true);
-    expect(b.fpo.volBars).toBe(false);
-    const out = panelQuery(
-      {
-        sym: b.sym,
-        tf: b.tf,
-        r: b.r,
-        fpo: b.fpo,
-        prof: b.prof,
-        bt: b.bt,
-        btFloor: null,
-        view: b.view,
-        tpo: b.tpo,
-      },
-      'b.',
-    );
-    expect(out).toContain('&b.vb=0');
-  });
-});
-
-describe('Volumenbalken: gemerkte Höhe', () => {
-  function mem(): Pick<Storage, 'getItem' | 'setItem'> {
-    const m = new Map<string, string>();
-    return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => void m.set(k, v) };
-  }
-  it('je Seite, zweites Panel ohne eigene Höhe übernimmt die erste', () => {
-    const s = mem();
-    expect(loadVolumeHeight(s)).toBeNull();
-    storeVolumeHeight(140.4, s);
-    expect(loadVolumeHeight(s)).toBe(140);
-    expect(loadVolumeHeight(s, `${VOLUME_HEIGHT_KEY}.b`)).toBe(140);
-    storeVolumeHeight(90, s, `${VOLUME_HEIGHT_KEY}.b`);
-    expect(loadVolumeHeight(s, `${VOLUME_HEIGHT_KEY}.b`)).toBe(90);
-    expect(loadVolumeHeight(s)).toBe(140);
-  });
-  it('Ungültiges wird ignoriert', () => {
-    const s = mem();
-    s.setItem(VOLUME_HEIGHT_KEY, 'abc');
-    expect(loadVolumeHeight(s)).toBeNull();
-    s.setItem(VOLUME_HEIGHT_KEY, '5');
-    expect(loadVolumeHeight(s)).toBeNull();
   });
 });

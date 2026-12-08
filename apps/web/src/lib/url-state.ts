@@ -23,6 +23,12 @@ import { lqzParamsQuery, parseLqzParams, type LqzParams } from './liqzone/model.
 import { parseRflParams, rflParamsQuery, type RflParams } from './refill/model.ts';
 import { depthParamsQuery, parseDepthParams, type DepthParams } from './depth/model.ts';
 import { parseZoneSetting, zoneSettingQuery, type ZoneSetting } from './time-format.ts';
+import {
+  parseSubPaneToggles,
+  subPaneDefaults,
+  subPaneTogglesQuery,
+  type SubPaneToggles,
+} from './sub-panes.ts';
 
 /** Präfix des ersten (heutigen) Panels und eines späteren zweiten Panels. */
 export const PANEL_PREFIX = { a: '', b: 'b.' } as const;
@@ -51,6 +57,8 @@ export interface PanelUrl {
   dp: DepthParams;
   /** Refill (Etappe R3, vorläufig): rf, rfmin, rfn, rfx, rfpre, rfloc */
   rf: RflParams;
+  /** Schaltbare Unterflächen (sub-panes.ts): vb=0 = Volumenbalken aus */
+  panes: SubPaneToggles;
   view: PanelViewKind;
   tpo: TpoOptions;
   /** Zielzeit (s) aus at=… oder null; wird nur gelesen, nie geschrieben */
@@ -71,6 +79,8 @@ export interface PanelUrlOut {
   lqz?: LqzParams;
   dp?: DepthParams;
   rf?: RflParams;
+  /** Unterflächen; fehlt = Standard (nichts geschrieben) */
+  panes?: SubPaneToggles;
   view: PanelViewKind;
   tpo: TpoOptions;
 }
@@ -120,6 +130,7 @@ export function parsePanelUrl(q: URLSearchParams, prefix = ''): PanelUrl {
     lqz: parseLqzParams(p),
     dp: parseDepthParams(p),
     rf: parseRflParams(p),
+    panes: parseSubPaneToggles(p),
     view: tpo.view,
     tpo: tpo.tpo,
     at,
@@ -143,6 +154,8 @@ export function panelQuery(s: PanelUrlOut, prefix = ''): string {
   const q =
     `&sym=${encodeURIComponent(s.sym)}&tf=${encodeURIComponent(s.tf)}&type=${s.fpo.type}&r=${s.r}` +
     footprintParamsQuery(s.fpo) +
+    // Unterflächen direkt nach den Footprint-/Stats-Parametern, nur Abweichungen vom Standard
+    subPaneTogglesQuery(s.panes ?? subPaneDefaults()) +
     profileParamsQuery(s.prof) +
     bigTradesParamsQuery(s.bt, s.btFloor) +
     // Etappe B: nur wenn an (alte Links und die Form ohne diese Ebenen bleiben unverändert)

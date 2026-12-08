@@ -25,6 +25,8 @@ import { MAX_MIN_USDT } from './bigtrades/model.ts';
 import type { TpoReadout } from './tpo/view.ts';
 import { loadProfileLastMode, storeProfileLastMode, type DataStand } from './ui-state.ts';
 import { parsePanelUrl, panelQuery, type PanelUrl, type PanelViewKind } from './url-state.ts';
+import type { SubPaneToggles } from './sub-panes.ts';
+import { baseAsset } from './format.ts';
 import { isDrawTool, toolInTpo, type Tool } from './tools.ts';
 
 export type { Tool } from './tools.ts';
@@ -61,6 +63,8 @@ export class PanelState {
   dp = $state<DepthParams>() as DepthParams;
   /** Refill (Etappe R3, vorläufig): an, Mindestgröße (je Symbol gemerkt; null bis aufgelöst), Regelparameter */
   rf = $state<RflParams>() as RflParams;
+  /** Schaltbare Unterflächen unter dem Kurs (sub-panes.ts), z. B. Volumenbalken */
+  panes = $state<SubPaneToggles>() as SubPaneToggles;
   /** Färbung der Footprint-Zellen (nicht in der URL, wie bisher) */
   colorMode = $state<ColorMode>('gradient');
   colorScope = $state<ColorScope>('visible');
@@ -105,7 +109,9 @@ export class PanelState {
 
   // ---------------------------------------------------------------- abgeleitet
   readonly style: ChartStyle = $derived(chartStyleOf(this.fpo));
-  readonly base: string = $derived(this.sym.replace(/USDT$/, ''));
+  readonly base: string = $derived(
+    baseAsset(this.symInfo?.name === this.sym ? this.symInfo : { name: this.sym }),
+  );
   readonly profileOn: boolean = $derived(this.prof.mode !== 'off');
   readonly btFloor: number | null = $derived(this.symInfo?.bigTrades?.minUsdt ?? null);
 
@@ -128,6 +134,7 @@ export class PanelState {
     this.lqCluster = url.lq.cluster;
     this.dp = { ...url.dp };
     this.rf = { ...url.rf };
+    this.panes = { ...url.panes };
     this.lqz = { ...url.lqz, lev: [...url.lqz.lev] };
     // gemerkter Modus des Hauptklicks: aus der URL, sonst je Gerät (überlebt einen Reload)
     if (url.prof.mode !== 'off') this.lastProfileMode = url.prof.mode;
@@ -144,6 +151,11 @@ export class PanelState {
   }
 
   // ---------------------------------------------------------------- Footprint
+
+  /** Unterfläche an/aus (Volumenbalken …) */
+  setPane(id: keyof SubPaneToggles, on: boolean): void {
+    this.panes = { ...this.panes, [id]: on };
+  }
 
   patchFp(patch: Partial<FootprintOptions>): void {
     this.fpo = { ...this.fpo, ...patch };
@@ -280,6 +292,7 @@ export class PanelState {
         lqz: this.lqz,
         dp: this.dp,
         rf: this.rf,
+        panes: this.panes,
         view: this.view,
         tpo: this.tpo,
       },

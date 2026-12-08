@@ -17,6 +17,8 @@ export type Lod = 1 | 2 | 3;
 /** Antwort von GET /api/v1/symbols (Form der Fixture-API; die echte API liefert dieselben Felder). */
 export interface SymbolInfo {
   name: string;
+  /** Basiswährung (z. B. „BTC"), falls der Server sie liefert (heute nicht); sonst aus dem Namen (format.ts baseAsset) */
+  baseAsset?: string;
   priceDecimals: number;
   qtyDecimals: number;
   tickRefUnits: number;

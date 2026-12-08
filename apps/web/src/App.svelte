@@ -19,7 +19,6 @@
   import { DrawingStore } from './lib/drawings/store.svelte.ts';
   import { openBackend } from './lib/drawings/storage.ts';
   import { AppServices, type PanelServices } from './lib/services.ts';
-  import { STATS_HEIGHT_KEY } from './lib/ui-state.ts';
   import {
     loadPref,
     panelSlotOf,
@@ -68,13 +67,13 @@
   const drawings = DrawingStore.forBrowser(openBackend());
   // geteilte Dienste: eine SSE-Verbindung je Symbol, globaler Abfrage-Begrenzer, /symbols einmal
   const services = new AppServices();
-  // Dienste je Panel (die Stats-Höhe gehört der Seite, siehe Panel `slot`)
+  // Dienste je Panel (die Höhen der Unterflächen gehören der Seite, siehe Panel `slot`)
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
   const svcs = new Map<string, PanelServices>();
   function svcOf(ps: PanelState): PanelServices {
     let s = svcs.get(ps.id);
     if (!s) {
-      s = services.forPanel(ps.id, STATS_HEIGHT_KEY);
+      s = services.forPanel(ps.id);
       svcs.set(ps.id, s);
     }
     return s;

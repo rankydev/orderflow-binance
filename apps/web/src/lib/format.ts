@@ -167,3 +167,19 @@ export function priceStepLabel(units: number, priceDecimals: number, quote = 'US
   const v = t.includes('.') ? t.replace(/0+$/, '').replace(/\.$/, '') : t;
   return `${v} ${quote}`.trim();
 }
+
+/** Quote-Währungen, die vom Symbolnamen abgetrennt werden (längste zuerst). */
+const QUOTES = ['FDUSD', 'USDT', 'USDC', 'BUSD'] as const;
+
+/**
+ * Basiswährung eines Symbols (Einheit der Mengen): aus den Symbol-Metadaten, falls vorhanden; sonst aus
+ * dem Namen – ein Zusatz nach „-" (z. B. Testsymbol „BTCUSDT-SYN90") und eine bekannte Quote am Ende
+ * entfallen („1000PEPEUSDT" → „1000PEPE", „ETHUSDC" → „ETH"). Unbekannte Form: der Name selbst.
+ */
+export function baseAsset(sym: { name: string; baseAsset?: string | undefined }): string {
+  if (sym.baseAsset) return sym.baseAsset;
+  const core = sym.name.split('-')[0] ?? sym.name;
+  for (const q of QUOTES)
+    if (core.length > q.length && core.endsWith(q)) return core.slice(0, -q.length);
+  return core || sym.name;
+}

@@ -59,7 +59,7 @@
   import type { PanelActions, SplitUi } from './actions.ts';
   import type { SyncPoint, SyncShow } from '../coupling.ts';
   import { panelKeyFocus } from '../split.ts';
-  import { STATS_HEIGHT_KEY } from '../ui-state.ts';
+  import type { SubPaneToggles } from '../sub-panes.ts';
   import { columnX, dayOf, tpoPriceOfY, tpoTimeOfX, tpoYOfPrice } from '../drawings/tpo-host.ts';
   import { LIVE_HIDDEN_APPLY_MS, LIVE_INACTIVE_APPLY_MS } from '../controller.ts';
   import type { PanelServices } from '../services.ts';
@@ -220,7 +220,10 @@
       };
     if (debugGlobals()) (window as unknown as { __of: ChartController }).__of = c;
     c.setType(ps.fpo.type);
+    // Höhen der Unterflächen gehören der Seite (A/B): vor dem ersten Layout setzen (kein Sprung)
+    c.setPaneSide(slot === 0 ? '' : '.b');
     applyProfile();
+    applyPanes();
     applyFootprint();
     c.onProfile = () => {
       readProfile();
@@ -406,6 +409,10 @@
         );
       }
       ps.atLiveEdge = c.liveEdgeVisible();
+      // „aktuell »" an der Unterkante der Hauptpane (über Unterflächen wie Volumen/Stats lägen sonst Daten)
+      const mainH = c.chart.paneSize(0).height;
+      if (mainH > 0)
+        goLiveBottom = Math.max(GO_LIVE_GAP_PX, el.clientHeight - mainH + GO_LIVE_GAP_PX);
       ps.stand = dataStand({
         dataToMs: c.dataTo(),
         nowMs: Date.now(),
@@ -513,6 +520,9 @@
 
   /** Zeichenbedienung: hat sie den laufenden Druck übernommen (auch für die TPO-Ansicht) */
   let drawClaimed: () => boolean = () => false;
+  /** Abstand des Knopfs „aktuell »" zum unteren Rand der Chart-Fläche (CSS-px) */
+  const GO_LIVE_GAP_PX = 6;
+  let goLiveBottom = $state(34);
 
   /** Host der gerade sichtbaren Ansicht: Chart bzw. TPO (Etappe 5) */
   function viewHost(c: ChartController): DrawHost | null {
@@ -1102,10 +1112,11 @@
     if (ps.view === 'chart' && ps.ready) ctl?.syncRange(fromSec, toSec);
   }
 
-  // Stats-Höhe gehört der Seite (A/B), nicht dem Panel: nach dem Tauschen bleibt sie an der Seite
+  // Höhen der Unterflächen (Stats, Volumen …) gehören der Seite (A/B), nicht dem Panel: nach dem
+  // Tauschen gelten die gemerkten Höhen der neuen Seite
   $effect(() => {
-    const k = slot === 0 ? STATS_HEIGHT_KEY : `${STATS_HEIGHT_KEY}.b`;
-    if (ctl) ctl.statsKey = k;
+    const side = slot === 0 ? '' : '.b';
+    ctl?.setPaneSide(side);
   });
 
   // Live-Einarbeitung drosseln: nicht aktives Panel seltener, unsichtbares (schmales Fenster) selten
@@ -1120,6 +1131,10 @@
     if (!ctl) return;
     ctl.setFootprintOptions($state.snapshot(ps.fpo) as FootprintOptions, ps.prof.va);
     ctl.refreshStats();
+  }
+  /** Schaltbare Unterflächen (Volumenbalken …) auf den Controller anwenden. */
+  function applyPanes(): void {
+    ctl?.setSubPanes($state.snapshot(ps.panes) as SubPaneToggles);
   }
   function setFp(patch: Partial<FootprintOptions>): void {
     ps.patchFp(patch);
@@ -1317,6 +1332,11 @@
       onurl();
     },
     setFp,
+    setPane(id, on) {
+      ps.setPane(id, on);
+      applyPanes();
+      onurl();
+    },
     setImb(patch) {
       ps.patchImb(patch);
       applyFootprint();
@@ -1599,6 +1619,7 @@
     {#if ps.view === 'chart' && ps.ready && !ps.atLiveEdge}
       <button
         class="go-live"
+        style:bottom={`${goLiveBottom}px`}
         data-testid="go-live"
         title="Zum aktuellen Stand (rechter Rand) – Taste Ende; Pfeile verschieben, +/− zoomen, Pos1 = Datenanfang"
         aria-label="Zum aktuellen Stand"
@@ -2286,11 +2307,16 @@
     border: 1px solid #222934;
     pointer-events: none;
   }
+  /* Logo der Bibliothek: liegt die Volumenfläche unten, oben links statt unten links über den Balken
+     (Klasse vom Controller; dort ist oben ein freier Rand) */
+  .chart:global(.ofb-logo-top) :global(a#tv-attr-logo) {
+    top: 6px;
+    bottom: auto;
+  }
   .go-live {
     position: absolute;
     z-index: 4;
     right: 76px;
-    bottom: 34px;
     height: auto;
     padding: 2px 10px;
     background: #2a3a55;

@@ -19,6 +19,40 @@ export const STATS_HEIGHT_KEY = 'ofb.stats.height';
 export const LEGEND_OPEN_KEY = 'ofb.legend.open';
 
 /**
+ * Gemerkte Höhe einer Unterfläche (ganze CSS-px, 30…4000) oder null (nichts/ungültig/kein Speicher).
+ * Schlüssel = Basisschlüssel der Fläche + Seite (Etappe 6: '' = erste Seite, '.b' = zweite); hat die
+ * zweite Seite keine eigene Höhe, gilt die der ersten.
+ */
+export function loadPaneHeight(
+  baseKey: string,
+  side = '',
+  store: KV | null = defaultStorage(),
+): number | null {
+  try {
+    const own = store?.getItem(baseKey + side) ?? null;
+    const v = own ?? (side !== '' ? (store?.getItem(baseKey) ?? null) : null);
+    if (v === null || !/^\d{1,4}$/.test(v)) return null;
+    const n = Number(v);
+    return n >= 30 && n <= 4000 ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+export function storePaneHeight(
+  px: number,
+  baseKey: string,
+  side = '',
+  store: KV | null = defaultStorage(),
+): void {
+  try {
+    store?.setItem(baseKey + side, String(Math.round(px)));
+  } catch {
+    // privater Modus / voller Speicher: Höhe gilt dann nur bis zum Neuladen
+  }
+}
+
+/**
  * Gemerkte Stats-Höhe (ganze CSS-px, 30…4000) oder null (nichts/ungültig/kein Speicher). `key`: je Panel
  * (Etappe 6: das zweite Panel merkt seine Höhe unter `ofb.stats.height.b`, ohne eigene gilt die erste).
  */
@@ -49,39 +83,8 @@ export function storeStatsHeight(
   }
 }
 
-/**
- * Schlüssel: vom Nutzer gezogene Höhe der Volumen-Pane (CSS-px, je Gerät); das zweite Panel unter
- * `ofb.volume.height.b` (ohne eigene gilt die erste) – wie die Stats-Höhe.
- */
+/** Schlüssel: vom Nutzer gezogene Höhe der Volumen-Pane (CSS-px, je Gerät und Seite wie die Stats-Höhe). */
 export const VOLUME_HEIGHT_KEY = 'ofb.volume.height';
-
-export function loadVolumeHeight(
-  store: KV | null = defaultStorage(),
-  key = VOLUME_HEIGHT_KEY,
-): number | null {
-  try {
-    const own = store?.getItem(key) ?? null;
-    const v =
-      own ?? (key !== VOLUME_HEIGHT_KEY ? (store?.getItem(VOLUME_HEIGHT_KEY) ?? null) : null);
-    if (v === null || !/^\d{1,4}$/.test(v)) return null;
-    const n = Number(v);
-    return n >= 30 && n <= 4000 ? n : null;
-  } catch {
-    return null;
-  }
-}
-
-export function storeVolumeHeight(
-  px: number,
-  store: KV | null = defaultStorage(),
-  key = VOLUME_HEIGHT_KEY,
-): void {
-  try {
-    store?.setItem(key, String(Math.round(px)));
-  } catch {
-    // privater Modus / voller Speicher: Höhe gilt dann nur bis zum Neuladen
-  }
-}
 
 /** Schlüssel: schwebender Tooltip am Zeiger an ('1', Standard) oder aus ('0'). */
 export const TOOLTIP_ON_KEY = 'ofb.tooltip.on';

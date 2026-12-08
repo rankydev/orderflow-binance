@@ -138,6 +138,14 @@ verlängern, Skala, Tagesbeginn, Profilzeile); Esc oder Klick daneben schließt.
 `apps/web/src/lib/footprint-options.ts`. URL: `type=delta|bidask|volume|deltavol`, `fm=profile`, `poc=0`, `dpoc=1`,
 `bva=1`, `imb=1`, `imbr=<%>`, `imbd=<Lots>`, `imbz=1`, `imbh=1`, `imbs=<n>`, `sg=1`, `sgr=<Zeilen>`.
 
+**Volumenbalken:** Unter dem Kursbereich (Kerzen und Footprint, nicht TPO) je Kerze ein Balken mit dem Volumen
+(Bid + Ask, Basiswährung), grün bei Schluss ≥ Eröffnung, sonst rot; so breit wie die Kerzenkörper, weit
+herausgezoomt wie die Kerzen zusammengefasst; eigene Skala rechts (0 bis Maximum der sichtbaren Bars, z. B. 1.2K,
+3.4M). Standard an, Schalter „Volumenbalken" unter EBENEN; URL `vb=0` (aus; im zweiten Panel `b.vb=0`), ohne
+Parameter an – alte Links bleiben unverändert. Eigene Unterfläche über einem Stats-Grid; die Gesamthöhe bleibt, der
+Kursbereich gibt ab (Standard 18 %, 48–160 px; Höhe am Trenner ziehen, je Gerät und Seite gemerkt). Die
+Unterflächen sind eine geordnete Liste (`apps/web/src/lib/sub-panes.ts`).
+
 **TPO (Market Profile, P6, §6.5/§7.4):** „TPO" in der Werkzeugleiste schaltet auf eine eigene Ansicht (eigenes
 Canvas; x = Tage in Spalten fester Breite, y = gemeinsame Preisskala): je Tag (Grenze UTC + offsetH wie die
 Volumenprofile) markiert jeder Block (Standard 30 min, wählbar 5 min…4 h) jede Preiszeile zwischen seinem Low und High;

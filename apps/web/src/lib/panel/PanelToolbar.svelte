@@ -12,6 +12,7 @@
   import Popover from '../ui/Popover.svelte';
   import Segmented from '../ui/Segmented.svelte';
   import SplitButton from '../ui/SplitButton.svelte';
+  import { SUB_PANE_TOGGLES } from '../sub-panes.ts';
   import Toggle from '../ui/Toggle.svelte';
   import type { SegOption } from '../ui/types.ts';
   import Legend from './Legend.svelte';
@@ -712,7 +713,7 @@
             ps.lqOn || ps.lqz.on,
             ps.rf.on,
             ps.dp.on,
-            fpo.volBars,
+            ...SUB_PANE_TOGGLES.map((t) => ps.panes[t.id]),
             fpo.stats,
           ].filter(Boolean).length}) ▾{/snippet}
         <span class="sec">Ebenen</span>
@@ -1591,14 +1592,16 @@
     </div>
     <span class="hint-small">{DEPTH_NOTE}; zeigt immer den aktuellen Stand (keine Historie).</span>
   </SplitButton>
-  <Toggle
-    on={fpo.volBars}
-    label="Volumenbalken"
-    testid="layer-volbars"
-    cls={inline ? 'layer-inline' : ''}
-    title="Volumenbalken unter dem Kurs: je Kerze das Volumen (Bid + Ask, Basiswährung), grün = Schluss ≥ Eröffnung, sonst rot; eigene Skala rechts; Höhe am Trenner ziehen (je Gerät gemerkt)"
-    onclick={() => act.setFp({ volBars: !fpo.volBars })}
-  />
+  {#each SUB_PANE_TOGGLES as t (t.id)}
+    <Toggle
+      on={ps.panes[t.id]}
+      label={t.label}
+      testid={`layer-${t.id}bars`}
+      title={t.title}
+      cls={inline ? 'layer-inline' : ''}
+      onclick={() => act.setPane(t.id, !ps.panes[t.id])}
+    />
+  {/each}
   <SplitButton
     label="Stats"
     on={fpo.stats}

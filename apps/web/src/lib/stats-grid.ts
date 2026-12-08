@@ -284,20 +284,12 @@ export function statsMaxHeight(rows: number): number {
  *  3. die Hauptpane behält mindestens max(200 px, 40 %) der Chart-Höhe – reicht der Rest nicht für alle
  *     Zeilen, werden die unteren Zeilen abgeschnitten (Vorrang hat der Chart),
  *  4. nie unter 30 px (Mindesthöhe der Bibliothek).
- * totalPx = Summe der Pane-Höhen; 0 = noch unbekannt (keine Grenze aus 3). reservedPx = Höhe anderer
- * Unterflächen (Volumenbalken), die zusätzlich von der Hauptpane abgehen.
+ * totalPx = Summe der Pane-Höhen; 0 = noch unbekannt (keine Grenze aus 3).
  */
-export function clampStatsHeight(
-  want: number,
-  rows: number,
-  totalPx: number,
-  reservedPx = 0,
-): number {
+export function clampStatsHeight(want: number, rows: number, totalPx: number): number {
   const need = Math.max(1, rows) * STATS_ROW_MIN_PX + STATS_PAD_PX;
   const room =
-    totalPx > 0
-      ? totalPx - reservedPx - Math.max(MAIN_MIN_PX, Math.ceil(totalPx * MAIN_MIN_SHARE))
-      : Infinity;
+    totalPx > 0 ? totalPx - Math.max(MAIN_MIN_PX, Math.ceil(totalPx * MAIN_MIN_SHARE)) : Infinity;
   const h = Math.min(Math.max(Math.min(want, statsMaxHeight(rows)), need), room);
   return Math.max(STATS_MIN_PANE_PX, h);
 }
@@ -334,11 +326,10 @@ export function statsDragResult(
   h: number,
   rows: number,
   totalPx: number,
-  reservedPx = 0,
 ): { keep: number; apply: number | null } | null {
   const keep = draggedStatsHeight(from, h, rows);
   if (keep === null) return null;
-  const applied = clampStatsHeight(keep, rows, totalPx, reservedPx);
+  const applied = clampStatsHeight(keep, rows, totalPx);
   return { keep, apply: Math.abs(applied - h) > 1 ? applied : null };
 }
 

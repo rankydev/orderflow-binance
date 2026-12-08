@@ -16,8 +16,6 @@ export interface FootprintOptions {
   imb: ImbalanceOptions;
   stats: boolean;
   statsRows: StatRow[];
-  /** Volumenbalken unter dem Kursbereich (Standard an; URL vb=0 = aus) */
-  volBars: boolean;
 }
 
 /** Voreinstellung (eine Konstante; Änderung = eine Zeile). */
@@ -32,15 +30,13 @@ export const FOOTPRINT_DEFAULTS: FootprintOptions = {
   imb: { ...IMBALANCE_DEFAULTS },
   stats: false,
   statsRows: [...STATS_DEFAULT_ROWS],
-  volBars: true,
 };
 
 const TYPES: readonly FootprintType[] = ['delta', 'bidask', 'volume', 'deltavol'];
 
 /**
  * URL: fp=0 (nur Kerzen), type, fm=profile, poc=0, dpoc=1, bva=1, imb=1, imbr=<%>, imbd=<Lots>, imbz=1, imbh=1, imbs=<n>,
- * sg=1, sgr=<Zeilen, kommagetrennt>, vb=0 (Volumenbalken aus). Ungültiges → Standard. Fehlt vb (auch in
- * jedem alten Link), gilt der Standard (an).
+ * sg=1, sgr=<Zeilen, kommagetrennt>. Ungültiges → Standard.
  */
 export function parseFootprintParams(q: URLSearchParams): FootprintOptions {
   const d = FOOTPRINT_DEFAULTS;
@@ -71,7 +67,6 @@ export function parseFootprintParams(q: URLSearchParams): FootprintOptions {
     },
     stats: q.get('sg') === '1',
     statsRows: rows.length > 0 ? [...new Set(rows)] : [...d.statsRows],
-    volBars: q.get('vb') === null ? d.volBars : q.get('vb') !== '0',
   };
 }
 
@@ -92,8 +87,6 @@ export function footprintParamsQuery(o: FootprintOptions): string {
   if (o.imb.stack !== d.imb.stack) q += `&imbs=${o.imb.stack}`;
   if (o.stats) q += '&sg=1';
   if (o.statsRows.join(',') !== d.statsRows.join(',')) q += `&sgr=${o.statsRows.join(',')}`;
-  // nur abweichend vom Standard (an): Links ohne Änderung behalten exakt ihre bisherige Form
-  if (o.volBars !== d.volBars) q += `&vb=${o.volBars ? 1 : 0}`;
   return q;
 }
 

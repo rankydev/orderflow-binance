@@ -7,7 +7,6 @@ import { LiveHub } from './live-hub.ts';
 import { LiqZoneHub } from './liqzone/hub.ts';
 import { plainFetch, type FetchFn } from './request-queue.ts';
 import { SymbolsHub } from './symbols-hub.ts';
-import { STATS_HEIGHT_KEY } from './ui-state.ts';
 
 export interface PanelServices {
   live: LiveHub;
@@ -17,8 +16,6 @@ export interface PanelServices {
   liqZones: LiqZoneHub;
   /** Kennung des Panels (Vorrang des aktiven Panels im Begrenzer) */
   panel: string;
-  /** localStorage-Schlüssel der Stats-Höhe dieses Panels */
-  statsKey: string;
 }
 
 /** FetchFn einer RequestQueue dieses Panels (`urgentIf`: Priorität des Bedarfs → sichtbar?). */
@@ -45,7 +42,6 @@ export function standaloneServices(api: ApiClient): PanelServices {
     limiter: null,
     liqZones: LiqZoneHub.browser(),
     panel: 'a',
-    statsKey: STATS_HEIGHT_KEY,
   };
 }
 
@@ -104,14 +100,13 @@ export class AppServices {
     this.limiter.pump();
   }
 
-  forPanel(panel: string, statsKey: string): PanelServices {
+  forPanel(panel: string): PanelServices {
     return {
       live: this.live,
       symbols: this.symbols,
       limiter: this.limiter,
       liqZones: this.liqZones,
       panel,
-      statsKey,
     };
   }
 }
