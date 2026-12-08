@@ -7,7 +7,6 @@ import {
   clampVolumeWant,
   columnLeft,
   fmtVolumeCompact,
-  mergeVolumeItems,
   VOLUME_DEFAULT_MAX_PX,
   VOLUME_DOWN_COLOR,
   VOLUME_MIN_PX,
@@ -73,32 +72,29 @@ describe('Volumenbalken: Daten', () => {
     expect(v.isWhitespace(it)).toBe(false);
     expect(v.isWhitespace({ time: 120 as UTCTimestamp })).toBe(true);
   });
-  it('Zusammenfassen wie die Kerzen: Volumen summiert, Eröffnung vom ersten, Schluss vom letzten', () => {
-    const a = bar(60, 100, 90, 1000); // fallend
-    const b = bar(120, 90, 105, 500); // steigend
-    const m = mergeVolumeItems(a, b);
-    expect(m.v).toBe(1500);
-    expect(m.b + m.s).toBe(1500);
-    expect(m.o).toBe(100);
-    expect(m.c).toBe(105);
-    expect(m.time).toBe(60);
-    expect(volumeColor(m)).toBe(VOLUME_UP_COLOR); // 100 → 105: wie die zusammengefasste Kerze
-    expect(m.h).toBe(106);
-    expect(m.l).toBe(89);
-    expect(m.live).toBeUndefined();
-    expect(mergeVolumeItems(a, bar(120, 90, 80, 1, true)).live).toBe(true);
-    // a und b bleiben unverändert (die Bibliothek hält die Originale)
-    expect(a.v).toBe(1000);
-    // der Reducer der Serie nutzt genau diese Zusammenfassung
+  it('N1: kein Zusammenfassen – Balken, Skala und Tooltip zeigen dieselben Einzelwerte', () => {
     const view = new VolumeSeriesView();
-    const ctx = (d: VolumeItem) => ({
-      data: d,
-      index: 0,
-      originalTime: d.time,
-      time: d.time,
-      priceValues: [0, d.v],
-    });
-    expect(view.conflationReducer(ctx(a), ctx(b))).toEqual(m);
+    view.qtyDecimals = 0;
+    // ohne conflationReducer fasst die Bibliothek eine Custom Series nie zusammen
+    expect('conflationReducer' in view).toBe(false);
+    // die Skala (Autoskalierung über priceValueBuilder) und die gezeichneten Balken nutzen denselben
+    // Wert je Bar; der höchste gezeichnete Balken reicht genau bis zum Skalenmaximum, nie darüber
+    const items = [5, 30, 12, 7, 30, 1].map((v, i) => bar(60 * (i + 1), 10, i % 2 ? 9 : 12, v));
+    const max = Math.max(...items.map((it) => view.priceValueBuilder(it)[1]!));
+    const toY = (p: number) => 100 - (p / max) * 100; // Skala 0 … max auf 100 px
+    view.update({
+      bars: items.map((it, i) => ({ x: 5 + i, time: it.time, originalData: it, barColor: '' })),
+      barSpacing: 0.3, // weit herausgezoomt: mehrere Bars je Pixelspalte
+      visibleRange: { from: 0, to: items.length },
+      conflationFactor: 4,
+    } as never);
+    const m = mockTarget();
+    view.renderer().draw(m.target as never, toY as never, true);
+    expect(m.rects).toHaveLength(items.length);
+    expect(Math.min(...m.rects.map((r) => r.y))).toBe(0);
+    for (const r of m.rects) expect(r.y).toBeGreaterThanOrEqual(0);
+    // Tooltip = Wert des Bars unter dem Zeiger, gleich dem Balken
+    expect(volumeHoverText(items[1]!, 0, 'BTC')).toContain('Volumen 30 BTC');
   });
 });
 

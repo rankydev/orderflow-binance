@@ -90,7 +90,7 @@ import {
   clampStatsHeight,
   LIQ_STAT_ROWS,
   statsDefaultHeight,
-  statsMaxHeight,
+  statsKeptHeight,
   StatsContext,
   statsPaneHeight,
   StatsSeriesView,
@@ -119,6 +119,9 @@ import {
   layoutSubPanes,
   SUB_PANE_RANK,
   subPaneIndex,
+  SUB_PANE_TOGGLES,
+  subPaneFits,
+  subPaneHiddenNote,
   type BarUpdateTarget,
   type SubPaneId,
   type SubPaneToggles,
@@ -788,6 +791,8 @@ export class ChartController {
     on(window, 'pointercancel', () => {
       g.pointerUp();
       this.paneDragFrom = null;
+      // abgebrochene (Touch-)Geste an einer Achse: Skala trotzdem wieder automatisch
+      this.restoreSubScales();
     });
     on(window, 'blur', () => {
       g.pointerUp();
@@ -810,6 +815,8 @@ export class ChartController {
     const ro = new ResizeObserver(() => {
       g.resize();
       if (this.subs.length > 0) this.keepPaneHeights();
+      // H7: Flächen mit Mindest-Chart-Höhe anlegen/entfernen (im nächsten Frame, nach dem Layout)
+      requestAnimationFrame(() => this.syncSubPanes());
     });
     ro.observe(container);
     this.listeners.push(() => ro.disconnect());
@@ -1416,7 +1423,7 @@ export class ChartController {
             const n = this.statsCtx.rows.length;
             return clampStatsHeight(want ?? statsDefaultHeight(n), n, t);
           },
-          dragged: (h) => Math.min(Math.round(h), statsMaxHeight(this.statsCtx.rows.length)),
+          dragged: (h) => statsKeptHeight(h, this.statsCtx.rows.length),
           hover: (q, time) => this.statsHover(q, time),
           live: false,
           autoScale: false,
@@ -1487,7 +1494,31 @@ export class ChartController {
    * eigene Abfrage: die Werte stehen in den Bars des Fensters.
    */
   setSubPanes(t: SubPaneToggles): void {
-    this.setVolBars(t.vol);
+    this.subWanted = { ...t };
+    this.syncSubPanes();
+  }
+
+  /** Gewünschte schaltbare Unterflächen (URL) */
+  private subWanted: Partial<SubPaneToggles> = {};
+  /** Gewünscht, aber wegen zu kleiner Chart-Höhe nicht angelegt (H7) */
+  private subHidden: SubPaneId[] = [];
+
+  /**
+   * Schaltbare Unterflächen anlegen/entfernen: gewünscht und die Chart-Höhe reicht (sub-panes.ts
+   * subPaneFits). Bei Schalterwechsel und Größenänderung; die Summe der Pane-Höhen hängt nicht davon ab,
+   * welche Flächen bestehen – kein Hin und Her.
+   */
+  private syncSubPanes(): void {
+    if (this.destroyed) return;
+    const total = this.paneTotal();
+    const hidden: SubPaneId[] = [];
+    for (const t of SUB_PANE_TOGGLES) {
+      const want = !!this.subWanted[t.id];
+      const fits = subPaneFits(t.id, total);
+      if (want && !fits) hidden.push(t.id);
+      if (t.id === 'vol') this.setVolBars(want && fits);
+    }
+    this.subHidden = hidden;
   }
 
   /** Volumenbalken an/aus: Unterfläche direkt unter der Hauptpane (Rang in sub-panes.ts). */
@@ -1591,10 +1622,8 @@ export class ChartController {
   setPaneSide(side: string): void {
     if (side === this.paneSide) return;
     this.paneSide = side;
-    for (const sub of this.subs) {
-      const h = loadPaneHeight(sub.heightKey, side);
-      if (h !== null) sub.want = h;
-    }
+    // ohne gemerkte Höhe der neuen Seite: deren Standard (nicht die Höhe der alten Seite)
+    for (const sub of this.subs) sub.want = loadPaneHeight(sub.heightKey, side);
     if (this.subs.length > 0) this.layoutPanes(undefined, true);
   }
 
@@ -1802,7 +1831,12 @@ export class ChartController {
       textsSkipped: fpMode ? st.textsSkipped : 0,
       error: this.blocked || this.windowError || this.fpQueue.lastError || this.barQueue.lastError,
       blocked: this.blocked,
-      notice: this.noFootprint && this.noFootprint !== this.blocked ? this.noFootprint : '',
+      notice: [
+        this.noFootprint && this.noFootprint !== this.blocked ? this.noFootprint : '',
+        subPaneHiddenNote(this.subHidden),
+      ]
+        .filter(Boolean)
+        .join(' · '),
     };
   }
 

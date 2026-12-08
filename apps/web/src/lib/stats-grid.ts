@@ -309,28 +309,11 @@ export function statsHiddenNote(hidden: number): string {
 }
 
 /**
- * Trenner gezogen? Höhe vor (from) und nach (h) einem Zeigerdruck: unter 2 px Änderung kein Ziehen
- * (null), sonst die zu merkende Höhe, höchstens Zeilen × 40 + 8.
+ * Zu merkende Höhe nach dem Ziehen des Trenners (ob gezogen wurde, entscheidet sub-panes.ts
+ * draggedSubPanes, Schwelle 2 px): gerundet, höchstens Zeilen × 40 + 8 (größer bringt nur Leerraum).
  */
-export function draggedStatsHeight(from: number | null, h: number, rows: number): number | null {
-  if (from === null || Math.abs(h - from) < 2) return null;
+export function statsKeptHeight(h: number, rows: number): number {
   return Math.min(Math.round(h), statsMaxHeight(rows));
-}
-
-/**
- * Ende eines Zeigerdrucks: null = kein Ziehen; sonst die zu merkende Höhe (keep) und – wenn die Grenzen
- * aus clampStatsHeight sie nicht zulassen – die sofort anzuwendende Höhe (apply), sonst apply null.
- */
-export function statsDragResult(
-  from: number | null,
-  h: number,
-  rows: number,
-  totalPx: number,
-): { keep: number; apply: number | null } | null {
-  const keep = draggedStatsHeight(from, h, rows);
-  if (keep === null) return null;
-  const applied = clampStatsHeight(keep, rows, totalPx);
-  return { keep, apply: Math.abs(applied - h) > 1 ? applied : null };
 }
 
 /**

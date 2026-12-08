@@ -14,6 +14,27 @@ export type SubPaneId = 'vol' | 'stats';
 /** Reihenfolge von oben nach unten (Lücken lassen Platz für weitere Flächen, z. B. CVD = 20). */
 export const SUB_PANE_RANK: Readonly<Record<SubPaneId, number>> = { vol: 10, stats: 100 };
 
+/**
+ * Schaltbare Unterflächen werden erst ab dieser Chart-Höhe (Summe aller Panes, CSS-px) angelegt; darunter
+ * blieben Kurs und Fläche unlesbar (Review H7). Der Schalter bleibt an, die Fläche kommt zurück, sobald
+ * das Fenster wieder groß genug ist; der Hinweis steht in der Statuszeile. Das Stats-Grid hat keine
+ * Schwelle (Verhalten wie bisher: es schrumpft bis auf 30 px).
+ */
+export const SUB_PANE_MIN_CHART_PX: Readonly<Record<SubPaneId, number>> = { vol: 260, stats: 0 };
+
+/** Passt die Fläche bei Chart-Höhe totalPx? Unbekannte Höhe (≤ 0, vor dem Layout, verborgen): ja. */
+export function subPaneFits(id: SubPaneId, totalPx: number): boolean {
+  return !(totalPx > 0) || totalPx >= SUB_PANE_MIN_CHART_PX[id];
+}
+
+/** Hinweis zu Flächen, die wegen zu kleiner Chart-Höhe nicht angelegt sind ('' = keine). */
+export function subPaneHiddenNote(ids: readonly SubPaneId[]): string {
+  if (ids.length === 0) return '';
+  const names = ids.map((id) => SUB_PANE_TOGGLES.find((t) => t.id === id)?.label ?? id);
+  const min = Math.max(...ids.map((id) => SUB_PANE_MIN_CHART_PX[id]));
+  return `${names.join(', ')} ausgeblendet: Chart unter ${min} px hoch (Fenster vergrößern)`;
+}
+
 /** Mindesthöhe einer Pane der Bibliothek (lightweight-charts MIN_PANE_HEIGHT). */
 export const MIN_PANE_PX = STATS_MIN_PANE_PX;
 

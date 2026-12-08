@@ -52,37 +52,6 @@ export function storePaneHeight(
   }
 }
 
-/**
- * Gemerkte Stats-Höhe (ganze CSS-px, 30…4000) oder null (nichts/ungültig/kein Speicher). `key`: je Panel
- * (Etappe 6: das zweite Panel merkt seine Höhe unter `ofb.stats.height.b`, ohne eigene gilt die erste).
- */
-export function loadStatsHeight(
-  store: KV | null = defaultStorage(),
-  key = STATS_HEIGHT_KEY,
-): number | null {
-  try {
-    const own = store?.getItem(key) ?? null;
-    const v = own ?? (key !== STATS_HEIGHT_KEY ? (store?.getItem(STATS_HEIGHT_KEY) ?? null) : null);
-    if (v === null || !/^\d{1,4}$/.test(v)) return null;
-    const n = Number(v);
-    return n >= 30 && n <= 4000 ? n : null;
-  } catch {
-    return null;
-  }
-}
-
-export function storeStatsHeight(
-  px: number,
-  store: KV | null = defaultStorage(),
-  key = STATS_HEIGHT_KEY,
-): void {
-  try {
-    store?.setItem(key, String(Math.round(px)));
-  } catch {
-    // privater Modus / voller Speicher: Höhe gilt dann nur bis zum Neuladen
-  }
-}
-
 /** Schlüssel: vom Nutzer gezogene Höhe der Volumen-Pane (CSS-px, je Gerät und Seite wie die Stats-Höhe). */
 export const VOLUME_HEIGHT_KEY = 'ofb.volume.height';
 

@@ -8,7 +8,10 @@ import {
   SUB_PANE_RANK,
   SUB_PANE_TOGGLES,
   subPaneDefaults,
+  subPaneFits,
+  subPaneHiddenNote,
   subPaneIndex,
+  SUB_PANE_MIN_CHART_PX,
   subPaneTogglesQuery,
 } from '../src/lib/sub-panes.ts';
 import { clampStatsHeight, MAIN_MIN_PX, statsDefaultHeight } from '../src/lib/stats-grid.ts';
@@ -203,5 +206,21 @@ describe('Unterflächen: gemerkte Höhe je Seite', () => {
     };
     expect(loadPaneHeight(VOLUME_HEIGHT_KEY, '', bad)).toBeNull();
     expect(() => storePaneHeight(100, VOLUME_HEIGHT_KEY, '', bad)).not.toThrow();
+  });
+});
+
+describe('Unterflächen: sehr kleine Fenster (H7)', () => {
+  it('Volumen erst ab 260 px Chart-Höhe; Stats ohne Schwelle; unbekannte Höhe = anlegen', () => {
+    expect(SUB_PANE_MIN_CHART_PX.vol).toBe(260);
+    expect(subPaneFits('vol', 259)).toBe(false);
+    expect(subPaneFits('vol', 260)).toBe(true);
+    expect(subPaneFits('vol', 0)).toBe(true);
+    expect(subPaneFits('stats', 40)).toBe(true);
+  });
+  it('Hinweis nennt Fläche und Schwelle, leer ohne ausgeblendete Fläche', () => {
+    expect(subPaneHiddenNote([])).toBe('');
+    expect(subPaneHiddenNote(['vol'])).toBe(
+      'Volumenbalken ausgeblendet: Chart unter 260 px hoch (Fenster vergrößern)',
+    );
   });
 });

@@ -2,8 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   clampStatsHeight,
-  draggedStatsHeight,
-  statsDragResult,
+  statsKeptHeight,
   statsHiddenRows,
   formatStat,
   formatStatCompact,
@@ -17,7 +16,14 @@ import {
   STATS_ROW_MAX_PX,
   STATS_ROW_MIN_PX,
 } from '../src/lib/stats-grid.ts';
-import { loadStatsHeight, STATS_HEIGHT_KEY, storeStatsHeight } from '../src/lib/ui-state.ts';
+import { loadPaneHeight, STATS_HEIGHT_KEY, storePaneHeight } from '../src/lib/ui-state.ts';
+import { draggedSubPanes, layoutSubPanes } from '../src/lib/sub-panes.ts';
+
+// gemerkte Stats-Höhe: generische Speicherung der Unterflächen mit dem bisherigen Schlüssel
+const loadStatsHeight = (s: Parameters<typeof loadPaneHeight>[2]) =>
+  loadPaneHeight(STATS_HEIGHT_KEY, '', s);
+const storeStatsHeight = (px: number, s: Parameters<typeof storePaneHeight>[3]) =>
+  storePaneHeight(px, STATS_HEIGHT_KEY, '', s);
 
 const mem = () => {
   const m = new Map<string, string>();
@@ -148,28 +154,32 @@ describe('Stats-Pane-Höhe: Grenzen beim Anwenden', () => {
 });
 
 describe('Stats-Trenner: „gezogen"-Erkennung', () => {
+  const m = (h: number) => new Map([['stats', h]]);
   it('unter 2 px Änderung oder ohne Ausgangshöhe: kein Ziehen', () => {
-    expect(draggedStatsHeight(null, 200, 4)).toBeNull();
-    expect(draggedStatsHeight(88, 89, 4)).toBeNull();
-    expect(draggedStatsHeight(88, 86.5, 4)).toBeNull();
+    expect(draggedSubPanes(new Map(), m(200))).toEqual([]);
+    expect(draggedSubPanes(m(88), m(89))).toEqual([]);
+    expect(draggedSubPanes(m(88), m(86.5))).toEqual([]);
   });
   it('gezogen: Höhe merken, höchstens Zeilen × 40 + 8', () => {
-    expect(draggedStatsHeight(88, 120.4, 4)).toBe(120);
-    expect(draggedStatsHeight(88, 288, 4)).toBe(168);
-    expect(draggedStatsHeight(288, 100, 4)).toBe(100);
+    expect(draggedSubPanes(m(88), m(120.4))).toEqual(['stats']);
+    expect(statsKeptHeight(120.4, 4)).toBe(120);
+    expect(statsKeptHeight(288, 4)).toBe(168);
+    expect(statsKeptHeight(100, 4)).toBe(100);
   });
 });
 
 describe('Stats-Trenner: sofort begrenzt, gekürzte Zeilen erkennbar', () => {
+  /** angewandte Höhe nach dem Ziehen: gemerkte Höhe, begrenzt, verteilt (wie im Controller) */
+  const applied = (h: number, rows: number, total: number) =>
+    layoutSubPanes(total, [clampStatsHeight(statsKeptHeight(h, rows), rows, total)]).sizes[0];
   it('über die Grenze gezogen: sofort auf die Grenze (nicht erst bei der nächsten Größenänderung)', () => {
     // 4 Zeilen, Chart 900 px: höchstens 168 px
-    expect(statsDragResult(88, 300, 4, 900)).toEqual({ keep: 168, apply: 168 });
+    expect(applied(300, 4, 900)).toBe(168);
     // Hauptpane behält max(200, 40 %): bei 400 px Chart höchstens 200 px Stats
-    expect(statsDragResult(88, 160, 6, 400)).toEqual({ keep: 160, apply: null });
-    expect(statsDragResult(88, 230, 6, 400)).toEqual({ keep: 230, apply: 200 });
-    // innerhalb der Grenzen: nichts nachziehen; kein Ziehen: null
-    expect(statsDragResult(88, 120, 4, 900)).toEqual({ keep: 120, apply: null });
-    expect(statsDragResult(88, 89, 4, 900)).toBeNull();
+    expect(applied(160, 6, 400)).toBe(160);
+    expect(applied(230, 6, 400)).toBe(200);
+    // innerhalb der Grenzen: bleibt
+    expect(applied(120, 4, 900)).toBe(120);
   });
   it('ausgeblendete Zeilen: was bei der Zeilenhöhe nicht ganz in die Pane passt', () => {
     expect(statsHiddenRows(88, 4, 20)).toBe(0);

@@ -3,12 +3,17 @@
 // als Custom Series (wie das Stats-Grid) in einer eigenen Unterfläche (sub-panes.ts): sie liest dieselben
 // Bar-Items wie die Kerzen (keine Kopie, keine eigene Abfrage), die Bibliothek liefert je Frame die
 // x-Position jedes sichtbaren Bars – Ausrichtung, Zoom/Scroll und Fadenkreuz kommen von der gemeinsamen
-// Zeitachse. Balken exakt so breit wie die Kerzenkörper; weit herausgezoomt fasst die Bibliothek die
-// Balken wie die Kerzen zusammen (conflationReducer). Die rechte Preisachse der Pane ist die Volumenskala
-// (Autoskalierung auf [0, Maximum der sichtbaren Bars], Achsenwerte der Bibliothek, kompakt formatiert).
+// Zeitachse. Balken exakt so breit wie die Kerzenkörper. Die rechte Preisachse der Pane ist die
+// Volumenskala (Autoskalierung auf [0, Maximum der sichtbaren Bars], Achsenwerte der Bibliothek, kompakt).
+//
+// Bewusst OHNE Zusammenfassen (conflationReducer), auch wenn die Bibliothek die Kerzen weit herausgezoomt
+// (unter ≈ 0,5 px Bar-Abstand) zusammenfasst: Die Autoskalierung der Bibliothek rechnet immer mit den
+// einzelnen Bars, zusammengefasste Summen würden über die Skala hinausragen (Nachreview N1), und der
+// Tooltip zeigt den Bar unter dem Zeiger. So zeigen Balken, Skala und Tooltip immer dasselbe: das Volumen
+// der einzelnen Kerze. Teilen sich mehrere Balken eine Pixelspalte, zeichnet der Renderer in Zeitfolge
+// (der spätere gewinnt) – keine Farbe wird bevorzugt.
 import {
   customSeriesDefaultOptions,
-  type CustomConflationContext,
   type CustomData,
   type CustomSeriesOptions,
   type CustomSeriesPricePlotValues,
@@ -136,30 +141,6 @@ export function clampVolumeWant(want: number, totalPx: number): number {
 
 export type VolumeItem = BarItem & CustomData<Time>;
 
-/**
- * Zusammenfassen zweier (ggf. schon zusammengefasster) Bars für die Konflation der Bibliothek – wie die
- * Kerzen: Volumen (und Bid/Ask) summiert, Eröffnung vom ersten, Schluss vom letzten Bar (Richtung und
- * Farbe des zusammengefassten Balkens = die der zusammengefassten Kerze), Hoch/Tief über beide.
- */
-export function mergeVolumeItems(a: VolumeItem, b: VolumeItem): VolumeItem {
-  const m: VolumeItem = {
-    ...a,
-    high: Math.max(a.high, b.high),
-    low: Math.min(a.low, b.low),
-    close: b.close,
-    h: Math.max(a.h, b.h),
-    l: Math.min(a.l, b.l),
-    c: b.c,
-    v: a.v + b.v,
-    b: a.b + b.b,
-    s: a.s + b.s,
-    ba: a.ba + b.ba,
-    sa: a.sa + b.sa,
-  };
-  if (a.live || b.live) m.live = true;
-  return m;
-}
-
 type Target = Parameters<ICustomSeriesPaneRenderer['draw']>[0];
 
 class VolumeRenderer implements ICustomSeriesPaneRenderer {
@@ -229,12 +210,6 @@ export class VolumeSeriesView implements ICustomSeriesPaneView<
     item: VolumeItem | CustomSeriesWhitespaceData<Time>,
   ): item is CustomSeriesWhitespaceData<Time> {
     return (item as Partial<VolumeItem>).v === undefined;
-  }
-  conflationReducer(
-    a: CustomConflationContext<Time, VolumeItem>,
-    b: CustomConflationContext<Time, VolumeItem>,
-  ): VolumeItem {
-    return mergeVolumeItems(a.data, b.data);
   }
   defaultOptions(): CustomSeriesOptions {
     return { ...customSeriesDefaultOptions, lastValueVisible: false, priceLineVisible: false };
