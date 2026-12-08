@@ -56,6 +56,28 @@ export interface Revocation {
   ticks?: number;
 }
 
+/** Widerruf an eine Liste hängen; überlappende gleicher Art (Grund, Flag, Seite, Stufe) zusammenfassen – auch für
+ * nachträgliche Widerrufe abgeschlossener Tage (Review N3). */
+export function addRevocation(list: Revocation[], r: Revocation): void {
+  for (let i = list.length - 1; i >= Math.max(0, list.length - 50); i--) {
+    const x = list[i]!;
+    if (
+      x.reason === r.reason &&
+      x.flag === r.flag &&
+      x.engineLike === r.engineLike &&
+      x.side === r.side &&
+      x.px === r.px &&
+      r.from <= x.to &&
+      r.to >= x.from
+    ) {
+      x.from = Math.min(x.from, r.from);
+      x.to = Math.max(x.to, r.to);
+      return;
+    }
+  }
+  list.push(r);
+}
+
 export interface DayResult {
   symbol: string;
   day: string;
@@ -350,23 +372,7 @@ export class DayPipeline {
 
   /** Widerruf eintragen; überlappende gleicher Art zusammenfassen. */
   private revoke(r: Revocation): void {
-    for (let i = this.revocations.length - 1; i >= Math.max(0, this.revocations.length - 50); i--) {
-      const x = this.revocations[i]!;
-      if (
-        x.reason === r.reason &&
-        x.flag === r.flag &&
-        x.engineLike === r.engineLike &&
-        x.side === r.side &&
-        x.px === r.px &&
-        r.from <= x.to &&
-        r.to >= x.from
-      ) {
-        x.from = Math.min(x.from, r.from);
-        x.to = Math.max(x.to, r.to);
-        return;
-      }
-    }
-    this.revocations.push(r);
+    addRevocation(this.revocations, r);
   }
 
   /** Trades in [from, to] fehlen (z. B. neuer Strang, Ring schon weiter): Lücke, nie still. */

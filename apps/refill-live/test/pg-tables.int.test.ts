@@ -112,5 +112,27 @@ describe('PgBookTables + DbBookSource', () => {
     expect(got.snaps.has(`${late.ts}|${late.u}|rest`)).toBe(true);
     expect(got.gaps).toEqual([`${D0 - 3 * MIN}|null`, `${D0 - 3 * MIN}|${D0 - 2 * MIN}`]);
     expect(src.reads.limitHits).toBeGreaterThan(0);
+
+    // sparsam (Nachreview N1): `data` nur für ungesehene Zeilen, Schlüssel und Inhalt wie bei einer vollen Lesung
+    const t = new PgBookTables(admin, BTC.symId);
+    const q = {
+      diffFrom: D0 - 25 * MIN,
+      diffLimit: Infinity,
+      snapFrom: D0 - 25 * MIN,
+      gapFrom: -Infinity,
+    };
+    const full = await t.read(q);
+    expect(full.diffs.length).toBe(x.diffs.length);
+    const none = await t.read({ ...q, seenDiff: () => true, seenSnap: () => true });
+    expect(none.diffs.length + none.snaps.length).toBe(0);
+    expect(none.gaps.length).toBe(full.gaps.length);
+    const half = await t.read({
+      ...q,
+      seenDiff: (_ts, u) => u % 2 === 0,
+      seenSnap: (_ts, _u, kind) => kind !== 'rest',
+    });
+    expect(half.diffs).toEqual(full.diffs.filter((d) => d.uFirst % 2 !== 0));
+    expect(half.snaps).toEqual(full.snaps.filter((sn) => sn.kind === 'rest'));
+    expect(half.snaps.length).toBeGreaterThan(0);
   }, 120_000);
 });

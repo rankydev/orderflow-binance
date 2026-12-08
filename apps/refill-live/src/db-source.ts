@@ -6,6 +6,7 @@
 //   - book_snap: ts ≥ Cursor − 10 min, gesehen nach (ts, u, kind) – so kommt eine REST-Probe auch dann an, wenn sie
 //     erst nach späteren Schnappschüssen/Blöcken festgeschrieben wurde (ein Cursor „u > letztes u" verlöre sie);
 //   - book_gap: alle offenen bzw. mit to_ts/from_ts ≥ Lesebeginn, neu oder mit geändertem to_ts.
+// SQL-Lesung in zwei Schritten (Review N1): erst nur Schlüssel im Fenster, `data` nur für ungesehene Zeilen.
 // Gelesen wird, wenn sich die Schreibmarke (book_status) geändert hat, sonst spätestens alle `recheckPolls` Aufrufe;
 // solange die Blockgrenze erreicht war, sofort weiter. Der Buch-Automat entdoppelt zusätzlich (zweite Sicherung).
 import type { BookRows, DiffIn, GapRowIn, SnapRowIn } from './book-automaton.ts';
@@ -16,6 +17,10 @@ export interface BookTablesQuery {
   diffLimit: number;
   snapFrom: number;
   gapFrom: number;
+  /** schon gelieferte Zeilen: die Tabellen-Lesung darf deren `data` weglassen (Review N1: erst Schlüssel, Daten nur
+   * für Ungesehenes); solche Zeilen dürfen ganz fehlen */
+  seenDiff?: (ts: number, uFirst: number) => boolean;
+  seenSnap?: (ts: number, u: number, kind: string) => boolean;
 }
 
 /** Rohe Tabellenlesungen (Server: SQL; Wiedergabe: SimBookTables). */
@@ -108,6 +113,8 @@ export class DbBookSource implements BookSource {
       diffLimit: this.maxDiffs + inWindow,
       snapFrom: Math.max(this.openTs, this.cursor - this.snapLookbackMs),
       gapFrom: this.openTs,
+      seenDiff: (ts, u) => this.seenDiffs.has(`${ts}|${u}`),
+      seenSnap: (ts, u, k) => this.seenSnaps.has(`${ts}|${u}|${k}`),
     });
     const out: BookRows = { diffs: [], snaps: [], gaps: [] };
     let fresh = 0;

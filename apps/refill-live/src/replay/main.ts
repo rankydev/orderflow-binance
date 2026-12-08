@@ -361,7 +361,11 @@ export async function replay(o: ReplayOptions): Promise<ReplaySummary> {
       peakEpisodesPerSec: [...sink.perSecond.values()].reduce((a, b) => Math.max(a, b), 0),
       bandwidth: classes,
       detector: det.stats,
-      book: { maxVisLagMs: book.sim.maxVisLagMs, restLate: book.sim.restLate, reads: book.reads },
+      book: {
+        maxVisLagMs: book.sim.maxVisLagMs,
+        restLate: book.sim.restLate,
+        reads: { ...book.reads, load: book.simTables.load },
+      },
       spool: spoolWriter
         ? {
             maxLagMs: spoolWriter.maxLagMs,
@@ -460,9 +464,12 @@ export async function replay(o: ReplayOptions): Promise<ReplaySummary> {
         liveGaps: [],
         ctx: {
           tradeDiffT: [],
-          liveLateRanges: rev1.map((r: { from: number; to: number }) => ({
+          liveLateRanges: rev1.map((r) => ({
             from: r.from,
             to: r.to,
+            side: r.side,
+            px: r.px,
+            ticks: r.ticks,
           })),
           cmpFrom: ds1,
           cmpTo: ds1 + 6 * 60_000,
@@ -498,7 +505,13 @@ function freeGb(dir: string): number {
 
 function lateRanges(result: DayResult, batch: BatchRefResult) {
   return [
-    ...result.revocations.map((r) => ({ from: r.from, to: r.to })),
+    ...result.revocations.map((r) => ({
+      from: r.from,
+      to: r.to,
+      side: r.side,
+      px: r.px,
+      ticks: r.ticks,
+    })),
     ...result.badRanges.filter(
       (r) => !batch.badRanges.some((b) => b.from === r.from && b.to === r.to),
     ),

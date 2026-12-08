@@ -131,11 +131,33 @@ export interface Diff {
   live?: string;
 }
 
+export interface LateRange {
+  from: number;
+  to: number;
+  side?: number | undefined;
+  px?: number | undefined;
+  ticks?: number | undefined;
+}
+
+/** Deckt ein live gemeldeter Zeitraum die Zeile ab? Stufenbezogene (late_level) nur auf Seite und Stufe (Review N2). */
+export function rangeCovers(
+  r: LateRange,
+  t0: number,
+  tLast: number,
+  side: number,
+  px: number,
+  guard: number,
+): boolean {
+  if (r.px !== undefined)
+    return r.side === side && Math.abs(px - r.px) <= (r.ticks ?? 0) && t0 >= r.from && t0 <= r.to;
+  return r.from <= tLast + guard && r.to >= t0 - guard;
+}
+
 export interface CompareContext {
   /** aggIds, die nur in einer Quelle stehen oder andere Felder haben (T je aggId) */
   tradeDiffT: number[];
-  /** Zeiträume mit live-eigenen Lücken/Widerrufen */
-  liveLateRanges: { from: number; to: number }[];
+  /** Zeiträume mit live-eigenen Lücken/Widerrufen; mit `px` nur für diese Seite/Stufe (± ticks) und t0 im Zeitraum */
+  liveLateRanges: LateRange[];
   cmpFrom: number;
   /** nur Zeilen mit t0 < cmpTo (Anfang des Folgetags) */
   cmpTo?: number;
@@ -183,12 +205,16 @@ function categorize(
   )
     return 'batch_tail_open_vision_d1_missing';
   const g = RULE.GAP_GUARD_MS;
-  if (ctx.liveLateRanges.some((r) => r.from <= d.tLast + g + 60_000 && r.to >= d.t0 - g - 60_000))
+  if (
+    ctx.liveLateRanges.some(
+      (r) => r.px === undefined && r.from <= d.tLast + g + 60_000 && r.to >= d.t0 - g - 60_000,
+    )
+  )
     return 'late_book_data';
   // Folge verworfener Trades: nur der 30-min-Rückblick kleiner Episoden derselben Stufe weicht ab
   if (
     d.cols?.every((c) => c === 'g_small_between' || c === 'prev_stored_dt_ms') &&
-    ctx.liveLateRanges.some((r) => r.from <= d.t0 && r.to >= d.t0 - RULE.SMALL_LOOKBACK_MS - 60_000)
+    ctx.liveLateRanges.some((r) => rangeCovers(r, d.t0, d.tLast, d.side, d.px, 0))
   )
     return 'late_followon_small_lookback';
   return 'unexplained';
@@ -242,8 +268,8 @@ export async function compareDay(o: {
     examples: [],
   };
   const covered = (d: Diff) =>
-    o.ctx.liveLateRanges.some(
-      (r) => r.from <= d.tLast + RULE.GAP_GUARD_MS && r.to >= d.t0 - RULE.GAP_GUARD_MS,
+    o.ctx.liveLateRanges.some((r) =>
+      rangeCovers(r, d.t0, d.tLast, d.side, d.px, RULE.GAP_GUARD_MS),
     );
   const addDiff = (d: Diff) => {
     // „still" = abweichend, aber live weder gekennzeichnet noch in einem live gemeldeten Zeitraum

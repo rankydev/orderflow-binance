@@ -159,3 +159,17 @@ describe('Stillstand, Rückstau, Abbruch (S1, S3, T4)', () => {
     expect(l.probes).toEqual(b.probes);
   }, 60_000);
 });
+
+describe('Vergleich: Abdeckung durch live gemeldete Zeiträume (Review N2)', () => {
+  it('stufenbezogener Zeitraum deckt nur Seite und Stufe (± ticks), Zeitraum ohne Stufe alles', async () => {
+    const { rangeCovers } = await import('../src/replay/compare.ts');
+    const lvl = { from: 1_000, to: 2_000_000, side: 1, px: 500, ticks: 2 };
+    expect(rangeCovers(lvl, 10_000, 20_000, 1, 502, 0)).toBe(true);
+    expect(rangeCovers(lvl, 10_000, 20_000, 1, 503, 0)).toBe(false);
+    expect(rangeCovers(lvl, 10_000, 20_000, 2, 500, 0)).toBe(false);
+    expect(rangeCovers(lvl, 2_000_001, 2_000_010, 1, 500, 0)).toBe(false);
+    const all = { from: 1_000, to: 2_000 };
+    expect(rangeCovers(all, 2_500, 3_000, 2, 9_999, 600)).toBe(true);
+    expect(rangeCovers(all, 3_000, 3_100, 2, 9_999, 600)).toBe(false);
+  });
+});

@@ -18,21 +18,30 @@ Auszählung hat gezeigt, dass 50–73 % davon zehn Sekunden später wieder versc
 (Orderbuch aus der Datenbank, Trades aus der Spool-Datei des Trade-Recorders) und rechnet mit **demselben Kern**. Er
 spricht nicht mit Binance und ändert **nichts** an den Aufzeichnungsdiensten. Lokal an vier aufgezeichneten Tagen
 geprüft (BTC und ETH, 3.12. und 6.12.): Der Live-Weg liefert **dieselben Episoden wie die Nachrechnung** (100 %, auch
-mit simulierten Datenbank-Ausfällen, Neustarts und Tageswechsel).
+mit simulierten Datenbank-Ausfällen, Neustarts und Tageswechsel); Ausnahme nur, wo lokal Daten fehlen (6.12.: letzte
+≈ 90 s, weil die Vision-Datei des Folgetags fehlt) – solche Zeilen sind gekennzeichnet. Am Server wird das noch
+einmal über ≥ 5 Tage geprüft, bevor du etwas siehst.
 
 **Wann du einen Marker siehst** – Beispiel: der Angriff an einer Stufe endet um 10:00:00.
 
-| Zustand | erscheint (übliche Minuten) | in sehr ruhigen Minuten (keine Trades) | kann noch verschwinden? |
+| Zustand | erscheint (übliche Minuten) | wenn danach kein Trade mehr kommt | kann noch verschwinden? |
 |---|---|---|---|
-| „Preis hält" – vorläufig | 10:00:11 … 10:00:22 (im Mittel ≈ 10:00:16) | spätestens ≈ 10:01:00 | selten (nur bei einer Datenlücke) |
-| „bestätigt" | 10:00:31 … 10:00:42 (im Mittel ≈ 10:00:36) | spätestens ≈ 10:01:20 | sehr selten (spätere Buchprüfung) |
+| „Preis hält" – vorläufig | meist 10:00:11 … 10:00:22 (im Mittel ≈ 10:00:16) | bis ≈ 10:01:00 | selten (nur bei einer Datenlücke) |
+| „bestätigt" | meist 10:00:31 … 10:00:42 (im Mittel ≈ 10:00:36) | bis ≈ 10:01:20 | sehr selten (spätere Buchprüfung) |
 | nachgerechnet | Folgetag | – | nein |
 
 Warum diese Zeiten: fachlich stehen „Preis hält" 10 s und „bestätigt" 30 s nach dem Ende fest. Dazu kommt der Weg der
 Orderbuch-Daten in die Datenbank (sie werden in 10-Sekunden-Paketen geschrieben, im Mittel ≈ 6 s Verzug). Wenn
-gerade **keine** Trades kommen, wartet der Dienst zusätzlich einen **Sicherheitsabstand von 45 s**, damit er nie
-einen verspätet geschriebenen Trade übersieht – das ist an den Testtagen nicht vorgekommen (BTC und ETH handeln fast
-ununterbrochen), aber so ist der Marker auch im ungünstigsten Fall nach gut einer Minute da und nie falsch.
+danach **kein** Trade mehr kommt, wartet der Dienst zusätzlich einen **Sicherheitsabstand von 45 s** (er kann sonst
+nicht wissen, ob ein Trade nur verspätet geschrieben wird) – an den Testtagen kam das nicht vor (BTC und ETH handeln
+fast ununterbrochen); abgeleitet, nicht gemessen: dann „Preis hält" bis ≈ 60 s, „bestätigt" bis ≈ 80 s nach dem Ende.
+Antwortet der Trade-Recorder gar nicht (Neustart, Ausfall), kommt der Marker nicht nach einer Minute, sondern es
+erscheint nach 15 min das Band „keine Aussage". Ein vorläufiger Marker kann zurückgenommen werden (s. Ehrlichkeit).
+
+Warum 45 s: Gegenmessung des Reviewers mit dem strengsten Modell (der Recorder meldet immer „gesund", auch während
+seines Neustarts) – verpasste Trades am 3.12. (BTC) bei 5 / 10 / 15 / 30 / 45 s Abstand: **2 379 / 1 537 / 994 / 0 /
+0**, alle gekennzeichnet, keiner still. Mit dem realistischen Modell (ein neu startender Recorder antwortet nicht)
+sind es schon ab 5 s null. 45 s liegt sicher über beiden.
 
 **Kürzere Orderbuch-Pakete (2 s statt 10 s)** würden die üblichen Zeiten um ≈ 4 s verkürzen. Weil dir 25–45 s
 reichen, **lassen wir das weg** (optional für später) – damit bleibt der Buch-Recorder unverändert.
@@ -82,7 +91,7 @@ t_last + 30 s; beide vorhandenen Live-Taps liefern Verdichtungen, keine Rohdaten
 | Abweichung vom Batch | systematisch (eigene Synchronisation, Coverage, Fenster, Resync-Punkte) | **Ziel bytegleich**, Nachweis Wiedergabe T1; Rest: Spool ≠ Vision, späte Proben (§3.2) | wie V2a | wie V2a, dazu Nachrichten, die bei Absturz nie in die DB kommen (dort ohnehin Lücke) | Buch gleich, Trades ohne REST-Füllung lückig |
 | Ausfall-Isolation | getrennter Prozess, aber **gemeinsame IP-Grenzen** bei Binance | kein Code in den Recordern; Kopplung über DB und Host (§7) | wie V2a; Recorder-Konfiguration geändert, nicht der Code | neuer Code im Book-Recorder (lesend, Fehler gefangen) | schlecht (gleicher Container 0,5 CPU/512 MB) |
 | Verzug Buch (§2.2) | ≈ 0,1–0,5 s | 0,2–11,7 s, Mittel ≈ 6 s, **gebündelt im 10-s-Takt** | 2 s: 0,2–3,7 s, Mittel ≈ 2 s; 1 s: 0,2–2,7 s, Mittel ≈ 1,4 s | ≈ 0,1–0,5 s | ≈ 0,1 s |
-| Kosten | eigenes Buch, REST-Gewicht | ≈ 4 kB/s DB-Lesen je Symbol | + 1,0–1,4 % (2 s) bzw. 2,1–2,9 % (1 s) `book_diff` [gemessen] + Zeilenaufwand [Annahme] | Zapfstelle + zweite Quelle | geringste |
+| Kosten | eigenes Buch, REST-Gewicht | DB-Lesen je Symbol ≈ 5–6 kB/s (nur neue Zeilen, Schlüssel zuerst; §3.2) [Wiedergabe gemessen] | + 1,0–1,4 % (2 s) bzw. 2,1–2,9 % (1 s) `book_diff` [gemessen] + Zeilenaufwand [Annahme] | Zapfstelle + zweite Quelle | geringste |
 | Nachholen nach Neustart | nein | ja | ja | nur mit DB-Weg | nein |
 | Testbarkeit | nur Kern | voll inkl. Eingangspfad | voll | Kern voll, Tap eigens | Kern |
 
@@ -94,7 +103,7 @@ Weg eines Buchereignisses der Zeit X: Block schließt bei der ersten Nachricht �
 
 | Blocklänge B | Verzug Buch (min … max, Mittel) | sichtbar |
 |---|---|---|
-| 10 s (heute) | 0,2 … 11,7 s, ≈ 6 s | Zustände springen im 10-s-Takt; der frühe Hinweis (fachlich +1,1 s) kommt etwa dort, wo ohne Verzug schon „Preis hält" stünde |
+| 10 s (heute) | 0,2 … 11,7 s, ≈ 6 s | Zustände springen im 10-s-Takt |
 | 2 s | 0,2 … 3,7 s, ≈ 2 s | kaum gebündelt |
 | 1 s | 0,2 … 2,7 s, ≈ 1,4 s (Spool ähnlich) | nicht gebündelt |
 
@@ -175,6 +184,20 @@ simulierten DB, die späte Zeilen außerhalb der Schreibreihenfolge sichtbar mac
 (getrennte Transaktionen, späte REST-Probe, rückwirkende Lücke offen → geschlossen). Punkt 1 unten ist damit
 präzisiert: „u > letztes u" gilt nicht für `book_snap`.
 
+**Sparsam lesen (Nachreview N1):** `PgBookTables` liest je Tabelle zuerst nur die **Schlüssel** im Lesefenster und
+`data` nur für Zeilen, die noch nicht geliefert wurden (in derselben Transaktion). Gemessen in der Wiedergabe mit derselben
+Lesung (simulierte DB, BTC 3.12., ganzer Tag): eine Lesung je ≈ 4,6 s, je Lesung ≈ 21 Schlüsselzeilen (≈ 1 kB) und
+im Mittel **≈ 26 kB `data`** (nur Neues), zusammen **≈ 6 kB/s** je Symbol (ETH 3.12. ≈ 5 kB/s). Vorher (volle Zeilen
+der ganzen Rückschau bei jeder Lesung) ≈ 0,8 MB je Lesung – etwa das 30-Fache. An der echten DB nicht gemessen
+(Plan-/Pufferkosten der Schlüsselabfrage über Primärschlüssel und Chunk-Ausschluss: Annahme gering) – Teil des
+Messlaufs R4a-Server.
+
+**Grenzen:** Eine REST-Probe, die mehr als 10 min nach späteren Zeilen sichtbar wird, fällt aus der Rückschau (dann
+wieder still möglich) – praktisch ausgeschlossen, am Server über `probe_late`/Vergleich beobachten. **Schreibmarke
+(N4):** Der Book-Recorder ändert `book_status.last_written` nur beim Schreiben von Blöcken; reine Schnappschuss- oder
+Lücken-Schreibungen sieht der Detektor erst bei der Nachprüfung jede 10. Lesung (≈ 5 s). Wegen der Rückschau
+unkritisch (nichts geht verloren, nur ≤ 5 s später).
+
 1. **Ein Schnappschuss je Abfrage**: `book_status` (Wasserstand des Recorders), neue `book_diff` (u_first > letztes u **und**
    `ts` ≥ letztes T − 1 min, damit Primärschlüssel und Chunk-Ausschluss greifen), neue `book_snap` (u > letztes u,
    alle Arten, ebenso mit Zeitgrenze), neue bzw. geänderte `book_gap` werden in **einer** Transaktion
@@ -190,7 +213,10 @@ präzisiert: „u > letztes u" gilt nicht für `book_snap`.
 4. **Rückwirkende Lücken** (`window_mismatch` ab letztem Schnappschuss, bis 60 s zurück; abweichende Probe): gehen als
    `gap` mit Beginn in der Vergangenheit an die Engine (kennzeichnet noch offene Episoden, Zähler `pastGaps`); schon
    abgeschlossene Episoden im Zeitraum ±30 s werden **widerrufen** (UPDATE `flags` in `refill_live_cand` + Nachricht
-   im Strom) – derselbe Weg wie `badRanges` im Batch.
+   im Strom) – derselbe Weg wie `badRanges` im Batch. **Nachträglich (N3):** Trades, die erst nach Abschluss eines
+   Tages ankommen (`late_after_close`), ändern ein schon gemeldetes Tagesergebnis; die Widerrufe werden
+   zusammengefasst (gleicher Grund/Stufe, überlappend), am Server als **UPDATE auf schon geschriebene Zeilen** des
+   Tages (und Kennzeichen im Tagesvergleich).
 5. Ergebnis: Datensätze bitgleich; die **Ereignisfolge** ist gleich, wenn diese Regeln greifen. Abweichungen sind in
    genau diesen Fällen möglich und werden in T1/T4 gezielt erzeugt und geprüft; Stunden mit solchen Fällen zählen in K1
    als „nicht vergleichbar", wenn eine Seite sie als Lücke führt.
@@ -212,10 +238,14 @@ präzisiert: „u > letztes u" gilt nicht für `book_snap`.
   5 s und nur bei Stille angefragt, gültig erst, wenn sie mindestens einen Flush-Takt (1 s) nach Beginn der Stille
   empfangen wurde, und höchstens 5 s lang. Wasserstand = min(T(Buch), Empfangszeit − **sicherer Abstand 45 s**). Der
   Abstand deckt Verzug vor und im Recorder (Börse liefert spät, blockierte Ereignisschleife – die Spool zeigt an jedem
-  Tag Frames über 2–5 s, beim Release bis 21 s), von dem die Health nichts weiß; er hängt nicht von der Blocklänge ab.
+  Tag Frames über 2–5 s, beim Release bis 24,5 s), von dem die Health nichts weiß; er hängt nicht von der Blocklänge ab.
   Release/Neustart des Recorders: keine Antwort → kein Vorrücken. Gemessen (R4a-lokal, BTC/ETH 3.12./6.12., Modell der
-  Health ohne Vorwissen über Stockungen): **0 verpasste Trades** schon ab 5 s Abstand; ohne Health-Information
-  (Review: „immer gesund") erst ab 30 s. 45 s = Reserve. Kosten: nur in Minuten ohne Trades (dann Marker bis ≈ 45 s
+  Health ohne Vorwissen über Stockungen): **0 verpasste Trades** schon ab 5 s Abstand. Strengstes Modell
+  (Nachreview: Health immer „gesund", auch während des Recorder-Neustarts), BTC 3.12., 5 / 10 / 15 / 30 / 45 s:
+  **2 379 / 1 537 / 994 / 0 / 0** verpasste Trades, alle gekennzeichnet. 45 s = Faktor 1,8 über dem größten
+  beobachteten Verzug (24,5 s). Die Serveruhr wird gegen die Börsenzeit gerechnet: eine falsch gehende Uhr frisst
+  Reserve (bei 45 s unkritisch; NTP vorausgesetzt, Review N5). Für weniger liquide Symbole wäre der Fall „kein Trade
+  mehr" der Normalfall – dann „Preis hält" regelmäßig erst nach ≈ 60 s. Kosten: nur in Minuten ohne Trades (dann Marker bis ≈ 45 s
   später); an den Testtagen nie eingetreten (Verzug unverändert).
 - **Stillstand**: ohne Lebenszeichen nach 15 min Lücke `trades_stall` und Vorrücken auf T(Buch) („keine Aussage"
   statt unbegrenzt puffern). **Rückstau**: liegen die Trades > 60 s vor dem Buch und puffert der Strang mehr als
@@ -441,7 +471,7 @@ Spitze mit `ops` (0,5 GB), Importer (1,2 GB) und refill-batch (0,77 GB) gleichze
   3 Tage in Folge.
 - Abschalt-Schalter: Detektor anhalten; API ohne `OF_API_REFILL_LIVE_URL` (kein Kanal); `OF_API_REFILL_LIVE_HTTP=0`;
   Browser-Schalter „Live-Marker".
-- Rückweg: Detektor anhalten, API ohne URL; Tabellen dürfen bleiben; Blocklänge zurück auf 10 000 (nächstes Release).
+- Rückweg: Detektor anhalten, API ohne URL; Tabellen dürfen bleiben (Blocklänge bleibt 10 000, R4a-2s gestrichen).
 - Refill-Timer: eigene Tabellen und Rolle, keine Sperre 7042029; der Vergleichsschritt läuft nach dem Tageslauf.
 - Testdaten: `deploy/spool-export.sh` (Branch `feat/spool-export`, nur lesend) sichert die Spool; Buch-Exporte für
   3.12./6.12. liegen lokal vor.
@@ -479,7 +509,7 @@ Code-Stand in `refill_live_run`.
 |---|---|---|---|
 | **R4-0** | Spool-Export 2.12. 23 Uhr … 9.12. (≈ 0,9–1,1 GB); optional Buch 4./5.12. bis ≈ 17.12. | 9.12. | Prüfsummen Server = Mac |
 | **R4a-lokal** ✓ | `apps/refill-live`: Buch-Automat, Leseprotokoll (`DbBookSource`), Spool-Leser, Lebenszeichen, Merger + Engine (unverändert), Tageswechsel, Wiedergabe + Vergleich; Tests T1–T4 und T6; Messplan §7.2 | erledigt (8.12., Branch `feat/refill-r4a`) | T1/T2/T3 (20 Starts)/T6 grün auf 3.12./6.12.; T4 auf künstlichen Tagen; Grenzen §7 |
-| **R4a-Server** | Migration 0025, Rolle, `PgBookTables` (gebaut, gegen Wegwerf-DB geprüft), Recorder-Health-Abfrage, Dienst stumm (10-s-Blöcke), Vergleich im Timer, Befehle, Monitor | ≈ 23.12. | ≥ 5 vergleichbare Tage (zusammen ≥ 9 Kalendertage): K1 = 100 % in vergleichbaren Stunden oder jede Abweichung erklärt; verpasste Trades = 0 bzw. jeder gekennzeichnet; Verzug im Mittel ≤ 8 s; Grenzen eingehalten; Recorder unverändert (§7.3); Neustart-Test; einmal im Container mit den Grenzen aus §7 |
+| **R4a-Server** | **Einstiegspunkt des Dienstes** (Neuverbinden mit Backoff, gespeichertes `live_to`, Nachholen); **Schreibweg** „erst DB, dann melden" einschließlich Widerruf und nachträglicher Kennzeichnung abgeschlossener Tage (UPDATE, §3.2 Nr. 4); **Abruf der Recorder-Health** (HTTP, `HealthSource`); **eigenes `/health`**; Migration 0025 und Rolle; `PgBookTables` (gebaut, sparsam lesend; DB-Tests noch offen); **Compose-Dienst** mit den Grenzen aus §7; Vergleich im Timer; Befehle; Monitor; **Messlauf im Container** (Speicher, CPU, DB-Last je Lesung) | ≈ 23.12. | ≥ 5 vergleichbare Tage (zusammen ≥ 9 Kalendertage): K1 = 100 % in vergleichbaren Stunden oder jede Abweichung erklärt; verpasste Trades = 0 bzw. jeder gekennzeichnet; Verzug im Mittel ≤ 8 s; Grenzen eingehalten; Recorder unverändert (§7.3); Neustart-Test; einmal im Container mit den Grenzen aus §7 |
 | ~~R4a-2s~~ (optional) | Umstellung `OF_BOOK_BLOCK_MS` 10 000 → 2 000 – **gestrichen** (4. Fassung, §2.4); nur falls später gewünscht | – | vorher: T6 grün, Recorder-Tests mit 2 000; danach: `book-check verify` über die ersten Stunden gleich, K1 über die Umstellung = 100 %, Recorder-Health/Warteschlange unauffällig, Verzug im Mittel ≤ 3 s; zusammen mit R4a-Server ≥ 9 Kalendertage |
 | **R4b** | Engine-Rückmeldung `onCheckpoint` (T1-Nachweis), API `live=1`, `RflHub`/`rfl` mit `rmin`, **„Preis hält" (S3) und „bestätigt" (S4/S5)**, „verworfen" für S3, Bänder, Legende | ≈ Mitte Januar | Naht-Tests, Verträglichkeitsmatrix, Spitzenlast aus Wiedergabe (`rsnap` ≤ 128 KiB, kein Trennen bei 256 KiB), Verwerfungsquote S3 ≤ 10 %, K3 ≤ 0,5 % über ≥ 9 Tage, kein Flackern |
 | ~~R4c~~ | frühe Hinweise (S2) – **gestrichen** (4. Fassung, §4.3) | – | – |
@@ -542,7 +572,9 @@ abgeleitet und lokal simuliert, nicht am Server gemessen), Verhalten der Recorde
 Abstand 45 s, Stillstand, Rückstau, verspätete Trades nie still (§3.3); Leseprotokoll mit Rückschau statt reinem
 Cursor, gebaut und gegen Wegwerf-DB geprüft (§3.2); Tageswechsel ohne Trade-Verlust (§3.4); Zeiten „wann sieht der
 Nutzer was" aus der Messung (Kurzfassung, §4.1); Speicher und Grenzen gemessen (§7); Spool-Wasserstand im Recorder nur
-noch optional (§3.3).
+noch optional (§3.3). Nach dem Nachreview: sparsames Lesen (Schlüssel zuerst, §3.2), strenge Zählung „still" im
+Vergleich, Gegenmessung mit strengstem Health-Modell (Kurzfassung, §3.3), nachträgliche Widerrufe zusammengefasst
+(§3.2 Nr. 4), Schreibmarke und Uhr (§3.2, §3.3), Etappe R4a-Server ausführlicher (§10).
 
 **3. Fassung (Nachreview):** N1 Recorder-Tests mit 2 000 ms, `book-check verify`, Rückstau ≈ 4,4× INSERTs, Vorteil
 ≤ 2 s Verlust (§2.3, §10); N2 Festlegung mit `apps/book-recorder`, Bezug ausgerollte Revision `74bc338`, Releases

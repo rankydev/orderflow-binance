@@ -17,7 +17,7 @@ import {
   type GapRowIn,
   type SnapRowIn,
 } from './book-automaton.ts';
-import { DayPipeline, type DayResult, type DaySink } from './pipeline.ts';
+import { addRevocation, DayPipeline, type DayResult, type DaySink } from './pipeline.ts';
 import { Lifesign, type HealthSource, type LifesignStats } from './lifesign.ts';
 import { FLAG, RULE } from '@orderflow/core/refill';
 import type { MissingRange } from '../../refill/src/merge-loop.ts';
@@ -398,25 +398,24 @@ export class Detector {
         r.live.lateAfterClose++;
         r.live.lateTrades++;
         this.stats.lateAfterClose++;
-        r.revocations.push(
-          {
-            from: t.T - 30_000,
-            to: t.T + 30_000,
-            flag: FLAG.GAP_DETECTOR,
-            reason: 'late_after_close',
-            engineLike: false,
-          },
-          {
-            from: t.T,
-            to: t.T + RULE.SMALL_LOOKBACK_MS + RULE.MAX_DUR_MS,
-            flag: FLAG.GAP_DETECTOR,
-            reason: 'late_level',
-            engineLike: false,
-            side: t.m ? 1 : 2,
-            px: t.px,
-            ticks: RULE.CHAIN_TICKS * this.o.spec.tickRefUnits,
-          },
-        );
+        // Server: als UPDATE auf schon geschriebene Zeilen des Tages (Konzept §3.2 Nr. 4, Review N3)
+        addRevocation(r.revocations, {
+          from: t.T - 30_000,
+          to: t.T + 30_000,
+          flag: FLAG.GAP_DETECTOR,
+          reason: 'late_after_close',
+          engineLike: false,
+        });
+        addRevocation(r.revocations, {
+          from: t.T,
+          to: t.T + RULE.SMALL_LOOKBACK_MS + RULE.MAX_DUR_MS,
+          flag: FLAG.GAP_DETECTOR,
+          reason: 'late_level',
+          engineLike: false,
+          side: t.m ? 1 : 2,
+          px: t.px,
+          ticks: RULE.CHAIN_TICKS * this.o.spec.tickRefUnits,
+        });
       }
   }
 

@@ -212,23 +212,42 @@ export class SimBookTables implements BookTables {
     return best ? SimBookTables.snapIn(best) : null;
   }
 
+  /** Last wie das zweistufige SQL-Lesen (Review N1): Schlüsselzeilen, Zeilen mit `data`, Bytes von `data` */
+  readonly load = { reads: 0, keyRows: 0, dataRows: 0, dataBytes: 0 };
+
   async read(q: BookTablesQuery): Promise<BookRows> {
     const now = this.clock.now;
     const out: BookRows = { diffs: [], snaps: [], gaps: [] };
+    this.load.reads++;
+    let keys = 0;
     for (
       let i = SimBookTables.lowerBound(this.x.diffs, q.diffFrom, (d) => d.ts);
-      i < this.x.diffs.length && out.diffs.length < q.diffLimit;
+      i < this.x.diffs.length && keys < q.diffLimit;
       i++
     ) {
       if (this.diffVis[i]! > now) continue;
-      out.diffs.push(this.diffIn(this.x.diffs[i]!));
+      keys++;
+      const d = this.x.diffs[i]!;
+      if (q.seenDiff?.(d.ts, d.uFirst)) continue;
+      const di = this.diffIn(d);
+      this.load.dataRows++;
+      this.load.dataBytes += di.data.length;
+      out.diffs.push(di);
     }
+    this.load.keyRows += keys;
     for (
       let i = SimBookTables.lowerBound(this.x.snaps, q.snapFrom, (s) => s.ts);
       i < this.x.snaps.length;
       i++
-    )
-      if (this.snapVis[i]! <= now) out.snaps.push(SimBookTables.snapIn(this.x.snaps[i]!));
+    ) {
+      if (this.snapVis[i]! > now) continue;
+      this.load.keyRows++;
+      const sn = SimBookTables.snapIn(this.x.snaps[i]!);
+      if (q.seenSnap?.(sn.ts, sn.u, sn.kind)) continue;
+      this.load.dataRows++;
+      this.load.dataBytes += sn.data.length;
+      out.snaps.push(sn);
+    }
     for (const r of this.gapRows) {
       if (r.vis > now || r.k !== 'gap') continue;
       const g = r.g;
