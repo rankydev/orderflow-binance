@@ -1533,6 +1533,19 @@ Bootstrap, `VB`) unverändert mit.
   Ziel/Stopp ± 3 bzw. 6 × 1-min-ATR). Placebo: P1 = VA von vor zwei Tagen, P2 = Band ± eine VA-Breite verschoben (beide
   zusammen), gleiche Rechnung inklusive der bedingten Rennen 25/50/75 %/POC aus Teil A. Ablage
   `<Hauptrepo>/data/research/studies/va-followup2-2026-12-09/`.
+- **Lauf Teil B:** einmal am 2026-12-09 mit Konstanten-Commit `14a52d5` (Laufzeit 21 s). Ergebnis (BTC+ETH, 24 h):
+  - Echte Rückkehr erreichen 80–83 % (T) bzw. 87–89 % (Z) der ersten Ausbrüche. Das Rennen ab dort liegt beim Zufall:
+    Überschuss −0,9 bis +2,3 pp; an Placebo-Bändern gleich groß (echt − P1/P2 zwischen −4,2 und +1,4 pp, fast alle
+    Bereiche mit 0).
+  - Die bedingten Rennen aus Teil A gegen Placebo: 32 Zellen, gemischte Vorzeichen, einzelne Bereiche ohne 0 (5 min VP
+    POC echt − P1 +8,4 pp) – mit Rauschen vereinbar.
+  - Der erneute Ausbruch nach echter Rückkehr bleibt nicht öfter draußen als der erste: gegen alle ersten Ausbrüche
+    −4,1 bis +2,3 pp, gleich bedingt −2,5 bis +1,1 pp; Weite mit/gegen ähnlich.
+  - Treffer-Skizze (ohne Kosten, Zufall 50 %): L 46–52,5 %, S 50–53 %. An Placebo-Bändern läuft der Kurs nach dem
+    Durchbruch eher weiter (S dort ≈ 47 %), an der echten VA nicht – die echte Kante bremst also allenfalls leicht,
+    ergibt aber keine Trefferquote über 50 %, die Kosten tragen würde.
+  - **Antwort auf die Nutzerfrage:** Weder das Warten auf eine echte Rückkehr mit erneutem Ausbruch (Long-Idee) noch der
+    Handel ab der 25-%-Marke Richtung Gegenkante (Short-Idee) zeigt auf diesen Daten einen Vorteil.
 
 ---
 
