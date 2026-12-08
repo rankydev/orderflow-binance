@@ -186,8 +186,11 @@ describe('CVD-Linie: Tooltip', () => {
   });
   it('fortlaufend: Nullpunkt ehrlich benannt; unbekannt und nicht ausgerichtet erklärt; live markiert', () => {
     const base = { item: it0, from: T0, qtyDecimals: 3, base: 'BTC', aligned: true };
-    expect(cvdHoverText({ ...base, cvdLots: -5, mode: 'run' })).toContain(
-      'Nullpunkt = Beginn des geladenen Bereichs',
+    expect(cvdHoverText({ ...base, cvdLots: -5, mode: 'run', anchorT: T0 })).toContain(
+      'CVD ab linkem Bildrand -0.005 BTC (ab Kerze 2026-11-20 00:00 UTC)',
+    );
+    expect(cvdHoverText({ ...base, cvdLots: 7, mode: 'run', anchorT: null })).toContain(
+      'CVD neu ab Datenlücke +0.007 BTC (seit 2026-11-20 00:00 UTC)',
     );
     expect(cvdHoverText({ ...base, cvdLots: Number.NaN, mode: 'day' })).toContain(CVD_UNKNOWN_NOTE);
     expect(cvdHoverText({ ...base, cvdLots: 1, mode: 'day', aligned: false })).toContain(
@@ -206,9 +209,17 @@ function mockCtx() {
     {},
     {
       get: (_t, p) =>
-        ['moveTo', 'lineTo', 'stroke', 'beginPath', 'setLineDash', 'save', 'restore'].includes(
-          String(p),
-        )
+        [
+          'moveTo',
+          'lineTo',
+          'stroke',
+          'beginPath',
+          'setLineDash',
+          'save',
+          'restore',
+          'rect',
+          'fillText',
+        ].includes(String(p))
           ? (...a: number[]) => ops.push([String(p), ...a])
           : () => {},
       set: () => true,
@@ -261,7 +272,7 @@ describe('CVD-Linie: Zeichnen (Attrappen-Kontext)', () => {
       ['lineTo', 40, 48],
     ]);
   });
-  it('nur der sichtbare Bereich (x außerhalb ist in der Bibliothek veraltet)', () => {
+  it('H3: bis an die Bildränder – Nachbarn außerhalb mit selbst gerechnetem x (Bibliothek: veraltet)', () => {
     const ops = draw(
       [
         { x: 9999, originalData: pt(1, 5) }, // veraltet, außerhalb
@@ -276,7 +287,8 @@ describe('CVD-Linie: Zeichnen (Attrappen-Kontext)', () => {
       .filter((o) => o[0] === 'lineTo' || o[0] === 'moveTo')
       .slice(2)
       .map((o) => o[1]);
-    expect(xs).toEqual([20, 30]);
+    // Nachbar links: 20 − 10, rechts: 30 + 10 (Bar-Abstand 10), nicht die veralteten 9999/−9999
+    expect(xs).toEqual([10, 20, 30, 40]);
   });
   it('Whitespace (unbekannt) unterbricht die Linie', () => {
     const ws = { time: 3 as UTCTimestamp } as unknown as CvdPoint;

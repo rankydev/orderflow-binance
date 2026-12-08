@@ -1618,15 +1618,16 @@
             class:active={ps.cvdMode === 'run'}
             aria-pressed={ps.cvdMode === 'run'}
             data-testid="cvd-run"
-            title="Fortlaufend ab dem ersten geladenen Bar (nach einer Datenlücke neu)"
+            title="Fortlaufend ab linkem Bildrand: Nullpunkt = erste sichtbare Kerze (nach einer Datenlücke im Bild neu)"
             onclick={() => act.setCvdMode('run')}
           >
             fortlaufend
           </button>
         </div>
         <span class="hint-small">
-          Fortlaufend: der Nullpunkt hängt vom geladenen Bereich ab (Scrollen/Zoomen kann ihn
-          verschieben); nach einer Datenlücke beginnt die Summe neu.
+          Fortlaufend: Nullpunkt = erste sichtbare Kerze am linken Bildrand (Scrollen verschiebt nur
+          den Bezug, Nachladen ändert nichts); nach einer Datenlücke im Bild beginnt die Summe neu.
+          Bei Kerzen ab 1 Tag gilt immer „fortlaufend“.
         </span>
       </SplitButton>
     {:else}

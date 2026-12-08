@@ -150,8 +150,9 @@ Unterflächen sind eine geordnete Liste (`apps/web/src/lib/sub-panes.ts`).
 zwischen Volumen und Stats (Reihenfolge Kurs, Volumen, CVD, Stats). Modus „je Tag" (Standard): Reset an jeder
 Tagesgrenze (Sitzungsbeginn wie Profil/Stats, Standard 00:00 UTC), dieselbe Rechnung wie die Stats-Zeile „CVD Tag"
 (`apps/web/src/lib/cvd.ts`), unbekannt (Linie unterbrochen), solange der Tagesbeginn außerhalb des geladenen Bereichs
-liegt oder eine Datenlücke dazwischen liegt; Modus „fortlaufend": ab dem ersten geladenen Bar (der Nullpunkt hängt
-vom geladenen Bereich ab), nach einer Lücke neu. Beim Tagesreset und an Lücken keine Verbindungslinie; Nulllinie,
+liegt oder eine Datenlücke dazwischen liegt; Modus „fortlaufend": ab linkem Bildrand (Nullpunkt = erste sichtbare
+Kerze; beim Scrollen verschiebt sich nur der Bezug, unabhängig vom Nachladen), nach einer Datenlücke im Bild neu.
+Bei Kerzen ≥ 1 Tag gilt automatisch „fortlaufend" (Hinweis in der Legende der Fläche). Beim Tagesreset und an Lücken keine Verbindungslinie; Nulllinie,
 eigene Skala rechts; Tooltip mit CVD und Delta der Kerze; wächst live mit. Keine zusätzliche Abfrage (buyQ/sellQ
 sind Grundspalten jeder Bar-Kachel). Standard aus, Schalter „CVD" unter EBENEN (▾: Modus); URL `cvd=1`,
 `cvdm=run` (im zweiten Panel `b.cvd=1`, `b.cvdm=run`). Kleine Fenster: unter 360 px Chart-Höhe wird die CVD-Fläche

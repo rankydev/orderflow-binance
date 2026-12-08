@@ -200,3 +200,116 @@ export function subPaneTogglesQuery(s: SubPaneToggles): string {
   for (const t of SUB_PANE_TOGGLES) if (s[t.id] !== t.def) q += `&${t.param}=${s[t.id] ? 1 : 0}`;
   return q;
 }
+
+// ---------------------------------------------------------------- Flächen-Stapel (Panes der Bibliothek)
+
+/** Was der Stapel von der Chart-Bibliothek braucht (lightweight-charts; in Tests eine Attrappe). */
+export interface SubPaneChart<S> {
+  /** Pane-Index der Serie im Modell */
+  paneIndexOf(series: S): number;
+  /** Zahl der Panes im Modell */
+  paneCount(): number;
+  /** zwei Panes im Modell tauschen (prüft gegen das Modell, nicht gegen gezeichnete Widgets) */
+  swapPanes(a: number, b: number): void;
+  /** Serie entfernen und ihre dann leere Pane mit */
+  removeSeriesAndPane(series: S): void;
+}
+
+/** Eintrag des Stapels: Kennung, Rang, Serie (der Rest gehört dem Aufrufer). */
+export interface StackEntry<S> {
+  readonly id: SubPaneId;
+  readonly rank: number;
+  readonly series: S;
+}
+
+/**
+ * Geordneter Stapel der Unterflächen unter der Hauptpane. Neue Flächen entstehen als neue Pane am Ende
+ * und werden per swapPanes an ihren Rang getauscht – swapPanes prüft gegen das Modell der Bibliothek,
+ * IPaneApi.moveTo dagegen gegen die erst beim nächsten Zeichnen entstehenden Widgets (B1: mehrere
+ * Flächen im selben Durchlauf vor einem bestehenden Stats-Grid warfen „Invalid pane index").
+ * Fehlersicher: Schlägt das Anlegen fehl, werden Serie und Pane wieder entfernt, der Stapel bleibt
+ * unverändert (kein halber Zustand); der Aufrufer versucht es beim nächsten Layout erneut.
+ */
+export class SubPaneStack<S, E extends StackEntry<S>> {
+  items: E[] = [];
+  private readonly chart: SubPaneChart<S>;
+  constructor(chart: SubPaneChart<S>) {
+    this.chart = chart;
+  }
+
+  has(id: SubPaneId): boolean {
+    return this.items.some((x) => x.id === id);
+  }
+
+  get(id: SubPaneId): E | undefined {
+    return this.items.find((x) => x.id === id);
+  }
+
+  /** Index der Pane, die die Fläche mit Rang `rank` haben muss (1 + aktive Flächen mit kleinerem Rang). */
+  target(rank: number): number {
+    return subPaneIndex(
+      rank,
+      this.items.map((x) => x.rank),
+    );
+  }
+
+  /**
+   * Fläche anlegen: `make` legt die Serie in einer neuen Pane am Ende an und gibt den Eintrag zurück.
+   * true = angelegt; false = Fehler (alles wieder entfernt, Stapel unverändert).
+   */
+  add(make: () => E): boolean {
+    let entry: E | null = null;
+    try {
+      entry = make();
+      const target = this.target(entry.rank);
+      let idx = this.chart.paneIndexOf(entry.series);
+      while (idx > target) {
+        this.chart.swapPanes(idx, idx - 1);
+        idx--;
+      }
+      if (this.chart.paneIndexOf(entry.series) !== target)
+        throw new Error('Pane nicht an ihrem Rang');
+      this.items = [...this.items, entry].sort((a, b) => a.rank - b.rank);
+      return true;
+    } catch (e) {
+      if (entry) {
+        try {
+          this.chart.removeSeriesAndPane(entry.series);
+        } catch {
+          // schon entfernt
+        }
+      }
+      console.warn('Unterfläche nicht angelegt, neuer Versuch beim nächsten Layout:', e);
+      return false;
+    }
+  }
+
+  /** Fläche entfernen (Serie und Pane). */
+  remove(id: SubPaneId): E | undefined {
+    const e = this.get(id);
+    if (!e) return undefined;
+    this.items = this.items.filter((x) => x !== e);
+    this.chart.removeSeriesAndPane(e.series);
+    return e;
+  }
+
+  /** Stimmen Modell und Stapel überein (Hauptpane + je Fläche eine Pane, in Rangfolge)? */
+  consistent(): boolean {
+    if (this.chart.paneCount() !== this.items.length + 1) return false;
+    return this.items.every((x, k) => this.chart.paneIndexOf(x.series) === k + 1);
+  }
+}
+
+/** Gewünschte und passende schaltbare Flächen (H7) – rein, für Übergangstests. */
+export function visibleSubPanes(
+  wanted: Partial<SubPaneToggles>,
+  totalPx: number,
+): { show: SubPaneToggle['id'][]; hidden: SubPaneToggle['id'][] } {
+  const show: SubPaneToggle['id'][] = [];
+  const hidden: SubPaneToggle['id'][] = [];
+  for (const t of SUB_PANE_TOGGLES) {
+    if (!wanted[t.id]) continue;
+    (subPaneFits(t.id, totalPx) ? show : hidden).push(t.id);
+  }
+  return { show, hidden };
+}

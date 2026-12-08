@@ -19,6 +19,7 @@ import {
   PriceScaleMode,
   type IPriceLine,
   type TickMarkType,
+  type AutoscaleInfo,
   type IChartApi,
   type ISeriesApi,
   type SeriesType,
@@ -121,9 +122,15 @@ import {
   CVD_UNALIGNED,
   cvdDefaultHeight,
   cvdHoverText,
+  cvdAnchorAt,
+  cvdLegend,
   cvdPointAt,
   cvdPoints,
   CvdSeriesView,
+  cvdShown,
+  effectiveCvdMode,
+  extendCvd,
+  type CvdAnchor,
   type CvdColumns,
   type CvdDatum,
   type CvdInput,
@@ -134,10 +141,10 @@ import {
   forwardBarUpdates,
   layoutSubPanes,
   SUB_PANE_RANK,
-  subPaneIndex,
   SUB_PANE_TOGGLES,
   subPaneFits,
   subPaneHiddenNote,
+  SubPaneStack,
   type SubPaneId,
   type SubPaneToggles,
 } from './sub-panes.ts';
@@ -277,13 +284,15 @@ interface Anchor {
   start?: boolean;
 }
 
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Serien verschiedener Datenformen
+type SubSeries = ISeriesApi<SeriesType, Time, any, any, any>;
+
 /** Eine Unterfläche unter dem Kursbereich (generisch, sub-panes.ts); Reihenfolge über `rank`. */
 interface SubPane {
   readonly id: SubPaneId;
   readonly rank: number;
   /** Serie der Fläche (beliebiger Serientyp: Custom, Linie, …) */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Serien verschiedener Datenformen
-  readonly series: ISeriesApi<SeriesType, Time, any, any, any>;
+  readonly series: SubSeries;
   /** gewünschte Höhe (CSS-px): gemerkt, gesetzt oder gezogen; null = Standard der Fläche */
   want: number | null;
   /** Basisschlüssel der gemerkten Höhe (+ Seite '' / '.b') */
@@ -326,7 +335,10 @@ export class ChartController {
    * Unterflächen unter dem Kursbereich (Volumen, Stats, …), nach Rang geordnet (sub-panes.ts): Layout,
    * Trenner, Hover, gemerkte Höhen und Live-Weitergabe laufen generisch über diese Liste.
    */
-  private subs: SubPane[] = [];
+  private readonly stack: SubPaneStack<SubSeries, SubPane>;
+  private get subs(): readonly SubPane[] {
+    return this.stack.items;
+  }
   /** Seite des Panels für die gemerkten Höhen ('' = erste, '.b' = zweite; Etappe 6) */
   private paneSide = '';
   /** Chart-Container (Höhe vor dem ersten Layout der Bibliothek) */
@@ -502,6 +514,17 @@ export class ChartController {
     this.container = container;
     this.svc = svc ?? standaloneServices(api);
     this.live = this.svc.live.subscribe((k, m) => this.onLive(k, m));
+    this.stack = new SubPaneStack<SubSeries, SubPane>({
+      paneIndexOf: (s) => s.getPane().paneIndex(),
+      paneCount: () => this.chart.panes().length,
+      swapPanes: (a, b) => this.chart.swapPanes(a, b),
+      removeSeriesAndPane: (s) => {
+        const idx = s.getPane().paneIndex();
+        this.chart.removeSeries(s);
+        const p = this.chart.panes()[idx];
+        if (idx > 0 && p && p.getSeries().length === 0) this.chart.removePane(idx);
+      },
+    });
     this.chart = createChart(container, {
       autoSize: true,
       layout: {
@@ -1419,23 +1442,25 @@ export class ChartController {
       this.barsStats = true;
       if (this.sym) this.setSeries(this.sym.name, this.tf, this.currentAnchor());
     }
-    const created = on && !this.statsSeries;
-    if (created) {
+    this.statsWanted = on;
+    let created = false;
+    if (on && !this.statsSeries) {
       const total = this.paneTotal();
-      // Preisachse der Pane bleibt (eine unsichtbare rechte Achse in nur einer Pane bringt
-      // lightweight-charts 5.3 zum Absturz), zeigt aber nichts: leere Beschriftung, keine Striche
-      const series = this.chart.addCustomSeries(
-        new StatsSeriesView(this.statsCtx),
-        { priceFormat: { type: 'custom', formatter: () => '', minMove: 1 } },
-        this.chart.panes().length,
-      );
-      series.priceScale().applyOptions({ ticksVisible: false, borderVisible: false });
-      this.statsSeries = series;
-      this.addSub(
-        {
+      let series: ISeriesApi<'Custom', Time, StatsItem | WhitespaceData<Time>> | null = null;
+      const entry = this.addSub(() => {
+        // Preisachse der Pane bleibt (eine unsichtbare rechte Achse in nur einer Pane bringt
+        // lightweight-charts 5.3 zum Absturz), zeigt aber nichts: leere Beschriftung, keine Striche
+        const s = this.chart.addCustomSeries(
+          new StatsSeriesView(this.statsCtx),
+          { priceFormat: { type: 'custom', formatter: () => '', minMove: 1 } },
+          this.chart.panes().length,
+        );
+        series = s;
+        s.priceScale().applyOptions({ ticksVisible: false, borderVisible: false });
+        return {
           id: 'stats',
           rank: SUB_PANE_RANK.stats,
-          series,
+          series: s,
           heightKey: STATS_HEIGHT_KEY,
           resolve: (want, t) => {
             const n = this.statsCtx.rows.length;
@@ -1443,13 +1468,17 @@ export class ChartController {
           },
           dragged: (h) => statsKeptHeight(h, this.statsCtx.rows.length),
           hover: (q, time) => this.statsHover(q, time),
-          setItems: (items) => series.setData(items as StatsItem[]),
+          setItems: (items) => s.setData(items as StatsItem[]),
           autoScale: false,
           logoTop: false,
-        },
-        total,
-      );
-      this.refreshStats();
+        };
+      });
+      if (entry && series) {
+        this.statsSeries = series;
+        created = true;
+        this.subAdded(entry, total);
+        this.refreshStats();
+      }
     } else if (!on && this.statsSeries) {
       this.removeSub('stats');
       this.statsSeries = null;
@@ -1554,19 +1583,19 @@ export class ChartController {
     const total = this.paneTotal();
     const view = new VolumeSeriesView();
     view.qtyDecimals = this.sym?.qtyDecimals ?? 3;
-    const series = this.chart.addCustomSeries(
-      view,
-      { priceFormat: this.volPriceFormat() },
-      this.chart.panes().length,
-    );
-    series.priceScale().applyOptions({ scaleMargins: { top: VOLUME_TOP_MARGIN, bottom: 0 } });
-    this.volView = view;
-    this.volSeries = series;
-    this.addSub(
-      {
+    let series: ISeriesApi<'Custom', Time, VolumeItem | WhitespaceData<Time>> | null = null;
+    const entry = this.addSub(() => {
+      const s = this.chart.addCustomSeries(
+        view,
+        { priceFormat: this.volPriceFormat() },
+        this.chart.panes().length,
+      );
+      series = s;
+      s.priceScale().applyOptions({ scaleMargins: { top: VOLUME_TOP_MARGIN, bottom: 0 } });
+      return {
         id: 'vol',
         rank: SUB_PANE_RANK.vol,
-        series,
+        series: s,
         heightKey: VOLUME_HEIGHT_KEY,
         resolve: (want, t) => clampVolumeWant(want ?? volumeDefaultHeight(t), t),
         dragged: (h, t) => clampVolumeWant(h, t),
@@ -1575,13 +1604,16 @@ export class ChartController {
           if (!it || it.time !== p.t || !this.sym) return time;
           return `${volumeHoverText(it, this.sym.qtyDecimals, baseAsset(this.sym))} · ${time}`;
         },
-        setItems: (items) => series.setData(items as VolumeItem[]),
-        applyUpdates: (updates) => forwardBarUpdates(updates, [series]),
+        setItems: (items) => s.setData(items as VolumeItem[]),
+        applyUpdates: (updates) => forwardBarUpdates(updates, [s]),
         autoScale: true,
         logoTop: true,
-      },
-      total,
-    );
+      };
+    });
+    if (!entry || !series) return;
+    this.volView = view;
+    this.volSeries = series;
+    this.subAdded(entry, total);
   }
 
   /** CVD-Linie an/aus: Unterfläche zwischen Volumen und Stats (Rang in sub-panes.ts). */
@@ -1590,23 +1622,30 @@ export class ChartController {
     if (!on) {
       this.removeSub('cvd');
       this.cvdSeries = null;
+      this.cvdView = null;
       this.cvdCols = null;
       return;
     }
     const total = this.paneTotal();
-    this.cvdView = new CvdSeriesView();
-    const series = this.chart.addCustomSeries(
-      this.cvdView,
-      { priceFormat: this.volPriceFormat() },
-      this.chart.panes().length,
-    );
-    series.priceScale().applyOptions({ scaleMargins: { top: 0.2, bottom: 0.1 } });
-    this.cvdSeries = series;
-    this.addSub(
-      {
+    const view = new CvdSeriesView();
+    view.anchor = () => this.cvdAnchor();
+    let series: ISeriesApi<'Custom', Time, CvdDatum> | null = null;
+    const entry = this.addSub(() => {
+      const s = this.chart.addCustomSeries(
+        view,
+        {
+          priceFormat: this.volPriceFormat(),
+          // „fortlaufend": Skala über die angezeigten (verankerten) Werte; „je Tag": Standard
+          autoscaleInfoProvider: (base: () => AutoscaleInfo | null) => this.cvdAutoscale(base),
+        },
+        this.chart.panes().length,
+      );
+      series = s;
+      s.priceScale().applyOptions({ scaleMargins: { top: 0.2, bottom: 0.1 } });
+      return {
         id: 'cvd',
         rank: SUB_PANE_RANK.cvd,
-        series,
+        series: s,
         heightKey: CVD_HEIGHT_KEY,
         resolve: (want, t) => clampCvdWant(want ?? cvdDefaultHeight(t), t),
         dragged: (h, t) => clampCvdWant(h, t),
@@ -1615,18 +1654,29 @@ export class ChartController {
         applyUpdates: (updates) => this.cvdLiveUpdates(updates),
         autoScale: true,
         logoTop: true,
-      },
-      total,
-    );
+      };
+    });
+    if (!entry || !series) return;
+    this.cvdView = view;
+    this.cvdSeries = series;
+    this.subAdded(entry, total);
   }
 
   /** CVD-Linie: Serie, Modus und Spalten des Fensters (null = aus) */
   private cvdSeries: ISeriesApi<'Custom', Time, CvdDatum> | null = null;
   private cvdView: CvdSeriesView | null = null;
+  /** gewählter Modus (URL); wirksam ist effectiveCvdMode (bei ≥ 1d immer fortlaufend) */
   private cvdMode: CvdMode = 'day';
   private cvdCols: CvdColumns | null = null;
+  /** Eingaben der letzten Rechnung (Live schreibt mit denselben fort, ohne gapChunks je Tick) */
+  private cvdIn: CvdInput | null = null;
+  private cvdEff: { mode: CvdMode; note: string } = { mode: 'day', note: '' };
   /** Zahl der Items beim letzten Setzen der CVD-Daten (Live: nur das Ende einzeln nachführen) */
   private cvdLen = 0;
+  /** Anker „ab linkem Bildrand": Merker (Index der ersten sichtbaren Kerze, Datenstand) */
+  private cvdAnchorKey = '';
+  private cvdAnchorVal: CvdAnchor | null = null;
+  private cvdRev = 0;
 
   /** Eingaben der CVD-Rechnung – dieselben wie für die Stats-Zeile „CVD Tag" (refreshStats). */
   private cvdInput(): CvdInput {
@@ -1645,59 +1695,123 @@ export class ChartController {
   private refreshCvd(): void {
     const series = this.cvdSeries;
     if (!series) return;
+    this.cvdRev++;
+    this.cvdEff = effectiveCvdMode(this.cvdMode, this.tfSec, this.tf);
+    if (this.cvdView)
+      this.cvdView.legend = cvdLegend({
+        mode: this.cvdEff.mode,
+        aligned: cvdAligned(this.profile.offsetH, this.tfSec),
+        note: this.cvdEff.note,
+      });
     if (!this.sym || this.items.length === 0) {
       this.cvdCols = null;
+      this.cvdIn = null;
       this.cvdLen = 0;
       series.setData([]);
       return;
     }
-    this.cvdCols = computeCvd(this.items, this.cvdInput(), this.cvdMode);
+    this.cvdIn = this.cvdInput();
+    this.cvdCols = computeCvd(this.items, this.cvdIn, this.cvdEff.mode);
     series.setData(cvdPoints(this.items, this.cvdCols, this.sym.qtyDecimals));
     this.cvdLen = this.items.length;
   }
 
   /**
-   * Live: CVD neu rechnen (O(Bars), Präfixsumme); betreffen die Änderungen nur das Ende (laufende bzw.
-   * neue Kerze), nur diese Punkte nachführen – sonst (Korrektur weiter vorn) alles neu setzen, weil sich
-   * alle späteren Werte des Abschnitts ändern.
+   * Live (H2): nur die betroffenen Punkte am Ende aus dem jeweils vorigen fortschreiben (laufende bzw.
+   * neue Kerze) – keine Neuberechnung der ganzen Reihe, Arrays wachsen nur bei neuen Kerzen. Eine
+   * Korrektur weiter vorn ändert alle späteren Werte des Abschnitts: dann alles neu.
    */
   private cvdLiveUpdates(updates: readonly { item: BarItem; historical: boolean }[]): void {
     const series = this.cvdSeries;
     if (!series || !this.sym || updates.length === 0) return;
     let first = Infinity;
     for (const u of updates) first = Math.min(first, indexAtOrBefore(this.items, u.item.time));
-    if (!(first >= this.cvdLen - 1) || !this.cvdCols) {
+    if (!(first >= this.cvdLen - 1) || !this.cvdCols || !this.cvdIn) {
       this.refreshCvd();
       return;
     }
-    this.cvdCols = computeCvd(this.items, this.cvdInput(), this.cvdMode);
+    this.cvdCols = extendCvd(this.cvdCols, this.items, first, this.cvdIn, this.cvdEff.mode);
+    this.cvdRev++;
     const scale = 10 ** this.sym.qtyDecimals;
     for (let i = Math.max(0, first); i < this.items.length; i++)
       series.update(cvdPointAt(this.items, this.cvdCols, i, scale));
     this.cvdLen = this.items.length;
   }
 
-  /** Tooltip über der CVD-Linie: Wert (wie „CVD Tag" im Stats-Grid) und Delta der Kerze. */
+  /**
+   * Anker „ab linkem Bildrand" (wirksamer Modus fortlaufend): erste Kerze, deren Mitte im Bild liegt.
+   * Je Frame von Renderer und Skala gelesen (gleicher Wert), nur bei neuem Index/Datenstand neu – beim
+   * Scrollen verschiebt sich die Linie nur (billiger Versatz, kein setData).
+   */
+  private cvdAnchor(): CvdAnchor | null {
+    if (this.cvdEff.mode !== 'run' || !this.cvdCols || !this.sym || this.items.length === 0)
+      return null;
+    const lr = this.chart.timeScale().getVisibleLogicalRange();
+    if (!lr) return null;
+    const idx = Math.min(this.items.length - 1, Math.max(0, Math.ceil(lr.from - 1e-6)));
+    const key = `${idx}|${this.cvdRev}`;
+    if (key !== this.cvdAnchorKey) {
+      this.cvdAnchorKey = key;
+      this.cvdAnchorVal = cvdAnchorAt(this.cvdCols, this.items, idx, 10 ** this.sym.qtyDecimals);
+    }
+    return this.cvdAnchorVal;
+  }
+
+  /** Skala der CVD-Fläche: „fortlaufend" über die angezeigten Werte des sichtbaren Bereichs (± 1 Bar). */
+  private cvdAutoscale(base: () => AutoscaleInfo | null): AutoscaleInfo | null {
+    const a = this.cvdAnchor();
+    const c = this.cvdCols;
+    if (!a || !c || !this.sym) return base();
+    const lr = this.chart.timeScale().getVisibleLogicalRange();
+    if (!lr) return base();
+    const n = this.items.length;
+    const i0 = Math.max(0, Math.floor(lr.from) - 1);
+    const i1 = Math.min(n - 1, Math.ceil(lr.to) + 1);
+    const scale = 10 ** this.sym.qtyDecimals;
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (let i = i0; i <= i1; i++) {
+      const v = c.cvd[i]!;
+      if (!Number.isFinite(v)) continue;
+      const shown = cvdShown(v / scale, c.from[i]!, a);
+      if (shown < lo) lo = shown;
+      if (shown > hi) hi = shown;
+    }
+    if (!(hi >= lo)) return base();
+    return { priceRange: { minValue: lo, maxValue: hi } };
+  }
+
+  /** Tooltip über der CVD-Linie: Wert (wie „CVD Tag" im Stats-Grid bzw. ab linkem Bildrand), Delta. */
   private cvdHover(p: { t: number }, time: string): string {
     const i = indexAtOrBefore(this.items, p.t);
     const it = this.items[i];
     const c = this.cvdCols;
     if (!it || it.time !== p.t || !this.sym || !c) return time;
+    const scale = 10 ** this.sym.qtyDecimals;
+    const a = this.cvdAnchor();
+    const from = c.from[i]!;
+    const shownLots = a ? cvdShown(c.cvd[i]! / scale, from, a) * scale : c.cvd[i]!;
     const txt = cvdHoverText({
       item: it,
-      cvdLots: c.cvd[i]!,
-      from: c.from[i]!,
-      mode: this.cvdMode,
+      cvdLots: shownLots,
+      from,
+      mode: this.cvdEff.mode,
       aligned: cvdAligned(this.profile.offsetH, this.tfSec),
       qtyDecimals: this.sym.qtyDecimals,
       base: baseAsset(this.sym),
+      anchorT: a && from === a.from ? a.t : null,
+      note: this.cvdEff.note,
     });
     return `${txt} · ${time}`;
   }
 
-  /** Abgeleitete Daten der Unterflächen neu (Tagesgrenze geändert): CVD-Linie und Stats-Grid. */
+  /**
+   * Abgeleitete Daten neu nach Footprint-/Profiloptionen: die CVD-Linie nur, wenn sich ihre Eingaben
+   * geändert haben (Tagesgrenze) – andere Optionen (POC, Typ, …) setzen sie nicht neu (H2).
+   */
   refreshDerived(): void {
-    this.refreshCvd();
+    if (this.cvdSeries && this.cvdIn && this.cvdIn.offsetH !== this.profile.offsetH)
+      this.refreshCvd();
     this.refreshStats();
   }
 
@@ -1708,33 +1822,52 @@ export class ChartController {
   }
 
   /**
-   * Neue Unterfläche (Serie bereits in einer neuen Pane am Ende angelegt): an ihren Rang verschieben,
-   * gemerkte Höhe der Seite laden, alle Höhen neu verteilen (totalPx = Chart-Höhe vor dem Anlegen –
-   * die Bibliothek meldet neue Höhen erst nach ihrem Layout).
+   * Neue Unterfläche über den fehlersicheren Stapel anlegen (sub-panes.ts SubPaneStack: Reihenfolge per
+   * swapPanes im Modell). null = fehlgeschlagen – Serie und Pane sind wieder entfernt; neuer Versuch im
+   * nächsten Frame (höchstens einige Male hintereinander).
    */
-  private addSub(spec: Omit<SubPane, 'want'>, totalPx: number): void {
-    const idx = subPaneIndex(
-      spec.rank,
-      this.subs.map((x) => x.rank),
-    );
-    const pane = spec.series.getPane();
-    if (pane.paneIndex() !== idx) pane.moveTo(idx);
-    const sub: SubPane = { ...spec, want: loadPaneHeight(spec.heightKey, this.paneSide) };
-    this.subs = [...this.subs, sub].sort((a, b) => a.rank - b.rank);
+  private addSub(make: () => Omit<SubPane, 'want'>): SubPane | null {
+    let made: SubPane | null = null;
+    const ok = this.stack.add(() => {
+      made = { ...make(), want: null };
+      return made;
+    });
+    if (!ok || !made) {
+      this.scheduleSubRetry();
+      return null;
+    }
+    this.subRetries = 0;
+    return made;
+  }
+
+  /** Nach erfolgreichem Anlegen (Felder des Aufrufers gesetzt): Höhe, Daten, Layout. */
+  private subAdded(sub: SubPane, totalPx: number): void {
+    sub.want = loadPaneHeight(sub.heightKey, this.paneSide);
     sub.setItems(this.items);
     this.subsChanged(totalPx);
   }
 
+  private subRetries = 0;
+  private subRetryReq = 0;
+  /** Stats-Grid gewünscht (für den erneuten Versuch nach einem Fehler) */
+  private statsWanted = false;
+
+  private scheduleSubRetry(): void {
+    if (this.subRetryReq || this.subRetries >= 5) return;
+    this.subRetries++;
+    this.subRetryReq = requestAnimationFrame(() => {
+      this.subRetryReq = 0;
+      if (this.destroyed) return;
+      this.syncSubPanes();
+      if (this.statsWanted && !this.statsSeries) this.setStats(true, this.statsCtx.rows);
+    });
+  }
+
   /** Unterfläche entfernen (Serie und ihre dann leere Pane), Höhen neu verteilen. */
   private removeSub(id: SubPaneId): void {
-    const sub = this.subs.find((x) => x.id === id);
-    if (!sub) return;
+    if (!this.stack.has(id)) return;
     const total = this.paneTotal();
-    const idx = sub.series.getPane().paneIndex();
-    this.chart.removeSeries(sub.series);
-    const p = this.chart.panes()[idx];
-    if (idx > 0 && p && p.getSeries().length === 0) this.chart.removePane(idx);
-    this.subs = this.subs.filter((x) => x !== sub);
+    this.stack.remove(id);
     this.subsChanged(total);
   }
 
@@ -1973,7 +2106,9 @@ export class ChartController {
       notice: [
         this.noFootprint && this.noFootprint !== this.blocked ? this.noFootprint : '',
         subPaneHiddenNote(this.subHidden),
-        this.cvdSeries && this.cvdMode === 'day' && !cvdAligned(this.profile.offsetH, this.tfSec)
+        this.cvdSeries &&
+        this.cvdEff.mode === 'day' &&
+        !cvdAligned(this.profile.offsetH, this.tfSec)
           ? CVD_UNALIGNED
           : '',
       ]
