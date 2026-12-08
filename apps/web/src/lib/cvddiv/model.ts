@@ -338,6 +338,30 @@ export function dvCvdSegment(
   return { v1: v2 - dCLots / 10 ** qd, v2 };
 }
 
+/**
+ * Erster Punkt (xa, ya) außerhalb der Fläche [m, H − m]: Ende der Linie dort, wo sie vom zweiten Punkt (xb, yb, in
+ * der Fläche) aus den Rand schneidet; clipped = Rand oder null (Punkt sichtbar).
+ */
+export function dvClipToPane(
+  xa: number,
+  ya: number,
+  xb: number,
+  yb: number,
+  H: number,
+  m = 0,
+): { x: number; y: number; clipped: 'top' | 'bottom' | null } {
+  const lo = m;
+  const hi = H - m;
+  if (ya >= lo && ya <= hi) return { x: xa, y: ya, clipped: null };
+  const edge = ya < lo ? lo : hi;
+  const t = ya === yb ? 1 : (edge - yb) / (ya - yb);
+  return {
+    x: xb + (xa - xb) * Math.max(0, Math.min(1, t)),
+    y: edge,
+    clipped: ya < lo ? 'top' : 'bottom',
+  };
+}
+
 // ---------------------------------------------------------------- vorläufige Tage
 
 /**

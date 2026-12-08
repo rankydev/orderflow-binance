@@ -29,11 +29,13 @@ import {
   dvBands,
   dvBlockRange,
   dvCounts,
+  dvClipToPane,
   dvCvdSegment,
   dvGroups,
   dvNeedsReload,
   dvNextTick,
   dvProvisionalDays,
+  dvQty,
   dvTooltip,
   dvWantedBlocks,
   parseDvBody,
@@ -612,20 +614,43 @@ export class DvLayer implements IPanePrimitive<Time> {
       const yb = this.host.cvdToY(seg.v2);
       if (ya === null || yb === null) continue;
       const col = !g.shown ? DV_HIDDEN_COLOR : m.side === 'up' ? DV_UP_COLOR : DV_DOWN_COLOR;
+      // erster Punkt außerhalb der Skala: Linie am Rand begrenzen, dort Pfeil und ΔC als Zahl
+      const H = scope.mediaSize.height;
+      const end = dvClipToPane(xa, ya, xb, yb, H, 3);
       ctx.strokeStyle = col;
       ctx.fillStyle = col;
       ctx.globalAlpha = g.shown ? 0.8 : 0.6;
       ctx.lineWidth = Math.max(1, Math.round(1.2 * hpr));
       ctx.setLineDash(g.shown && m.state !== 'vorlaeufig' ? [] : [4 * hpr, 3 * hpr]);
       ctx.beginPath();
-      ctx.moveTo(xa * hpr, ya * vpr);
+      ctx.moveTo(end.x * hpr, end.y * vpr);
       ctx.lineTo(xb * hpr, yb * vpr);
       ctx.stroke();
       ctx.setLineDash([]);
-      // erster Punkt hohl (er liegt nicht zwingend auf der angezeigten Linie), zweiter gefüllt
-      ctx.beginPath();
-      ctx.arc(xa * hpr, ya * vpr, 2.5 * hpr, 0, Math.PI * 2);
-      ctx.stroke();
+      if (end.clipped === null) {
+        // erster Punkt hohl (er liegt nicht zwingend auf der angezeigten Linie)
+        ctx.beginPath();
+        ctx.arc(xa * hpr, ya * vpr, 2.5 * hpr, 0, Math.PI * 2);
+        ctx.stroke();
+      } else {
+        const dir = end.clipped === 'top' ? -1 : 1;
+        const cx = end.x * hpr;
+        const cy = end.y * vpr;
+        ctx.beginPath();
+        ctx.moveTo(cx - 4 * hpr, cy - dir * 2 * vpr);
+        ctx.lineTo(cx + 4 * hpr, cy - dir * 2 * vpr);
+        ctx.lineTo(cx, cy + dir * 3 * vpr);
+        ctx.closePath();
+        ctx.fill();
+        ctx.font = `${Math.round(10 * vpr)}px system-ui, sans-serif`;
+        ctx.textBaseline = end.clipped === 'top' ? 'top' : 'bottom';
+        ctx.fillText(
+          `ΔC ${m.dC >= 0 ? '+' : '−'}${dvQty(Math.abs(m.dC), s.qtyDecimals)}`,
+          cx + 6 * hpr,
+          cy - dir * 2 * vpr,
+        );
+      }
+      // zweiter Punkt gefüllt (auf der angezeigten Linie)
       ctx.beginPath();
       ctx.arc(xb * hpr, yb * vpr, 2.5 * hpr, 0, Math.PI * 2);
       ctx.fill();

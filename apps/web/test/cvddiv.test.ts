@@ -6,6 +6,7 @@ import { DvLayer, type DvHost } from '../src/lib/cvddiv/layer.ts';
 import {
   DAY_MS,
   DV_DEFAULT_PARAMS,
+  dvClipToPane,
   dvCvdSegment,
   dvLastTick,
   dvNeedsReload,
@@ -270,6 +271,19 @@ describe('Linie in der CVD-Fläche', () => {
     expect(s.v2 - s.v1).toBeCloseTo(-230, 9);
     expect(dvCvdSegment(null, 1, 3)).toBeNull();
     expect(dvCvdSegment(Number.NaN, 1, 3)).toBeNull();
+  });
+});
+
+describe('Begrenzung der CVD-Linie auf die Fläche', () => {
+  it('erster Punkt sichtbar: unverändert; außerhalb: Schnitt mit dem Rand, Seite benannt', () => {
+    expect(dvClipToPane(10, 50, 110, 80, 100)).toEqual({ x: 10, y: 50, clipped: null });
+    // von (110, 80) nach (10, 280): Unterkante 100 nach 1/10 des Wegs → x = 100
+    expect(dvClipToPane(10, 280, 110, 80, 100)).toEqual({ x: 100, y: 100, clipped: 'bottom' });
+    // nach oben über den Rand (Rand 3 px): Schnitt bei y = 3
+    const t = dvClipToPane(10, -120, 110, 80, 100, 3);
+    expect(t.clipped).toBe('top');
+    expect(t.y).toBe(3);
+    expect(t.x).toBeCloseTo(110 - (100 * 77) / 200, 9);
   });
 });
 
