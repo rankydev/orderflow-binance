@@ -383,7 +383,29 @@ export interface RunResult {
   terciles: Record<string, [number, number]>;
   slices: Record<string, SliceStat>;
   tailEvents: number;
+  /** je "tf variant", erste Ausbrüche beider Coins: Korrelation log(Vol.-Quotient)/log(Spanne/ATR), Anteil erhöht */
+  context: Record<string, { corrLogVolSize: number; shareElevated: number }>;
   seconds: number;
+}
+
+/** Commit, mit dem die Konstanten VB festgeschrieben und der eine Lauf gerechnet wurde (§17). */
+export const VB_COMMIT = 'ccb0a5f';
+
+/** Pearson-Korrelation; NaN bei weniger als 2 Werten oder ohne Streuung. */
+export function corr(xs: readonly number[], ys: readonly number[]): number {
+  const n = xs.length;
+  if (n < 2) return NaN;
+  const mx = xs.reduce((a, b) => a + b, 0) / n;
+  const my = ys.reduce((a, b) => a + b, 0) / n;
+  let sxy = 0;
+  let sxx = 0;
+  let syy = 0;
+  for (let i = 0; i < n; i++) {
+    sxy += (xs[i]! - mx) * (ys[i]! - my);
+    sxx += (xs[i]! - mx) ** 2;
+    syy += (ys[i]! - my) ** 2;
+  }
+  return sxx > 0 && syy > 0 ? sxy / Math.sqrt(sxx * syy) : NaN;
 }
 
 export function renderReport(r: RunResult): string {
@@ -395,7 +417,7 @@ export function renderReport(r: RunResult): string {
     '',
     `> **Hinweis:** ${NOTICE}.`,
     '',
-    `Zeitraum ${r.from} … ${r.to} (Entwicklung; Tage ab 2026-09-01 gesperrt). Konstanten-Commit \`${r.commit}\`. ` +
+    `Zeitraum ${r.from} … ${r.to} (Entwicklung; Tage ab 2026-09-01 gesperrt). Konstanten-Commit \`${VB_COMMIT}\` (Bericht erzeugt mit \`${r.commit}\`). ` +
       `Coins ${VB.symbols.join(', ')}; Zeitrahmen ${VB.tfs.join(' / ')} min; VA des UTC-Vortags (Volumenprofil bzw. TPO, ` +
       `wie Labor/Chart: VA 70 %, Zeilenmitte). Ausbruch = erste Kerze mit Schluss über VAH bzw. unter VAL nach mindestens ` +
       `einem Schluss innerhalb (am selben Tag). „Erhöht" = Volumen ÷ Median der ${VB.volLookback} Kerzen davor ≥ ${nf(VB.elevated, 1)}. ` +
@@ -445,6 +467,8 @@ export function renderReport(r: RunResult): string {
         `| ${tf} min | ${v.toUpperCase()} | ${['elevWith', 'elevAgainst', 'notWith', 'notAgainst'].map((k) => `n ${g[k]!.n}: ${share(g[k]!)}`).join(' | ')} |`,
       );
     }
+
+  o.push(...interpretation(r));
 
   for (const tf of VB.tfs)
     for (const v of VB.variants as readonly Variant[]) {
@@ -547,9 +571,62 @@ export function renderReport(r: RunResult): string {
     '- Die Drittel-Grenzen der Kerzengröße sind über die ganze Stichprobe bestimmt (Beschreibung, keine Vorhersageregel).',
     '- „Bleibt draußen" hängt mechanisch am Abstand des Schlusses zur Kante; Spalte „Abstand" beachten.',
     '- Die Entwicklung wurde für Reaktionen an VAH/VAL schon im Labor benutzt (va-edge-*) – das ist keine frische Stichprobe.',
+    '- „Bleibt draußen" prüft nur die Rückkehr in die VA; ein Schluss, der ohne Schluss innerhalb auf die andere Seite durchschlägt, zählt als draußen (praktisch bedeutungslos). „Schluss draußen" und „Zeit draußen" prüfen die Seite.',
+    '- Ausbrüche an Tagen mit VP-Tail-Markierung des Vortags sind mitgezählt, ohne Gegenprobe ohne sie.',
+    '- Viele erste Ausbrüche liegen kurz nach 00:00 UTC (Scharfschalten am selben Tag); eine Aufteilung nach Tageszeit gibt es nicht.',
     '',
   );
   return o.join('\n');
+}
+
+/** Kennzahlen zur Einordnung je Zeitrahmen und Variante (nur erste Ausbrüche beider Coins). */
+export function contextOf(events: readonly VbEvent[]): RunResult['context'] {
+  const out: RunResult['context'] = {};
+  for (const tf of VB.tfs)
+    for (const v of VB.variants) {
+      const es = events.filter((e) => e.tf === tf && e.variant === v && e.rep === 0);
+      out[`${tf} ${v}`] = {
+        corrLogVolSize: corr(
+          es.map((e) => Math.log(e.volRatio)),
+          es.map((e) => Math.log(e.sizeAtr)),
+        ),
+        shareElevated: es.length ? es.filter(isElevated).length / es.length : NaN,
+      };
+    }
+  return out;
+}
+
+/** Lesehilfe (Review 1, W1–W3, H1, H2): was die Zahlen hergeben und was nicht. */
+function interpretation(r: RunResult): string[] {
+  const S = (tf: number, v: string, per = 'gesamt') => r.slices[`${tf} ${v} beide ${per}`]!;
+  const all = VB.tfs.flatMap((tf) => VB.variants.map((v) => [tf, v] as const));
+  const lbl = (tf: number, v: string) => `${tf} min ${v.toUpperCase()}`;
+  const list = (f: (tf: number, v: string) => string) =>
+    all.map(([tf, v]) => `${lbl(tf, v)} ${f(tf, v)}`).join('; ');
+  const ctx = (tf: number, v: string) => r.context[`${tf} ${v}`]!;
+  const st = (g: GroupStat) => `${pc(g.share.stays)} %`;
+  const dv = (tf: number, v: string, per: string) =>
+    pp(S(tf, v, per).diffs['elev-not:stays']!.value);
+  return [
+    '',
+    '## Einordnung (Lesehilfe)',
+    '',
+    `- **Volumen und Kerzengröße sind kaum zu trennen.** Korrelation log(Vol.-Quotient) zu log(Spanne/ATR) der ersten Ausbrüche: ${list((tf, v) => nf(ctx(tf, v).corrLogVolSize))}. ` +
+      `Große, volumenstarke Ausbruchskerzen mit weitem Schluss jenseits der Kante bleiben häufiger draußen (oberes Drittel der Kerzengröße, erhöht: ${list((tf, v) => st(S(tf, v).groups.s2elev!))}), ` +
+      'doch auch von ihnen kehren die meisten binnen 60 min in die VA zurück.',
+    '- **Ob Volumen über die Kerzengröße hinaus etwas sagt, ist nur für kleine und mittlere Kerzen prüfbar** – im oberen Drittel gibt es fast keine nicht erhöhten Ausbrüche. ' +
+      'Dort ist kein zusätzlicher Vorteil zu sehen; die Bereiche sind aber breit (etwa ± 5 bis 8 pp), ein Effekt von wenigen pp ist damit nicht ausgeschlossen. ' +
+      'Für große Kerzen gibt es keine Vergleichsgruppe.',
+    `- **„Erhöht" (≥ 1,5) trennt kaum:** Anteil erhöht unter den ersten Ausbrüchen ${list((tf, v) => `${pc(ctx(tf, v).shareElevated)} %`)}. ` +
+      `Bei 1 min ist die Stufe 1,5–2,5 nicht besser als „nicht erhöht" (${VB.variants.map((v) => `${v.toUpperCase()} ${st(S(1, v).groups.tier2!)} gegen ${st(S(1, v).groups.not!)}`).join('; ')}); ` +
+      `der Rohvorteil liegt in der Stufe ≥ 2,5 (${list((tf, v) => st(S(tf, v).groups.tier3!))}), also bei den großen Kerzen.`,
+    `- **Zeitliche Stabilität:** Unterschied erhöht − nicht erhöht (bleibt draußen) in Hälfte 1 / Hälfte 2: ${list((tf, v) => `${dv(tf, v, 'H1')} / ${dv(tf, v, 'H2')} pp`)}. ` +
+      'Bei 1 min ist der Rohvorteil im Wesentlichen ein Befund der zweiten Hälfte, bei 5 min ist er über beide Hälften ähnlich.',
+    `- **Zeitrahmen nicht direkt vergleichbar:** „bleibt draußen" prüft bei 1 min ${VB.windowMin} Schlüsse, bei 5 min ${VB.windowMin / 5}; ein Teil des Unterschieds der Grundraten ist mechanisch. ` +
+      'Zwischen den Zeitrahmen vergleichbar sind „Schluss draußen nach 60 min" und „Zeit draußen" (beide aus 1-min-Schlüssen).',
+    '- **Gegenseite nur grob:** gemessen wird nur das Vorzeichen des Deltas *der Ausbruchskerze*; „gegen" ist selten und geht mit kleineren Kerzen und geringerem Abstand einher. ' +
+      'Wie die Gegenseite *danach* reagiert (Delta der folgenden Kerzen, Delta im Verhältnis zum Volumen), beantwortet diese Auswertung nicht.',
+  ];
 }
 
 // ------------------------------------------------------------------------------------------- Lauf
@@ -612,6 +689,7 @@ export function run(o: { researchDir: string; outDir: string }): RunResult {
     terciles,
     slices,
     tailEvents: ex.events.filter((e) => e.tail).length,
+    context: contextOf(ex.events),
     seconds: (Date.now() - t0) / 1000,
   };
   mkdirSync(o.outDir, { recursive: true });
@@ -622,7 +700,12 @@ export function run(o: { researchDir: string; outDir: string }): RunResult {
     'tf',
     'variant',
     'day',
+    'tClose',
     'edge',
+    'dir',
+    'vah',
+    'val',
+    'atr',
     'rep',
     'tail',
     'volRatio',
@@ -639,7 +722,19 @@ export function run(o: { researchDir: string; outDir: string }): RunResult {
     join(o.outDir, 'va-breakout-events.json'),
     JSON.stringify({
       keys,
-      rows: ex.events.map((e) => keys.map((k) => (k === 'day' ? formatDay(e.day) : e[k]))),
+      rows: ex.events.map((e) =>
+        keys.map((k) =>
+          k === 'day'
+            ? formatDay(e.day)
+            : k === 'tClose'
+              ? new Date(e.tClose).toISOString()
+              : k === 'dir'
+                ? e.edge === 'up'
+                  ? 1
+                  : -1
+                : e[k],
+        ),
+      ),
     }),
   );
   return r;

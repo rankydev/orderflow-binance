@@ -1,8 +1,8 @@
 // VA-Ausbruch (va-breakout.ts, va-breakout-run.ts): Ausbruchserkennung (Scharfschalten, erster/Wiederholung, kein
 // Zukunftswissen), Volumen-Quotient, Ergebnisgrößen an handgebauten Kerzenreihen, Sperre.
-import { LockedPeriodError } from '@orderflow/core/lab';
+import { emptyLabDay, LockedPeriodError, type LabData, type LabDay } from '@orderflow/core/lab';
 import { describe, expect, it } from 'vitest';
-import { assertDevRange, sliceStats } from '../src/va-breakout-run.ts';
+import { assertDevRange, corr, sliceStats, vaByDay } from '../src/va-breakout-run.ts';
 import {
   atr1m,
   barAt,
@@ -95,6 +95,7 @@ describe('detectBreakouts', () => {
     const meta = { sym: 'X', variant: 'vp' as const, tail: false };
     const b0 = detectBreakouts(s, 1, VA, 1)[0]!;
     const e0 = evaluate(s, b0, VA, 1, meta) as VbEvent;
+    expect([e0.tClose, e0.vah, e0.val, e0.atr]).toEqual([(D1 + 101) * 60_000, 110, 90, 2]);
     const t = series();
     t.c.set(s.c);
     t.h.set(s.h);
@@ -217,6 +218,10 @@ describe('Bootstrap und Gruppen', () => {
       edge: 'up',
       rep,
       tail: false,
+      tClose: 0,
+      vah: 110,
+      val: 90,
+      atr: 1,
       volRatio: vr,
       deltaWith: true,
       sizeAtr: 1,
@@ -238,5 +243,60 @@ describe('Bootstrap und Gruppen', () => {
     expect(s.groups.tier0!.few).toBe(true);
     expect(s.diffs['elev-not:stays']!.value).toBe(0.5);
     expect(s.diffs['elev-not:stays']!.range!.lo).toBeGreaterThan(0.2);
+  });
+});
+
+describe('VA des Vortags (vaByDay)', () => {
+  /** Tag um `p`: alle Minuten Schluss p, Profilzeilen p − 20 … p + 20 (Zeilengröße 10) mit Spitze bei p. */
+  const day = (p: number): LabDay => {
+    const d = emptyLabDay(10);
+    for (const k of ['o', 'c', 'buy', 'sell'] as const) d[k].fill(k === 'o' || k === 'c' ? p : 5);
+    d.h.fill(p + 1);
+    d.l.fill(p - 1);
+    return {
+      ...d,
+      usable: true,
+      tailLossPct: 0,
+      vp: {
+        rowPx: 10,
+        px: [p - 20, p - 10, p, p + 10, p + 20],
+        buy: [1, 2, 10, 2, 1],
+        sell: [0, 0, 0, 0, 0],
+      },
+    };
+  };
+  const D0 = 20_000;
+  const data: LabData = {
+    series: new Map([
+      [
+        'X',
+        {
+          sym: 'X',
+          units: { tick: 1, rowPx: 10 },
+          firstDay: D0,
+          days: [day(1000), day(2000)],
+          funding: [],
+        },
+      ],
+    ]),
+  };
+  it('Tag d bekommt die VA aus Tag d − 1 (VP und TPO), nie aus dem Tag selbst', () => {
+    const m = vaByDay(data, 'X', D0 + 1, D0 + 2);
+    const in1000 = (va: { val: number; vah: number } | null) =>
+      !!va && va.val >= 980 && va.vah <= 1030;
+    const in2000 = (va: { val: number; vah: number } | null) =>
+      !!va && va.val >= 1980 && va.vah <= 2030;
+    expect(in1000(m.get(D0 + 1)!.vp)).toBe(true);
+    expect(in1000(m.get(D0 + 1)!.tpo)).toBe(true);
+    expect(in2000(m.get(D0 + 2)!.vp)).toBe(true);
+    expect(in2000(m.get(D0 + 2)!.tpo)).toBe(true);
+    // erster Tag hat keinen Vortag → keine VA
+    expect(vaByDay(data, 'X', D0, D0).has(D0)).toBe(false);
+  });
+
+  it('corr', () => {
+    expect(corr([1, 2, 3], [2, 4, 6])).toBeCloseTo(1);
+    expect(corr([1, 2, 3], [3, 2, 1])).toBeCloseTo(-1);
+    expect(corr([1], [1])).toBeNaN();
   });
 });

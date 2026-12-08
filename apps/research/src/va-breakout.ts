@@ -220,6 +220,12 @@ export interface VbEvent {
   rep: number;
   /** VP-Level des Vortags mit Tail-Verlust > 0,1 % (Labor-Markierung) */
   tail: boolean;
+  /** Schluss der Ausbruchskerze (ms UTC) = Beginn des Ergebnisfensters (nur Ausgabe) */
+  tClose: number;
+  /** VA des Vortags und 1-min-ATR zum Ausbruch, in Preis-Einheiten des Symbols (nur Ausgabe) */
+  vah: number;
+  val: number;
+  atr: number;
   volRatio: number;
   /** Delta der Ausbruchskerze in Ausbruchsrichtung (> 0); 0 zählt als „gegen" */
   deltaWith: boolean;
@@ -259,6 +265,10 @@ export function evaluate(
     day: b.day,
     edge: b.edge,
     rep: b.rep,
+    tClose: (s.firstDay * 1440 + end) * 60_000,
+    vah: va.vah,
+    val: va.val,
+    atr,
     volRatio: vr,
     deltaWith: dir * b.bar.delta > 0,
     sizeAtr: (b.bar.h - b.bar.l) / atr,

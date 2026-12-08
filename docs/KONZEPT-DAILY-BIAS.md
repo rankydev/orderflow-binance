@@ -1465,9 +1465,24 @@ Werkzeug `apps/research/src/va-breakout.ts` (Rechenkern, Konstanten `VB`) und `v
   verbraucht.
 - **Einordnung:** erkundend, nicht bestätigt. Die Entwicklung ist für Reaktionen an VAH/VAL schon benutzt (`va-edge-*`,
   §13); ein auffälliges Ergebnis hier wäre ein Kandidat für eine spätere, vorab festgelegte Prüfung, kein Befund.
-- Ergebnisse liegen außerhalb des Repos (Bericht + JSON im per `--out` genannten Ordner).
-- **Lauf:** einmal am 2026-12-09 mit Konstanten-Commit `ccb0a5f` (37 665 ausgewertete Ausbrüche, davon ≈ 5 000 erste je
-  Tag/Kante über 4 Varianten; Laufzeit 9 s).
+- **Lauf:** einmal am 2026-12-09 mit Konstanten-Commit `ccb0a5f` (37 665 ausgewertete Ausbrüche, davon 5 103 erste je
+  Tag/Kante über 4 Varianten; Laufzeit 9 s). Nach Review 1 nur Bericht und Ausgabe erweitert (Lesehilfe, Zeitstempel/VA/ATR
+  je Ereignis); ein Kontrolllauf ergab identische Kennzahlen.
+- **Ablage:** `<Hauptrepo>/data/research/studies/va-breakout-2026-12-09/` (`va-breakout.md`, `va-breakout.json`,
+  `va-breakout-events.json`; git-ignoriert wie die ganze Forschungsbasis). Bewusst nicht unter `results/`: dort erwartet
+  die Labor-Übersicht nur Setup-Hash-Ordner.
+- **Ergebnis (BTC+ETH, erster Ausbruch je Tag und Kante):**
+  - „Bleibt draußen" (kein Schluss zurück in der VA binnen 60 min) ist selten: 1 min 15 %, 5 min 26–30 %. Nach 60 min
+    schließen nur 49–54 % noch draußen. Erhöht − nicht erhöht roh: +3,3 bis +8,6 pp.
+  - Volumen-Quotient und Kerzengröße hängen eng zusammen (Korrelation log/log ≈ 0,83). Große, volumenstarke
+    Ausbruchskerzen mit weitem Schluss bleiben häufiger draußen, kehren aber meist binnen 60 min zurück. Ob Volumen über
+    die Kerzengröße hinaus etwas sagt, ist nur für kleine/mittlere Kerzen prüfbar; dort ist kein Unterschied zu sehen
+    (Bereiche ≈ ± 5–8 pp, kleine Effekte nicht ausgeschlossen).
+  - „Erhöht" (≥ 1,5) trennt kaum (73–78 % aller ersten Ausbrüche). Bei 1 min ist die Stufe 1,5–2,5 nicht besser; der
+    Rohvorteil liegt in der Stufe ≥ 2,5. Bei 1 min steckt er fast ganz in der zweiten Hälfte, bei 5 min in beiden.
+  - Grenzen: „bleibt draußen" prüft bei 1 min 60 Schlüsse, bei 5 min 12 – Grundraten zwischen Zeitrahmen nicht
+    vergleichbar. Delta misst nur das Vorzeichen der Ausbruchskerze; die Reaktion der Gegenseite danach ist nicht
+    beantwortet.
 
 ---
 
