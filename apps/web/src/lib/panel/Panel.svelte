@@ -54,6 +54,14 @@
     type RflParams,
   } from '../refill/model.ts';
   import type { ColorMode, ColorScope } from '../types.ts';
+  import {
+    DV_LABEL,
+    DV_NOTE,
+    DV_MAX_TF_SEC,
+    dvLegendText,
+    type DvParams,
+  } from '../cvddiv/model.ts';
+  import { DV_DOWN_COLOR, DV_UP_COLOR } from '../cvddiv/layer.ts';
   import type { PanelState, Tool } from '../panel-state.svelte.ts';
   import type { AppState } from '../app-state.svelte.ts';
   import type { PanelActions, SplitUi } from './actions.ts';
@@ -339,6 +347,9 @@
     c.refill.onChange = () => {
       ps.rfro = c.refill.readout();
     };
+    c.cvdDiv.onChange = () => {
+      ps.dvro = c.cvdDiv.readout();
+    };
     // Start; ist die API (noch) nicht erreichbar, sichtbar melden und alle 10 s erneut versuchen
     const start = (): void => {
       if (ctl !== c) return;
@@ -363,6 +374,7 @@
           resolveBt(ps.sym, !ps.init.symParam || ps.init.symParam === ps.sym);
           resolveLq(ps.sym, !ps.init.symParam || ps.init.symParam === ps.sym);
           resolveRf(ps.sym, !ps.init.symParam || ps.init.symParam === ps.sym);
+          applyDv();
           applyDp();
           ps.ready = true;
           if (ps.view === 'tpo') showTpo();
@@ -391,6 +403,7 @@
       ps.lro = c.liq.readout();
       ps.dro = c.depth.readout();
       if (ps.rf.on) ps.rfro = c.refill.readout();
+      if (ps.dv.on) ps.dvro = c.cvdDiv.readout();
       if (ps.lqz.on) {
         ps.lzro = c.liqZones.readout();
         // Labels der Zonen unterhalb der Legenden-Box halten (sie liegt über dem Chart)
@@ -1225,6 +1238,18 @@
     applyRf();
     onurl();
   }
+  // ---------------------------------------------------------------- CVD-Divergenz (Beobachtung)
+
+  function applyDv(): void {
+    if (!ctl) return;
+    ctl.setCvdDiv($state.snapshot(ps.dv) as DvParams);
+    ps.dvro = ctl.cvdDiv.readout();
+  }
+  function setDv(patch: Partial<DvParams>): void {
+    ps.dv = { ...ps.dv, ...patch };
+    applyDv();
+    onurl();
+  }
   function applyDp(): void {
     if (!ctl) return;
     ctl.setDepth(ps.dp.on, ps.dp.w, ps.dp.scale);
@@ -1395,6 +1420,10 @@
       setRf({ on: !ps.rf.on });
     },
     setRf,
+    toggleDv() {
+      setDv({ on: !ps.dv.on });
+    },
+    setDv,
     toggleDp() {
       setDp({ on: !ps.dp.on });
     },
@@ -1715,7 +1744,7 @@
         {/if}
       </div>
     {/if}
-    {#if ps.view === 'chart' && (ps.lqOn || ps.dp.on || ps.lqz.on || ps.rf.on) && (ps.lro || ps.dro || ps.lzro || ps.rfro)}
+    {#if ps.view === 'chart' && (ps.lqOn || ps.dp.on || ps.lqz.on || ps.rf.on || ps.dv.on) && (ps.lro || ps.dro || ps.lzro || ps.rfro || ps.dvro)}
       <!-- Legende Liquidationen / Tiefe (Etappe B): Zustand und dauerhaft der Hinweis auf die Grenzen -->
       <div class="lq-legend" class:below={ps.btOn} data-testid="lq-legend">
         {#if ps.lqOn && ps.lro}
@@ -1825,6 +1854,32 @@
               {#if r.error}<span class="err">· {r.error}</span>{/if}
             {/if}
             <span class="warn" data-testid="rf-note">· {RFL_NOTE}</span>
+          </span>
+        {/if}
+        {#if ps.dv.on && ps.dvro}
+          {@const d = ps.dvro}
+          <!-- CVD-Divergenz: neutrale Mengen (keine Quote) und dauerhaft der Hinweis „Beobachtung, kein Signal" -->
+          <span class="dv-info" data-testid="dv-legend" data-state={d.state} title={DV_NOTE}>
+            <b>
+              <span style:color={DV_UP_COLOR}>▼</span><span style:color={DV_DOWN_COLOR}>▲</span>
+              {DV_LABEL}
+            </b>
+            {#if d.state === 'old'}
+              · Server ohne CVD-Divergenz
+            {:else if d.state === 'tf'}
+              · ruht über {DV_MAX_TF_SEC / 3600} h (Minuten-Marker; Zeitrahmen ≤ 1h wählen)
+            {:else}
+              · q {d.params.q} %{d.params.ext ? ' · mit 4-h-Beobachtung' : ''} ·
+              <span data-testid="dv-counts">{dvLegendText(d.counts)}</span>{d.params.hidden
+                ? ' (blass gezeigt)'
+                : ''}{!d.frozen ? ' · Regler abweichend von der eingefrorenen Regel' : ''}
+              {#if d.loading > 0}<span class="muted">· lädt …</span>{/if}
+              {#if d.bandNote}<span class="cov" data-testid="dv-coverage">
+                  · keine Aussage: {d.bandNote}
+                </span>{/if}
+              {#if d.error}<span class="err">· {d.error}</span>{/if}
+            {/if}
+            <span class="warn" data-testid="dv-note">· {DV_NOTE}</span>
           </span>
         {/if}
         {#if ps.dp.on && ps.dro}
@@ -2063,6 +2118,7 @@
   }
   .lq-legend .lq-info,
   .lq-legend .rf-info,
+  .lq-legend .dv-info,
   .lq-legend .dp-info {
     pointer-events: auto;
     cursor: help;

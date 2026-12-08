@@ -75,6 +75,8 @@ import { DepthLayer } from './depth/layer.ts';
 import { LiqLayer } from './liq/layer.ts';
 import { LiqZoneLayer } from './liqzone/layer.ts';
 import { RefillLayer } from './refill/layer.ts';
+import { DvLayer } from './cvddiv/layer.ts';
+import type { DvParams } from './cvddiv/model.ts';
 import type { RflResolved } from './refill/model.ts';
 import type { LqzParams } from './liqzone/model.ts';
 import { bookUiState, type BookUiState } from './live.ts';
@@ -353,6 +355,10 @@ export class ChartController {
   readonly liqZones: LiqZoneLayer;
   /** Refill (Etappe R3, vorläufig): Rauten am Preis der Stufe, Bänder ohne Daten. */
   readonly refill: RefillLayer;
+  /** CVD-Divergenz (Beobachtung, Regel cvd-div-1): Marker am Zweittest, Linien in Kurs und CVD-Fläche. */
+  readonly cvdDiv: DvLayer;
+  /** Server kündigt /cvd-div an (limits.cvdDiv) */
+  private cvdDivOffered = false;
   /** Blockgröße der Zonen-Eingaben (limits.liqzones.blockDays) */
   private lqzBlockDays = 7;
   /** Tiefenleiste (Etappe B): aktueller L2-Stand am rechten Rand der Hauptpane. */
@@ -403,6 +409,7 @@ export class ChartController {
       // Refill: Bedarf am Gestenende auch im Modus „nur Kerzen" (evaluate kehrt dort vor frame() zurück) –
       // sonst lüde ein beim Scrollen ins Bild gekommener, zurückgestellter Abschnitt erst nach 60 s
       this.refill?.frame();
+      this.cvdDiv?.frame();
     },
     onResize: () => {
       if (!this.destroyed) this.evaluate();
@@ -715,6 +722,28 @@ export class ChartController {
       this.queueFetch((p) => p === 0),
     );
     this.chart.panes()[0]!.attachPrimitive(this.refill);
+    this.cvdDiv = new DvLayer(
+      {
+        chart: this.chart,
+        apiBase: api.base,
+        sym: () => this.sym ?? null,
+        tfSec: () => this.tfSec,
+        items: () => this.items,
+        visibleTimeRange: () => this.visibleTimeRange(),
+        priceToY: (price) =>
+          (this.mode === 'footprint' ? this.fp : this.candle).priceToCoordinate(price),
+        cvdY: (tSec) => this.cvdYAt(tSec),
+        serverHasLayer: () => this.cvdDivOffered,
+        gestureActive: () => this.gestureActive,
+        busy: () => {
+          const f = this.fpQueue.stats;
+          const b = this.barQueue.stats;
+          return f.inFlight + f.queued + b.inFlight + b.queued > 0;
+        },
+      },
+      this.queueFetch((p) => p === 0),
+    );
+    this.chart.panes()[0]!.attachPrimitive(this.cvdDiv);
     this.depth = new DepthLayer({
       sym: () => this.sym ?? null,
       priceToY: (price) =>
@@ -897,7 +926,8 @@ export class ChartController {
       t.startsWith('Big Trade ') ||
       t.startsWith('Liquidation') ||
       t.startsWith('Tiefe') ||
-      t.startsWith('Refill')
+      t.startsWith('Refill') ||
+      t.startsWith('CVD-Divergenz')
     )
       return t;
     const notes = [
@@ -937,6 +967,9 @@ export class ChartController {
     // über einer Refill-Raute: deren Werte (Schätzung)
     const rf = p.pane === 0 ? this.refill.hoverText(p.x, p.y) : '';
     if (rf) return rf;
+    // über einem CVD-Divergenz-Marker: Beschreibung in Alltagssprache
+    const dv = p.pane === 0 ? this.cvdDiv.hoverText(p.x, p.y) : '';
+    if (dv) return dv;
     // über einem Big-Trade-Marker (Hauptpane): dessen Werte (exakt)
     const big = p.pane === 0 ? this.bigTrades.hoverText(p.x, p.y) : '';
     if (big) return big;
@@ -1139,6 +1172,7 @@ export class ChartController {
     this.bigTrades.destroy();
     this.liq.destroy();
     this.refill.destroy();
+    this.cvdDiv.destroy();
     this.liqZones.destroy();
     for (const f of this.listeners) f();
     this.gesture.dispose();
@@ -1192,6 +1226,7 @@ export class ChartController {
     this.profileLimits = r.limits?.profile ?? null;
     this.bigTradesMaxMin = r.limits?.bigtrades?.maxMinUsdt ?? null;
     this.lqzBlockDays = r.limits?.liqzones?.blockDays ?? 7;
+    this.cvdDivOffered = r.limits?.cvdDiv !== undefined;
     const s = this.symbols.find((x) => x.name === sym) ?? this.symbols[0];
     if (!s) throw new Error('keine Symbole');
     const tfs = offeredTimeframes(s);
@@ -1317,6 +1352,8 @@ export class ChartController {
     this.liq.frame();
     this.refill.suspended = true;
     this.refill.frame();
+    this.cvdDiv.suspended = true;
+    this.cvdDiv.frame();
     this.liqZones.suspended = true;
     // Etappe 6: die Live-Verbindung freigeben, solange das Panel TPO zeigt (spart eine Verbindung zum
     // Host und einen Platz im Begrenzer); das Symbol bleibt vorgemerkt
@@ -1332,6 +1369,7 @@ export class ChartController {
     this.bigTrades.suspended = false;
     this.liq.suspended = false;
     this.refill.suspended = false;
+    this.cvdDiv.suspended = false;
     this.liqZones.suspended = false;
     this.liqZones.redraw();
     const p = this.pending;
@@ -1620,6 +1658,7 @@ export class ChartController {
   private setCvdLine(on: boolean): void {
     if (on === (this.cvdSeries !== null)) return;
     if (!on) {
+      this.cvdSeries?.detachPrimitive(this.cvdDiv.cvdPrimitive);
       this.removeSub('cvd');
       this.cvdSeries = null;
       this.cvdView = null;
@@ -1659,6 +1698,7 @@ export class ChartController {
     if (!entry || !series) return;
     this.cvdView = view;
     this.cvdSeries = series;
+    (series as ISeriesApi<'Custom', Time, CvdDatum>).attachPrimitive(this.cvdDiv.cvdPrimitive);
     this.subAdded(entry, total);
   }
 
@@ -2059,6 +2099,7 @@ export class ChartController {
     this.bigTrades.redraw();
     this.liq.redraw();
     this.refill.redraw();
+    this.cvdDiv.redraw();
     this.liqZones.redraw();
   }
 
@@ -2179,6 +2220,7 @@ export class ChartController {
       this.bigTrades.resetForSymbol();
       this.liq.resetForSymbol();
       this.refill.resetForSymbol();
+      this.cvdDiv.resetForSymbol();
       this.liqZones.resetForSymbol();
     }
     this.rc.store = this.fpStore;
@@ -2808,6 +2850,7 @@ export class ChartController {
       this.bigTrades.frame();
       this.liq.frame();
       this.refill.frame();
+      this.cvdDiv.frame();
     }
     if (this.mode === 'footprint') this.updateFootprintWants(vis);
     else if (this.wantedFp.size > 0) {
@@ -3233,6 +3276,27 @@ export class ChartController {
     this.refill.enabled = p.on;
     this.refill.params = { ...p };
     this.refill.changed();
+  }
+
+  /** Ebene „CVD-Divergenz" (Beobachtung): an/aus, Schwelle, 4-h-Beobachtung, ausgeblendete zeigen. */
+  setCvdDiv(p: DvParams): void {
+    this.cvdDiv.enabled = p.on;
+    this.cvdDiv.params = { ...p };
+    this.cvdDiv.changed();
+  }
+
+  /** y des angezeigten CVD-Werts am Bar mit Beginn tSec (null: CVD-Fläche aus oder Wert unbekannt). */
+  private cvdYAt(tSec: number): number | null {
+    const s = this.cvdSeries;
+    const c = this.cvdCols;
+    if (!s || !c || !this.sym) return null;
+    const i = indexAtOrBefore(this.items, tSec);
+    const it = this.items[i];
+    if (!it || it.time !== tSec) return null;
+    const v = c.cvd[i];
+    if (v === undefined || !Number.isFinite(v)) return null;
+    const scale = 10 ** this.sym.qtyDecimals;
+    return s.priceToCoordinate(cvdShown(v / scale, c.from[i]!, this.cvdAnchor()));
   }
 
   /** Ebene „Liq-Zonen (geschätzt)" (Etappe B2c): an/aus und Einstellungen. */

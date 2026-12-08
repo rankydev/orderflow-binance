@@ -156,7 +156,17 @@ Bei Kerzen ≥ 1 Tag gilt automatisch „fortlaufend" (Hinweis in der Legende de
 eigene Skala rechts; Tooltip mit CVD und Delta der Kerze; wächst live mit. Keine zusätzliche Abfrage (buyQ/sellQ
 sind Grundspalten jeder Bar-Kachel). Standard aus, Schalter „CVD" unter EBENEN (▾: Modus); URL `cvd=1`,
 `cvdm=run` (im zweiten Panel `b.cvd=1`, `b.cvdm=run`). Kleine Fenster: unter 360 px Chart-Höhe wird die CVD-Fläche
-nicht angelegt, unter 260 px auch die Volumenbalken nicht (Hinweis in der Statuszeile). Keine Divergenz-Marker.
+nicht angelegt, unter 260 px auch die Volumenbalken nicht (Hinweis in der Statuszeile). Divergenz-Marker: eigene Ebene
+„CVD-Divergenz" (unten).
+
+**CVD-Divergenz (Beobachtung, kein Signal):** Zweittest an Vortags-Levels (Hoch/Tief, VAH/VAL des UTC-Vortags) mit
+eingefrorener Regel `cvd-div-1` (docs/KONZEPT-CVD-DIVERGENZ.md), serverseitig gerechnet (`GET /api/v1/cvd-div`,
+docs/CVD-DIVERGENZ-API.md), unabhängig vom Zeitrahmen. ▼ am Hoch / ▲ am Tief, hohl = vorläufig, gefüllt = bestätigt;
+Verbindungslinie zwischen den zwei verglichenen Punkten im Kurs und (falls an) in der CVD-Fläche; Tooltip in
+Alltagssprache. Verworfene/abgelaufene sind standardmäßig ausgeblendet, die Legende nennt sie neutral („n sichtbar · m
+ausgeblendet"), Schalter „ausgeblendete zeigen"; keine Quote. Regler: Schwelle 3/5/8/12 % (Standard 5),
+„4-h-Beobachtung". Bis Zeitrahmen 1 h; darüber ruht die Ebene mit Hinweis; TPO: aus. Standard aus; URL `dv=1`, `dvq=`,
+`dvx=1`, `dvh=1` (zweites Panel `b.dv=1` …). Laufender Tag bis zur letzten geschlossenen Minute, Neuladen jede Minute.
 
 **TPO (Market Profile, P6, §6.5/§7.4):** „TPO" in der Werkzeugleiste schaltet auf eine eigene Ansicht (eigenes
 Canvas; x = Tage in Spalten fester Breite, y = gemeinsame Preisskala): je Tag (Grenze UTC + offsetH wie die

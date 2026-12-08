@@ -21,6 +21,8 @@ import type { LqzParams } from './liqzone/model.ts';
 import type { LqzReadout } from './liqzone/layer.ts';
 import type { RflParams } from './refill/model.ts';
 import type { RflReadout } from './refill/layer.ts';
+import type { DvParams } from './cvddiv/model.ts';
+import type { DvReadout } from './cvddiv/layer.ts';
 import { MAX_MIN_USDT } from './bigtrades/model.ts';
 import type { TpoReadout } from './tpo/view.ts';
 import { loadProfileLastMode, storeProfileLastMode, type DataStand } from './ui-state.ts';
@@ -63,6 +65,8 @@ export class PanelState {
   dp = $state<DepthParams>() as DepthParams;
   /** Refill (Etappe R3, vorläufig): an, Mindestgröße (je Symbol gemerkt; null bis aufgelöst), Regelparameter */
   rf = $state<RflParams>() as RflParams;
+  /** CVD-Divergenz (Beobachtung): an, Schwelle, 4-h-Beobachtung, ausgeblendete zeigen */
+  dv = $state<DvParams>() as DvParams;
   /** Schaltbare Unterflächen unter dem Kurs (sub-panes.ts), z. B. Volumenbalken */
   panes = $state<SubPaneToggles>() as SubPaneToggles;
   /** CVD-Linie: je Tag (Standard) oder fortlaufend */
@@ -100,6 +104,7 @@ export class PanelState {
   dro = $state.raw<DepthReadout | null>(null);
   lzro = $state.raw<LqzReadout | null>(null);
   rfro = $state.raw<RflReadout | null>(null);
+  dvro = $state.raw<DvReadout | null>(null);
   summary = $state.raw<RangeSummary | null>(null);
   stand = $state.raw<DataStand | null>(null);
   atLiveEdge = $state(true);
@@ -136,6 +141,7 @@ export class PanelState {
     this.lqCluster = url.lq.cluster;
     this.dp = { ...url.dp };
     this.rf = { ...url.rf };
+    this.dv = { ...url.dv };
     this.panes = { ...url.panes };
     this.cvdMode = url.cvdMode;
     this.lqz = { ...url.lqz, lev: [...url.lqz.lev] };
@@ -295,6 +301,7 @@ export class PanelState {
         lqz: this.lqz,
         dp: this.dp,
         rf: this.rf,
+        dv: this.dv,
         panes: this.panes,
         cvdMode: this.cvdMode,
         view: this.view,

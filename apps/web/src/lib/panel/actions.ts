@@ -9,6 +9,7 @@ import type { ColorMode, ColorScope } from '../types.ts';
 import type { DepthParams } from '../depth/model.ts';
 import type { LqzParams } from '../liqzone/model.ts';
 import type { RflParams } from '../refill/model.ts';
+import type { DvParams } from '../cvddiv/model.ts';
 import type { CvdModeParam, SubPaneToggles } from '../sub-panes.ts';
 
 export interface PanelActions {
@@ -44,6 +45,9 @@ export interface PanelActions {
   /** Refill (Etappe R3, vorläufig): an/aus und Regler (Mindestgröße je Symbol gemerkt) */
   toggleRf(): void;
   setRf(patch: Partial<RflParams>): void;
+  /** CVD-Divergenz (Beobachtung): an/aus, Schwelle, 4-h-Beobachtung, ausgeblendete zeigen */
+  toggleDv(): void;
+  setDv(patch: Partial<DvParams>): void;
   /** Tiefenleiste (Etappe B) */
   toggleDp(): void;
   setDp(patch: Partial<DepthParams>): void;

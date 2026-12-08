@@ -54,6 +54,14 @@ export interface SymbolsResponse {
   symbols: SymbolInfo[];
   /** Grenzen der Endpunkte (seit API 60f6264; optional) */
   limits?: {
+    /** CVD-Divergenz (docs/CVD-DIVERGENZ-API.md); fehlt bei älteren Servern → Ebene nicht verfügbar */
+    cvdDiv?: {
+      rule: string;
+      constantsSha256: string;
+      maxDays: number;
+      q: { steps: number[]; default: number };
+      ext: { default: boolean };
+    };
     profile?: { maxRows: number; maxR: number; maxRangeDays: number };
     tiles?: { statsColumns?: string[] };
     bigtrades?: {

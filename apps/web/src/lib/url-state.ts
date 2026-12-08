@@ -22,6 +22,7 @@ import { liqParamsQuery, parseLiqParams, type LiqParams } from './liq/model.ts';
 import { lqzParamsQuery, parseLqzParams, type LqzParams } from './liqzone/model.ts';
 import { parseRflParams, rflParamsQuery, type RflParams } from './refill/model.ts';
 import { depthParamsQuery, parseDepthParams, type DepthParams } from './depth/model.ts';
+import { dvParamsQuery, parseDvParams, type DvParams } from './cvddiv/model.ts';
 import { parseZoneSetting, zoneSettingQuery, type ZoneSetting } from './time-format.ts';
 import {
   cvdModeQuery,
@@ -60,6 +61,8 @@ export interface PanelUrl {
   dp: DepthParams;
   /** Refill (Etappe R3, vorläufig): rf, rfmin, rfn, rfx, rfpre, rfloc */
   rf: RflParams;
+  /** CVD-Divergenz (Beobachtung): dv, dvq, dvx, dvh */
+  dv: DvParams;
   /** Schaltbare Unterflächen (sub-panes.ts): vb=0 = Volumenbalken aus, cvd=1 = CVD-Linie an */
   panes: SubPaneToggles;
   /** CVD-Modus: je Tag (Standard) oder fortlaufend (cvdm=run) */
@@ -84,6 +87,7 @@ export interface PanelUrlOut {
   lqz?: LqzParams;
   dp?: DepthParams;
   rf?: RflParams;
+  dv?: DvParams;
   /** Unterflächen; fehlt = Standard (nichts geschrieben) */
   panes?: SubPaneToggles;
   cvdMode?: CvdModeParam;
@@ -136,6 +140,7 @@ export function parsePanelUrl(q: URLSearchParams, prefix = ''): PanelUrl {
     lqz: parseLqzParams(p),
     dp: parseDepthParams(p),
     rf: parseRflParams(p),
+    dv: parseDvParams(p),
     panes: parseSubPaneToggles(p),
     cvdMode: parseCvdMode(p),
     view: tpo.view,
@@ -171,6 +176,7 @@ export function panelQuery(s: PanelUrlOut, prefix = ''): string {
     (s.lqz ? lqzParamsQuery(s.lqz) : '') +
     (s.dp ? depthParamsQuery(s.dp) : '') +
     (s.rf ? rflParamsQuery(s.rf) : '') +
+    (s.dv ? dvParamsQuery(s.dv) : '') +
     tpoParamsQuery(s.view, s.tpo);
   return prefixQuery(q, prefix);
 }

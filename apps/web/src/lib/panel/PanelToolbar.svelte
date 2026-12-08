@@ -36,6 +36,8 @@
     RFL_X_STEPS,
     rflStepAfter,
   } from '../refill/model.ts';
+  import { DV_MAX_TF_SEC, DV_NOTE, DV_Q_STEPS } from '../cvddiv/model.ts';
+  import { DV_DOWN_COLOR, DV_UP_COLOR } from '../cvddiv/layer.ts';
   import {
     glowCss,
     LQZ_DEFAULT_LEV,
@@ -355,6 +357,8 @@
             ? `Für ${ps.sym} gibt es noch keine berechneten Tage.`
             : '',
   );
+  // CVD-Divergenz: nur mit Ankündigung des Servers (/symbols limits.cvdDiv; älterer Server: Feld fehlt)
+  const dvUnavailable = $derived(ps.dvro !== null && ps.dvro.state === 'old');
   const rfMinSteps = $derived(withStep(RFL_MIN_STEPS, ps.rf.min ?? RFL_MIN_STEPS[0]!));
   const rfNSteps = $derived(withStep(RFL_N_STEPS, ps.rf.nPct));
   const rfV0Steps = $derived(withStep(RFL_V0_STEPS, ps.rf.v0Min ?? 0));
@@ -703,7 +707,7 @@
     {#if layersCollapsed}
       <Popover
         label="Ebenen"
-        title="Ebenen: Imbalance, Profil, Big Trades, Liquidationen, Refill, Tiefe, Volumenbalken, CVD, Stats"
+        title="Ebenen: Imbalance, Profil, Big Trades, Liquidationen, Refill, CVD-Divergenz, Tiefe, Volumenbalken, CVD, Stats"
         testid="layers-menu"
       >
         {#snippet trigger()}Ebenen ({[
@@ -1543,6 +1547,67 @@
     </label>
     <span class="hint-small" data-testid="rf-hint">
       {RFL_NOTE}. Nie „versteckte Order“: N ist eine Untergrenze aus dem sichtbaren Buch.
+    </span>
+  </SplitButton>
+  <SplitButton
+    label="CVD-Divergenz"
+    on={ps.dv.on}
+    {inline}
+    testid="dv-toggle"
+    disabled={!ps.dv.on && dvUnavailable}
+    title={dvUnavailable
+      ? 'Der Server kündigt die CVD-Divergenz nicht an (älterer Server).'
+      : `CVD-Divergenz (${DV_NOTE}): Kurs läuft ein Vortags-Level zum zweiten Mal an und kommt mindestens fast so weit wie beim ersten Mal, aber seit dem ersten Test wurde netto dagegen gehandelt. ▼ am Hoch (von unten angelaufen), ▲ am Tief; hohl = vorläufig, gefüllt = bestätigt. Zeitrahmen bis ${DV_MAX_TF_SEC / 3600} h.`}
+    settingsTitle="CVD-Divergenz: Regler"
+    ontoggle={() => act.toggleDv()}
+    align="end"
+  >
+    <span class="sec">CVD-Divergenz (Beobachtung)</span>
+    <span class="sub">
+      <span style:color={DV_UP_COLOR}>▼</span> am Hoch: Preis wieder oben, netto mehr verkauft ·
+      <span style:color={DV_DOWN_COLOR}>▲</span> am Tief: Preis wieder unten, netto mehr gekauft
+    </span>
+    <span class="sub">Schwelle: Netto-Delta zwischen den Tests mindestens</span>
+    <div class="row">
+      <select
+        aria-label="CVD-Divergenz-Schwelle"
+        data-testid="dv-q"
+        title="Mindestanteil des Netto-Deltas am Volumen zwischen den zwei Tests; eingefrorener Standard 5 %"
+        value={String(ps.dv.q)}
+        onchange={(e) => act.setDv({ q: Number(e.currentTarget.value) })}
+      >
+        {#each DV_Q_STEPS as v (v)}<option value={String(v)}>
+            {v} % des Volumens{v === 5 ? ' (Standard)' : ''}
+          </option>{/each}
+      </select>
+    </div>
+    <label
+      class="chk"
+      title="Zusätzlich das Hoch/Tief der letzten 4 Stunden – nur wenn es mindestens 60 min alt ist und nicht vom ersten Test selbst gesetzt wurde (sonst wäre es ein gewöhnliches Doppelhoch)"
+    >
+      <input
+        type="checkbox"
+        data-testid="dv-ext"
+        checked={ps.dv.ext}
+        onchange={() => act.setDv({ ext: !ps.dv.ext })}
+      />
+      4-h-Beobachtung
+    </label>
+    <label
+      class="chk"
+      title="Verworfene (Kurs lief zuerst weiter), abgelaufene und durch Datenlücken offene Marker blass zeigen. Ohne diesen Schalter sähe im Rückblick jeder sichtbare Marker wie ein Treffer aus."
+    >
+      <input
+        type="checkbox"
+        data-testid="dv-hidden"
+        checked={ps.dv.hidden}
+        onchange={() => act.setDv({ hidden: !ps.dv.hidden })}
+      />
+      ausgeblendete zeigen
+    </label>
+    <span class="hint-small" data-testid="dv-hint">
+      {DV_NOTE}. Feste Regel „cvd-div-1“; die Regler ändern nur die Ansicht. Bestätigt heißt nur:
+      der Kurs kam danach zuerst 3 Minutenspannen zurück.
     </span>
   </SplitButton>
   <SplitButton
