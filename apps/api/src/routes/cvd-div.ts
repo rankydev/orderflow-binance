@@ -253,8 +253,11 @@ export function registerCvdDivRoutes(app: FastifyInstance, deps: Deps): void {
     p.done();
     if (!CVD_DIV_Q_STEPS.includes(qPct))
       throw badRequest(`q muss eine der Stufen ${CVD_DIV_Q_STEPS.join(', ')} sein`);
-    if (from % DAY_MS !== 0 || to % DAY_MS !== 0 || to <= from)
-      throw badRequest('from/to müssen ganze UTC-Tage sein (Vielfache von 86 400 000, from < to)');
+    // from ≥ 1 Tag: Vortag und Vorlauf (divCalcStart) liegen dann nie vor 1970-01-01
+    if (from < DAY_MS || from % DAY_MS !== 0 || to % DAY_MS !== 0 || to <= from)
+      throw badRequest(
+        'from/to müssen ganze UTC-Tage sein (Vielfache von 86 400 000, 86 400 000 ≤ from < to)',
+      );
     const d0 = from / DAY_MS;
     const d1 = to / DAY_MS - 1;
     if (d1 - d0 + 1 > CVD_DIV_MAX_DAYS)

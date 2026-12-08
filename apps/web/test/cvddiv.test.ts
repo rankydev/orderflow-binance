@@ -1,9 +1,19 @@
 // Ebene „CVD-Divergenz" (cvddiv/model.ts): URL (alte Links unverändert), Blöcke, Auswahl/Bündeln, neutrale
 // Legende ohne Quote, Tooltip in Alltagssprache, Bänder „keine Aussage", Antwortprüfung.
 import { describe, expect, it } from 'vitest';
+import { afterEach, vi } from 'vitest';
+import { DvLayer, type DvHost } from '../src/lib/cvddiv/layer.ts';
 import {
   DAY_MS,
   DV_DEFAULT_PARAMS,
+  dvCvdSegment,
+  dvLastTick,
+  dvNeedsReload,
+  dvNextTick,
+  dvProvisionalDays,
+  dvPct,
+  dvPx,
+  dvQty,
   dvBands,
   dvBlockRange,
   dvCounts,
@@ -147,13 +157,15 @@ describe('Auswahl, Bündeln, Legende', () => {
       base: 'BTC',
       time: (ms) => new Date(ms).toISOString().slice(11, 16),
     });
-    expect(t).toContain('Vortageshoch 92000,00');
-    expect(t).toContain('1. Test 14:02, Hoch 92020,00');
-    expect(t).toContain('Zweittest 14:31, Hoch beim Marker 92035,00');
-    expect(t).toContain('netto 230.000 BTC weniger gekauft als verkauft');
-    expect(t).toContain('= 5,8 % des Volumens dazwischen');
+    expect(t).toContain('Vortageshoch 92000.00');
+    expect(t).toContain('1. Test 14:02, Hoch 92020.00');
+    expect(t).toContain('Zweittest 14:31, Hoch beim Marker 92035.00');
+    expect(t).toContain('netto 230.0 BTC weniger gekauft als verkauft');
+    expect(t).toContain('= 5.8 % des Volumens dazwischen');
     expect(t).toContain('vorläufig seit 14:32');
     expect(t).toContain('Beobachtung, kein Signal');
+    // einheitlich Punkt als Dezimaltrenner (wie OHLC-Zeile und CVD-Tooltip), nie Komma zwischen Ziffern
+    expect(t).not.toMatch(/\d,\d/);
     const d = dvTooltip(
       dvGroups([
         mk({
@@ -168,7 +180,7 @@ describe('Auswahl, Bündeln, Legende', () => {
       { pd: 2, qd: 3, base: 'BTC', time: (ms) => new Date(ms).toISOString().slice(11, 16) },
     );
     expect(d).toContain('VAL Vortag');
-    expect(d).toContain('mehr gekauft als verkauft (CVD +50.000)');
+    expect(d).toContain('mehr gekauft als verkauft (CVD +50.0)');
     expect(d).toContain('Tief beim Marker');
     expect(d).toContain('bestätigt');
     expect(d).toContain('(seit 14:45)');
@@ -216,5 +228,171 @@ describe('Antwort und Bänder', () => {
       { from: T + DAY_MS, to: T + 2 * DAY_MS, reason: 'kein Vortag (keine Level)' },
       { from: T + 2 * DAY_MS, to: T + 2 * DAY_MS + 30 * MIN, reason: 'noch nicht gerechnet' },
     ]);
+  });
+});
+
+describe('Zahlenformat', () => {
+  it('Preis exakt mit Punkt, Menge auf eine Nachkommastelle gruppiert, Anteil mit Punkt', () => {
+    expect(dvPx(7_805_760, 2)).toBe('78057.60');
+    expect(dvPx(345_678, 3)).toBe('345.678');
+    expect(dvQty(809_854, 3)).toBe('809.9');
+    expect(dvQty(1_234_449, 3)).toBe('1\u202f234.4');
+    expect(dvQty(40, 3)).toBe('0.0');
+    expect(dvQty(12, 0)).toBe('12');
+    expect(dvPct(-0.1789)).toBe('17.9 %');
+  });
+});
+
+describe('Takt des Nachladens', () => {
+  const M = 60_000;
+  it('Takt = Minutengrenze + 5 s aus der Uhrzeit (kein Driften)', () => {
+    expect(dvLastTick(10 * M + 4_999)).toBe(9 * M + 5_000);
+    expect(dvLastTick(10 * M + 5_000)).toBe(10 * M + 5_000);
+    expect(dvNextTick(10 * M + 5_000)).toBe(11 * M + 5_000);
+    expect(dvNextTick(10 * M + 59_999)).toBe(11 * M + 5_000);
+  });
+  it('neu laden, sobald seit dem Laden ein Takt vergangen ist – nicht erst nach 2 Minuten', () => {
+    // geladen 10:00:06 (nach dem Takt 10:00:05) → nicht vor 10:01:05, dann ja
+    expect(dvNeedsReload(10 * M + 6_000, 11 * M + 4_000)).toBe(false);
+    expect(dvNeedsReload(10 * M + 6_000, 11 * M + 5_000)).toBe(true);
+    // geladen kurz vor dem Takt → schon am Takt neu
+    expect(dvNeedsReload(11 * M + 4_000, 11 * M + 5_000)).toBe(true);
+  });
+});
+
+describe('Linie in der CVD-Fläche', () => {
+  it('zweiter Punkt auf der Linie, erster bei „zweiter − ΔC" (Höhe = ΔC, auch über einen Reset)', () => {
+    // angezeigter Wert am Zweittest −50 (nach Tagesreset), ΔC = +122.959 BTC → erster Punkt −172.959
+    expect(dvCvdSegment(-50, 122_959, 3)).toEqual({ v1: -50 - 122.959, v2: -50 });
+    const s = dvCvdSegment(800, -230_000, 3)!;
+    expect(s.v2 - s.v1).toBeCloseTo(-230, 9);
+    expect(dvCvdSegment(null, 1, 3)).toBeNull();
+    expect(dvCvdSegment(Number.NaN, 1, 3)).toBeNull();
+  });
+});
+
+describe('vorläufige Tage', () => {
+  it('Tage mit Daten, nicht final, im Bereich', () => {
+    const b = {
+      days: [
+        { day: D, levels: null, data: true, final: true },
+        { day: D + 1, levels: null, data: true, final: false },
+        { day: D + 2, levels: null, data: false, final: false },
+      ],
+    } as unknown as DvBody;
+    expect(dvProvisionalDays([b], T, T + 3 * DAY_MS)).toEqual([D + 1]);
+    expect(dvProvisionalDays([b], T, T + DAY_MS)).toEqual([]);
+  });
+});
+
+describe('DvLayer: Laden und Takt', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function setup(now: number) {
+    vi.useFakeTimers({ now, toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
+    const urls: string[] = [];
+    const fetchFn = async (u: string) => {
+      urls.push(u);
+      const q = new URL(u, 'http://x').searchParams;
+      const from = Number(q.get('from'));
+      const to = Number(q.get('to'));
+      const body: DvBody = {
+        kind: 'cvd-div',
+        sym: 'BTCUSDT',
+        from,
+        to,
+        rule: 'cvd-div-1',
+        constantsSha256: 'x',
+        params: { q: 5, ext: false, frozen: true },
+        priceDecimals: 2,
+        qtyDecimals: 3,
+        days: [],
+        markers: [],
+        gaps: [],
+        computedTo: null,
+        dataVersion: 'v',
+        final: to <= now - DAY_MS, // Block mit „heute" nicht final
+      };
+      return new Response(JSON.stringify(body), { status: 200 });
+    };
+    const host: DvHost = {
+      chart: {} as never,
+      apiBase: '',
+      sym: () =>
+        ({
+          name: 'BTCUSDT',
+          priceDecimals: 2,
+          qtyDecimals: 3,
+          dataFrom: now - 30 * DAY_MS,
+          dataTo: now,
+        }) as never,
+      tfSec: () => 60,
+      items: () => [],
+      visibleTimeRange: () => [(now - 3_600_000) / 1000, now / 1000],
+      priceToY: () => null,
+      cvdValue: () => null,
+      cvdToY: () => null,
+      serverHasLayer: () => true,
+      busy: () => false,
+      gestureActive: () => false,
+    };
+    const layer = new DvLayer(host, fetchFn);
+    layer.enabled = true;
+    return { layer, urls };
+  }
+
+  it('lädt 7-Tage-Blöcke; den offenen Block kurz nach jedem Minutenschluss neu, sonst nicht', async () => {
+    const now = Date.UTC(2026, 7, 26, 10, 0, 20); // 10:00:20
+    const { layer, urls } = setup(now);
+    layer.frame();
+    await vi.advanceTimersByTimeAsync(10);
+    const first = urls.length;
+    expect(first).toBeGreaterThan(0);
+    expect(urls.every((u) => /from=\d+&to=\d+/.test(u))).toBe(true);
+    const span = urls.map((u) => {
+      const q = new URL(u, 'http://x').searchParams;
+      return (Number(q.get('to')) - Number(q.get('from'))) / DAY_MS;
+    });
+    expect(new Set(span)).toEqual(new Set([7]));
+    // bis 10:01:04 nichts Neues
+    await vi.advanceTimersByTimeAsync(44_000);
+    expect(urls.length).toBe(first);
+    // am Takt 10:01:05: genau der offene Block neu
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(urls.length).toBe(first + 1);
+    // und eine Minute später wieder (kein Ausfall jeder zweiten Minute)
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(urls.length).toBe(first + 2);
+    layer.destroy();
+  });
+
+  it('verborgener Tab: kein minütliches Nachladen', async () => {
+    const now = Date.UTC(2026, 7, 26, 10, 0, 20);
+    const listeners: (() => void)[] = [];
+    const doc = {
+      hidden: false,
+      addEventListener: (_: string, f: () => void) => listeners.push(f),
+      removeEventListener: () => {},
+    };
+    vi.stubGlobal('document', doc);
+    const { layer, urls } = setup(now);
+    layer.frame();
+    await vi.advanceTimersByTimeAsync(10);
+    const first = urls.length;
+    doc.hidden = true;
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    expect(urls.length).toBeLessThanOrEqual(first + 1); // höchstens ein schon geplanter Takt
+    const hiddenCount = urls.length;
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(urls.length).toBe(hiddenCount);
+    // wieder sichtbar: sofort nachladen
+    doc.hidden = false;
+    for (const f of listeners) f();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(urls.length).toBe(hiddenCount + 1);
+    layer.destroy();
   });
 });

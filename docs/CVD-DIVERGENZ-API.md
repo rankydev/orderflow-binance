@@ -15,7 +15,7 @@ Migration).
 | Parameter | Bedeutung |
 |---|---|
 | `sym` | Symbol (wie `/symbols`) |
-| `from`, `to` | ganze UTC-Tage `[from, to)` in ms (Vielfache von 86 400 000), höchstens **31 Tage** (`limits.cvdDiv.maxDays`); sonst 400 |
+| `from`, `to` | ganze UTC-Tage `[from, to)` in ms (Vielfache von 86 400 000, `from` ≥ 86 400 000), höchstens **31 Tage** (`limits.cvdDiv.maxDays`); sonst 400 |
 | `q` | Mindestanteil \|ΔC\| / V in %: **3, 5, 8, 12**; Standard **5** (eingefroren); andere Werte 400 |
 | `ext` | `1` = zusätzlich die Gruppe „4-h-Beobachtung" (4-h-Hoch/-Tief mit Mindestalter 60 min); Standard `0` |
 
@@ -59,7 +59,7 @@ Unbekannte Parameter: 400. Die Antwort hängt **nicht** vom Zeitrahmen des Chart
 |---|---|
 | `days[].levels` | Vortags-Level (price_unit) oder `null` (kein Vortag → an dem Tag keine Aussage) |
 | `days[].data` | der Tag hat 1-min-Bars |
-| `days[].final` | Vortag, Tag und Folgetag unveränderlich (`data_day.immutable`) |
+| `days[].final` | Vortag, Tag und Folgetag unveränderlich (`data_day.immutable`). Nicht finale Tage (live geschrieben) werden nach dem Tagesimport neu gerechnet; ihre Marker können sich dann noch ändern |
 | `markers[].kind`, `side` | Level-Art (`pdh`, `pdl`, `vah`, `val`, `hi4`, `lo4`); `up` = von unten angelaufen (Hochs), `down` = von oben (Tiefs) |
 | `level`, `band` | Level und halbe Bandbreite beim Beginn des Zweittests (price_unit) |
 | `t1`, `p1` | Extremkerze (Beginn, ms) und Extrem des ersten Tests |

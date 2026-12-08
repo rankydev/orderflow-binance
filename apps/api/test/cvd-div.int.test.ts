@@ -310,6 +310,14 @@ describe('GET /api/v1/cvd-div', () => {
         .status,
     ).toBe(400);
     expect((await get(url(F, F + 31))).res.status).toBe(400);
+    // Randfälle: from = 0 (Vorlauf vor 1970), negative/zu große Werte, Text
+    expect((await get(`/api/v1/cvd-div?sym=BTCUSDT&from=0&to=${DAY}`)).res.status).toBe(400);
+    expect((await get(`/api/v1/cvd-div?sym=BTCUSDT&from=-${DAY}&to=${DAY}`)).res.status).toBe(400);
+    expect((await get(`/api/v1/cvd-div?sym=BTCUSDT&from=x&to=${DAY}`)).res.status).toBe(400);
+    expect((await get(`/api/v1/cvd-div?sym=BTCUSDT&from=${DAY}&to=${2 ** 53}`)).res.status).toBe(
+      400,
+    );
+    expect((await get(url(F + 1, F + 1, '&q=5&q=8'))).res.status).toBe(400);
     expect((await get(url(F + 1, F + 1, '&tf=1m'))).res.status).toBe(400);
     expect((await get(url(F + 1, F + 1, '&ext=2'))).res.status).toBe(400);
   });

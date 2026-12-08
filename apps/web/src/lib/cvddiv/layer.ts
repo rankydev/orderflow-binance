@@ -29,7 +29,11 @@ import {
   dvBands,
   dvBlockRange,
   dvCounts,
+  dvCvdSegment,
   dvGroups,
+  dvNeedsReload,
+  dvNextTick,
+  dvProvisionalDays,
   dvTooltip,
   dvWantedBlocks,
   parseDvBody,
@@ -52,15 +56,18 @@ export interface DvHost {
   visibleTimeRange(): [number, number] | null;
   /** Preis (Anzeigeeinheit, z. B. USDT) → y der Hauptpane */
   priceToY(price: number): number | null;
-  /** angezeigter CVD-Wert des Bars mit Beginn tSec → y der CVD-Fläche (null: Fläche aus/unbekannt) */
-  cvdY(tSec: number): number | null;
+  /** angezeigter CVD-Wert (Basiswährung) am Schluss des Bars mit Beginn tSec (null: Fläche aus/unbekannt) */
+  cvdValue(tSec: number): number | null;
+  /** CVD-Wert (Basiswährung) → y der CVD-Fläche */
+  cvdToY(v: number): number | null;
   /** Server kündigt die Ebene an (/symbols limits.cvdDiv) */
   serverHasLayer(): boolean;
   busy(): boolean;
   gestureActive(): boolean;
 }
 
-export const DV_NONFINAL_TTL_MS = 60_000;
+/** Seite verborgen? (Tab im Hintergrund: kein minütliches Nachladen) */
+const pageHidden = (): boolean => typeof document !== 'undefined' && document.hidden;
 const DV_CACHE_ENTRIES = 48;
 const HOLD_MS = 150;
 const MAX_HOLD_MS = 2_000;
@@ -84,12 +91,15 @@ export interface DvReadout {
   rule: string;
   /** Antworten mit genau den eingefrorenen Startwerten */
   frozen: boolean;
+  /** Tage im Bild, die noch nicht endgültig sind (Tagesimport kann Minuten ersetzen) */
+  provisionalDays: number;
 }
 
 interface Entry {
   key: string;
   body: DvBody;
-  loadedAt: number;
+  /** Uhrzeit (Date.now) des Eintreffens – Takt des Nachladens */
+  loadedWall: number;
 }
 
 interface Layout {
@@ -144,7 +154,14 @@ export class DvLayer implements IPanePrimitive<Time> {
       { zOrder: () => 'top', renderer: () => top },
     ];
     this.cvdPrimitive = new DvCvdPrimitive(this);
+    // Tab wieder sichtbar: sofort prüfen (verpasste Minuten nachladen), dann wieder im Minutentakt
+    if (typeof document !== 'undefined')
+      document.addEventListener('visibilitychange', this.onVisible);
   }
+
+  private readonly onVisible = (): void => {
+    if (!pageHidden()) this.frame();
+  };
 
   attached(p: PaneAttachedParameter<Time>): void {
     this.requestUpdate = p.requestUpdate;
@@ -166,6 +183,8 @@ export class DvLayer implements IPanePrimitive<Time> {
     if (this.holdTimer) clearTimeout(this.holdTimer);
     this.holdTimer = null;
     this.queue.cancelAll();
+    if (typeof document !== 'undefined')
+      document.removeEventListener('visibilitychange', this.onVisible);
   }
 
   resetForSymbol(): void {
@@ -213,6 +232,9 @@ export class DvLayer implements IPanePrimitive<Time> {
       return;
     }
     const now = performance.now();
+    const wall = Date.now();
+    const hidden = pageHidden();
+    let open = false;
     const wants: Want[] = [];
     const retain = new Set<string>();
     const blocks = this.blocks();
@@ -229,7 +251,11 @@ export class DvLayer implements IPanePrimitive<Time> {
       if (e) {
         this.cache.delete(key);
         this.cache.set(key, e);
-        if (e.body.final || now - e.loadedAt < DV_NONFINAL_TTL_MS) continue;
+        if (e.body.final) continue;
+        open = true;
+        // laufender Tag: kurz nach jedem Minutenschluss neu (nicht im verborgenen Tab); die alte Antwort bleibt
+        // bis zum Eintreffen der neuen stehen (kein Flackern)
+        if (hidden || !dvNeedsReload(e.loadedWall, wall)) continue;
         if (this.queue.isFinal(key)) this.queue.forgetFailure(key);
       }
       const r = dvBlockRange(c);
@@ -252,7 +278,8 @@ export class DvLayer implements IPanePrimitive<Time> {
     }
     this.holdSince = null;
     this.queue.setWanted(wants, retain);
-    this.armRetry(DV_NONFINAL_TTL_MS);
+    // nächster Takt: Minutengrenze + 5 s (aus der Uhrzeit, kein Driften); ohne offene Blöcke oder verborgen keiner
+    if ((open || wants.length > 0) && !hidden) this.armRetry(Math.max(50, dvNextTick(wall) - wall));
   }
 
   private armRetry(ms = HOLD_MS): void {
@@ -273,7 +300,7 @@ export class DvLayer implements IPanePrimitive<Time> {
     const r = dvBlockRange(Number(f[2]));
     const body = parseDvBody(new TextDecoder().decode(buf), { sym: f[1]!, from: r.from, to: r.to });
     this.cache.delete(key);
-    this.cache.set(key, { key, body, loadedAt: performance.now() });
+    this.cache.set(key, { key, body, loadedWall: Date.now() });
     this.rejected.delete(key);
     while (this.cache.size > DV_CACHE_ENTRIES) this.cache.delete(this.cache.keys().next().value!);
     this.redraw();
@@ -316,6 +343,7 @@ export class DvLayer implements IPanePrimitive<Time> {
     let loading = 0;
     let frozen = true;
     let rule = '';
+    let provisionalDays = 0;
     const errors: string[] = [];
     if (st === 'ok' && vis) {
       const a = vis[0] * 1000;
@@ -335,6 +363,11 @@ export class DvLayer implements IPanePrimitive<Time> {
           .map((b) => b.reason),
       );
       bandNote = [...reasons].join('; ');
+      provisionalDays = dvProvisionalDays(
+        es.map((e) => e.body),
+        a,
+        z,
+      ).length;
       const s = this.host.sym();
       for (const { c, priority } of this.blocks()) {
         if (priority !== 0 || !s) continue;
@@ -355,6 +388,7 @@ export class DvLayer implements IPanePrimitive<Time> {
       bandNote,
       rule,
       frozen,
+      provisionalDays,
     };
   }
 
@@ -560,8 +594,9 @@ export class DvLayer implements IPanePrimitive<Time> {
   /** Verbindungslinien in der CVD-Fläche (vom Primitive der CVD-Serie gerufen). */
   drawCvd(scope: Scope): void {
     if (this.layerState() !== 'ok') return;
+    const s = this.host.sym();
     const groups = this.drawnGroups();
-    if (groups.length === 0) return;
+    if (!s || groups.length === 0) return;
     const ctx = scope.context;
     const hpr = scope.horizontalPixelRatio;
     const vpr = scope.verticalPixelRatio;
@@ -570,9 +605,12 @@ export class DvLayer implements IPanePrimitive<Time> {
       const m = g.m;
       const xa = this.xOfMs(m.t1);
       const xb = this.xOfMs(m.t2);
-      const ya = this.host.cvdY(this.barSec(m.t1));
-      const yb = this.host.cvdY(this.barSec(m.t2));
-      if (xa === null || xb === null || ya === null || yb === null) continue;
+      // zweiter Punkt auf der angezeigten Linie, erster bei „zweiter − ΔC": die Höhe der Linie ist genau ΔC
+      const seg = dvCvdSegment(this.host.cvdValue(this.barSec(m.t2)), m.dC, s.qtyDecimals);
+      if (xa === null || xb === null || !seg) continue;
+      const ya = this.host.cvdToY(seg.v1);
+      const yb = this.host.cvdToY(seg.v2);
+      if (ya === null || yb === null) continue;
       const col = !g.shown ? DV_HIDDEN_COLOR : m.side === 'up' ? DV_UP_COLOR : DV_DOWN_COLOR;
       ctx.strokeStyle = col;
       ctx.fillStyle = col;
@@ -584,14 +622,13 @@ export class DvLayer implements IPanePrimitive<Time> {
       ctx.lineTo(xb * hpr, yb * vpr);
       ctx.stroke();
       ctx.setLineDash([]);
-      for (const [x, y] of [
-        [xa, ya],
-        [xb, yb],
-      ] as const) {
-        ctx.beginPath();
-        ctx.arc(x * hpr, y * vpr, 2.5 * hpr, 0, Math.PI * 2);
-        ctx.fill();
-      }
+      // erster Punkt hohl (er liegt nicht zwingend auf der angezeigten Linie), zweiter gefüllt
+      ctx.beginPath();
+      ctx.arc(xa * hpr, ya * vpr, 2.5 * hpr, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(xb * hpr, yb * vpr, 2.5 * hpr, 0, Math.PI * 2);
+      ctx.fill();
     }
     ctx.restore();
   }

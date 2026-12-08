@@ -8,7 +8,7 @@
 // Darstellung (Entscheidung des Nutzers): verworfene, abgelaufene und „keine Aussage"-Marker sind standardmäßig
 // ausgeblendet; die Legende nennt neutral „n sichtbar · m ausgeblendet" – nie eine Quote oder Prozentzahl über
 // bestätigt/verworfen.
-import { fmtQty } from '../format.ts';
+import { exactDecimal, groupDecimal } from '../format.ts';
 
 export const DV_Q_STEPS: readonly number[] = [3, 5, 8, 12];
 export const DV_DEFAULT_Q = 5;
@@ -236,8 +236,19 @@ export const DV_STATE_TEXT: Readonly<Record<DvState, string>> = {
   keine_aussage: 'keine Aussage – Datenlücke vor der Entscheidung',
 };
 
-/** Preis wie in den übrigen Tooltips (Refill): feste Nachkommastellen, Komma, ohne Tausenderpunkte. */
-const px = (v: number, pd: number) => (v / 10 ** pd).toFixed(pd).replace('.', ',');
+/**
+ * Zahlen wie im Rest der App (OHLC-Zeile, CVD-Tooltip): Punkt als Dezimaltrenner, Tausender als schmales Leerzeichen.
+ * Preis exakt mit allen Preisstellen ohne Gruppen („78057.60"); Menge auf eine Nachkommastelle gerundet und
+ * gruppiert („809.9", „1 234.5") – eine Nachkommastelle kann nie als Tausenderpunkt gelesen werden.
+ */
+export const dvPx = (v: number, pd: number): string => exactDecimal(v, pd);
+export function dvQty(lots: number, qd: number): string {
+  if (qd <= 0) return groupDecimal(exactDecimal(lots, 0));
+  const tenths = Math.round(lots / 10 ** (qd - 1));
+  return groupDecimal(exactDecimal(tenths, 1));
+}
+export const dvPct = (r: number): string => `${(Math.abs(r) * 100).toFixed(1)} %`;
+const px = dvPx;
 
 /**
  * Tooltip in Alltagssprache. `time(ms)` formatiert eine Uhrzeit (Anzeigezone); `base` = Basiswährung (BTC).
@@ -249,8 +260,8 @@ export function dvTooltip(
   const m = g.m;
   const up = m.side === 'up';
   const levels = g.kinds.map((k) => DV_KIND_TEXT[k]).join(' + ');
-  const net = fmtQty(Math.abs(m.dC), o.qd);
-  const share = `${(Math.abs(m.r) * 100).toFixed(1).replace('.', ',')} %`;
+  const net = dvQty(Math.abs(m.dC), o.qd);
+  const share = dvPct(m.r);
   const flow = up
     ? `Preis wieder am Level, netto ${net} ${o.base} weniger gekauft als verkauft (CVD −${net}) = ${share} des Volumens dazwischen`
     : `Preis wieder am Level, netto ${net} ${o.base} mehr gekauft als verkauft (CVD +${net}) = ${share} des Volumens dazwischen`;
@@ -286,4 +297,50 @@ export function dvBands(
       out.push({ from: b.computedTo, to: end, reason: 'noch nicht gerechnet' });
   }
   return out.sort((a, z) => a.from - z.from);
+}
+
+// ---------------------------------------------------------------- Nachladen des laufenden Tags
+
+/** Nachladen kurz nach jedem Minutenschluss (der Server hat die Minute dann in der Regel geschrieben). */
+export const DV_TICK_DELAY_MS = 5_000;
+
+/** Letzter Nachlade-Zeitpunkt ≤ now: Minutengrenze + 5 s (Uhrzeit, kein Driften). */
+export function dvLastTick(now: number): number {
+  return Math.floor((now - DV_TICK_DELAY_MS) / 60_000) * 60_000 + DV_TICK_DELAY_MS;
+}
+/** Nächster Nachlade-Zeitpunkt > now. */
+export function dvNextTick(now: number): number {
+  return dvLastTick(now) + 60_000;
+}
+/** Nicht finaler Block neu laden? Ja, wenn er vor dem letzten Takt geladen wurde. */
+export function dvNeedsReload(loadedAtWall: number, now: number): boolean {
+  return loadedAtWall < dvLastTick(now);
+}
+
+// ---------------------------------------------------------------- Linie in der CVD-Fläche
+
+/**
+ * Endpunkte der Verbindungslinie in der CVD-Fläche (Werte in Basiswährung): der zweite Punkt liegt auf der
+ * angezeigten Linie (Wert am Bar des Zweittests), der erste bei „zweiter − ΔC". Die gezeichnete Höhendifferenz ist
+ * damit immer genau ΔC aus dem Tooltip – unabhängig von Tagesreset, Sitzungsbeginn oder Modus „fortlaufend" (dort
+ * kann die angezeigte Linie am ersten Punkt anders stehen, weil sie dazwischen neu bei null begann).
+ */
+export function dvCvdSegment(
+  v2: number | null,
+  dCLots: number,
+  qd: number,
+): { v1: number; v2: number } | null {
+  if (v2 === null || !Number.isFinite(v2)) return null;
+  return { v1: v2 - dCLots / 10 ** qd, v2 };
+}
+
+// ---------------------------------------------------------------- vorläufige Tage
+
+/** Tage im Bereich [a, z) mit Daten, die (noch) nicht final sind – Tagesimport kann Minuten ersetzen. */
+export function dvProvisionalDays(bodies: readonly DvBody[], a: number, z: number): number[] {
+  const out = new Set<number>();
+  for (const b of bodies)
+    for (const d of b.days)
+      if (d.data && !d.final && (d.day + 1) * DAY_MS > a && d.day * DAY_MS < z) out.add(d.day);
+  return [...out].sort((x, y) => x - y);
 }

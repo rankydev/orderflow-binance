@@ -732,7 +732,8 @@ export class ChartController {
         visibleTimeRange: () => this.visibleTimeRange(),
         priceToY: (price) =>
           (this.mode === 'footprint' ? this.fp : this.candle).priceToCoordinate(price),
-        cvdY: (tSec) => this.cvdYAt(tSec),
+        cvdValue: (tSec) => this.cvdValueAt(tSec),
+        cvdToY: (v) => this.cvdSeries?.priceToCoordinate(v) ?? null,
         serverHasLayer: () => this.cvdDivOffered,
         gestureActive: () => this.gestureActive,
         busy: () => {
@@ -3285,18 +3286,16 @@ export class ChartController {
     this.cvdDiv.changed();
   }
 
-  /** y des angezeigten CVD-Werts am Bar mit Beginn tSec (null: CVD-Fläche aus oder Wert unbekannt). */
-  private cvdYAt(tSec: number): number | null {
-    const s = this.cvdSeries;
+  /** angezeigter CVD-Wert (Basiswährung) am Schluss des Bars mit Beginn tSec (null: CVD-Fläche aus/unbekannt). */
+  private cvdValueAt(tSec: number): number | null {
     const c = this.cvdCols;
-    if (!s || !c || !this.sym) return null;
+    if (!this.cvdSeries || !c || !this.sym) return null;
     const i = indexAtOrBefore(this.items, tSec);
     const it = this.items[i];
     if (!it || it.time !== tSec) return null;
     const v = c.cvd[i];
     if (v === undefined || !Number.isFinite(v)) return null;
-    const scale = 10 ** this.sym.qtyDecimals;
-    return s.priceToCoordinate(cvdShown(v / scale, c.from[i]!, this.cvdAnchor()));
+    return cvdShown(v / 10 ** this.sym.qtyDecimals, c.from[i]!, this.cvdAnchor());
   }
 
   /** Ebene „Liq-Zonen (geschätzt)" (Etappe B2c): an/aus und Einstellungen. */

@@ -634,3 +634,30 @@ describe('Festschreibung und Tagesrechnung', () => {
     expect(r.markers.at(-1)).toMatchObject({ state: 'keine_aussage', reason: 'luecke' });
   });
 });
+
+describe('Festwert der Rechenlogik (cvd-div-1)', () => {
+  // Fester Pfad (4 Tage, mit Lücken) → Hash aller Ereignisse. Scheitert dieser Test, hat sich das Verhalten der Regel
+  // geändert: dann ist es eine NEUE Regelversion (DIV_RULE_VERSION anheben, Festschreibung im Konzept §12 neu, neuer
+  // Stichtag) – nicht einfach den Festwert ersetzen.
+  const levels = (d: number) => lv(d, { pdh: L + 200, pdl: L - 400, vah: L - 100, val: L - 800 });
+  const hashOf = (p: DivParams) =>
+    createHash('sha256')
+      .update(JSON.stringify(runDivergence(p, path(4242, 4), levels)))
+      .digest('hex');
+  it('Startwerte: Ereignisse unverändert', () => {
+    const ev = runDivergence(DIV_DEFAULTS, path(4242, 4), levels);
+    expect(markers(ev).length).toBeGreaterThan(0);
+    expect(hashOf(DIV_DEFAULTS)).toBe(
+      '538c794e783cfdd64750fdaf7d044f7ed39939a423cecfaa93f964231638a035',
+    );
+  });
+  it('q 3 % mit 4-h-Gruppe: Ereignisse unverändert', () => {
+    const p = P({ q: 0.03, levels: ['pdh', 'pdl', 'vah', 'val', 'hi4', 'lo4'] });
+    expect(
+      markers(runDivergence(p, path(4242, 4), levels)).some(
+        (m) => m.kind === 'hi4' || m.kind === 'lo4',
+      ),
+    ).toBe(true);
+    expect(hashOf(p)).toBe('007b6a788711888e88c09f3d679aa6cbd7160364ddb32848a301e86e490c5371');
+  });
+});

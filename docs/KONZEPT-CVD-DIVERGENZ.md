@@ -152,6 +152,8 @@ Mit q = 8 % gäbe es hier keinen Marker; der Zweittest würde gezählt.
   leere Minuten (Handel = 0, bekannt) von fehlenden Daten unterscheiden.
 - **ATR unbekannt:** an dieser Kerze keine Tests; offene Marker werden davon nicht berührt (Schranken eingefroren).
 - **Kein Vortag:** keine Vortags-Level an diesem Tag.
+- **Vorläufige Tage:** Live geschriebene Tage (heute, gestern) können beim Tagesimport einzelne Minuten ersetzt
+  bekommen; dann werden ihre Marker neu gerechnet (§12). Die Legende nennt solche Tage im Bild.
 - **Tagesgrenze 00:00 UTC:** **alle** Tracker beginnen neu (auch die 4-h-Gruppe; Tests über Mitternacht werden
   abgeschnitten, `test_cut`), offene Marker laufen weiter. Die Chart-Sitzungsgrenze wird nicht benutzt.
 
@@ -268,6 +270,17 @@ Regeln:
   Kontrollen (z. B. Zweittests ohne Divergenz; dieselbe Regel ohne Ort), Zeitraum und Entscheidungsregel werden
   **vor der ersten Auswertung gesondert** schriftlich festgelegt. „Kein Vorteil" ist ein zulässiges Ergebnis.
 - **Nicht über die Zustände:** bestätigt/verworfen sind keine Zielgröße (§4.8).
+- **Gezählt wird auf dem endgültigen Datenstand:** Heute und gestern sind in Produktion vorläufig (live geschriebene
+  Minuten), bis der Tagesimport sie ersetzt. Weichen dabei Minuten ab, rechnet die API den Tag neu (neue
+  Datenversion) – ein live gesehener Marker kann dann verschwinden, sich verschieben oder neu entstehen. Das ist die
+  einzige Stelle, an der sich Gezeigtes nachträglich ändern kann (der Rechenkern selbst repaintet nicht). Für die
+  Vorwärtsprüfung zählen deshalb **nur Tage mit endgültigem Datenstand** (`data_day.immutable`, in der API
+  `days[].final`), gerechnet mit der eingefrorenen Regel auf diesem Stand – nicht die live gesehenen Marker.
+  Die Anzeige kennzeichnet vorläufige Tage dezent in der Legende („n Tage vorläufig", Tooltip mit Grund).
+- **Rechenlogik eingefroren:** Neben der Prüfsumme der Konstanten hält ein Festwert-Test die Ereignisse eines festen
+  synthetischen Pfads (4 Tage, mit Lücken; Startwerte sowie q 3 % mit 4-h-Gruppe) als Hash fest
+  (`packages/core/test/cvd-div.test.ts`, „Festwert der Rechenlogik"). Scheitert er, hat sich das Verhalten geändert:
+  neue Regelversion, nicht den Festwert ersetzen.
 - **Regler des Nutzers** (Schwelle q 3/5/8/12 %, „4-h-Beobachtung", „ausgeblendete zeigen") sind Ansichten; sie ändern
   die eingefrorene Regelversion nicht. Geprüft wird nur die Regel mit den Startwerten.
 - **Jede Änderung** an Rechenlogik oder Startwerten ist eine neue Regelversion (`cvd-div-2` …) mit neuer Prüfsumme

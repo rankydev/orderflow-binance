@@ -1873,6 +1873,13 @@
               <span data-testid="dv-counts">{dvLegendText(d.counts)}</span>{d.params.hidden
                 ? ' (blass gezeigt)'
                 : ''}{!d.frozen ? ' · Regler abweichend von der eingefrorenen Regel' : ''}
+              {#if d.provisionalDays > 0}<span
+                  class="muted"
+                  data-testid="dv-provisional"
+                  title="Live geschriebene Tage: der Tagesimport kann einzelne Minuten noch ersetzen, dann werden die Marker dieser Tage neu gerechnet"
+                >
+                  · {d.provisionalDays === 1 ? '1 Tag' : `${d.provisionalDays} Tage`} vorläufig
+                </span>{/if}
               {#if d.loading > 0}<span class="muted">· lädt …</span>{/if}
               {#if d.bandNote}<span class="cov" data-testid="dv-coverage">
                   · keine Aussage: {d.bandNote}
