@@ -324,7 +324,7 @@ function advance(s: DivState, c: DivCandle, levels: DayLevels | null): DivEvent[
     const rev = m.side === 'up' ? c.c <= m.c0 - m.x : c.c >= m.c0 + m.x;
     const brk = m.side === 'up' ? c.c >= m.c0 + m.x : c.c <= m.c0 - m.x;
     if (rev) decide(m, 'bestaetigt', tc, null, ev);
-    else if (brk) decide(m, 'verworfen', tc, 'durchbruch', ev);
+    else if (brk) decide(m, 'verworfen', tc, 'weiter', ev);
     else if (tc - m.tProv >= p.expireMin * MINUTE_MS) decide(m, 'abgelaufen', tc, null, ev);
     else still.push(m);
   }

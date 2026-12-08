@@ -53,12 +53,13 @@ export type DivMarkerState =
   /** Datenlücke, bevor eine Entscheidung fiel */
   | 'keine_aussage';
 
-export type DivDropReason = 'durchbruch' | 'luecke';
+/** weiter = der Kurs lief nach „vorläufig" zuerst um x in Durchbruchrichtung weiter (kein Levelbruch); luecke = Datenlücke */
+export type DivDropReason = 'weiter' | 'luecke';
 
 export interface DivParams {
   /** halbe Bandbreite um ein Level in Basispunkten des Levels */
   readonly bandBp: number;
-  /** Mindestanteil |ΔC| / V (0,08 = 8 %) */
+  /** Mindestanteil |ΔC| / V (0,05 = 5 %) */
   readonly q: number;
   /** „klar weg": Abschluss eines Tests / Scharfschalten, Schluss so viele ATR jenseits des Bandes */
   readonly sepAtr: number;
@@ -183,3 +184,15 @@ export type DivEvent =
   /** Test durch Tagesgrenze (alle Tracker beginnen 00:00 UTC neu) oder Lücke abgebrochen, ohne Abschluss */
   | { type: 'test_cut'; t: number; kind: DivLevelKind; side: DivSide; why: 'tag' | 'luecke' }
   | { type: 'marker'; t: number; marker: DivMarker };
+
+/**
+ * Eingefrorene Regelversion (docs/KONZEPT-CVD-DIVERGENZ.md §12 „Festschreibung"). Jede Änderung an Rechenlogik oder
+ * Startwerten braucht eine neue Version; die Prüfsumme über `divConstantsJson()` ist in einem Test festgehalten.
+ * Regler des Nutzers (q, 4-h-Beobachtung) ändern die Regelversion nicht – sie sind Ansichten derselben Regel.
+ */
+export const DIV_RULE_VERSION = 'cvd-div-1';
+
+/** Alle Konstanten der Regelversion als kanonischer Text (Muster: calibConstantsJson der Refill-Kalibrierung). */
+export function divConstantsJson(): string {
+  return JSON.stringify({ version: DIV_RULE_VERSION, defaults: DIV_DEFAULTS });
+}

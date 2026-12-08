@@ -57,7 +57,7 @@ describe('countEvents', () => {
       {
         type: 'marker',
         t: T + 13 * MIN,
-        marker: mk(2, 'vah', { state: 'verworfen', reason: 'durchbruch', tDecided: T + 13 * MIN }),
+        marker: mk(2, 'vah', { state: 'verworfen', reason: 'weiter', tDecided: T + 13 * MIN }),
       },
       // Kerzenschluss 00:00 des Folgetags gehört noch zum Tag D
       {

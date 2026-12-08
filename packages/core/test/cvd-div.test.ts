@@ -2,9 +2,14 @@
 // Spiegelung, Lücke, Tageswechsel, mehrere Level, 4-h-Gruppe (hi4/lo4, Zulässigkeit, Scharfschalten), Test ohne
 // Abschluss, Kausalität, fester Startpunkt, Stückelung, JSON-Rundlauf.
 import fc from 'fast-check';
+import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
   DIV_DEFAULTS,
+  DIV_RULE_VERSION,
+  divConstantsJson,
+  divergenceDays,
+  divMarkerDay,
   DivergenceRunner,
   dayLevelsFromPrev,
   divCalcStart,
@@ -104,7 +109,7 @@ describe('CVD-Divergenz – Grundfall Widerstand (Art A)', () => {
     const ms = markers(runDivergence(pdhOnly, base([k(81, 100_070, 100_060)]), levelsPdh));
     expect(ms.at(-1)).toMatchObject({
       state: 'verworfen',
-      reason: 'durchbruch',
+      reason: 'weiter',
       tDecided: D0 + 82 * MIN,
     });
   });
@@ -583,5 +588,49 @@ describe('Vortags-Level', () => {
       vah: null,
       val: null,
     });
+  });
+});
+
+describe('Festschreibung und Tagesrechnung', () => {
+  it('Regelversion und Prüfsumme der Konstanten sind eingefroren (Änderung = neue Regelversion)', () => {
+    expect(DIV_RULE_VERSION).toBe('cvd-div-1');
+    expect(createHash('sha256').update(divConstantsJson()).digest('hex')).toBe(
+      '5a34ca4e45490fce999e7573b3cb3006b218dce2a7e916292c5bfe60f3d07ff9',
+    );
+  });
+
+  it('Tag eines Markers = Tag der Kerze vor tProv (Kerze 23:59 → Vortag)', () => {
+    expect(divMarkerDay({ tProv: D0 + DAY })).toBe(20_600);
+    expect(divMarkerDay({ tProv: D0 + DAY + MIN })).toBe(20_601);
+  });
+
+  it('divergenceDays: mehrere Tage in einem Lauf = jeder Tag einzeln; Vorlauf-Marker verworfen', () => {
+    let total = 0;
+    for (const seed of [21, 22, 23, 24]) {
+      const xs = path(seed, 4);
+      const all = divergenceDays(params, xs, levelsOf, 20_601, 20_603);
+      const single = [20_601, 20_602, 20_603].flatMap(
+        (d) => divergenceDays(params, xs, levelsOf, d, d).markers,
+      );
+      expect(all.markers.map(strip)).toEqual(single.map(strip));
+      expect(all.markers.every((m) => divMarkerDay(m) >= 20_601 && divMarkerDay(m) <= 20_603)).toBe(
+        true,
+      );
+      // derselbe Tag, Lauf früher begonnen (Ausschnitt egal)
+      const early = divergenceDays(params, xs, levelsOf, 20_600, 20_603).markers.filter(
+        (m) => divMarkerDay(m) >= 20_601,
+      );
+      expect(early.map(strip)).toEqual(all.markers.map(strip));
+      total += all.markers.length;
+    }
+    expect(total).toBeGreaterThan(0);
+  });
+
+  it('divergenceDays: Lücken im Tagesbereich werden gemeldet, computedTo = Schluss der letzten Kerze', () => {
+    const xs = base([k(83, 100_000, 99_990)]); // 00:81, 00:82 fehlen
+    const r = divergenceDays(pdhOnly, xs, levelsPdh, 20_600, 20_600);
+    expect(r.gaps).toEqual([{ from: D0 + 81 * MIN, to: D0 + 83 * MIN }]);
+    expect(r.computedTo).toBe(D0 + 84 * MIN);
+    expect(r.markers.at(-1)).toMatchObject({ state: 'keine_aussage', reason: 'luecke' });
   });
 });

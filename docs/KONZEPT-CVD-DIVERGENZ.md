@@ -1,6 +1,6 @@
 # CVD-Divergenz am Level – Konzept und Rechenregel (Schritt 1)
 
-Stand 2026-12-08, Fassung 2 (nach unabhängigem Review). Schritt 1 = exakte Regel als reine Funktion
+Stand 2026-12-08, Fassung 3 (nach Review und Nachreview; Regel eingefroren als `cvd-div-1`, §12). Schritt 1 = exakte Regel als reine Funktion
 (`packages/core/src/cvd-div/`) und reine Häufigkeits-Auszählung (`apps/research/src/cvd-div-count.ts`). Noch **keine**
 API, **keine** Marker im Chart, **keine** Prüfung der Aussagekraft. Grundlage: Recherche „CVD-Unterfläche mit
 Divergenz-Erkennung" (Abschnitte B, C, E) und die Entscheidungen des Nutzers: Erkennung als **Zweittest am Level**;
@@ -24,7 +24,8 @@ Hoch/Tief der letzten vier Stunden zuschalten (standardmäßig aus, §3).
    gespiegelt). Der Marker erscheint **vorläufig** zum Minutenschluss. Ab dann ist er eingefroren.
 4. **Entscheidung:** Vom Schlusskurs bei „vorläufig" aus wird abgewartet, ob der Kurs zuerst um **drei normale
    Minutenspannen** zurückkommt (**bestätigt**) oder um drei Minutenspannen weiterläuft (**verworfen**). Passiert
-   beides nicht binnen 60 Minuten: **abgelaufen**. Bei einer Datenlücke: **keine Aussage**. Nichts verschwindet.
+   beides nicht binnen 60 Minuten: **abgelaufen**. Bei einer Datenlücke: **keine Aussage**. Ein Marker wird nie nachträglich umgerechnet. Im Chart werden verworfene und abgelaufene Marker
+   standardmäßig ausgeblendet; die Legende zählt sie trotzdem („m ausgeblendet"), ein Schalter zeigt sie blass.
 
 Ehrlich dazu:
 
@@ -104,17 +105,21 @@ nachgezogen**.
 |---|---|---|
 | **vorläufig** | Art A an einem neuen Extrem des Zweittests erstmals erfüllt | Schluss dieser Kerze |
 | **bestätigt** | erster Schluss c ≤ c₀ − x (Umkehrrichtung) | Schluss, frühestens die nächste Kerze |
-| **verworfen** | erster Schluss c ≥ c₀ + x (Durchbruchrichtung) | Schluss, frühestens die nächste Kerze |
+| **verworfen** (Grund `weiter`) | erster Schluss c ≥ c₀ + x (Kurs lief zuerst weiter; kein Levelbruch – c₀ kann unter dem Level liegen) | Schluss, frühestens die nächste Kerze |
 | **abgelaufen** | 60 min nach „vorläufig" keines von beiden | Schluss |
 | **keine Aussage** | Datenlücke vor einer Entscheidung | Beginn der ersten Kerze nach der Lücke |
 
 Gezählt wird nur der **Schluss**: eine Minute, deren Docht beide Schranken berührt, entscheidet nichts. Symmetrisch,
 „was zuerst". Ein offener Marker läuft über die Tagesgrenze weiter.
 
-**Darstellung (für Schritt 2 festgelegt):** Aus bestätigt/verworfen wird **keine Quote** gebildet – weder in der
-Legende noch im Tooltip. Jede Bestätigung über eine Kursbewegung ist bereits ein Stück Ergebnis; „bestätigt gegen
-verworfen" ist kein Beleg. Eine spätere Prüfung (M2) misst ab einem festgelegten Zeitpunkt und dessen Kurs mit
-Kontrollen, nicht über diese Zustände.
+**Darstellung (Entscheidung des Nutzers, Schritt 2):** Aus bestätigt/verworfen wird **keine Quote** gebildet – weder
+in der Legende noch im Tooltip. Verworfene und abgelaufene Marker sind **standardmäßig ausgeblendet** (ein
+vorläufiger Marker, der verworfen wird, verschwindet). Damit der Auswahl-Effekt erkennbar bleibt (im Rückblick sähe
+sonst jeder sichtbare Marker wie ein Treffer aus), steht in der Legende immer eine neutrale Zeile „Divergenz: n
+sichtbar · m ausgeblendet (verworfen/abgelaufen)" für den sichtbaren Bereich, und der Schalter „ausgeblendete zeigen"
+(Standard aus) blendet sie blass ein. Keine Prozentzahl. Jede Bestätigung über eine Kursbewegung ist bereits ein
+Stück Ergebnis; „bestätigt gegen verworfen" ist kein Beleg. P₂ im Tooltip heißt „Hoch beim Marker" (der Kurs kann
+danach noch höher laufen).
 
 **4.9 Mehrere Levels gleichzeitig.** Jeder Tracker rechnet für sich. Für die Anzeige zusammenfassen: gleiche Seite,
 gleiche Minute „vorläufig" = ein Marker, Tooltip nennt alle Levels.
@@ -188,6 +193,10 @@ Startpunkt. Vom Bearbeiter danach gewählt, ausschließlich nach Verweildauer bz
   ab `divCalcStart(T)` = T 00:00 − 240 min oder früher gerechnet wird. Die API rechnet je angefragtem Tag ab diesem
   Punkt (nie ab „Anfang des sichtbaren Ausschnitts") und liefert nur Marker, die an angefragten Tagen vorläufig
   wurden. Test: verschiedene Startpunkte → identische Marker des Tages.
+- **Tagesrechnung** `divergenceDays(params, kerzen, level, d0, d1)` (`days.ts`): rechnet ab `divCalcStart(d0)`,
+  ordnet jeden Marker dem Tag seiner Extremkerze zu (Tag von tProv − 1 min; Kerze 23:59 → Vortag) und **verwirft
+  Marker aus den vier Vorlaufstunden** (dort sind die Tracker frisch). Getestet: mehrere Tage in einem Lauf = jeder
+  Tag einzeln = früher begonnener Lauf. Diese Funktion benutzt die API.
 - **Auszählung** `node apps/research/src/cvd-div-count.ts` (Optionen im Dateikopf), Ort `apps/research` (Werkzeuge
   auf der Forschungsbasis, nur lesend, keine DB; nicht `apps/refill`, kein Labor-Versuch).
 - **Datensperre:** höchstens bis 2026-08-31 (`DEV_TO`); späteres `--to` wird abgelehnt (§10).
@@ -224,19 +233,43 @@ Vortags-Level, 1 ATR, q 5 %:
 k = 3: Median 11–13 min, mittlere Hälfte 5–26 min, selten abgelaufen – liegt im Ziel 10–30 min. k = 2 entscheidet
 meist unter 10 min; k = 4 läuft bei ETH in jedem fünften Fall in die Höchstdauer.
 
-## 10. Datensperre und Anzeige gesperrter Monate (Entscheidung des Nutzers offen)
+## 10. Datensperre und Anzeige ab 2026-09-01 (entschieden: „Weg B")
 
-Was die Sperre sagt: `docs/KONZEPT-DAILY-BIAS.md:421` (gesperrt 2026-09-01 … 2026-11-30), `:431-432` („Ohne
+Was die Labor-Sperre sagt: `docs/KONZEPT-DAILY-BIAS.md:421` (gesperrt 2026-09-01 … 2026-11-30), `:431-432` („Ohne
 `lab unlock <setup_hash>` verweigert jede Auswertung Daten ab 2026-09-01; auch Ereignisliste und Chart-Sprung zeigen
-dort nichts."), `:433-437` (ab 2026-12-01 nie rückblickend), `:438` („Der Nutzer kennt den gesperrten Zeitraum aus
-dem Chart – er schützt nur gegen rechnerisches Anpassen."); `README.md:318`; `docs/LAB-API.md:52-55`. Formuliert ist
-das für das **Labor**; zu Chart-Markern sagt es nichts ausdrücklich. Die Zählung hier ist deshalb auf den
-Entwicklungszeitraum beschränkt. Optionen für Schritt 2 siehe Bericht; Empfehlung: Marker im Chart überall zeigen
-(Anzeige ist keine Auswertung, der Chart zeigt diese Monate ohnehin), Startwerte **vorher** einfrieren, keine
-Tages-/Monatssummen über gesperrte Tage berechnen oder anzeigen, spätere Regleränderungen protokollieren.
+dort nichts."), `:433-437` (ab 2026-12-01 nie rückblickend), `:438`; `README.md:318`; `docs/LAB-API.md:52-55`.
+
+**Entscheidung des Nutzers (2026-12-08):** Die Marker werden **überall** gezeigt, auch ab 2026-09-01 und aktuell.
+Im Gegenzug ist die Regel ab dem Stichtag eingefroren (§12), und eine Prüfung der Aussagekraft erfolgt
+**ausschließlich auf Tagen nach dem Stichtag** (nur vorwärts). Das gilt nur für dieses Merkmal; die Labor-Sperre für
+alle anderen Auswertungen bleibt unberührt. Ehrlich: Die Monate vom 2026-09-01 bis zum Stichtag sind durch die
+Anzeige für eine Prüfung dieser Regel **verbraucht** (der Nutzer sieht dort Ereignis und Ausgang); sie dürfen in M2
+weder als Prüf- noch als Einstelltage dienen. Die Häufigkeitszählung (§9) blieb auf den Entwicklungszeitraum
+beschränkt.
 
 ## 11. Was ausdrücklich nicht behauptet wird
 
 Kein Handelssignal, keine Vorhersage. „Bestätigt" ist eine Kursbewegung nach dem Marker, kein Gütemaß; daraus wird
 keine Quote gebildet. Ob nach einem Marker öfter eine Umkehr folgt als ohne, ist ungeprüft und gehört in eine vorab
 festgeschriebene Prüfung (M2) mit Kontrollen. Nur Binance USDT-M, nur dieser Kontrakt.
+
+## 12. Festschreibung
+
+| | |
+|---|---|
+| Regelversion | **`cvd-div-1`** (`DIV_RULE_VERSION`) |
+| Startwerte | `DIV_DEFAULTS` (§7): Band 5 Bp, q 5 %, „klar weg" 1 ATR, Durchbruch statt Test 1 ATR, ε 0,25 ATR, k 3, Mindestabstand 15 min, Höchstabstand 240 min, Ablauf 60 min, ATR 60 min / 30 Kerzen, 4-h-Fenster 240 min, 4-h-Mindestalter 60 min, Levels pdh/pdl/vah/val |
+| Prüfsumme | sha256 über `divConstantsJson()` = **`5a34ca4e45490fce999e7573b3cb3006b218dce2a7e916292c5bfe60f3d07ff9`** (festgehalten in `packages/core/test/cvd-div.test.ts`; jede Änderung einer Konstante lässt den Test scheitern) |
+| Rechenlogik | `packages/core/src/cvd-div/` im Commit der Festschreibung (Teil 1 von Schritt 2) |
+| Stichtag | **[wird beim Rollout eingetragen: Tag des ersten Server-Releases mit sichtbaren Markern]** |
+
+Regeln:
+- **Nur vorwärts prüfen:** Eine Prüfung der Aussagekraft benutzt ausschließlich Tage **nach** dem Stichtag. Zielgröße,
+  Kontrollen (z. B. Zweittests ohne Divergenz; dieselbe Regel ohne Ort), Zeitraum und Entscheidungsregel werden
+  **vor der ersten Auswertung gesondert** schriftlich festgelegt. „Kein Vorteil" ist ein zulässiges Ergebnis.
+- **Nicht über die Zustände:** bestätigt/verworfen sind keine Zielgröße (§4.8).
+- **Regler des Nutzers** (Schwelle q 3/5/8/12 %, „4-h-Beobachtung", „ausgeblendete zeigen") sind Ansichten; sie ändern
+  die eingefrorene Regelversion nicht. Geprüft wird nur die Regel mit den Startwerten.
+- **Jede Änderung** an Rechenlogik oder Startwerten ist eine neue Regelversion (`cvd-div-2` …) mit neuer Prüfsumme
+  und neuem Stichtag; Tage vor dem neuen Stichtag zählen für sie nicht.
+- Die API trägt Regelversion und Prüfsumme in jeder Antwort (docs/CVD-DIVERGENZ-API.md).
