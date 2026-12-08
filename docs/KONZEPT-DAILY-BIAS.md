@@ -1501,6 +1501,19 @@ Bootstrap, `VB`) unverändert mit.
   ≥ 2,5 (Schwelle aus dem Lauf §17, also nicht unabhängig) und Rückkehr binnen 15 min.
 - **Kein Labor-Versuch,** keine Öffnung; Sperre wie §17 (`loadLabData` ohne Öffnung, `assertDevRange`, Fenster in
   gesperrte Tage → Ausfall).
+- **Lauf:** einmal am 2026-12-09 mit Konstanten-Commit `96a6958` (je Variante ≈ 1 250–1 300 erste Ausbrüche, Laufzeit
+  13 s); `va-breakout` danach nachweislich unverändert (JSON, Ereignisse und Bericht gleich). Ablage
+  `<Hauptrepo>/data/research/studies/va-followup-2026-12-09/` (git-ignoriert).
+- **Ergebnis (BTC+ETH, 24 h):** Fast jeder Ausbruch kommt zurück (5 min 91–92 %, 1 min 95–96 %), meist schnell und flach
+  (Median 15 bzw. 3 min, 9–18 % der VA-Breite jenseits). Danach folgt fast immer zuerst ein zweiter Ausbruch auf derselben
+  Seite (86–94 %), die Gegenkante zuerst nur in 6–12 %, Balance ≈ 0–1 %. Das ist weitgehend Geometrie: die Rückkehr
+  endet knapp innerhalb (VA-Breite median ≈ 23 ATR), das Berührungsrennen ab dort liegt beim Zufallswert p₀ (Überschuss
+  −1 bis +0,3 pp). Bedingte Rennen ab 25/50/75 % Eindringtiefe bzw. POC: nur 5 min Volumen-VA zeigt +4 bis +7 pp zugunsten
+  der Ausbruchskante; TPO und 1 min nicht, Hälften und Richtungen uneinheitlich (abwärts positiv, aufwärts nicht).
+  Zweiter Ausbruch bleibt bei 5 min etwas öfter 60 min draußen als der erste (+4 bis +8 pp), bei 1 min kaum.
+- **Zweifel an der Definition (notiert, nicht geändert):** „Balance" (24 h weder Kante noch Ausbruch) kommt praktisch
+  nicht vor – für die Nutzerfrage wäre „bleibt X Stunden innerhalb" ein sinnvolleres Maß; die Rückkehr per einzelnem
+  Schluss knapp innerhalb macht den „zweiten Ausbruch" zum Regelfall.
 
 ---
 
