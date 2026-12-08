@@ -48,6 +48,7 @@ import {
 } from './liquidations.ts';
 import { versionOf } from '../versions.ts';
 import { liqZonesInfo, liqZonesLimits } from './liqzones.ts';
+import { cvdDivLimits } from './cvd-div.ts';
 import { refillLimits, refillsInfo } from './refills.ts';
 
 export const SYMBOLS_SCHEMA = 2;
@@ -90,6 +91,8 @@ export function apiLimits(cfg: Deps['cfg']) {
     },
     liqzones: liqZonesLimits(),
     refills: refillLimits(),
+    // CVD-Divergenz (Beobachtung, docs/CVD-DIVERGENZ-API.md): fehlt bei älteren Servern
+    cvdDiv: cvdDivLimits(),
   };
 }
 

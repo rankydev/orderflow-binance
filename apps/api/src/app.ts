@@ -5,6 +5,7 @@ import { corsAllowed } from './config.ts';
 import { newCtx, type Deps } from './context.ts';
 import { HttpError } from './errors.ts';
 import { registerBigTradesRoutes } from './routes/bigtrades.ts';
+import { registerCvdDivRoutes } from './routes/cvd-div.ts';
 import { registerLabRoutes } from './routes/lab.ts';
 import { registerLiquidationRoutes } from './routes/liquidations.ts';
 import { registerLiqZoneRoutes } from './routes/liqzones.ts';
@@ -143,6 +144,7 @@ export function buildApp(deps: Deps, opt: AppOptions = {}): FastifyInstance {
   registerLiquidationRoutes(app, deps);
   registerLiqZoneRoutes(app, deps);
   registerRefillRoutes(app, deps);
+  registerCvdDivRoutes(app, deps);
   registerStatusRoutes(app, deps);
   registerLiveRoutes(app, deps);
   registerLabRoutes(app, deps);
