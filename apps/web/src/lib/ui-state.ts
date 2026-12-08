@@ -54,6 +54,8 @@ export function storePaneHeight(
 
 /** Schlüssel: vom Nutzer gezogene Höhe der Volumen-Pane (CSS-px, je Gerät und Seite wie die Stats-Höhe). */
 export const VOLUME_HEIGHT_KEY = 'ofb.volume.height';
+/** Schlüssel: vom Nutzer gezogene Höhe der CVD-Pane (CSS-px, je Gerät und Seite). */
+export const CVD_HEIGHT_KEY = 'ofb.cvd.height';
 
 /** Schlüssel: schwebender Tooltip am Zeiger an ('1', Standard) oder aus ('0'). */
 export const TOOLTIP_ON_KEY = 'ofb.tooltip.on';

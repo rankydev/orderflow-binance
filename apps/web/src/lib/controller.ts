@@ -21,6 +21,7 @@ import {
   type TickMarkType,
   type IChartApi,
   type ISeriesApi,
+  type SeriesType,
   type Time,
   type WhitespaceData,
 } from 'lightweight-charts';
@@ -100,6 +101,7 @@ import {
 } from './stats-grid.ts';
 import {
   loadPaneHeight,
+  CVD_HEIGHT_KEY,
   STATS_HEIGHT_KEY,
   storePaneHeight,
   VOLUME_HEIGHT_KEY,
@@ -114,6 +116,20 @@ import {
   type VolumeItem,
 } from './volume-pane.ts';
 import {
+  clampCvdWant,
+  computeCvd,
+  CVD_UNALIGNED,
+  cvdDefaultHeight,
+  cvdHoverText,
+  cvdPointAt,
+  cvdPoints,
+  CvdSeriesView,
+  type CvdColumns,
+  type CvdDatum,
+  type CvdInput,
+  type CvdMode,
+} from './cvd.ts';
+import {
   draggedSubPanes,
   forwardBarUpdates,
   layoutSubPanes,
@@ -122,7 +138,6 @@ import {
   SUB_PANE_TOGGLES,
   subPaneFits,
   subPaneHiddenNote,
-  type BarUpdateTarget,
   type SubPaneId,
   type SubPaneToggles,
 } from './sub-panes.ts';
@@ -266,8 +281,9 @@ interface Anchor {
 interface SubPane {
   readonly id: SubPaneId;
   readonly rank: number;
+  /** Serie der Fläche (beliebiger Serientyp: Custom, Linie, …) */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Serien verschiedener Datenformen
-  readonly series: ISeriesApi<'Custom', Time, any>;
+  readonly series: ISeriesApi<SeriesType, Time, any, any, any>;
   /** gewünschte Höhe (CSS-px): gemerkt, gesetzt oder gezogen; null = Standard der Fläche */
   want: number | null;
   /** Basisschlüssel der gemerkten Höhe (+ Seite '' / '.b') */
@@ -278,8 +294,10 @@ interface SubPane {
   dragged(h: number, total: number): number;
   /** Hover-Text über der Fläche (y relativ zur Pane), `time` = Zeit des Bars */
   hover(p: { t: number; x: number; y: number }, time: string): string;
-  /** bekommt Live-Änderungen einzelner Bars (Daten = Bar-Items) */
-  readonly live: boolean;
+  /** Daten der Fläche aus den Bar-Items des Fensters setzen (einzige setData-Stelle je Fläche) */
+  setItems(items: readonly BarItem[]): void;
+  /** Live-Änderungen einzelner Bars (Abbildung je Fläche: Bar-Item, Linienpunkt, …); fehlt = keine */
+  applyUpdates?(updates: readonly { item: BarItem; historical: boolean }[]): void;
   /** Skala nach Gesten und Serienwechseln wieder automatisch (feste Grundlinie) */
   readonly autoScale: boolean;
   /** als unterste Fläche: Logo der Bibliothek oben links statt unten links (über den Balken) */
@@ -1425,13 +1443,12 @@ export class ChartController {
           },
           dragged: (h) => statsKeptHeight(h, this.statsCtx.rows.length),
           hover: (q, time) => this.statsHover(q, time),
-          live: false,
+          setItems: (items) => series.setData(items as StatsItem[]),
           autoScale: false,
           logoTop: false,
         },
         total,
       );
-      series.setData(this.items);
       this.refreshStats();
     } else if (!on && this.statsSeries) {
       this.removeSub('stats');
@@ -1493,9 +1510,12 @@ export class ChartController {
    * Schaltbare Unterflächen (sub-panes.ts SUB_PANE_TOGGLES) an/aus – heute die Volumenbalken. Keine
    * eigene Abfrage: die Werte stehen in den Bars des Fensters.
    */
-  setSubPanes(t: SubPaneToggles): void {
+  setSubPanes(t: SubPaneToggles, cvdMode: CvdMode = 'day'): void {
     this.subWanted = { ...t };
+    const modeChanged = cvdMode !== this.cvdMode;
+    this.cvdMode = cvdMode;
     this.syncSubPanes();
+    if (modeChanged) this.refreshCvd();
   }
 
   /** Gewünschte schaltbare Unterflächen (URL) */
@@ -1517,6 +1537,7 @@ export class ChartController {
       const fits = subPaneFits(t.id, total);
       if (want && !fits) hidden.push(t.id);
       if (t.id === 'vol') this.setVolBars(want && fits);
+      else if (t.id === 'cvd') this.setCvdLine(want && fits);
     }
     this.subHidden = hidden;
   }
@@ -1554,13 +1575,130 @@ export class ChartController {
           if (!it || it.time !== p.t || !this.sym) return time;
           return `${volumeHoverText(it, this.sym.qtyDecimals, baseAsset(this.sym))} · ${time}`;
         },
-        live: true,
+        setItems: (items) => series.setData(items as VolumeItem[]),
+        applyUpdates: (updates) => forwardBarUpdates(updates, [series]),
         autoScale: true,
         logoTop: true,
       },
       total,
     );
-    if (this.sym) series.setData(this.items);
+  }
+
+  /** CVD-Linie an/aus: Unterfläche zwischen Volumen und Stats (Rang in sub-panes.ts). */
+  private setCvdLine(on: boolean): void {
+    if (on === (this.cvdSeries !== null)) return;
+    if (!on) {
+      this.removeSub('cvd');
+      this.cvdSeries = null;
+      this.cvdCols = null;
+      return;
+    }
+    const total = this.paneTotal();
+    this.cvdView = new CvdSeriesView();
+    const series = this.chart.addCustomSeries(
+      this.cvdView,
+      { priceFormat: this.volPriceFormat() },
+      this.chart.panes().length,
+    );
+    series.priceScale().applyOptions({ scaleMargins: { top: 0.2, bottom: 0.1 } });
+    this.cvdSeries = series;
+    this.addSub(
+      {
+        id: 'cvd',
+        rank: SUB_PANE_RANK.cvd,
+        series,
+        heightKey: CVD_HEIGHT_KEY,
+        resolve: (want, t) => clampCvdWant(want ?? cvdDefaultHeight(t), t),
+        dragged: (h, t) => clampCvdWant(h, t),
+        hover: (p, time) => this.cvdHover(p, time),
+        setItems: () => this.refreshCvd(),
+        applyUpdates: (updates) => this.cvdLiveUpdates(updates),
+        autoScale: true,
+        logoTop: true,
+      },
+      total,
+    );
+  }
+
+  /** CVD-Linie: Serie, Modus und Spalten des Fensters (null = aus) */
+  private cvdSeries: ISeriesApi<'Custom', Time, CvdDatum> | null = null;
+  private cvdView: CvdSeriesView | null = null;
+  private cvdMode: CvdMode = 'day';
+  private cvdCols: CvdColumns | null = null;
+  /** Zahl der Items beim letzten Setzen der CVD-Daten (Live: nur das Ende einzeln nachführen) */
+  private cvdLen = 0;
+
+  /** Eingaben der CVD-Rechnung – dieselben wie für die Stats-Zeile „CVD Tag" (refreshStats). */
+  private cvdInput(): CvdInput {
+    const span = chunkSpanSec(this.tfSec);
+    return {
+      offsetH: this.profile.offsetH,
+      tfSec: this.tfSec,
+      windowStartSec: this.win ? this.win[0] * span : Infinity,
+      gaps: this.win
+        ? this.bars.gapChunks(this.win[0], this.win[1]).map((c) => [c * span, (c + 1) * span])
+        : [],
+    };
+  }
+
+  /** CVD des Fensters neu (Fensterwechsel, Tagesgrenze/Modus geändert) und als Linie setzen. */
+  private refreshCvd(): void {
+    const series = this.cvdSeries;
+    if (!series) return;
+    if (!this.sym || this.items.length === 0) {
+      this.cvdCols = null;
+      this.cvdLen = 0;
+      series.setData([]);
+      return;
+    }
+    this.cvdCols = computeCvd(this.items, this.cvdInput(), this.cvdMode);
+    series.setData(cvdPoints(this.items, this.cvdCols, this.sym.qtyDecimals));
+    this.cvdLen = this.items.length;
+  }
+
+  /**
+   * Live: CVD neu rechnen (O(Bars), Präfixsumme); betreffen die Änderungen nur das Ende (laufende bzw.
+   * neue Kerze), nur diese Punkte nachführen – sonst (Korrektur weiter vorn) alles neu setzen, weil sich
+   * alle späteren Werte des Abschnitts ändern.
+   */
+  private cvdLiveUpdates(updates: readonly { item: BarItem; historical: boolean }[]): void {
+    const series = this.cvdSeries;
+    if (!series || !this.sym || updates.length === 0) return;
+    let first = Infinity;
+    for (const u of updates) first = Math.min(first, indexAtOrBefore(this.items, u.item.time));
+    if (!(first >= this.cvdLen - 1) || !this.cvdCols) {
+      this.refreshCvd();
+      return;
+    }
+    this.cvdCols = computeCvd(this.items, this.cvdInput(), this.cvdMode);
+    const scale = 10 ** this.sym.qtyDecimals;
+    for (let i = Math.max(0, first); i < this.items.length; i++)
+      series.update(cvdPointAt(this.items, this.cvdCols, i, scale));
+    this.cvdLen = this.items.length;
+  }
+
+  /** Tooltip über der CVD-Linie: Wert (wie „CVD Tag" im Stats-Grid) und Delta der Kerze. */
+  private cvdHover(p: { t: number }, time: string): string {
+    const i = indexAtOrBefore(this.items, p.t);
+    const it = this.items[i];
+    const c = this.cvdCols;
+    if (!it || it.time !== p.t || !this.sym || !c) return time;
+    const txt = cvdHoverText({
+      item: it,
+      cvdLots: c.cvd[i]!,
+      from: c.from[i]!,
+      mode: this.cvdMode,
+      aligned: cvdAligned(this.profile.offsetH, this.tfSec),
+      qtyDecimals: this.sym.qtyDecimals,
+      base: baseAsset(this.sym),
+    });
+    return `${txt} · ${time}`;
+  }
+
+  /** Abgeleitete Daten der Unterflächen neu (Tagesgrenze geändert): CVD-Linie und Stats-Grid. */
+  refreshDerived(): void {
+    this.refreshCvd();
+    this.refreshStats();
   }
 
   /** Volumenachse: kompakte Zahlen; kleinster Schritt = eine Mengeneinheit des Symbols. */
@@ -1583,6 +1721,7 @@ export class ChartController {
     if (pane.paneIndex() !== idx) pane.moveTo(idx);
     const sub: SubPane = { ...spec, want: loadPaneHeight(spec.heightKey, this.paneSide) };
     this.subs = [...this.subs, sub].sort((a, b) => a.rank - b.rank);
+    sub.setItems(this.items);
     this.subsChanged(totalPx);
   }
 
@@ -1834,6 +1973,9 @@ export class ChartController {
       notice: [
         this.noFootprint && this.noFootprint !== this.blocked ? this.noFootprint : '',
         subPaneHiddenNote(this.subHidden),
+        this.cvdSeries && this.cvdMode === 'day' && !cvdAligned(this.profile.offsetH, this.tfSec)
+          ? CVD_UNALIGNED
+          : '',
       ]
         .filter(Boolean)
         .join(' · '),
@@ -1929,12 +2071,12 @@ export class ChartController {
     this.candle.setData([]);
     this.fp.setData([]);
     if (this.volView) this.volView.qtyDecimals = s.qtyDecimals;
-    this.volSeries?.setData([]);
     this.volSeries?.applyOptions({ priceFormat: this.volPriceFormat() });
-    // eine von Hand gestreckte Volumenachse gilt nicht für die neue Serie (Grundlinie wieder bei 0)
+    this.cvdSeries?.applyOptions({ priceFormat: this.volPriceFormat() });
+    // eine von Hand gestreckte Achse gilt nicht für die neue Serie (Grundlinie wieder bei 0)
     this.restoreSubScales();
-    // H-1: Stats-Pane gehört zur alten Serie
-    this.statsSeries?.setData([]);
+    // H-1: Unterflächen (Stats, Volumen, CVD) gehören zur alten Serie
+    this.subsSetItems([]);
     this.statsCtx.reset();
     this.liveEdgeMs = 0;
     this.seenEndMs = 0;
@@ -2053,11 +2195,8 @@ export class ChartController {
     this.barsRev++;
     this.win = run;
     this.candle.setData(items);
-    this.volSeries?.setData(items);
-    if (this.statsSeries) {
-      this.statsSeries.setData(items);
-      this.refreshStats();
-    }
+    this.subsSetItems(items);
+    if (this.statsSeries) this.refreshStats();
     this.fp.setData(this.mode === 'footprint' ? items : []);
     this.counters.setData++;
     // neue Bars im Fenster: geladene finale Profile gegen sie prüfen (Auftrag 6)
@@ -3098,7 +3237,7 @@ export class ChartController {
           this.liveStats.rebuilds++;
           this.rebuildWindow(this.win);
         } else {
-          forwardBarUpdates(res.updates, this.barUpdateTargets());
+          this.forwardLive(res.updates);
           if (res.updates.length > 0) this.barsRev++;
           this.liveStats.updates += res.updates.length;
         }
@@ -3280,20 +3419,24 @@ export class ChartController {
       this.rebuildWindow(this.win);
       return;
     }
-    forwardBarUpdates(res.updates, this.barUpdateTargets());
+    this.forwardLive(res.updates);
     if (res.updates.length > 0) this.barsRev++;
     this.liveStats.updates += res.updates.length;
   }
 
   /**
-   * Serien, die Live-Änderungen einzelner Bars bekommen (an beiden Live-Stellen dieselbe Liste): Kerzen,
-   * Unterflächen mit Bar-Daten (Volumen), Footprint nur im Footprint-Modus.
+   * Live-Änderungen einzelner Bars an beiden Live-Stellen gleich weitergeben: Kerzen, Footprint (nur im
+   * Footprint-Modus) und jede Unterfläche mit ihrer eigenen Abbildung (Volumen: das Bar-Item, CVD: der
+   * neu gerechnete Linienpunkt).
    */
-  private barUpdateTargets(): BarUpdateTarget<BarItem>[] {
-    const out: BarUpdateTarget<BarItem>[] = [this.candle];
-    for (const sub of this.subs) if (sub.live) out.push(sub.series as BarUpdateTarget<BarItem>);
-    if (this.mode === 'footprint') out.push(this.fp);
-    return out;
+  private forwardLive(updates: readonly { item: BarItem; historical: boolean }[]): void {
+    forwardBarUpdates(updates, [this.candle, this.mode === 'footprint' ? this.fp : null]);
+    for (const sub of this.subs) sub.applyUpdates?.(updates);
+  }
+
+  /** Daten aller Unterflächen aus den Bar-Items setzen (einzige Stelle; Fenster- und Serienwechsel). */
+  private subsSetItems(items: readonly BarItem[]): void {
+    for (const sub of this.subs) sub.setItems(items);
   }
 
   /** Zustand der Live-Anzeige (Statuszeile; ≤ 4 Hz abgefragt). */

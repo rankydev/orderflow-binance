@@ -1130,11 +1130,12 @@
   function applyFootprint(): void {
     if (!ctl) return;
     ctl.setFootprintOptions($state.snapshot(ps.fpo) as FootprintOptions, ps.prof.va);
-    ctl.refreshStats();
+    // Tagesgrenze (Sitzungsbeginn) gilt für Stats-CVD und CVD-Linie
+    ctl.refreshDerived();
   }
   /** Schaltbare Unterflächen (Volumenbalken …) auf den Controller anwenden. */
   function applyPanes(): void {
-    ctl?.setSubPanes($state.snapshot(ps.panes) as SubPaneToggles);
+    ctl?.setSubPanes($state.snapshot(ps.panes) as SubPaneToggles, ps.cvdMode);
   }
   function setFp(patch: Partial<FootprintOptions>): void {
     ps.patchFp(patch);
@@ -1334,6 +1335,11 @@
     setFp,
     setPane(id, on) {
       ps.setPane(id, on);
+      applyPanes();
+      onurl();
+    },
+    setCvdMode(m) {
+      ps.cvdMode = m;
       applyPanes();
       onurl();
     },

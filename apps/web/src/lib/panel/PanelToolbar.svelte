@@ -2,7 +2,7 @@
   Werkzeugleiste eines Panels (Etappe 2, UX-Review „Vorschlag neue Menüstruktur", P1-3, P2-2):
   Zeile 1: Symbol · Live-Preis · Zeitrahmen · Ansicht [Chart | TPO] · rechts Zeitzone ▾, „?", „⋯".
   Zeile 2 (Chart): DARSTELLUNG [Kerzen | Delta | Bid×Ask | Volumen | Δ+Vol] · Zeile ▾ · ⚙ Footprint-Marken ·
-  EBENEN [Imbalance ▾] [Profil ▾] [Big Trades ▾] [Liquidationen ▾] [Tiefe ▾] [Volumenbalken] [Stats ▾] · WERKZEUG ⟷ Bereichsprofil.
+  EBENEN [Imbalance ▾] [Profil ▾] [Big Trades ▾] [Liquidationen ▾] [Tiefe ▾] [Volumenbalken] [CVD ▾] [Stats ▾] · WERKZEUG ⟷ Bereichsprofil.
   Zeile 2 (TPO): DARSTELLUNG [Buchstaben | Blöcke] [Split] · EBENEN [Volumen] · TPO ▾.
   Beide Zeilen haben eine feste Höhe (kein Umbruch): die Chart-Höhe hängt nie vom Inhalt ab. Unter
   ~1100 px Panelbreite klappt EBENEN in „Ebenen ▾", unter ~700 px auch DARSTELLUNG.
@@ -703,7 +703,7 @@
     {#if layersCollapsed}
       <Popover
         label="Ebenen"
-        title="Ebenen: Imbalance, Profil, Big Trades, Liquidationen, Refill, Tiefe, Volumenbalken, Stats"
+        title="Ebenen: Imbalance, Profil, Big Trades, Liquidationen, Refill, Tiefe, Volumenbalken, CVD, Stats"
         testid="layers-menu"
       >
         {#snippet trigger()}Ebenen ({[
@@ -1593,14 +1593,52 @@
     <span class="hint-small">{DEPTH_NOTE}; zeigt immer den aktuellen Stand (keine Historie).</span>
   </SplitButton>
   {#each SUB_PANE_TOGGLES as t (t.id)}
-    <Toggle
-      on={ps.panes[t.id]}
-      label={t.label}
-      testid={`layer-${t.id}bars`}
-      title={t.title}
-      cls={inline ? 'layer-inline' : ''}
-      onclick={() => act.setPane(t.id, !ps.panes[t.id])}
-    />
+    {#if t.id === 'cvd'}
+      <SplitButton
+        label={t.label}
+        on={ps.panes[t.id]}
+        {inline}
+        testid="layer-cvd"
+        title={t.title}
+        settingsTitle="CVD: Modus"
+        ontoggle={() => act.setPane(t.id, !ps.panes[t.id])}
+      >
+        <span class="sec">CVD-Linie</span>
+        <div class="row">
+          <button
+            class:active={ps.cvdMode === 'day'}
+            aria-pressed={ps.cvdMode === 'day'}
+            data-testid="cvd-day"
+            title="Reset an jeder Tagesgrenze (Sitzungsbeginn, Profil ▾; Standard 00:00 UTC) – gleiche Werte wie „CVD Tag“ im Stats-Grid"
+            onclick={() => act.setCvdMode('day')}
+          >
+            je Tag
+          </button>
+          <button
+            class:active={ps.cvdMode === 'run'}
+            aria-pressed={ps.cvdMode === 'run'}
+            data-testid="cvd-run"
+            title="Fortlaufend ab dem ersten geladenen Bar (nach einer Datenlücke neu)"
+            onclick={() => act.setCvdMode('run')}
+          >
+            fortlaufend
+          </button>
+        </div>
+        <span class="hint-small">
+          Fortlaufend: der Nullpunkt hängt vom geladenen Bereich ab (Scrollen/Zoomen kann ihn
+          verschieben); nach einer Datenlücke beginnt die Summe neu.
+        </span>
+      </SplitButton>
+    {:else}
+      <Toggle
+        on={ps.panes[t.id]}
+        label={t.label}
+        testid={`layer-${t.id}bars`}
+        title={t.title}
+        cls={inline ? 'layer-inline' : ''}
+        onclick={() => act.setPane(t.id, !ps.panes[t.id])}
+      />
+    {/if}
   {/each}
   <SplitButton
     label="Stats"

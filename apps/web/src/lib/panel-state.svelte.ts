@@ -25,7 +25,7 @@ import { MAX_MIN_USDT } from './bigtrades/model.ts';
 import type { TpoReadout } from './tpo/view.ts';
 import { loadProfileLastMode, storeProfileLastMode, type DataStand } from './ui-state.ts';
 import { parsePanelUrl, panelQuery, type PanelUrl, type PanelViewKind } from './url-state.ts';
-import type { SubPaneToggles } from './sub-panes.ts';
+import type { CvdModeParam, SubPaneToggles } from './sub-panes.ts';
 import { baseAsset } from './format.ts';
 import { isDrawTool, toolInTpo, type Tool } from './tools.ts';
 
@@ -65,6 +65,8 @@ export class PanelState {
   rf = $state<RflParams>() as RflParams;
   /** Schaltbare Unterflächen unter dem Kurs (sub-panes.ts), z. B. Volumenbalken */
   panes = $state<SubPaneToggles>() as SubPaneToggles;
+  /** CVD-Linie: je Tag (Standard) oder fortlaufend */
+  cvdMode = $state<CvdModeParam>('day');
   /** Färbung der Footprint-Zellen (nicht in der URL, wie bisher) */
   colorMode = $state<ColorMode>('gradient');
   colorScope = $state<ColorScope>('visible');
@@ -135,6 +137,7 @@ export class PanelState {
     this.dp = { ...url.dp };
     this.rf = { ...url.rf };
     this.panes = { ...url.panes };
+    this.cvdMode = url.cvdMode;
     this.lqz = { ...url.lqz, lev: [...url.lqz.lev] };
     // gemerkter Modus des Hauptklicks: aus der URL, sonst je Gerät (überlebt einen Reload)
     if (url.prof.mode !== 'off') this.lastProfileMode = url.prof.mode;
@@ -293,6 +296,7 @@ export class PanelState {
         dp: this.dp,
         rf: this.rf,
         panes: this.panes,
+        cvdMode: this.cvdMode,
         view: this.view,
         tpo: this.tpo,
       },

@@ -16,6 +16,7 @@ import {
   type Time,
 } from 'lightweight-charts';
 import { groupDecimal } from './format.ts';
+import { computeCvd, cvdAligned } from './cvd.ts';
 import type { BarItem } from './types.ts';
 
 type Target = Parameters<ICustomSeriesPaneRenderer['draw']>[0];
@@ -338,9 +339,7 @@ export interface StatsInput {
 /** F-1: Tages-CVD nur, wenn die Tagesgrenze (UTC + offsetH) auf einer Bar-Grenze liegt. */
 export const CVD_UNALIGNED_NOTE = 'CVD: Tagesgrenze liegt nicht auf der Bar-Grenze';
 
-export function cvdAligned(offsetH: number, tfSec: number): boolean {
-  return (((offsetH * 3600) % tfSec) + tfSec) % tfSec === 0;
-}
+export { cvdAligned };
 
 /** Spalten je Zeile, Index = Item-Index des Fensters; NaN = nicht berechenbar („–"). */
 export type StatsColumns = Partial<Record<StatRow, Float64Array>>;
@@ -363,16 +362,12 @@ export function computeStats(items: readonly BarItem[], x: StatsInput): StatsCol
     sell: col(),
     delta: col(),
     deltaPct: col(),
-    ...(cvdAligned(x.offsetH, x.tfSec) ? { cvd: col() } : {}),
+    // CVD: dieselbe Rechnung wie die CVD-Linie (cvd.ts, Modus „je Tag")
+    ...(cvdAligned(x.offsetH, x.tfSec) ? { cvd: computeCvd(items, x, 'day').cvd } : {}),
     aggN: col(),
     aggDelta: col(),
     volSec: col(),
   };
-  const off = x.offsetH * 3600;
-  const gaps = x.gaps ?? [];
-  let day = Number.NaN;
-  let dayStart = 0;
-  let cvd = Number.NaN;
   for (let i = 0; i < n; i++) {
     const it = items[i]!;
     const b = it.b;
@@ -383,19 +378,6 @@ export function computeStats(items: readonly BarItem[], x: StatsInput): StatsCol
     out.sell![i] = s;
     out.delta![i] = b - s;
     out.deltaPct![i] = v > 0 ? ((b - s) / v) * 100 : Number.NaN;
-    if (out.cvd) {
-      const d = Math.floor((it.t - off) / 86_400);
-      if (d !== day) {
-        day = d;
-        dayStart = d * 86_400 + off;
-        // Tagesbeginn im Fenster? Sonst fehlt der Anfang → unbekannt bis zur nächsten Grenze
-        cvd = dayStart >= x.windowStartSec ? 0 : Number.NaN;
-      }
-      // Lücke zwischen Tagesbeginn und diesem Bar → unbekannt bis zur nächsten Grenze
-      for (const [gs, ge] of gaps) if (gs < it.t && ge > dayStart) cvd = Number.NaN;
-      cvd += b - s;
-      out.cvd[i] = cvd;
-    }
     out.aggN![i] = it.ba + it.sa;
     out.aggDelta![i] = it.ba - it.sa;
     const dur = Math.min(x.tfSec, x.dataTo / 1000 - it.t);

@@ -24,9 +24,12 @@ import { parseRflParams, rflParamsQuery, type RflParams } from './refill/model.t
 import { depthParamsQuery, parseDepthParams, type DepthParams } from './depth/model.ts';
 import { parseZoneSetting, zoneSettingQuery, type ZoneSetting } from './time-format.ts';
 import {
+  cvdModeQuery,
+  parseCvdMode,
   parseSubPaneToggles,
   subPaneDefaults,
   subPaneTogglesQuery,
+  type CvdModeParam,
   type SubPaneToggles,
 } from './sub-panes.ts';
 
@@ -57,8 +60,10 @@ export interface PanelUrl {
   dp: DepthParams;
   /** Refill (Etappe R3, vorläufig): rf, rfmin, rfn, rfx, rfpre, rfloc */
   rf: RflParams;
-  /** Schaltbare Unterflächen (sub-panes.ts): vb=0 = Volumenbalken aus */
+  /** Schaltbare Unterflächen (sub-panes.ts): vb=0 = Volumenbalken aus, cvd=1 = CVD-Linie an */
   panes: SubPaneToggles;
+  /** CVD-Modus: je Tag (Standard) oder fortlaufend (cvdm=run) */
+  cvdMode: CvdModeParam;
   view: PanelViewKind;
   tpo: TpoOptions;
   /** Zielzeit (s) aus at=… oder null; wird nur gelesen, nie geschrieben */
@@ -81,6 +86,7 @@ export interface PanelUrlOut {
   rf?: RflParams;
   /** Unterflächen; fehlt = Standard (nichts geschrieben) */
   panes?: SubPaneToggles;
+  cvdMode?: CvdModeParam;
   view: PanelViewKind;
   tpo: TpoOptions;
 }
@@ -131,6 +137,7 @@ export function parsePanelUrl(q: URLSearchParams, prefix = ''): PanelUrl {
     dp: parseDepthParams(p),
     rf: parseRflParams(p),
     panes: parseSubPaneToggles(p),
+    cvdMode: parseCvdMode(p),
     view: tpo.view,
     tpo: tpo.tpo,
     at,
@@ -156,6 +163,7 @@ export function panelQuery(s: PanelUrlOut, prefix = ''): string {
     footprintParamsQuery(s.fpo) +
     // Unterflächen direkt nach den Footprint-/Stats-Parametern, nur Abweichungen vom Standard
     subPaneTogglesQuery(s.panes ?? subPaneDefaults()) +
+    cvdModeQuery(s.cvdMode ?? 'day') +
     profileParamsQuery(s.prof) +
     bigTradesParamsQuery(s.bt, s.btFloor) +
     // Etappe B: nur wenn an (alte Links und die Form ohne diese Ebenen bleiben unverändert)

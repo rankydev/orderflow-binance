@@ -9,18 +9,26 @@
 import { MAIN_MIN_PX, MAIN_MIN_SHARE, STATS_MIN_PANE_PX } from './stats-grid.ts';
 
 /** Kennungen der Unterflächen. Neue Fläche: hier, in SUB_PANE_RANK und (falls schaltbar) in SUB_PANE_TOGGLES. */
-export type SubPaneId = 'vol' | 'stats';
+export type SubPaneId = 'vol' | 'cvd' | 'stats';
 
 /** Reihenfolge von oben nach unten (Lücken lassen Platz für weitere Flächen, z. B. CVD = 20). */
-export const SUB_PANE_RANK: Readonly<Record<SubPaneId, number>> = { vol: 10, stats: 100 };
+export const SUB_PANE_RANK: Readonly<Record<SubPaneId, number>> = { vol: 10, cvd: 20, stats: 100 };
 
 /**
  * Schaltbare Unterflächen werden erst ab dieser Chart-Höhe (Summe aller Panes, CSS-px) angelegt; darunter
  * blieben Kurs und Fläche unlesbar (Review H7). Der Schalter bleibt an, die Fläche kommt zurück, sobald
  * das Fenster wieder groß genug ist; der Hinweis steht in der Statuszeile. Das Stats-Grid hat keine
  * Schwelle (Verhalten wie bisher: es schrumpft bis auf 30 px).
+ *
+ * Mindesthöhen-Regel bei drei Flächen (wenig Platz): zuerst weicht die CVD-Linie (optional, unter
+ * 360 px), dann die Volumenbalken (unter 260 px); das Stats-Grid bleibt. Innerhalb der angelegten
+ * Flächen verteilt layoutSubPanes von oben nach unten – die unterste Fläche schrumpft zuerst.
  */
-export const SUB_PANE_MIN_CHART_PX: Readonly<Record<SubPaneId, number>> = { vol: 260, stats: 0 };
+export const SUB_PANE_MIN_CHART_PX: Readonly<Record<SubPaneId, number>> = {
+  vol: 260,
+  cvd: 360,
+  stats: 0,
+};
 
 /** Passt die Fläche bei Chart-Höhe totalPx? Unbekannte Höhe (≤ 0, vor dem Layout, verborgen): ja. */
 export function subPaneFits(id: SubPaneId, totalPx: number): boolean {
@@ -30,9 +38,11 @@ export function subPaneFits(id: SubPaneId, totalPx: number): boolean {
 /** Hinweis zu Flächen, die wegen zu kleiner Chart-Höhe nicht angelegt sind ('' = keine). */
 export function subPaneHiddenNote(ids: readonly SubPaneId[]): string {
   if (ids.length === 0) return '';
-  const names = ids.map((id) => SUB_PANE_TOGGLES.find((t) => t.id === id)?.label ?? id);
-  const min = Math.max(...ids.map((id) => SUB_PANE_MIN_CHART_PX[id]));
-  return `${names.join(', ')} ausgeblendet: Chart unter ${min} px hoch (Fenster vergrößern)`;
+  const names = ids.map(
+    (id) =>
+      `${SUB_PANE_TOGGLES.find((t) => t.id === id)?.label ?? id} (unter ${SUB_PANE_MIN_CHART_PX[id]} px)`,
+  );
+  return `${names.join(', ')} ausgeblendet: Chart zu niedrig (Fenster vergrößern)`;
 }
 
 /** Mindesthöhe einer Pane der Bibliothek (lightweight-charts MIN_PANE_HEIGHT). */
@@ -147,7 +157,26 @@ export const SUB_PANE_TOGGLES: readonly SubPaneToggle[] = [
     title:
       'Volumenbalken unter dem Kurs: je Kerze das Volumen (Bid + Ask, Basiswährung), grün = Schluss ≥ Eröffnung, sonst rot; eigene Skala rechts; Höhe am Trenner ziehen (je Gerät und Seite gemerkt)',
   },
+  {
+    id: 'cvd',
+    param: 'cvd',
+    def: false,
+    label: 'CVD',
+    title:
+      'CVD-Linie unter dem Kurs: kumuliertes Delta (Ask − Bid, Basiswährung) je Tag (Sitzungsbeginn, wie „CVD Tag" im Stats-Grid) oder fortlaufend; Nulllinie, eigene Skala rechts; Höhe am Trenner ziehen',
+  },
 ];
+
+/** CVD-Modus: je Tag (Standard) oder fortlaufend über den geladenen Bereich; URL cvdm=run. */
+export type CvdModeParam = 'day' | 'run';
+
+export function parseCvdMode(q: URLSearchParams): CvdModeParam {
+  return q.get('cvdm') === 'run' ? 'run' : 'day';
+}
+
+export function cvdModeQuery(m: CvdModeParam): string {
+  return m === 'run' ? '&cvdm=run' : '';
+}
 
 export type SubPaneToggles = Record<SubPaneToggle['id'], boolean>;
 

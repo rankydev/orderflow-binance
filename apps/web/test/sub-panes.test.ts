@@ -138,8 +138,11 @@ describe('Unterflächen: Live-Änderungen', () => {
 
 describe('Unterflächen: URL-Schalter', () => {
   it('Tabelle: Volumenbalken mit Parameter vb, Standard an', () => {
-    expect(SUB_PANE_TOGGLES.map((t) => [t.id, t.param, t.def])).toEqual([['vol', 'vb', true]]);
-    expect(subPaneDefaults()).toEqual({ vol: true });
+    expect(SUB_PANE_TOGGLES.map((t) => [t.id, t.param, t.def])).toEqual([
+      ['vol', 'vb', true],
+      ['cvd', 'cvd', false],
+    ]);
+    expect(subPaneDefaults()).toEqual({ vol: true, cvd: false });
   });
   it('alte Links ohne vb: an, und die geschriebene Form bleibt exakt gleich', () => {
     const old = 'sym=BTCUSDT&tf=1h&type=delta&r=auto&sg=1&pm=daily';
@@ -220,7 +223,7 @@ describe('Unterflächen: sehr kleine Fenster (H7)', () => {
   it('Hinweis nennt Fläche und Schwelle, leer ohne ausgeblendete Fläche', () => {
     expect(subPaneHiddenNote([])).toBe('');
     expect(subPaneHiddenNote(['vol'])).toBe(
-      'Volumenbalken ausgeblendet: Chart unter 260 px hoch (Fenster vergrößern)',
+      'Volumenbalken (unter 260 px) ausgeblendet: Chart zu niedrig (Fenster vergrößern)',
     );
   });
 });

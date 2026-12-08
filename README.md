@@ -146,6 +146,17 @@ Parameter an – alte Links bleiben unverändert. Eigene Unterfläche über eine
 Kursbereich gibt ab (Standard 18 %, 48–160 px; Höhe am Trenner ziehen, je Gerät und Seite gemerkt). Die
 Unterflächen sind eine geordnete Liste (`apps/web/src/lib/sub-panes.ts`).
 
+**CVD-Linie:** Kumuliertes Delta (Ask − Bid = buyQ − sellQ, Basiswährung) als Linie in einer eigenen Unterfläche
+zwischen Volumen und Stats (Reihenfolge Kurs, Volumen, CVD, Stats). Modus „je Tag" (Standard): Reset an jeder
+Tagesgrenze (Sitzungsbeginn wie Profil/Stats, Standard 00:00 UTC), dieselbe Rechnung wie die Stats-Zeile „CVD Tag"
+(`apps/web/src/lib/cvd.ts`), unbekannt (Linie unterbrochen), solange der Tagesbeginn außerhalb des geladenen Bereichs
+liegt oder eine Datenlücke dazwischen liegt; Modus „fortlaufend": ab dem ersten geladenen Bar (der Nullpunkt hängt
+vom geladenen Bereich ab), nach einer Lücke neu. Beim Tagesreset und an Lücken keine Verbindungslinie; Nulllinie,
+eigene Skala rechts; Tooltip mit CVD und Delta der Kerze; wächst live mit. Keine zusätzliche Abfrage (buyQ/sellQ
+sind Grundspalten jeder Bar-Kachel). Standard aus, Schalter „CVD" unter EBENEN (▾: Modus); URL `cvd=1`,
+`cvdm=run` (im zweiten Panel `b.cvd=1`, `b.cvdm=run`). Kleine Fenster: unter 360 px Chart-Höhe wird die CVD-Fläche
+nicht angelegt, unter 260 px auch die Volumenbalken nicht (Hinweis in der Statuszeile). Keine Divergenz-Marker.
+
 **TPO (Market Profile, P6, §6.5/§7.4):** „TPO" in der Werkzeugleiste schaltet auf eine eigene Ansicht (eigenes
 Canvas; x = Tage in Spalten fester Breite, y = gemeinsame Preisskala): je Tag (Grenze UTC + offsetH wie die
 Volumenprofile) markiert jeder Block (Standard 30 min, wählbar 5 min…4 h) jede Preiszeile zwischen seinem Low und High;

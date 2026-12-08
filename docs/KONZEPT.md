@@ -22,7 +22,11 @@ Eine eigene Orderflow-Charting-App für Binance USDT-M Futures (zunächst BTCUSD
 
 ### 1.3 Nicht-Ziele (jetzt)
 
-News-Marker/Crawler, Telegram-Alerts als Feature, CVD-Pane und „Control Score", Auto-Trader/Strategien/Signale, Account-/Order-Funktionen, andere Börsen, Kompatibilität mit PulseBot, Migration der PulseBot-Mongo-Daten.
+News-Marker/Crawler, Telegram-Alerts als Feature, „Control Score", Auto-Trader/Strategien/Signale, Account-/Order-Funktionen, andere Börsen, Kompatibilität mit PulseBot, Migration der PulseBot-Mongo-Daten.
+
+Geändert 2026-12: Die **CVD-Linie** als Unterfläche unter dem Chart ist auf ausdrücklichen Wunsch des Nutzers umgesetzt
+(Schalter „CVD", Standard aus; je Tag wie die Stats-Zeile „CVD Tag" oder fortlaufend; README „CVD-Linie"). Offen
+(noch nicht entschieden, nicht umgesetzt): **Divergenz-Marker** auf der CVD-Linie. „Signale" bleiben Nicht-Ziel.
 
 ### 1.4 Performance-Budgets
 
